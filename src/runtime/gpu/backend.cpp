@@ -36,7 +36,7 @@ std::string RendererName() {
 #endif
 }
 
-// An unknown renderer name selects Vulkan. OpenGL everywhere, Windows can also select D3D11.
+// An unknown renderer name selects Vulkan. OpenGL everywhere but Android, Windows can also select D3D11.
 std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok) {
     const std::string name = RendererName();
     // which renderer starts and what chose it: XBE_RENDERER over the settings', or a fallback (macOS: no MoltenVK)
@@ -51,12 +51,14 @@ std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok
         return backend;
     }
 #endif
+#ifndef __ANDROID__  // no desktop OpenGL on Android: Vulkan draws there
     if (name == "opengl") {
         auto backend = CreateOpenGLBackend();
         ok = backend->Init(width, height);
         if (!ok) LOGE("opengl: cannot start the renderer");
         return backend;
     }
+#endif
 #ifdef _WIN32
     if (name == "d3d11") {
         auto backend = CreateD3D11Backend();

@@ -67,6 +67,7 @@
 #endif
 
 #include "app/app.h"
+#include "app/touch.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -127,6 +128,13 @@ constexpr uint64_t kUploadReserve = 8ull << 20;
 constexpr uint64_t kCbAlign = 256;     // constants in the ring: past every device's minUniformBufferOffsetAlignment
 constexpr uint64_t kPassCbBytes = 4096;  // a full screen pass's constants (g_world_effect's the most)
 constexpr VkFormat kBgra = VK_FORMAT_B8G8R8A8_UNORM;
+// Android says suboptimal on every present of a picture it turns itself (CreateSwapChain's preTransform), which is no
+// reason to make the swap chain again; a new size still is (ResizeSwap)
+#ifdef __ANDROID__
+constexpr bool kSuboptimalRotated = true;
+#else
+constexpr bool kSuboptimalRotated = false;
+#endif
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
 constexpr size_t kSamplersKept = 2048;  // distinct stage samplers before the cache starts over
@@ -606,6 +614,7 @@ struct Tex {
     uint64_t frame = 0;
     uint64_t palette = 0;  // hash of the colors a P8 texture was decoded with
     uint8_t sign = 0;      // channels uploaded offset by 128 (OffsetSigned)
+    Host dxt = Host::None;  // DXT blocks decoded to BGRA on upload, on a GPU without BC textures
     // a level's lightmap: a material's light layer (LightLayer, looked up again when its generation moves on) that a
     // draw multiplies in (MultipliesStage). Its smoothed larger copy, made by the lightmap worker and bound in its
     // place once there, dropped when the texture's bytes change
@@ -1448,6 +1457,7 @@ private:
     void FinishCapture(const Surface& front);
     void StartCapture();
     void ResizeSwap();
+    void DropSurface();
     void UploadGammaRamp();
     void FinishFront(Target& t, ImageRef* mask = nullptr, ImageRef* copy = nullptr, int slot = -1);
     void EndPicture();
@@ -1569,6 +1579,8 @@ private:
     bool large_points_ = false;  // points past a pixel, for g_point_size
     bool portability_ = false;   // VK_KHR_portability_subset (MoltenVK), which must be enabled where listed
     bool demote_ = false;  // shaderDemoteToHelperInvocation: HLSL's discard and clip compile to it
+    // phones' GPUs: most have no BC textures (DXT ones are decoded to BGRA on upload)
+    bool bc_ = true;
     bool custom_border_ = false;
     bool dynamic_rendering_ext_ = false;
     // Vulkan 1.3 core, or 1.1 with what the renderer takes from 1.2 and 1.3 as extensions
@@ -2766,7 +2778,6 @@ bool VulkanBackend::PickDevice() {
         else if (!ext_ok) lacks = "Vulkan 1.3, or the extensions for dynamic rendering, extended dynamic state, timeline semaphores and host query resets";
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
         else if (!has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) lacks = "push descriptors";
-        else if (!f.features.textureCompressionBC) lacks = "BC textures";
         else if (!f12.timelineSemaphore || !f12.hostQueryReset) lacks = "timeline semaphores or host query resets";
         else if (!f13.dynamicRendering) lacks = "dynamic rendering or extended dynamic state";
         uint32_t qn = 0;
@@ -2801,6 +2812,7 @@ bool VulkanBackend::PickDevice() {
         large_points_ = f.features.largePoints;
         portability_ = HasExtension(exts, "VK_KHR_portability_subset");
         demote_ = f13.shaderDemoteToHelperInvocation;
+        bc_ = f.features.textureCompressionBC;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
         hdr_metadata_ = HasExtension(exts, VK_EXT_HDR_METADATA_EXTENSION_NAME);
         dynamic_rendering_ext_ = HasExtension(exts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
@@ -2883,6 +2895,8 @@ bool VulkanBackend::PickDevice() {
     VkFormatFeatureFlags shadow = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     shadow_fmt_ = supports(VK_FORMAT_D32_SFLOAT, shadow) ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R32_SFLOAT;
     if (depth_fmt_ != VK_FORMAT_D24_UNORM_S8_UINT) LOGI("vulkan: targets' depth is 32 bit float, no D24S8");
+    if (!geometry_) LOGR("Vulkan: no geometry shaders, point lists are not drawn");
+    if (!bc_) LOGR("Vulkan: no BC textures, DXT ones are decoded on upload");
     return true;
 }
 
@@ -2957,7 +2971,7 @@ bool VulkanBackend::CreateDevice() {
     VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, core13_ ? static_cast<void*>(&f12) : &hq};
     f.features.geometryShader = geometry_;
     f.features.largePoints = !geometry_ && large_points_;
-    f.features.textureCompressionBC = VK_TRUE;
+    f.features.textureCompressionBC = bc_;
     f.features.samplerAnisotropy = aniso_;
     f.features.fillModeNonSolid = non_solid_;
     f.features.tessellationShader = tess_;
@@ -3200,6 +3214,11 @@ bool VulkanBackend::CreateSwapChain() {
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
+#ifdef __ANDROID__
+    // the picture is drawn upright for the landscape window, and the compositor turns it to the panel, which phones
+    // mount in portrait (currentTransform would ask the renderer to turn it itself)
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (!(caps.supportedCompositeAlpha & ci.compositeAlpha)) {
         ci.compositeAlpha = VkCompositeAlphaFlagBitsKHR(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
@@ -5257,7 +5276,8 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
     uint32_t h = d.height;
     tx.levels = d.levels;
     ImageSpec sp;
-    switch (fi.host) {
+    if (!bc_ && (fi.host == Host::BC1 || fi.host == Host::BC2 || fi.host == Host::BC3)) tx.dxt = fi.host;
+    switch (tx.dxt != Host::None ? Host::BGRA8 : fi.host) {
         case Host::BC1: sp.fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; break;
         case Host::BC2: sp.fmt = VK_FORMAT_BC2_UNORM_BLOCK; break;
         case Host::BC3: sp.fmt = VK_FORMAT_BC3_UNORM_BLOCK; break;
@@ -5308,7 +5328,7 @@ void VulkanBackend::UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const st
 void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colors) {
     Transition(*tx.res, kDst);
     uint32_t faces = d.cube ? 6 : 1;
-    std::vector<uint8_t> px, up;
+    std::vector<uint8_t> px, up, texels;
     // a signed texture's levels down to 32 texels are made here, a box over the level above offset by 128: the title's
     // own hold spikes along the zeros of the lens drops' bump map (-60 beside 0 at the centre of the 64 level), a dotted
     // cross through a drop drawn large. The smaller ones stay the title's: a drop's trail squeezes the map into a strip a
@@ -5338,6 +5358,10 @@ void VulkanBackend::UploadTexture(Tex& tx, const TextureDesc& d, const uint8_t* 
                 continue;
             }
             DecodeLevel(d, l, f, p, colors, px, pitch);
+            if (tx.dxt != Host::None) {
+                DecodeDxt(tx.dxt, std::max(1u, tx.res->w >> l), std::max(1u, tx.res->h >> l), px, pitch, texels, pitch);
+                px.swap(texels);
+            }
             if (tx.sign) {
                 // r g b a to the bytes of a B G R A texel
                 uint8_t x[4] = {uint8_t(tx.sign & 4 ? 0x80 : 0), uint8_t(tx.sign & 2 ? 0x80 : 0), uint8_t(tx.sign & 1 ? 0x80 : 0),
@@ -11317,8 +11341,45 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
     }
 }
 
+// the swap chain and the surface gone, Android's window having none while the app is in the background
+void VulkanBackend::DropSurface() {
+    Flush();
+    vkDeviceWaitIdle(dev_);
+    held_.clear();
+    bb_.clear();
+    for (VkSemaphore s : present_sem_) vkDestroySemaphore(dev_, s, nullptr);
+    present_sem_.clear();
+    WatchSwap(VK_NULL_HANDLE);
+    if (swap_) vkDestroySwapchainKHR(dev_, swap_, nullptr);
+    swap_ = VK_NULL_HANDLE;
+    vkDestroySurfaceKHR(inst_, surface_, nullptr);
+    surface_ = VK_NULL_HANDLE;
+    LOGI("vulkan: the window's surface went, the app is in the background");
+}
+
 // a new swap chain when the window's size, vsync or the surface changed; none while minimised
 void VulkanBackend::ResizeSwap() {
+#ifndef _WIN32
+    // Android: none while the app is in the background, a new surface once the window has one again
+    if (app::SurfacePaused()) {
+        if (surface_) DropSurface();
+        app::SurfaceReleased();
+        minimised_ = true;
+        return;
+    }
+    if (!surface_) {
+        VkBool32 present = VK_FALSE;
+        if (!app::VulkanSurface(inst_, &surface_) ||
+            (vkGetPhysicalDeviceSurfaceSupportKHR(phys_, qfam_, surface_, &present), !present)) {
+            if (surface_) vkDestroySurfaceKHR(inst_, surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+            minimised_ = true;
+            return;
+        }
+        LOGI("vulkan: a new surface for the window");
+        swap_stale_ = true;
+    }
+#endif
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps) != VK_SUCCESS) return;
     VkExtent2D ext = caps.currentExtent.width == UINT32_MAX ? WindowExtent() : caps.currentExtent;
@@ -11452,8 +11513,10 @@ bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
     if (!swap_ || minimised_) return false;
     VkResult r = vkAcquireNextImageKHR(dev_, swap_, UINT64_MAX, acquired, VK_NULL_HANDLE, &bi);
     if (r == VK_SUBOPTIMAL_KHR) {
-        swap_stale_ = true;
-        swap_why_ = "suboptimal at acquire";
+        if (!kSuboptimalRotated) {
+            swap_stale_ = true;
+            swap_why_ = "suboptimal at acquire";
+        }
     } else if (r != VK_SUCCESS) {
         swap_stale_ = true;
         swap_why_ = r == VK_ERROR_OUT_OF_DATE_KHR ? "out of date at acquire" : "acquire failed";
@@ -11495,6 +11558,7 @@ void VulkanBackend::BuildUi() {
     ImGui::NewFrame();
     if (app::Welcoming()) app::DrawWelcome();
     else if (app::kGame.ui) app::kGame.ui(fps_);
+    touch::Draw();
     ImGui::Render();
 }
 
@@ -12049,7 +12113,7 @@ void VulkanBackend::QueuePresent(uint32_t bi) {
         }
         pw_.wake.notify_one();
     }
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && !kSuboptimalRotated)) {
         swap_stale_ = true;
         swap_why_ = r == VK_SUBOPTIMAL_KHR ? "suboptimal at present" : "out of date at present";
     }
