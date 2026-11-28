@@ -408,6 +408,10 @@ at = 0x78460   # an object's fur shells: who is drawn, for super fur's looks (fu
 call = "ConkerFurTag"
 
 [[hook]]
+at = 0x2DEEF0  # a character's shader animations stepped: the Heist's Berri's nosebleed texture held on its clean frame
+call = "ConkerBerriFaceHold"
+
+[[hook]]
 at = 0x7F452   # a player's model: the full one however far (characters::g_max_lod)
 call = "ConkerCharacterLod"
 

@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xdk/hle.h"
@@ -564,6 +565,49 @@ bool characters::g_max_lod;
 
 // characters::g_smooth_animation: the refresh pacing and animation skips below run every player every frame
 bool characters::g_smooth_animation;
+
+// The Heist's Berri (BeriMatrix, model id 151 at [player+0x68]): her face texture is two frames on the disc, the
+// clean atlas and the one with her nose bleeding (every Bank level's package), and her material animates it: a
+// ping-pong texture animation (record +0x54 mode 2, +0x44 two frames, +0x48 rate 2, +0x4C length 1, speed +0x1C 0.5),
+// so the bleed showed for a second every other second. Through the bank's opening cutscene (BankEntrance via setup
+// 175) the record is held: speed 0, its time +0xC at the value it was built with (+0x60, 0.25: frame 0). Entered any
+// other way (176, after the cutscene, or a warp) nothing holds it, the original's bug too. A held record is what the
+// cutscene leaves, so each such record of hers still running when first stepped in a level gets that state once;
+// whatever the game does to it after is left alone.
+// 0x2DEEF0 (ecx the player) steps a character's shader animations: per part ([player+0x511] of them, at least one)
+// a list at [player+0x4D8 + part*4] of (count, lists), each list (count, records of 0x78 bytes, instance)
+// [[hook]] at 0x2DEEF0
+constexpr uint32_t kBeriMatrix = 151;
+void ConkerBerriFaceHold(X86Context& ctx, uint8_t* base) {
+    (void)base;
+    const uint32_t player = ctx.ecx;
+    if (!player || kernel::R32(player + 0x68) != kBeriMatrix) return;
+    static std::unordered_set<uint32_t> seen;  // records already looked at in this level
+    static uint32_t level = ~0u;
+    if (const uint32_t now = kernel::R32(0x7FA1F8); now != level) level = now, seen.clear();
+    const uint32_t parts = std::max<uint32_t>(kernel::G<uint8_t>(player + 0x511), 1);
+    for (uint32_t part = 0; part < parts && part < 8; part++) {
+        const uint32_t outer = kernel::R32(player + 0x4D8 + part * 4);
+        if (!outer) continue;
+        const uint32_t lists = kernel::R32(outer), list_ptrs = kernel::R32(outer + 4);
+        for (uint32_t l = 0; l < lists && l < 16; l++) {
+            const uint32_t list = kernel::R32(list_ptrs + l * 4);
+            if (!list) continue;
+            const uint32_t count = kernel::R32(list), recs = kernel::R32(list + 4);
+            for (uint32_t i = 0; i < count && i < 16; i++) {
+                const uint32_t r = recs + i * 0x78;
+                if (!seen.insert(r).second) continue;
+                // the bleed's animation: two frames, ping-pong, running
+                if (kernel::R32(r + 0x44) != 2 || kernel::R32(r + 0x54) != 2 || kernel::R32(r + 0x1C) == 0) continue;
+                kernel::W32(r + 0x1C, 0);                      // speed
+                kernel::W32(r + 0x0C, kernel::R32(r + 0x60));  // time as built
+                kernel::W32(r + 0x50, 1);                      // direction
+                kernel::W32(r + 0x5C, 0);                      // frame
+                LOGI("characters: Berri's face animation %08X held on its clean frame", r);
+            }
+        }
+    }
+}
 
 // [[hook]] at 0x7F452, before the clamp
 void ConkerCharacterLod(X86Context& ctx, uint8_t* base) {
