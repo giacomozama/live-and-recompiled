@@ -64,6 +64,7 @@ struct Window {
     Fl_Check_Button* portable = nullptr;
     Fl_Check_Button* keep = nullptr;
     Fl_Check_Button* debug = nullptr;
+    Fl_Check_Button* shortcut = nullptr;
     Fl_Button* install = nullptr;
     Fl_Button* close = nullptr;
     Fl_Progress* bar = nullptr;
@@ -303,6 +304,7 @@ Options Read(Window& u) {
     o.portable = u.portable->value();
     o.keep = u.keep->value();
     o.debug_features = u.debug->value();
+    o.shortcut = u.shortcut->value();
     return o;
 }
 
@@ -330,7 +332,7 @@ void Lock(Window& u, bool busy) {
                          static_cast<Fl_Widget*>(u.work.browse), static_cast<Fl_Widget*>(u.game.input),
                          static_cast<Fl_Widget*>(u.game.browse),
                          static_cast<Fl_Widget*>(u.portable), static_cast<Fl_Widget*>(u.keep),
-                         static_cast<Fl_Widget*>(u.debug)}) {
+                         static_cast<Fl_Widget*>(u.debug), static_cast<Fl_Widget*>(u.shortcut)}) {
         if (busy) w->deactivate();
         else w->activate();
     }
@@ -443,7 +445,7 @@ int RunWindow(const Options& defaults) {
     Fl::set_color(FL_SELECTION_COLOR, 0x4c, 0x8d, 0xff);
     Fl::set_boxtype(kInsetBox, DrawInset, 8, 4, 16, 8);
 
-    const int W = 780, H = 774, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int W = 780, H = 806, M = 22, label_h = 22, row_h = 32, browse_w = 100;
     static const char* const kTitle = "Live & Recompiled Setup";
     u.win = new Fl_Double_Window(W, H, kTitle);
     u.win->color(kBackground);
@@ -519,6 +521,17 @@ int RunWindow(const Options& defaults) {
     row(u.game, "Game folder: where Setup puts the finished game and its data files", defaults.game_dir, false);
     u.game.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->game, false); });
     y += 20;
+
+#ifdef _WIN32
+    const char* shortcut_label = "Add a desktop icon";
+#else
+    const char* shortcut_label = "Add the game to the applications menu";
+#endif
+    u.shortcut = new CheckBox(M, y, W - 2 * M, row_h, shortcut_label);
+    u.shortcut->value(defaults.shortcut);
+    u.shortcut->labelcolor(kMuted);
+    u.shortcut->labelsize(13);
+    y += row_h;
 
     u.portable = new CheckBox(M, y, W - 2 * M, row_h, "Keep settings and data in the game folder");
     u.portable->value(defaults.portable);

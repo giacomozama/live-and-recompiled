@@ -18,6 +18,7 @@ struct Options {
     bool source_found = false;        // Setup found source by itself: the window may put another in its place
     bool portable = false;            // put portable.txt in the game folder: settings and saves stay beside the game
     bool keep = false;                // leave the generated code, the objects and the unpacked kit in the work folder
+    bool shortcut = false;            // add a desktop icon (Windows) or applications menu launcher (Linux)
     bool debug_features = false;      // link the host with the debug features (XBE_* variables, F3-F8, the Debug tab)
     bool launcher = false;            // start the game, building it first when it is missing or from another kit
 };

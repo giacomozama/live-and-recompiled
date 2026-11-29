@@ -145,6 +145,7 @@ endif()
 # from a window or the command line
 add_executable(setup ${XBE_ROOT_DIR}/src/setup/main.cpp
     ${XBE_ROOT_DIR}/src/setup/store.cpp
+    ${XBE_ROOT_DIR}/src/setup/shortcut.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp
     ${XBE_ROOT_DIR}/src/runtime/gpu/disc_programs.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp)
@@ -160,7 +161,7 @@ target_compile_definitions(setup PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(setup PRIVATE tomlplusplus::tomlplusplus miniz)
 if(WIN32)
     target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui.cpp)
-    target_link_libraries(setup PRIVATE fltk)
+    target_link_libraries(setup PRIVATE fltk ole32 shell32 uuid)  # ole32 and on: shortcut.cpp
     xbe_link_icon(setup)
 else()
     # setup_gui_module(<x11|wayland> <FLTK options>...): FLTK built for that backend alone (PIC, static), and gui.cpp

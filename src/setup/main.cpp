@@ -12,14 +12,16 @@
 //   setup-windows.exe, setup-linux                      a window: pick the game, the working folder and the folder
 //                                                       the game is made in (the last two start as the defaults)
 //   setup-windows.exe, setup-linux --cli --source PATH [--work DIR] [--game-dir DIR]
-//                                  [--jobs N] [--keep] [--portable] [--debug-features] [--launcher] [--root DIR]
+//                                  [--jobs N] [--keep] [--portable] [--debug-features] [--shortcut]
+//                                  [--launcher] [--root DIR]
 //
 // Run with no arguments, Setup opens the window (when there is a display), with any it runs on the console. --source
 // is the game: its DefaultPackage (the digital release's package, unpacked for you), a disc image (.iso), a folder
 // with the extracted default.xbe, or a folder holding one of these. The game's files are put in
 // assets/ below the game folder, where the game looks for them, unless they are already there. --work is where the
 // kit, the compiler and, while building, the generated code and objects go (work, beside Setup); --game-dir is where the game is linked (game, beside Setup). Both are made when missing.
-// --portable puts portable.txt in the game folder, so the game keeps its settings and saves there. --debug-features
+// --portable puts portable.txt in the game folder, so the game keeps its settings and saves there. --shortcut adds a
+// desktop icon (Windows) or a launcher in the applications menu (Linux) for the game. --debug-features
 // links the kit's host with the debug features (the XBE_* variables, the F3 to F8 keys, the settings menu's Debug tab)
 // in place of the one without. --keep leaves the generated code and the unpacked kit in the work folder (the unpacked compiler is always removed
 // when done); --launcher starts the game, building it first when it is missing or was made by another kit (on the
@@ -68,6 +70,7 @@ extern char** environ;
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
 #include "setup.h"
+#include "shortcut.h"
 #include "store.h"
 #include "version.h"
 
@@ -858,6 +861,15 @@ void InstallFont(const fs::path& kit_dir, const fs::path& game_dir) {
 }
 #endif
 
+// the player's way to the game (shortcut.h); the game is made all the same without it
+void AddShortcut(const fs::path& game) {
+    std::error_code ec;
+    fs::path made;
+    std::string error;
+    if (shortcut::Add(fs::absolute(game, ec), made, error)) Say("Added a shortcut to the game: %s\n", made.string().c_str());
+    else Say("  (could not add a shortcut: %s)\n", error.c_str());
+}
+
 // double-clicked: the console would close before the player reads it
 void Pause() {
 #ifdef _WIN32
@@ -1238,6 +1250,8 @@ bool Build(const Options& opt) {
     InstallFont(work, game_dir);
 #endif
 
+    if (opt.shortcut) AddShortcut(out);
+
     // what the game was made from, for --launcher to tell it is current
     std::ofstream(game_dir / kStampName, std::ios::binary) << BuildStamp(opt.debug_features);
 
@@ -1255,7 +1269,7 @@ namespace {
 
 const char kUsage[] =
     "usage: setup [--cli] [--gui] [--source GAME] [--work DIR] [--game-dir DIR] [--jobs N] [--keep] [--portable]\n"
-    "             [--debug-features] [--launcher] [--root DIR]\n"
+    "             [--debug-features] [--shortcut] [--launcher] [--root DIR]\n"
     "       setup --unpack PACKAGE OUTDIR\n";
 
 const char kOptions[] =
@@ -1273,6 +1287,8 @@ const char kOptions[] =
     "  --keep             leave the generated code and the unpacked kit in the work folder, for troubleshooting\n"
     "                     (default: removed when done; the compiler is always removed)\n"
     "  --portable         keep the game's settings and saves in the game folder (default: the user's folders)\n"
+    "  --shortcut         add a desktop icon (Windows) or a launcher in ~/.local/share/applications (Linux,\n"
+    "                     or under $XDG_DATA_HOME) for the game\n"
     "  --debug-features   link the game with the debug features: the XBE_* variables, the F3 to F8 keys and the\n"
     "                     settings menu's Debug tab (default: without them)\n"
     "  --launcher         start the game; when it is not built yet, or was built by another version of Setup or\n"
@@ -1306,6 +1322,7 @@ int main(int argc, char** argv) {
         else if (a == "--keep") opt.keep = true;
         else if (a == "--portable") opt.portable = true;
         else if (a == "--debug-features") opt.debug_features = true;
+        else if (a == "--shortcut") opt.shortcut = true;
         else if (a == "--launcher") opt.launcher = true;
         else if (a == "--cli") cli = true;
         else if (a == "--gui") gui = true;
@@ -1344,9 +1361,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
             Say("\n");
-        } else if (opt.portable) {
+        } else {
             std::error_code ec;
-            if (!fs::exists(game.parent_path() / "portable.txt", ec)) std::ofstream(game.parent_path() / "portable.txt").put('\n');
+            if (opt.portable && !fs::exists(game.parent_path() / "portable.txt", ec))
+                std::ofstream(game.parent_path() / "portable.txt").put('\n');
+            if (opt.shortcut) AddShortcut(game);
         }
         Say("Starting %s\n", game.string().c_str());
         return setup::Launch(game);
