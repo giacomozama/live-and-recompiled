@@ -3,16 +3,23 @@
 
     tools/hud_sprites.py OUT [FILTER ...]
 
+With no FILTER every texture is written, a texture pack's raw material: the unnamed ones too (level and model
+textures, most of the disc's) as OUT/unnamed/<package>/<key>.png, once each across packages.
+
 Every CAFF package under assets/dvddata/aid is read (caff.py), one per worker process; each package's "package" asset names its files
 (aid\\texture\\...\\default.rba) and points at each one's first asset, so a texture asset gets the name of the file it
 starts. Textures go to OUT/<name>.png (aid\\texture\\ dropped) (frame 0, level 0; an animated texture's other frames as
 <name>.<frame>.png), and OUT/index.tsv lists name, package, format, size, frames. FILTER words (case-insensitive)
-keep only names containing one of them; with none, every named texture is written. FILTER "hud" is the HUD's
+keep only names containing one of them (unnamed textures then left out). FILTER "hud" is the HUD's
 flat art (sights, the weapon panel and meters, MP radar and icons), without blurs, photos and portraits. A name seen in several
 packages is written once.
 
 Texture asset layout (after the 32-byte type header): +0x00 format (XDK D3DFORMAT), +0x0C width, height (u16),
 +0x18 levels, +0x20 frames when +0x04 has bit 2; texels from the start of the asset's .gpu part, frames back to back.
+
+index.tsv's key column: each frame's texture pack key, as the texture-upscale branch's gpu::pack::Key makes it (format,
+size, palette hash 0, then level 0's bytes, through gpu::Hash), in hex; "-" where the pack never looks one up (linear,
+a side under 16 or over 1024).
 """
 import concurrent.futures
 import glob
@@ -39,7 +46,42 @@ FORMATS = {
     0x13: ("LIN_L8", 8, False, "l8"), 0x19: ("A8", 8, True, "a8"), 0x1A: ("A8L8", 16, True, "a8l8"),
     0x1C: ("LIN_X1R5G5B5", 16, False, "x555"), 0x1D: ("LIN_A4R4G4B4", 16, False, "4444"),
     0x1E: ("LIN_X8R8G8B8", 32, False, "x888"), 0x1F: ("LIN_A8", 8, False, "a8"), 0x20: ("LIN_A8L8", 16, False, "a8l8"),
+    0x3A: ("A8B8G8R8", 32, True, "abgr"),
 }
+# not pictures: G8B8 holds the refraction effects' offsets
+SKIPPED = {0x28}
+
+M64 = (1 << 64) - 1
+
+
+def _mix(a, b):
+    r = a * b
+    return (r & M64) ^ (r >> 64)
+
+
+def gpu_hash(b, h=1469598103934665603):
+    """src/runtime/gpu/shaders.cpp Hash"""
+    k0, k1 = 0x9E3779B97F4A7C15, 0xE7037ED1A0B428DB
+    n, seed, i = len(b), h ^ k0, 0
+    while i + 16 <= n:
+        x, y = struct.unpack_from("<QQ", b, i)
+        seed = _mix(x ^ k1, y ^ seed)
+        i += 16
+    r = n - i
+    if r:
+        if r >= 8:
+            x, y = struct.unpack_from("<Q", b, i)[0], struct.unpack_from("<Q", b, n - 8)[0]
+        else:
+            x, y = int.from_bytes(b[i:n], "little"), 0
+        seed = _mix(x ^ k1, y ^ seed ^ r)
+    return _mix(seed ^ k0, n ^ k1)
+
+
+def pack_key(fmt, w, h, level0):
+    """the texture pack's key for this texture, None when it is never looked up"""
+    if FORMATS[fmt][0].startswith("LIN_") or not (16 <= w <= 1024 and 16 <= h <= 1024):
+        return None
+    return gpu_hash(level0, gpu_hash(struct.pack("<QQQQ", fmt, w, h, 0)))
 
 
 def morton(w, h):
@@ -111,6 +153,8 @@ def dxt(data, w, h, kind):
 def texel(v, kind):
     if kind == "8888":
         return v >> 16 & 255, v >> 8 & 255, v & 255, v >> 24
+    if kind == "abgr":
+        return v & 255, v >> 8 & 255, v >> 16 & 255, v >> 24
     if kind == "x888":
         return v >> 16 & 255, v >> 8 & 255, v & 255, 255
     if kind == "565":
@@ -200,7 +244,7 @@ def wanted(short, filters):
 
 def package_textures(job):
     """One package's wanted textures: (name, row, [(png path suffix, png bytes)], messages), in name order."""
-    path, filters = job
+    path, filters, pass_unnamed = job
     rel = os.path.relpath(path, ROOT)
     try:
         with open(path, "rb") as f:
@@ -214,37 +258,58 @@ def package_textures(job):
         # a lone texture file: its own path is the name
         named = {i: "aid\\" + os.path.dirname(rel).replace("/", "\\") + "\\default.rba"
                  for i, a in pkg.assets.items() if a.type == "texture"}
+    items = [] if pass_unnamed else sorted(named.items())
+    if pass_unnamed:
+        # the rest by package and asset index; written under their key, so the name is settled in decode
+        unnamed = "unnamed/" + os.path.dirname(rel)
+        items += [(i, None) for i, a in sorted(pkg.assets.items()) if a.type == "texture" and i not in named]
     out, done = [], set()
-    for idx, name in sorted(named.items()):
+    for idx, name in items:
         a = pkg.assets[idx]
         if a.type != "texture" or name in done:
             continue
-        short = short_name(name)
-        if not wanted(short, filters):
+        short = short_name(name) if name else None
+        if name and not wanted(short, filters):
             continue
-        done.add(name)
+        if name:
+            done.add(name)
         hdr = pkg.data(a)[0x20:]
         fmt, flags = struct.unpack_from("<II", hdr, 0)
         w, h = struct.unpack_from("<HH", hdr, 0x0C)
         frames = struct.unpack_from("<I", hdr, 0x20)[0] if flags & 4 and len(hdr) >= 0x24 else 1
         fname = FORMATS.get(fmt, (f"0x{fmt:X}",))[0]
-        row = f"{short}\t{rel}\t{fname}\t{w}x{h}\t{frames}"
         if fmt not in FORMATS or not w or not h:
-            out.append((name, row, [], [f"{short}: format {fname} {w}x{h} skipped"]))
+            if name and fmt not in SKIPPED:
+                out.append((name, f"{short}\t{rel}\t{fname}\t{w}x{h}\t{frames}\t-", [],
+                            [f"{short}: format {fname} {w}x{h} skipped"]))
             continue
         gpu = pkg.gpu(a)
         # frames are spaced by the whole frame (all levels); find it from the .gpu size
         step = len(gpu) // frames if frames > 1 else 0
+        size0 = level0_size(fmt, w, h)
+        keys = []
+        for fr in range(min(frames, 64)):
+            lv = gpu[fr * step:fr * step + size0]
+            keys.append(pack_key(fmt, w, h, bytes(lv)) if len(lv) == size0 else None)
+        if not name:
+            # an unnamed texture goes by its key (its content hash where the pack never looks it up)
+            k0 = keys[0] if keys[0] is not None else gpu_hash(bytes(gpu[:size0]))
+            short = f"{unnamed}/{k0:016x}"
+            if short in done:
+                continue
+            done.add(short)
+        keytxt = ",".join("-" if k is None else f"{k:016x}" for k in keys)
+        row = f"{short}\t{rel}\t{fname}\t{w}x{h}\t{frames}\t{keytxt}"
         pngs, msgs = [], []
         for fr in range(min(frames, 64)):
-            img = decode(gpu[fr * step:fr * step + level0_size(fmt, w, h)], fmt, w, h)
+            img = decode(gpu[fr * step:fr * step + size0], fmt, w, h)
             if img is None:
                 msgs.append(f"{short}: short data")
                 break
             buf = io.BytesIO()
             img.save(buf, "PNG")
             pngs.append((short + (f".{fr}" if fr else "") + ".png", buf.getvalue()))
-        out.append((name, row, pngs, msgs))
+        out.append((name or short, row, pngs, msgs, keytxt if not name else None))
     return out
 
 
@@ -254,15 +319,21 @@ def main():
     out_dir, filters = sys.argv[1], [f.lower() for f in sys.argv[2:]]
     os.makedirs(out_dir, exist_ok=True)
     paths = [p for p in sorted(glob.glob(os.path.join(ROOT, "**", "*"), recursive=True)) if os.path.isfile(p)]
-    seen, rows = set(), []
+    seen, keys_seen, rows = set(), set(), []
     # packages decode in parallel; results come back in path order, so the first package naming a texture wins
+    # named textures first, then (no filters) the unnamed ones not already written under a name
+    jobs = [(p, filters, False) for p in paths] + ([] if filters else [(p, filters, True) for p in paths])
     with concurrent.futures.ProcessPoolExecutor() as pool:
-        for result in pool.map(package_textures, [(p, filters) for p in paths], chunksize=4):
-            for name, row, pngs, msgs in result:
+        for result in pool.map(package_textures, jobs, chunksize=4):
+            for name, row, pngs, msgs, *ukey in result:
                 for m in msgs:
                     print(m, file=sys.stderr)
                 if name is None or name in seen:
                     continue
+                # an unnamed texture another package has, or a named one, already written
+                if ukey and ukey[0] is not None and ukey[0].split(",")[0] in keys_seen:
+                    continue
+                keys_seen.update(k for k in row.rsplit("\t", 1)[1].split(",") if k != "-")
                 seen.add(name)
                 rows.append(row)
                 for rel_png, data in pngs:
@@ -273,7 +344,7 @@ def main():
                 if pngs:
                     print(row.replace("\t", " "))
     with open(os.path.join(out_dir, "index.tsv"), "w") as f:
-        f.write("name\tpackage\tformat\tsize\tframes\n" + "\n".join(rows) + "\n")
+        f.write("name\tpackage\tformat\tsize\tframes\tkey\n" + "\n".join(rows) + "\n")
 
 
 if __name__ == "__main__":
