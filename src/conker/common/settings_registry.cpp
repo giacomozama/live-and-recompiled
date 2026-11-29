@@ -108,6 +108,7 @@ std::span<const app::Setting> Registry() {
         {"dynamic_water", &water::g_dynamic, false, {false, true, true, true}},  // flowing, rippling water (water.cpp)
         {"floor_depth", &reflection::g_floor_depth, true, {false, true, true, true}},  // floors over reflections blur by their own depth (reflection.cpp)
         {"redrawn_hud", &hud_art::g_on, true, kNo},  // HUD art drawn from vector pictures (hud_art.cpp)
+        {"texture_pack", &s.texture_pack, true, kNo},  // a texture pack's pictures drawn, where one is installed (gpu/texture_pack.h)
         {"shader_warmup", &s.shader_warmup, true, kNo},
 
         // tweaks

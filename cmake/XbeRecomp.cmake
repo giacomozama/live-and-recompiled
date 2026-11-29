@@ -72,7 +72,10 @@ set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
 set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
 FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
     GIT_TAG vulkan-sdk-1.3.296.0 GIT_SHALLOW TRUE)
-FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz vulkan_headers volk vma glslang spirv_cross fltk)
+# stb_dxt for texture packs (src/runtime/gpu/texture_pack.cpp): BC1/BC3 compression, a header built into the host
+FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_TAG 003501f6d7a8668ce8b6d875e34dd97ad0d5d5b5
+    SOURCE_SUBDIR none)
+FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz vulkan_headers volk vma glslang spirv_cross fltk stb)
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
 # the DLSS module, a library of its own beside the game (Zig builds)
 if(XBE_ZIG_TARGET)
@@ -324,6 +327,9 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp PROPERTIES
     COMPILE_OPTIONS -Wno-nullability-completeness)
 set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK)
+# texture packs: SDL's PNG loader and stb_dxt
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/texture_pack.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include;${stb_SOURCE_DIR}")
 # the OpenGL renderer: SDL's headers for its GL headers and context, its shaders glslang's and SPIRV-Cross's
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")

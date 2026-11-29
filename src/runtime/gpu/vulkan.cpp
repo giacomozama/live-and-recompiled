@@ -77,6 +77,7 @@
 #include "gpu/cvd_hlsl.h"
 #include "gpu/fsr_hlsl.h"
 #include "gpu/texture.h"
+#include "gpu/texture_pack.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -601,6 +602,16 @@ struct Tex {
     uint64_t repl_tags = 0;     // ReplacementTags when looked for
     ImageRef repl_img;
     uint32_t repl_levels = 1;
+    // a texture pack's picture (gpu::pack), found by the texels' key at each upload: drawn in its place, shift levels
+    // above the title's level 0
+    ImageRef pack_img;
+    uint32_t pack_levels = 1, pack_shift = 0;
+    uint64_t pack_key = 0;
+    bool pack_wait = false;  // the pack is making it: asked again at each bind
+    // one the title writes again within seconds plays something (a movie, a scrolling sign): never replaced
+    bool pack_dynamic = false;
+    uint32_t uploads = 0;
+    uint64_t last_upload = 0;
 };
 
 // one lightmap for the worker: level 0 as BGRA texels, or the DXT blocks it decodes first
@@ -663,6 +674,7 @@ struct DrawTextures {
     float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
     bool exact[4] = {};         // stage samples a target where it lies, without the half texel back
     bool smooth[4] = {};        // stage samples a smoothed lightmap (Tex::lm): its levels are ours, filtered across
+    uint32_t lod[4] = {};       // levels a texture pack's picture has above the title's level 0 (Tex::pack_img)
     VkImageView screen = VK_NULL_HANDLE;  // ProgramShading::screen's copy of the target, null without one
 };
 
@@ -842,7 +854,8 @@ SamplerDesc StageSampler(const State& s, int i, const DrawTextures& stages, bool
     sd.v = Address(unit(t[kTssAddressV]));
     sd.w = Address(t[kTssAddressW]);
     sd.bias = Bits(t[kTssMipLodBias]);
-    sd.min_lod = float(t[kTssMaxMipLevel]);
+    // a pack's picture: the title's largest level is past the picture's own larger ones
+    sd.min_lod = float(t[kTssMaxMipLevel] ? t[kTssMaxMipLevel] + stages.lod[i] : 0);
     sd.max_lod = mip ? VK_LOD_CLAMP_NONE : sd.min_lod;
     Color(t[kTssBorderColor], sd.border);
     if (stages.smooth[i]) {
@@ -1722,6 +1735,7 @@ private:
     void FinishLightmap(Tex& tx);
     void MakeFontAtlas(Tex& tx, const TextureDesc& d, const FontAtlas& a, const uint8_t* p, const uint32_t* colors);
     void MakeReplacement(Tex& tx, const Replacement& r);
+    void MakePackImage(Tex& tx, const pack::Picture& r);
     // the lightmap smoother: compute shaders on a queue of their own that make a lightmap's larger picture and its
     // levels in an image of its own, one lightmap at a time under its lock (the lightmap worker's). With bc7 the
     // picture and its levels are made in scratch, an RGBA8 image kept for every lightmap, encoded into BC7 blocks
@@ -2315,6 +2329,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     std::call_once(glslang_once, [] { glslang::InitializeProcess(); });
     if (!CreateInstance() || !CreateSurface() || !PickDevice() || !CreateDevice()) return false;
     OpenDiskCaches();
+    pack::Start();
     if (!CreateSwapChain() || !CreateLayout() || !CreateFrames()) return false;
     BeginCommands(frames_[0].cmd);
     Begin();
@@ -4815,6 +4830,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
     if (tx.lm) Retire(tx.lm);
     if (tx.font) Retire(tx.font);
     if (tx.repl_img) Retire(tx.repl_img);
+    if (tx.pack_img) Retire(tx.pack_img);
     tx = Tex{};
     tx.d = d;
     // a DXT texture smaller than a block keeps its size: padded to 4x4, texcoords 0..1 would stretch over the
@@ -4955,6 +4971,19 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
             tx.sign = sign;
             UploadTexture(tx, d, p, palette.va ? palette.colors : nullptr);
             tx.repl_checked = false;
+            // new bytes: the pack's picture for them looked up again
+            if (tx.pack_img) Retire(tx.pack_img);
+            tx.pack_img.reset();
+            tx.pack_wait = false;
+            if (!sign && pack::Eligible(d)) {
+                constexpr uint64_t kRewriteFrames = 180;
+                if (tx.uploads++ && presents_ - tx.last_upload < kRewriteFrames) tx.pack_dynamic = true;
+                tx.last_upload = presents_;
+                if (!tx.pack_dynamic) {
+                    tx.pack_key = pack::Key(d, p, palette.hash);
+                    tx.pack_wait = true;
+                }
+            }
             // new bytes: the smoothed copy is of the old ones
             if (tx.lm) Retire(tx.lm);
             tx.lm.reset();
@@ -4983,6 +5012,19 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
             stages.smooth[stage] = true;
             return tx.repl_img.get();
         }
+    }
+    // a texture pack's picture, once made; the title's texture until then
+    if (tx.pack_wait) {
+        pack::PictureRef r;
+        const pack::State st = pack::Find(tx.pack_key, d, r);
+        if (st != pack::State::Pending) tx.pack_wait = false;
+        if (st == pack::State::Ready) MakePackImage(tx, *r);
+    }
+    if (tx.pack_img && app::Get().texture_pack) {
+        stages.view[stage] = tx.pack_img->view;
+        stages.levels[stage] = tx.pack_levels;
+        stages.lod[stage] = tx.pack_shift;
+        return tx.pack_img.get();
     }
     // a glyph atlas drawn again from the player's font: its picture in the title's place, filtered across our levels
     if (AnyFontAtlas() || tx.font) {
@@ -5169,6 +5211,28 @@ void VulkanBackend::MakeReplacement(Tex& tx, const Replacement& r) {
     std::swap(tx.res, tx.repl_img);
     Transition(*tx.repl_img, kRead);
     LOGI("textures: %08X drawn as its replacement, %ux%u", tx.d.data, r.w, r.h);
+}
+
+// a texture pack's picture as the image bound in the texture's place: BC1 or BC3, its levels
+void VulkanBackend::MakePackImage(Tex& tx, const pack::Picture& r) {
+    PerfScope perf_up{g_perf.texup};
+    ImageSpec sp;
+    sp.fmt = r.alpha ? VK_FORMAT_BC3_UNORM_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    sp.w = r.width;
+    sp.h = r.height;
+    sp.levels = r.levels;
+    ImageRef im = NewImage(sp);
+    if (!im) return;  // the title's texture stays, until its bytes change
+    Transition(*im, kDst);
+    // UploadTextureLevel writes the texture's res: point it at the picture for the while
+    std::swap(tx.res, im);
+    for (uint32_t l = 0; l < r.levels; l++)
+        UploadTextureLevel(tx, 0, l, r.mips[l], ((std::max(r.width >> l, 1u) + 3) / 4) * (r.alpha ? 16 : 8));
+    std::swap(tx.res, im);
+    Transition(*im, kRead);
+    tx.pack_img = std::move(im);
+    tx.pack_levels = r.levels;
+    tx.pack_shift = r.shift;
 }
 
 // The lightmap smoother's compute shaders. The first makes the larger picture from PrepareLightmap's field
@@ -5768,6 +5832,7 @@ Image* VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stage
     stages.wide[stage] = 0;
     stages.exact[stage] = false;
     stages.smooth[stage] = false;
+    stages.lod[stage] = 0;
     if (!(((stages.sampled | stages.kept) >> stage) & 1)) return nullptr;
     TextureDesc d;
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return nullptr;
@@ -10848,6 +10913,7 @@ void VulkanBackend::ReleaseOldTextures() {
             if (it->second.lm) Retire(it->second.lm);
             if (it->second.font) Retire(it->second.font);
             if (it->second.repl_img) Retire(it->second.repl_img);
+            if (it->second.pack_img) Retire(it->second.pack_img);
             it = textures_.erase(it);
         } else {
             ++it;

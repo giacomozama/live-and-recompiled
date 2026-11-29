@@ -58,6 +58,7 @@
 #include "core/diag.h"
 #include "core/input.h"
 #include "gpu/backend.h"
+#include "gpu/texture_pack.h"
 #include "kernel/kernel.h"
 #include "version.h"
 
@@ -2675,6 +2676,22 @@ void Draw(double fps) {
                     Check("redrawn_hud", &hud_art::g_on);
                     ImGui::EndDisabled();
                     Hint(D3d11() ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
+                    // the pack's folder is read as the renderer starts (gpu/texture_pack.h): greyed out without one
+                    const size_t pack_files = gpu::pack::Files();
+                    ImGui::BeginDisabled(D3d11() || !pack_files);
+                    Check("texture_pack", &s.texture_pack);
+                    ImGui::EndDisabled();
+                    if (D3d11()) {
+                        Hint(NoVulkan(), true);
+                    } else {
+                        static char pack_line[1024];
+                        const std::string folder = gpu::pack::Folder();
+                        if (!pack_files)
+                            std::snprintf(pack_line, sizeof pack_line, T("hint_no_texture_pack"), folder.c_str());
+                        else
+                            std::snprintf(pack_line, sizeof pack_line, T("hint_texture_pack"), pack_files, folder.c_str());
+                        Hint(pack_line, true);
+                    }
                 }
                 end_tab();
             }
