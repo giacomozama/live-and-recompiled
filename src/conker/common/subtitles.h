@@ -21,6 +21,8 @@ extern bool g_redraw;
 void BubbleDrawing(uint32_t obj);
 void BubbleMeasure(X86Context& ctx);
 void BubbleGlyph();
+// ConkerSpriteDraw's, before each sprite quad: a bubble's icon's quad given back the fractions of a pixel 0x359210 cut
+void BubbleIconQuad(X86Context& ctx);
 // a key-paced bubble (a hint: shown until the player presses on) is placed by the game's own drawing with nothing
 // drawn: BubblePlacing(obj) around 0xE1880, then BubblePlaced gives its body's box at full scale (the middle, the
 // width and height, on the 640 by 480 frame), false when the body wasn't placed

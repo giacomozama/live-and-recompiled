@@ -718,6 +718,7 @@ void ConkerScreenQuadDraw(X86Context& ctx, uint8_t* base) {
 // the pause screen is up
 void ConkerSpriteDraw(X86Context& ctx, uint8_t* base) {
     (void)base;
+    subtitles::BubbleIconQuad(ctx);
     hud_art::QuadDraw(ctx, -1);  // before the mouse's part reads the vertices
     const int64_t now = NowUs();
     const int page = menus::KeyPage();

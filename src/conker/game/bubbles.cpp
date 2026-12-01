@@ -1121,7 +1121,25 @@ X86_FUNC(sub_00356790) {
 namespace {
 constexpr uint32_t kIconDraw = 0x1F4E79;  // 0x359210's return in 0x1F4BA0
 uint16_t g_icon_code = 0;                 // the special code the font is drawing (0x3D4AD0), 0 none
+// the icon 0x359210 is drawing: its box's left and top less the whole pixels it cuts them to
+bool g_icon = false;
+float g_icon_dx = 0, g_icon_dy = 0;
+bool g_bubble_words = false;  // 0xE2940 is drawing the words of a bubble the game draws itself
 }  // namespace
+
+// [[hook]] ConkerSpriteDraw (menus.cpp), before the sprite routines' DrawVerticesUP: 0x359210 cuts the icon's corners
+// to whole pixels (0x35957A's quad), so as a page scrolled the words moved smoothly and the icons a pixel at a time,
+// shaking against them. The quad is moved by the fractions it lost
+void subtitles::BubbleIconQuad(X86Context& ctx) {
+    if (!g_icon) return;
+    g_icon = false;
+    const uint32_t count = R32(ctx.esp + 4), data = R32(ctx.esp + 8), stride = R32(ctx.esp + 12);
+    if (count != 4 || stride < 8 || !data) return;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t v = data + i * stride;
+        PutF(v, F(v) + g_icon_dx), PutF(v + 4, F(v + 4) + g_icon_dy);
+    }
+}
 X86_EXTERN_FUNC(__imp__sub_003D4AD0);
 X86_FUNC(sub_003D4AD0) {
     if (!g_words) return __imp__sub_003D4AD0(ctx, base);
@@ -1132,8 +1150,16 @@ X86_FUNC(sub_003D4AD0) {
 }
 X86_EXTERN_FUNC(__imp__sub_00359210);
 X86_FUNC(sub_00359210) {
-    if (!g_words || R32(ctx.esp) != kIconDraw) return __imp__sub_00359210(ctx, base);
+    if (R32(ctx.esp) != kIconDraw || !(g_words || g_bubble_words)) return __imp__sub_00359210(ctx, base);
     const float x = F(kBoxLeft), y = F(kBoxTop), w = F(kBoxWidth), h = F(kBoxHeight);
+    // the icon kept at the words' fractions of a pixel in the game's own bubbles too (BubbleIconQuad)
+    auto draw = [&] {
+        g_icon = std::isfinite(x + y) && x > -1e6f && x < 1e6f && y > -1e6f && y < 1e6f;
+        if (g_icon) g_icon_dx = x - float(int32_t(x)), g_icon_dy = y - float(int32_t(y));
+        __imp__sub_00359210(ctx, base);
+        g_icon = false;
+    };
+    if (!g_words) return draw();
     if (w > 0 && h > 0 && std::isfinite(x + y + w + h)) g_words_now.Add(x, y, x + w, y + h);
     if (g_unseen || g_hide_words) return kernel::Return(ctx, ctx.eax, 0);  // cdecl: the caller takes its arguments off
     if (subtitles::KeyboardPrompts())
@@ -1143,7 +1169,7 @@ X86_FUNC(sub_00359210) {
             kernel::CallGuest(ctx, kSetTexture, {key});
             ctx = saved;
         }
-    __imp__sub_00359210(ctx, base);
+    draw();
 }
 
 // The page as it reads with keys (subtitles::KeyboardText: "pull the {L} trigger" a press of {L}, the sticks their
@@ -1183,7 +1209,12 @@ uint32_t KeyText(uint32_t obj) {
 X86_EXTERN_FUNC(__imp__sub_000E2940);
 X86_FUNC(sub_000E2940) {
     const uint32_t obj = ctx.eax;
-    if (!g_obj || obj != g_obj) return __imp__sub_000E2940(ctx, base);
+    if (!g_obj || obj != g_obj) {  // the game's own bubble's words (or a subtitle's hint panel's, drawn see-through)
+        g_bubble_words = true;
+        __imp__sub_000E2940(ctx, base);
+        g_bubble_words = false;
+        return;
+    }
     if (g_place) return kernel::Return(ctx, ctx.eax, 0);  // cdecl
     Bubble& b = g_bubbles[obj];
     // the words' middle as the game would draw them, from the body's, to the ellipse's
