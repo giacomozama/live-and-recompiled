@@ -84,6 +84,10 @@ extern uint32_t g_player_tags;
 // from the hook before 0x3D3981 (menus.cpp ConkerTextQuad), a glyph's quad about to be sent: while a marker draws, its
 // one glyph made the marker's triangle. Game thread
 void PlayerMarkerQuad();
+
+// from the hook before 0x3D3981 (menus.cpp ConkerTextQuad), first: a glyph of the mission brief's subtitle (0x251420)
+// moved so its line is centred in the subtitle's rectangle. Game thread
+void BriefSubtitleGlyph();
 // settings.toml player_ranks: the tag's rank emblem (one of the sprites 0x174..0x18B, by the player's rank 0..23,
 // drawn by 0x357CF0 from 0x34810A) beside the name; off, that call is skipped (player_tags.cpp). Read as each tag draws
 extern bool g_player_ranks;

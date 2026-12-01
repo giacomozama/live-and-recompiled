@@ -959,7 +959,9 @@ void ConkerHudTextEntryEnd(X86Context& ctx, uint8_t* base) {
 // keep their places (the four players' corners).
 // The frontend draws the same boxes (the MP profile's "Delete this profile?", capture 183320: its box 85..610 of 640,
 // about 28 pixels right of the middle) and the on-screen keyboard's (menus.cpp, its keys moved to the middle too):
-// those slots, and any popup while the keyboard is up, are drawn at x 0 there as well. The UI's camera is a fixed 4:3
+// those slots, and any popup while the keyboard is up, are drawn at x 0 there as well. So are the frontend's popups at
+// x 318 (13, 15, 16; about 39 pixels right of the middle): the mission brief with its video (13 or 16, capture 193601,
+// its box's model at x 318, scale 0.69). The UI's camera is a fixed 4:3
 // one, so those boxes (not the keyboard's: its keys' words are drawn outside 0x231050) are also drawn 4:3 in the
 // middle of the display (gpu::kHudCentred, hud_split on), all of their draws in one scope, and the bar over their
 // buttons is centred on the box (sub_00224520). XBE_HUD_TRACE=1 logs each frontend popup's slot and x once
@@ -967,12 +969,22 @@ namespace {
 bool g_popup_bar = false;  // a frontend popup is drawn: its button bar centred on it
 }  // namespace
 
+namespace {
+float ReadF32(const uint8_t* base, uint32_t va) {
+    float f;
+    std::memcpy(&f, base + va, 4);
+    return f;
+}
+void WriteF32(uint8_t* base, uint32_t va, float f) { std::memcpy(base + va, &f, 4); }
+}  // namespace
+
 X86_EXTERN_FUNC(__imp__sub_00231050);
 X86_FUNC(sub_00231050) {
     constexpr uint32_t kPlaces = 0x6BD708, kPlaceSize = 16;
     const uint32_t slot = kernel::R32(ctx.esi + 0x34);
-    const bool boxes = slot == 10 || slot == 21 || slot == 22;
     const bool frontend = warp::Frontend();
+    // in the frontend also the x-318 popups (13, 15, 16): the mission brief's (13 or 16, 69 by 69, capture 193601)
+    const bool boxes = slot == 10 || slot == 21 || slot == 22 || (frontend && (slot == 13 || slot == 15 || slot == 16));
     if (frontend && HudTrace()) {
         static std::unordered_map<uint32_t, bool> seen;
         if (seen.emplace(slot << 1 | uint32_t(menus::Typing()), true).second) {
@@ -981,7 +993,9 @@ X86_FUNC(sub_00231050) {
             LOGR("hud: frontend popup slot %u x %.1f, keyboard %d", slot, px, int(menus::Typing()));
         }
     }
-    const bool centre = slot < 23 && (frontend ? boxes || menus::Typing() : boxes && warp::Multiplayer());
+    // only on a display wider than 4:3, where the UI's 4:3 picture is stretched: at 4:3 every popup keeps the console's place
+    const bool centre = slot < 23 && app::Widescreen() &&
+                        (frontend ? boxes || menus::Typing() : boxes && warp::Multiplayer());
     if (!centre) return __imp__sub_00231050(ctx, base);
     const uint32_t at = kPlaces + slot * kPlaceSize;
     float x;
@@ -998,14 +1012,94 @@ X86_FUNC(sub_00231050) {
         d3d::HudScope(kPopupElement, gpu::kHudCentred);
         g_pause_scoped = true;
     }
+    // The mission brief's video and subtitle area are fixed places (0x252CB0, from 0x230700), laid out for the box at
+    // x 318: moved by the box's move while it is drawn at x 0. The box's model is 3150.06 from the UI's camera, the
+    // video 7190.06 (both by the projection's 1.44074 across 320 pixels a side)
+    constexpr uint32_t kVideoX[] = {0x75E4C0, 0x75E4C8}, kSubtitleX[] = {0x75E83C, 0x75E844};
+    constexpr float kBoxZ = 3150.06f, kVideoZ = 7190.06f, kProjection = 1.44074f;
+    const bool brief = boxes && frontend && (slot == 13 || slot == 15 || slot == 16);
+    const float video_dx = x * kVideoZ / kBoxZ, subtitle_dx = x * kProjection * 320.0f / kBoxZ;
+    auto move = [&](float sign) {
+        for (const uint32_t a : kVideoX) WriteF32(base, a, ReadF32(base, a) - sign * video_dx);
+        for (const uint32_t a : kSubtitleX) WriteF32(base, a, ReadF32(base, a) - sign * subtitle_dx);
+    };
+    if (brief) move(1);
     g_popup_bar = frontend;
     __imp__sub_00231050(ctx, base);
     g_popup_bar = false;
+    if (brief) move(-1);
     if (scope) {
         g_pause_scoped = false;
         d3d::HudScopeEnd();
     }
     std::memcpy(base + at, &x, 4);
+}
+
+// 0x251420 (from 0x251CE0): the mission brief's subtitle, its line of text (the UTF-16 string at [esp+0x1C]) drawn
+// by 0x3D3E60 from x [esp+8] (0x807650), wrapping at 540 or 600 times [esp+0x10] past it, over a rectangle 0x3585F0
+// draws from x - 10 [esp+0x10], 640 [esp+0x10] wide (all in 640 by 480 pixels). The game starts each line at the
+// rectangle's left, 40 of its 640 parts in; here each line is centred in it: the glyphs (0x3D3981, their quad at
+// 0x807230) are moved by the line's width as the frame before measured it, lines told apart by their top. On the
+// first frame of a new text its glyphs are kept off the screen while they are measured
+namespace {
+struct BriefLine {
+    float top = 0, x0 = 1e9f, x1 = -1e9f;
+};
+struct BriefText {
+    uint32_t str = 0;
+    std::u16string text;
+    std::vector<BriefLine> lines;
+};
+bool g_brief_drawing = false;
+float g_brief_middle = 0;
+BriefText g_brief_last, g_brief_now;  // as the frame before measured it, and this frame's
+bool g_brief_known = false;           // the text is the one measured
+}  // namespace
+
+void display::BriefSubtitleGlyph() {
+    if (!g_brief_drawing) return;
+    constexpr uint32_t kQuad = 0x807230, kStride = 28;
+    float x0 = 1e9f, x1 = -1e9f, top = 1e9f;
+    for (uint32_t i = 0; i < 4; i++) {
+        const float x = std::bit_cast<float>(kernel::R32(kQuad + i * kStride));
+        x0 = std::min(x0, x), x1 = std::max(x1, x);
+        top = std::min(top, std::bit_cast<float>(kernel::R32(kQuad + i * kStride + 4)));
+    }
+    auto& lines = g_brief_now.lines;
+    if (lines.empty() || std::fabs(top - lines.back().top) > 4.0f) lines.push_back({top});
+    BriefLine& line = lines.back();
+    line.x0 = std::min(line.x0, x0), line.x1 = std::max(line.x1, x1);
+    const size_t index = lines.size() - 1;
+    float dx = 1e5f;  // off the screen until measured
+    if (g_brief_known && index < g_brief_last.lines.size()) {
+        const BriefLine& was = g_brief_last.lines[index];
+        if (was.x1 > was.x0) dx = g_brief_middle - (was.x0 + was.x1) * 0.5f;
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t at = kQuad + i * kStride;
+        kernel::W32(at, std::bit_cast<uint32_t>(std::bit_cast<float>(kernel::R32(at)) + dx));
+    }
+}
+
+X86_EXTERN_FUNC(__imp__sub_00251420);
+X86_FUNC(sub_00251420) {
+    const float x = std::bit_cast<float>(kernel::R32(ctx.esp + 8));
+    const float part = std::bit_cast<float>(kernel::R32(ctx.esp + 0x10));
+    const uint32_t str = kernel::R32(ctx.esp + 0x1C);
+    g_brief_now = {};
+    g_brief_now.str = str;
+    for (uint32_t i = 0; str && i < 512; i++) {
+        const uint16_t c = kernel::R16(str + i * 2);
+        if (!c) break;
+        g_brief_now.text.push_back(char16_t(c));
+    }
+    g_brief_known = str == g_brief_last.str && g_brief_now.text == g_brief_last.text;
+    g_brief_middle = x - 10.0f * part + 320.0f * part;
+    g_brief_drawing = true;
+    __imp__sub_00251420(ctx, base);
+    g_brief_drawing = false;
+    // the lines as the game placed them (measured before each glyph's move)
+    g_brief_last = std::move(g_brief_now);
 }
 
 // 0x224170 (entries, x, y, w, h): a popup's buttons, each an icon (0x2237B0) and a label (0x223370) for the up to four

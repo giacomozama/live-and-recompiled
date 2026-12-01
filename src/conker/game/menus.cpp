@@ -731,8 +731,26 @@ void ConkerSpriteDraw(X86Context& ctx, uint8_t* base) {
     }
     if (!tex) return;
     // a frontend option row's trigger icons (TriggerIcon): the keys that step its value, the move left and right ones
+    // The icon's quad is as wide as the trigger's art (48 by about 21 of the panel's 256 texels), so the key, about
+    // square, is drawn on a square of the quad's height about its middle instead of stretched across it
     if (const int action = g_trigger_icon; action >= 0 && page == menus::kMenuList)
-        if (const uint32_t key = prompts::ActionIcon(0, action)) d3d::TextureForNextDraw(0, key);
+        if (const uint32_t key = prompts::ActionIcon(0, action)) {
+            d3d::TextureForNextDraw(0, key);
+            const uint32_t count = R32(ctx.esp + 4), data = R32(ctx.esp + 8), stride = R32(ctx.esp + 12);
+            if (count && count <= 8 && stride >= 8 && data) {
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (uint32_t i = 0; i < count; i++) {
+                    const float x = F32(data + i * stride), y = F32(data + i * stride + 4);
+                    x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+                }
+                const float mid = (x0 + x1) * 0.5f, half = (y1 - y0) * 0.5f;
+                if (x1 - x0 > 2 * half && half > 0)
+                    for (uint32_t i = 0; i < count; i++) {
+                        const float x = F32(data + i * stride);
+                        W32(data + i * stride, std::bit_cast<uint32_t>(x < mid ? mid - half : mid + half));
+                    }
+            }
+        }
     const int b = Button(tex);
     // the icon as a key, while player 1 plays with the keyboard (its shadow too, drawn first): the fixed key
     // keyboard::Pad takes for the button there (the pause screen's on its quit prompt too, whose prompts stay on
@@ -1222,6 +1240,7 @@ bool GlyphBox(float& x0, float& y0, float& x1, float& y1) {
 // [[hook]] before 0x3D3981, a glyph's quad sent: into Yes's or No's box, or the HUD prompt's label's
 void ConkerTextQuad(X86Context& ctx, uint8_t* base) {
     (void)ctx, (void)base;
+    display::BriefSubtitleGlyph();  // before the others read the quad
     game_fonts::GlyphQuad();
     display::PlayerMarkerQuad();
     subtitles::BubbleGlyph();
@@ -2065,11 +2084,12 @@ void menus::Message(uint32_t msg, uintptr_t wp, intptr_t lp) {
 
 // 0x254F80: the keyboard drawn, its origin the third and fourth arguments. Its box (a popup, 0x231050) is drawn in the
 // middle of the screen (display.cpp), so its keys and buttons (151 to 591 of 640 from origin 0, about 51 pixels right
-// of the middle) are moved there too: the clicks follow through g_osk_x
+// of the middle) are moved there too: the clicks follow through g_osk_x. On a wide display only, as the box
 X86_EXTERN_FUNC(__imp__sub_00254F80);
 X86_FUNC(sub_00254F80) {
     constexpr float kOskMiddle = (kOskButtons0 + kOskKeys + 10 * kOskStep) / 2, kScreenMiddle = 320;
-    W32(ctx.esp + 0xC, std::bit_cast<uint32_t>(F32(ctx.esp + 0xC) + kScreenMiddle - kOskMiddle));
+    if (app::Widescreen())  // at 4:3 the box keeps the console's place (display.cpp), and so do the keys
+        W32(ctx.esp + 0xC, std::bit_cast<uint32_t>(F32(ctx.esp + 0xC) + kScreenMiddle - kOskMiddle));
     g_osk_x = F32(ctx.esp + 0xC);
     g_osk_y = F32(ctx.esp + 0x10);
     __imp__sub_00254F80(ctx, base);
