@@ -456,6 +456,7 @@ struct Pass {
     std::array<uint32_t, 5> extra_no{};  // why Extra drew nothing more, of draws with indices kept (kExtraNo)
     std::unordered_map<uint64_t, std::pair<uint32_t, std::string>> unfound_programs;  // count, the first's reason
     std::string jumps;  // the first draws with a jump: draw, program, registers
+    std::string across_lines;  // draws BorrowAcross gave another program's motion: draw, program, tag, the giver
     std::string watched;  // XBE_INTERP_WATCH's program's draws (Watch)
     std::unordered_map<uint64_t, std::pair<float, std::string>> farthest;  // per program, its draw farthest from what it was found as
     std::unordered_map<uint64_t, uint32_t> jump_lines;                     // per program, draws listed in jumps
@@ -1635,8 +1636,20 @@ void Match() {
     // (Distance: those another draw left count a quarter): copies of a mesh share the camera and the light, and near by
     // all it reads a clump new to the frame took another, drawn halfway between the two. Only the clearly nearest: an
     // eye's own bones are a register or two, alike in both squirrels
+    // So too an untagged draw of a program none of whose draws the frame found at the same addresses: one built again
+    // in new buffers each frame (the shadow's receiver, a patch of ground around each shadow, 0x408410) whose count
+    // changes as its caster moves. Taken as another program's camera instead (BorrowAcross), its projector stayed
+    // the frame's own while the shadow's texture was drawn part way, and the shadow came short (capture 225302)
+    std::unordered_map<uint64_t, bool> rebuilt;  // per program: no draw found at the same addresses
+    for (const Snap& sn : cur.snaps) {
+        if (sn.leader >= 0) continue;
+        bool exact = sn.found >= 0 && prev.snaps[size_t(sn.found)].parts[kAddresses] == sn.parts[kAddresses];
+        auto [it, fresh] = rebuilt.try_emplace(sn.program, !exact);
+        if (!fresh && exact) it->second = false;
+    }
     for (Snap& sn : cur.snaps) {
-        if (sn.leader >= 0 || sn.found >= 0 || sn.grouped || !sn.reads || sn.reads->relative >= 192) continue;
+        if (sn.leader >= 0 || sn.found >= 0 || sn.grouped || !sn.reads) continue;
+        if (sn.reads->relative >= 192 && (sn.tag.key || !rebuilt[sn.program])) continue;
         auto it = prev.programs.find(sn.program);
         if (it == prev.programs.end()) continue;
         float best = INFINITY, next = INFINITY;
@@ -2043,7 +2056,8 @@ bool Borrow(const Frame& cur, const Frame& prev, uint32_t n, std::vector<std::ar
 // that frame, beside a wall that didn't, cracked apart at their seam): as Borrow, from a found draw of another program
 // near it in the frame, register by register number: a scene's programs keep the camera in the same registers. A draw
 // that moved a register this one reads to another value (its own object moving) is passed over
-bool BorrowAcross(const Frame& cur, const Frame& prev, uint32_t n, std::vector<std::array<float, 4>>& old) {
+bool BorrowAcross(const Frame& cur, const Frame& prev, uint32_t n, std::vector<std::array<float, 4>>& old,
+                  uint32_t* giver = nullptr) {
     const Snap& sn = cur.snaps[n];
     if (!sn.reads) return false;
     const std::array<float, 4>* v = cur.Values(sn);
@@ -2078,6 +2092,7 @@ bool BorrowAcross(const Frame& cur, const Frame& prev, uint32_t n, std::vector<s
             for (size_t c = 0; c < 4; c++)
                 if (std::memcmp(&x[k][c], &y[k][c], 4) != 0) old[j][c] = y[k][c];
         }
+        if (giver) *giver = i;
         return borrowed = true;
     });
     return borrowed;
@@ -2182,9 +2197,26 @@ Blended BlendDecided(uint32_t n, float t, State& s, Undo& undo) {
         old = borrowed.data();
         old_xf = &borrowed_xf;
         if (g_pass.on) g_pass.borrowed++;
-    } else if (n < cur.snaps.size() && BorrowAcross(cur, prev, n, borrowed)) {
+    } else if (uint32_t giver = 0; n < cur.snaps.size() && BorrowAcross(cur, prev, n, borrowed, &giver)) {
         old = borrowed.data();
-        if (g_pass.on) g_pass.across++;
+        if (g_pass.on) {
+            g_pass.across++;
+            if (g_pass.across <= 8) {
+                const Snap& sn = cur.snaps[n];
+                const Snap& o = cur.snaps[giver];
+                std::string moved;
+                for (size_t j = 0; j < sn.reads->regs.size(); j++)
+                    if (std::memcmp(&borrowed[j], &cur.Values(sn)[j], 16) != 0)
+                        moved += " c" + std::to_string(sn.reads->regs[j]);
+                char b[384];
+                snprintf(b, sizeof(b),
+                         "\n    draw %u program %016llX tag %08X/%08X caller %08X (%s): from draw %u program %016llX tag %08X/%08X, "
+                         "registers taken part way:%s",
+                         n, (unsigned long long)sn.program, sn.tag.object, sn.tag.piece, sn.tag.caller, cur.WhyNot(n).c_str(), giver,
+                         (unsigned long long)o.program, o.tag.object, o.tag.piece, moved.empty() ? " none" : moved.c_str());
+                g_pass.across_lines += b;
+            }
+        }
     } else {
         if (g_pass.on) {
             g_pass.unfound++;
@@ -3023,6 +3055,7 @@ void EndPass(uint32_t slot) {
                  top[i].second.first);
         note += b + top[i].second.second;
     }
+    if (!g_pass.across_lines.empty()) note += "\n  moved as another program's draw:" + g_pass.across_lines;
     if (g_pass.rewritten) {
         snprintf(b, sizeof(b), "\n  vertices changed since drawn: %u draws", g_pass.rewritten);
         note += b;
