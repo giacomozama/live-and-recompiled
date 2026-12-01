@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -287,11 +288,13 @@ struct Frame {
     bool cut = false;
     uint32_t cut_found = 0, cut_jumped = 0, cut_turned = 0;  // the found draws Cut weighed, those that jumped or
                                                              // turned, for the notes
+    std::string cut_note;  // recording: which registers turned, a line per program and register (Cut)
     const std::array<float, 4>* Values(const Snap& sn) const { return values.data() + sn.at; }
     void Clear() {
         matched = false;
         cut = false;
         cut_found = cut_jumped = cut_turned = 0;
+        cut_note.clear();
         loose.clear();
         Reuse(programs);
         Reuse(lod);
@@ -1231,32 +1234,58 @@ constexpr float kCutShare = 0.25f;
 // A cut to another shot from about the same place jumps nothing: a row's xyz jumps only past its own length, so a
 // rotation, however far, never does (capture 003549 pic 80: the gargoyle's shot to Conker's, Conker squished between
 // the two). So a draw also counts if a row of a matrix turned past kCutTurn (its cosine) in the frame; a camera turns
-// a few degrees a frame, a cut turns every draw's rows at once
+// a few degrees a frame, a cut turns every draw's rows at once. Only a matrix's rows count: a rotation turns two of
+// its rows at least, in neighbouring registers and of about one length (within kCutRowRatio). A lone vector is no
+// matrix: BarnArena's point lights (c82/c85/c88/c91 positions, colour and attenuation after each) change slots from
+// frame to frame, and every lit draw's light position 'turned' 40 degrees and more, a cut about one frame in three
+// (capture 172309)
 constexpr float kCutTurn = 0.8f;  // about 37 degrees
+constexpr float kCutRowRatio = 4.0f;
 bool RowTurned(const float* a, const float* b) {
     const float la = std::hypot(a[0], a[1], a[2]), lb = std::hypot(b[0], b[1], b[2]);
     if (!(la > 1e-4f) || !(lb > 1e-4f) || la > kPacked || lb > kPacked) return false;
     return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) < kCutTurn * la * lb;
 }
-bool LeaderTurned(const Frame& prev, const Frame& cur, const Snap& sn) {
+// the row LeaderTurned found turned, for the notes: register (xf: 1000 + transform index), before and now
+struct TurnedRow {
+    int reg = -1;
+    std::array<float, 4> a{}, c{};
+};
+bool LeaderTurned(const Frame& prev, const Frame& cur, const Snap& sn, TurnedRow* out = nullptr) {
     const Snap& was = prev.snaps[size_t(sn.found)];
     if (!sn.reads) {
-        for (size_t i = 0; i < kXf; i++)
-            for (size_t r = 0; r < 3; r++)  // its rotation's columns (row-vector matrices)
-                if (RowTurned(std::array<float, 3>{was.xf[i][r], was.xf[i][4 + r], was.xf[i][8 + r]}.data(),
-                              std::array<float, 3>{sn.xf[i][r], sn.xf[i][4 + r], sn.xf[i][8 + r]}.data()))
+        for (size_t i = 0; i < kXf; i++) {
+            int turned = 0;
+            for (size_t r = 0; r < 3; r++) {  // its rotation's columns (row-vector matrices), two turned at least
+                const std::array<float, 3> a{was.xf[i][r], was.xf[i][4 + r], was.xf[i][8 + r]};
+                const std::array<float, 3> c{sn.xf[i][r], sn.xf[i][4 + r], sn.xf[i][8 + r]};
+                if (RowTurned(a.data(), c.data()) && ++turned == 2) {
+                    if (out) *out = {int(1000 + i), {a[0], a[1], a[2], 0}, {c[0], c[1], c[2], 0}};
                     return true;
+                }
+            }
+        }
         return false;
     }
     if (was.reads != sn.reads) return false;
     const std::array<float, 4>* a = prev.Values(was);
     const std::array<float, 4>* c = cur.Values(sn);
+    // the register turned last and its row's length: a matrix's next row turned beside it makes the draw turned
+    int last = -2;
+    float last_len = 0;
     for (size_t j = 0; j < sn.reads->regs.size(); j++) {
         const uint8_t r = sn.reads->regs[j];
         if (sn.stale[r] || std::memcmp(&a[j], &c[j], 16) == 0) continue;
         bool packed = false;
         for (size_t i = 0; i < 4; i++) packed |= Packed(a[j][i]) || Packed(c[j][i]);
-        if (!packed && RowTurned(a[j].data(), c[j].data())) return true;
+        if (packed || !RowTurned(a[j].data(), c[j].data())) continue;
+        const float len = std::hypot(c[j][0], c[j][1], c[j][2]);
+        if (int(r) == last + 1 && len < kCutRowRatio * last_len && last_len < kCutRowRatio * len) {
+            if (out) *out = {int(r), a[j], c[j]};
+            return true;
+        }
+        last = r;
+        last_len = len;
     }
     return false;
 }
@@ -1295,14 +1324,41 @@ void Cut(const Frame& prev, Frame& cur) {
         return e && *e == '0';
     }();
     if (off) return;
+    const bool note = Recording();
+    struct Tally {
+        uint32_t n = 0;
+        TurnedRow first;
+    };
+    std::map<std::pair<uint64_t, int>, Tally> tally;  // recording: turned draws per program and register
     for (const Snap& sn : cur.snaps) {
         if (sn.leader >= 0 || sn.found < 0) continue;
         cur.cut_found++;
+        TurnedRow row;
         if (LeaderJumped(prev, cur, sn)) cur.cut_jumped++;
-        else if (LeaderTurned(prev, cur, sn)) cur.cut_turned++;
+        else if (LeaderTurned(prev, cur, sn, note ? &row : nullptr)) {
+            cur.cut_turned++;
+            if (note) {
+                Tally& t = tally[{sn.program, row.reg}];
+                if (!t.n++) t.first = row;
+            }
+        }
     }
     cur.cut = cur.cut_found >= kCutMin &&
               float(cur.cut_jumped + cur.cut_turned) > kCutShare * float(cur.cut_found);
+    if (note && !tally.empty()) {
+        std::vector<std::pair<std::pair<uint64_t, int>, Tally>> top(tally.begin(), tally.end());
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.n > b.second.n; });
+        char b[320];
+        for (size_t i = 0; i < std::min<size_t>(top.size(), 8); i++) {
+            const TurnedRow& r = top[i].second.first;
+            const int reg = top[i].first.second;
+            snprintf(b, sizeof(b),
+                     "\n    turned: program %016llX x%u, %s%d (%.4g %.4g %.4g %.4g) -> (%.4g %.4g %.4g %.4g)",
+                     (unsigned long long)top[i].first.first, top[i].second.n, reg >= 1000 ? "xf" : "c",
+                     reg >= 1000 ? reg - 1000 : reg, r.a[0], r.a[1], r.a[2], r.a[3], r.c[0], r.c[1], r.c[2], r.c[3]);
+            cur.cut_note += b;
+        }
+    }
 }
 
 void Match() {
@@ -2957,6 +3013,7 @@ void EndPass(uint32_t slot) {
         snprintf(b, sizeof(b), "\n  %s: %u of %u found draws jumped, %u more turned%s", f.cut ? "a cut" : "no cut",
                  f.cut_jumped, f.cut_found, f.cut_turned, f.cut ? ", every draw drawn as the frame has it" : "");
         note += b;
+        note += f.cut_note;
     }
     std::vector<std::pair<uint64_t, std::pair<uint32_t, std::string>>> top(g_pass.unfound_programs.begin(),
                                                                            g_pass.unfound_programs.end());
