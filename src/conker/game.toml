@@ -416,6 +416,14 @@ at = 0x3CD67E  # 0x3CD5A0, a clip sampled into an instance's pose: the Heist's B
 call = "ConkerBerriRunArms"
 
 [[hook]]
+at = 0x3EDC15  # 0x3EDC10, a scenegraph set up as it loads: its materials' light layers, the lightmaps (light_layers.cpp)
+call = "ConkerSceneLightLayers"
+
+[[hook]]
+at = 0x3EDCB6  # 0x3EDCB0, a scenegraph released: its light layers forgotten
+call = "ConkerSceneLightLayersGone"
+
+[[hook]]
 at = 0x7F452   # a player's model: the full one however far (characters::g_max_lod)
 call = "ConkerCharacterLod"
 

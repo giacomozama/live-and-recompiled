@@ -584,9 +584,12 @@ struct Tex {
     uint64_t frame = 0;
     uint64_t palette = 0;  // hash of the colors a P8 texture was decoded with
     uint8_t sign = 0;      // channels uploaded offset by 128 (OffsetSigned)
-    // a level's lightmap (LightmapStage): its smoothed larger copy, made by the lightmap worker and bound in its
+    // a level's lightmap: a material's light layer (LightLayer, looked up again when its generation moves on) that a
+    // draw multiplies in (MultipliesStage). Its smoothed larger copy, made by the lightmap worker and bound in its
     // place once there, dropped when the texture's bytes change
     bool lightmap = false;
+    bool light_layer = false;
+    uint32_t light_layers_gen = 0;
     std::shared_ptr<struct LightmapJob> lm_job;
     ImageRef lm;
     uint32_t lm_levels = 1;
@@ -5051,7 +5054,12 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
     if (app::Get().smooth_lightmaps && lms_.ready.load(std::memory_order_acquire) && !d.cube && d.depth == 1 && !fi.depth && !sign && !d.linear &&
         (fi.host == Host::BGRA8 || fi.host == Host::BC1 || fi.host == Host::BC2 || fi.host == Host::BC3) &&
         std::min(d.width, d.height) >= kLightmapMin && std::max(d.width, d.height) <= kLightmapMax) {
-        if (!tx.lightmap && LightmapStage(s, stage)) tx.lightmap = true;
+        if (const uint32_t gen = LightLayersGeneration(); tx.light_layers_gen != gen) {
+            tx.light_layers_gen = gen;
+            tx.light_layer = LightLayer(d.data);
+            if (!tx.light_layer) tx.lightmap = false;
+        }
+        if (!tx.lightmap && tx.light_layer && MultipliesStage(s, stage)) tx.lightmap = true;
         if (tx.lightmap) {
             if ((tx.lm || tx.lm_job) && tx.lm_params != LightmapParams(app::Get())) {
                 if (tx.lm) Retire(tx.lm);

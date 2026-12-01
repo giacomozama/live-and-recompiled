@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <vector>
 
 #include "app/app.h"
 #include "gpu/state.h"
@@ -10,9 +12,19 @@ namespace gpu {
 // the settings a smoothed lightmap is made with, one number: a change makes them again
 inline uint32_t LightmapParams(const app::Settings& set) { return set.lightmap_smoothing << 16 | set.lightmap_size; }
 
-// the lightmap stage of a level draw: a combiner (or fixed function stage) that multiplies what is drawn so far by
-// the stage's texture, doubled, and nothing else: Conker's level push buffers (r0 * t1) * 2 into r0
-inline bool LightmapStage(const State& s, int stage) {
+// The textures the title's own materials use as their baked light, by their texels' address (TextureDesc::data).
+// Game code notes them per scenegraph as the title loads one and forgets them as it releases it (a texture two
+// scenegraphs share stays while either holds it); the generation moves on at each change, for a renderer to look a
+// texture up again. Any thread
+void NoteLightLayers(uint32_t scene, const std::vector<uint32_t>& data);
+void ForgetLightLayers(uint32_t scene);
+uint32_t LightLayersGeneration();
+bool LightLayer(uint32_t data);
+
+// a stage a draw multiplies in: a combiner (or fixed function stage) that multiplies what is drawn so far by the
+// stage's texture (either way round), doubled, and nothing else, as a material's light layer is blended (Conker's
+// level push buffers: (r0 * t1) * 2 into r0). A layer laid over (a decal by its alpha) or added (a glow) isn't
+inline bool MultipliesStage(const State& s, int stage) {
     if (stage < 1) return false;
     if (!s.ps) {
         const auto& t = s.tss[size_t(stage)];

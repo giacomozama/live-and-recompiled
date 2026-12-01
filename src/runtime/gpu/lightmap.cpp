@@ -10,8 +10,13 @@
 #include "gpu/texture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+#include "gpu/lightmap_stage.h"
 
 namespace gpu {
 
@@ -140,6 +145,65 @@ void PrepareLightmap(const std::vector<uint8_t>& px, uint32_t w, uint32_t h, flo
     f.img = std::move(img.v);
     f.tensor.assign(size_t(w) * h * 4, 0.f);
     for (size_t i = 0; i < size_t(w) * h; i++) std::memcpy(&f.tensor[i * 4], &tensor.v[i * 3], 12);
+}
+
+}  // namespace gpu
+
+// the light layers of the scenegraphs the title has loaded (NoteLightLayers)
+namespace gpu {
+
+namespace {
+
+struct LightLayers {
+    std::mutex lock;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> by_scene;
+    std::unordered_map<uint32_t, uint32_t> count;  // per texture, the scenegraphs holding it
+    std::atomic<uint32_t> generation{1};
+};
+LightLayers& Layers() {
+    static LightLayers l;
+    return l;
+}
+
+void Drop(LightLayers& l, uint32_t scene) {
+    auto it = l.by_scene.find(scene);
+    if (it == l.by_scene.end()) return;
+    for (uint32_t d : it->second) {
+        auto c = l.count.find(d);
+        if (c != l.count.end() && --c->second == 0) l.count.erase(c);
+    }
+    l.by_scene.erase(it);
+}
+
+}  // namespace
+
+void NoteLightLayers(uint32_t scene, const std::vector<uint32_t>& data) {
+    LightLayers& l = Layers();
+    std::lock_guard g(l.lock);
+    auto it = l.by_scene.find(scene);
+    if (it != l.by_scene.end() && it->second == data) return;
+    Drop(l, scene);
+    if (!data.empty()) {
+        l.by_scene[scene] = data;
+        for (uint32_t d : data) l.count[d]++;
+    }
+    l.generation.fetch_add(1, std::memory_order_release);
+}
+
+void ForgetLightLayers(uint32_t scene) {
+    LightLayers& l = Layers();
+    std::lock_guard g(l.lock);
+    if (!l.by_scene.count(scene)) return;
+    Drop(l, scene);
+    l.generation.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t LightLayersGeneration() { return Layers().generation.load(std::memory_order_acquire); }
+
+bool LightLayer(uint32_t data) {
+    LightLayers& l = Layers();
+    std::lock_guard g(l.lock);
+    return l.count.count(data) != 0;
 }
 
 }  // namespace gpu
