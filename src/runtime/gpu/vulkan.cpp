@@ -4060,6 +4060,10 @@ void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptio
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over, o.samples), cb, {src, lut_->view, VK_NULL_HANDLE, VK_NULL_HANDLE});
 }
 
+// set when this thread compiled a shader (a spirv.bin miss) or a pipeline the driver's cache didn't have: the warm-up
+// clears it before each record and tells the overlay (shader_record::g_work_real)
+thread_local bool t_compiled = false;
+
 const Spirv* VulkanBackend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
     hash = SourceHash(src, entry, profile);
     auto it = blobs_.find(hash);
@@ -4111,7 +4115,20 @@ VkPipeline VulkanBackend::CreatePipeline(VkGraphicsPipelineCreateInfo& ci, const
     ci.stageCount = n;
     ci.pStages = si;
     ci.layout = layout_;
+    // whether the driver found it in pipelines.vkc (1.3's creation feedback); without one it counts as compiled
+    VkPipelineCreationFeedback fb{};
+    VkPipelineCreationFeedbackCreateInfo fi{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+    fi.pPipelineCreationFeedback = &fb;
+    const void* next = ci.pNext;
+    if (core13_) {
+        fi.pNext = ci.pNext;
+        ci.pNext = &fi;
+    }
     if (made && vkCreateGraphicsPipelines(dev_, pcache_, 1, &ci, nullptr, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+    ci.pNext = next;
+    if (made && !(fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT &&
+                  fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT))
+        t_compiled = true;
     for (VkShaderModule m : modules) {
         if (m) vkDestroyShaderModule(dev_, m, nullptr);
     }
@@ -4457,6 +4474,7 @@ VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const DrawShaders& sh) {
 bool VulkanBackend::CompileCached(const std::string& src, const char* entry, const char* profile, uint64_t hash,
                                   Spirv& out, std::string& err) {
     if (spirv_.Find(hash, out)) return true;
+    t_compiled = true;
     if (!CompileSpirv(src, entry, profile, out, err)) return false;
     spirv_.Add(hash, out);
     return true;
@@ -4644,7 +4662,11 @@ void VulkanBackend::WarmShaders(const std::vector<const shader_record::Entry*>& 
     ParallelFor(list.size(), warm_.stop, [&](size_t i) {
         // counted for the overlay however it ends
         struct Tick {
-            ~Tick() { shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed); }
+            Tick() { t_compiled = false; }
+            ~Tick() {
+                if (t_compiled) shader_record::g_work_real.store(true, std::memory_order_relaxed);
+                shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed);
+            }
         } tick;
         const shader_record::Entry& e = *list[i];
         static const std::vector<uint32_t> none;
@@ -4707,7 +4729,11 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
     ParallelFor(list.size(), warm_.stop, [&](size_t i) {
         // counted for the overlay however it ends
         struct Tick {
-            ~Tick() { shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed); }
+            Tick() { t_compiled = false; }
+            ~Tick() {
+                if (t_compiled) shader_record::g_work_real.store(true, std::memory_order_relaxed);
+                shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed);
+            }
         } tick;
         const shader_record::Entry& e = *list[i];
         if (e.kind == shader_record::kMotionPipeline) {

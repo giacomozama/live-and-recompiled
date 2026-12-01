@@ -1977,9 +1977,10 @@ void Draw(double fps) {
     }
 
     // the shader warm-up at work (gpu::shader_record::g_work): a pill at the bottom left, a turning arc and how far
-    // it has come, so a first run's slower frames have a reason on screen
+    // it has come, so a first run's slower frames have a reason on screen. Shown only once something is compiled
+    // (g_work_real): a run whose shaders and pipelines all come from the caches shows nothing
     const auto work = gpu::shader_record::g_work.load();
-    if (work != gpu::shader_record::Work::None && !quit) {
+    if (work != gpu::shader_record::Work::None && gpu::shader_record::g_work_real.load() && !quit) {
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         const ImVec2 display = ImGui::GetIO().DisplaySize;
         const float font = ImGui::GetFontSize() * 1.1f;

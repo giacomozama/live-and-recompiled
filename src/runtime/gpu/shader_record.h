@@ -43,11 +43,15 @@ using Programs = std::unordered_map<uint64_t, std::vector<uint32_t>>;
 // the warm-up's progress, for the overlay that says it is at work (any thread): making the disc's records (no count:
 // another process does it), or compiling `total` shaders and pipelines, `done` of them through
 enum class Work : uint32_t { None, Generating, Compiling };
+// g_work_real: some of it is real work (a shader glslang compiled, a pipeline not in the driver's cache, the disc's
+// records made), not only the caches read back; the overlay shows only then
 inline std::atomic<Work> g_work{Work::None};
 inline std::atomic<uint32_t> g_work_done{0}, g_work_total{0};
+inline std::atomic<bool> g_work_real{false};
 inline void SetWork(Work w, uint32_t total = 0) {
     g_work_done.store(0);
     g_work_total.store(total);
+    g_work_real.store(w == Work::Generating);
     g_work.store(w);
 }
 
