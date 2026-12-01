@@ -73,6 +73,13 @@ bool PausePictures();
 // shading hooks in a register no program of the title reads. Game thread
 void SetVertexConstant(uint32_t reg, const std::array<float, 4>& v);
 
+// Called with each draw as it is read off the title's commands, before it is drawn: its state as it will be drawn, the
+// title's 16 bit indices (null for an unindexed draw). The state may be changed for the draw (and those after it): a
+// game's extra bones in vertex constants no program of the title reads. One watch; null for none. Game thread, under
+// the device lock
+using DrawWatch = void (*)(gpu::State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices);
+void SetDrawWatch(DrawWatch watch);
+
 // The draws the title pushes next, until a false, are drawn solid: no blending, depth written (a model's piece the
 // title draws see-through, wanted opaque). The commands pushed before are read first. Game thread
 void OpaqueDraws(bool on);

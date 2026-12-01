@@ -154,6 +154,9 @@ void Release(X86Context& ctx, uint32_t res) {
 
 void Walk(uint32_t end);
 
+// d3d::SetDrawWatch's
+d3d::DrawWatch g_draw_watch = nullptr;
+
 // the transform-constant load pointer (NV097_SET_TRANSFORM_CONSTANT_LOAD): the register the next constant data loads,
 // advanced by every register loaded, the title's raw pushes and the library's own constant setters alike
 uint32_t g_vs_const_reg = 0;
@@ -1035,6 +1038,8 @@ int64_t d3d::MsSincePresent() {
 
 uint32_t d3d::Presents() { return g_presents.load(std::memory_order_relaxed); }
 
+void d3d::SetDrawWatch(DrawWatch watch) { g_draw_watch = watch; }
+
 void d3d::SetVertexConstant(uint32_t reg, const std::array<float, 4>& v) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
@@ -1860,6 +1865,7 @@ void NoteDepth(uint32_t v, uint32_t from) {
 
 void BackendDraw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (!g_backend) return;
+    if (g_draw_watch) g_draw_watch(g_state, prim, start, count, indices);
     LodNote(prim, count);
     gpu::interp::g_draw_tag = TagOfDraw();
     if (!kRenderThread) gpu::interp::g_run_tag = gpu::interp::g_draw_tag;
