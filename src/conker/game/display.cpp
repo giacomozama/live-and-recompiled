@@ -1039,7 +1039,7 @@ X86_FUNC(sub_00231050) {
 // by 0x3D3E60 from x [esp+8] (0x807650), wrapping at 540 or 600 times [esp+0x10] past it, over a rectangle 0x3585F0
 // draws from x - 10 [esp+0x10], 640 [esp+0x10] wide (all in 640 by 480 pixels). The game starts each line at the
 // rectangle's left, 40 of its 640 parts in; here each line is centred in it: the glyphs (0x3D3981, their quad at
-// 0x807230) are moved by the line's width as the frame before measured it, lines told apart by their top. On the
+// 0x807230) are moved by the line's width as the frame before measured it (the shadow's pass and the text's together). On the
 // first frame of a new text its glyphs are kept off the screen while they are measured
 namespace {
 struct BriefLine {
@@ -1054,11 +1054,17 @@ bool g_brief_drawing = false;
 float g_brief_middle = 0;
 BriefText g_brief_last, g_brief_now;  // as the frame before measured it, and this frame's
 bool g_brief_known = false;           // the text is the one measured
+int g_brief_run = -1;                 // the line the run of glyphs being drawn is in, -1 before the first
+float g_brief_run_x = 0;              // the run's last glyph's left
 }  // namespace
 
 void display::BriefSubtitleGlyph() {
     if (!g_brief_drawing) return;
     constexpr uint32_t kQuad = 0x807230, kStride = 28;
+    // a run of glyphs restarts where x goes back to the left (a wrapped line, or the text pass after the shadow's), and
+    // goes to the line within kSameLine of its first glyph's top: the shadow, drawn a pixel off, shares the text's line,
+    // and punctuation (a full stop's top 7 pixels under the letters') stays in its run's
+    constexpr float kBack = 20.0f, kSameLine = 8.0f;
     float x0 = 1e9f, x1 = -1e9f, top = 1e9f;
     for (uint32_t i = 0; i < 4; i++) {
         const float x = std::bit_cast<float>(kernel::R32(kQuad + i * kStride));
@@ -1066,13 +1072,21 @@ void display::BriefSubtitleGlyph() {
         top = std::min(top, std::bit_cast<float>(kernel::R32(kQuad + i * kStride + 4)));
     }
     auto& lines = g_brief_now.lines;
-    if (lines.empty() || std::fabs(top - lines.back().top) > 4.0f) lines.push_back({top});
-    BriefLine& line = lines.back();
+    if (g_brief_run < 0 || x0 < g_brief_run_x - kBack) {
+        g_brief_run = -1;
+        for (size_t i = 0; i < lines.size(); i++)
+            if (std::fabs(top - lines[i].top) < kSameLine) g_brief_run = int(i);
+        if (g_brief_run < 0) {
+            g_brief_run = int(lines.size());
+            lines.push_back({top});
+        }
+    }
+    g_brief_run_x = x0;
+    BriefLine& line = lines[size_t(g_brief_run)];
     line.x0 = std::min(line.x0, x0), line.x1 = std::max(line.x1, x1);
-    const size_t index = lines.size() - 1;
     float dx = 1e5f;  // off the screen until measured
-    if (g_brief_known && index < g_brief_last.lines.size()) {
-        const BriefLine& was = g_brief_last.lines[index];
+    if (g_brief_known && size_t(g_brief_run) < g_brief_last.lines.size()) {
+        const BriefLine& was = g_brief_last.lines[size_t(g_brief_run)];
         if (was.x1 > was.x0) dx = g_brief_middle - (was.x0 + was.x1) * 0.5f;
     }
     for (uint32_t i = 0; i < 4; i++) {
@@ -1095,11 +1109,26 @@ X86_FUNC(sub_00251420) {
     }
     g_brief_known = str == g_brief_last.str && g_brief_now.text == g_brief_last.text;
     g_brief_middle = x - 10.0f * part + 320.0f * part;
+    g_brief_run = -1;
     g_brief_drawing = true;
     __imp__sub_00251420(ctx, base);
     g_brief_drawing = false;
     // the lines as the game placed them (measured before each glyph's move)
     g_brief_last = std::move(g_brief_now);
+}
+
+// 0x290BF0: the mission brief's B, each frame it is up: closes it, releasing the video (0x253B60 by way of 0x28C8F0).
+// Opening it (0x290A80) sets a window of the frontend's clock ([0x7F9F4C], 0 while 0x7FA23C), from [0x86EEE8] to
+// [0x86EEE4] 4 seconds on, in which it can't be opened again, and B was ignored in it too: the brief couldn't be closed
+// for its first 4 seconds, and a close set it anew, so it couldn't be opened again for 4 seconds either. The window is
+// kept empty: B closes it at once, and it opens again as soon as it is asked
+X86_EXTERN_FUNC(__imp__sub_00290BF0);
+X86_FUNC(sub_00290BF0) {
+    constexpr uint32_t kWindowEnd = 0x86EEE4;
+    constexpr float kEmpty = -1e30f;  // the clock is never before it
+    kernel::W32(kWindowEnd, std::bit_cast<uint32_t>(kEmpty));
+    __imp__sub_00290BF0(ctx, base);
+    kernel::W32(kWindowEnd, std::bit_cast<uint32_t>(kEmpty));
 }
 
 // 0x224170 (entries, x, y, w, h): a popup's buttons, each an icon (0x2237B0) and a label (0x223370) for the up to four
