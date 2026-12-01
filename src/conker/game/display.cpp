@@ -42,6 +42,7 @@
 #include "core/diag.h"
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <utility>
 #include <iterator>
@@ -955,20 +956,182 @@ void ConkerHudTextEntryEnd(X86Context& ctx, uint8_t* base) {
 // nodes. The UI's camera looks along z at x 0 (0x21F9C0) and a popup's frame is even about its origin, so x is how far
 // its middle is from the screen's. A match's quit prompt is slot 10 (227, 3054, 84 by 66.6), about 28 of 640 pixels
 // right of the middle; it and the two of the same box (21, 22, at 227 lower down) are drawn at x 0 in a match. The rest
-// keep their places (the four players' corners, the frontend's).
+// keep their places (the four players' corners).
+// The frontend draws the same boxes (the MP profile's "Delete this profile?", capture 183320: its box 85..610 of 640,
+// about 28 pixels right of the middle) and the on-screen keyboard's (menus.cpp, its keys moved to the middle too):
+// those slots, and any popup while the keyboard is up, are drawn at x 0 there as well. The UI's camera is a fixed 4:3
+// one, so those boxes (not the keyboard's: its keys' words are drawn outside 0x231050) are also drawn 4:3 in the
+// middle of the display (gpu::kHudCentred, hud_split on), all of their draws in one scope, and the bar over their
+// buttons is centred on the box (sub_00224520). XBE_HUD_TRACE=1 logs each frontend popup's slot and x once
+namespace {
+bool g_popup_bar = false;  // a frontend popup is drawn: its button bar centred on it
+}  // namespace
+
 X86_EXTERN_FUNC(__imp__sub_00231050);
 X86_FUNC(sub_00231050) {
     constexpr uint32_t kPlaces = 0x6BD708, kPlaceSize = 16;
     const uint32_t slot = kernel::R32(ctx.esi + 0x34);
-    const bool centre = (slot == 10 || slot == 21 || slot == 22) && warp::Multiplayer() && !warp::Frontend();
+    const bool boxes = slot == 10 || slot == 21 || slot == 22;
+    const bool frontend = warp::Frontend();
+    if (frontend && HudTrace()) {
+        static std::unordered_map<uint32_t, bool> seen;
+        if (seen.emplace(slot << 1 | uint32_t(menus::Typing()), true).second) {
+            float px;
+            std::memcpy(&px, base + kPlaces + slot * kPlaceSize, 4);
+            LOGR("hud: frontend popup slot %u x %.1f, keyboard %d", slot, px, int(menus::Typing()));
+        }
+    }
+    const bool centre = slot < 23 && (frontend ? boxes || menus::Typing() : boxes && warp::Multiplayer());
     if (!centre) return __imp__sub_00231050(ctx, base);
     const uint32_t at = kPlaces + slot * kPlaceSize;
     float x;
     std::memcpy(&x, base + at, 4);
     const float middle = 0.0f;
     std::memcpy(base + at, &middle, 4);
+    static const bool split_off = [] {
+        const char* e = diag::Env("XBE_HUD_SPLIT");
+        return e && *e == '0';
+    }();
+    const bool scope = frontend && boxes && !menus::Typing() && !g_pause_scoped && display::g_hud_split && !split_off;
+    if (scope) {
+        constexpr uint32_t kPopupElement = 0xFD000002u;
+        d3d::HudScope(kPopupElement, gpu::kHudCentred);
+        g_pause_scoped = true;
+    }
+    g_popup_bar = frontend;
     __imp__sub_00231050(ctx, base);
+    g_popup_bar = false;
+    if (scope) {
+        g_pause_scoped = false;
+        d3d::HudScopeEnd();
+    }
     std::memcpy(base + at, &x, 4);
+}
+
+// 0x224170 (entries, x, y, w, h): a popup's buttons, each an icon (0x2237B0) and a label (0x223370) for the up to four
+// strings at entries + 0x10 (8 bytes apart). The game lays them out from x across 0.85 w by their characters, so Yes
+// sat at the left and No in the middle (capture 185345), and the label's letters stood 4 pixels above the key's middle
+// (rows 337..349 against 337..357). In a centred frontend popup the groups (icon and label) are spaced around across
+// the words' width, x to x + w, as CSS flex's space-around (each with the same space either side), and the labels are
+// moved down to the keys' middle. A group's extent, measured in that capture (units of x, h 3508, w 7100): its icon
+// shows from its x + 0.05 h (the game's icon x is the group's x - 0.2104 h), its label from the group's x + 0.08 w,
+// about 8.5 of the label texture's 256 columns a character, the texture 0.85 w wide at a glyph scale of 0.85 (less
+// when the game shrinks the labels). Not with the entries' alternate layout (+0x40) nor 0x42C91F's mode 2
+namespace {
+constexpr float kIconX = 0.21037867f;  // the game's icon x behind its group's x, in h
+constexpr float kIconShows = 0.05f;    // the icon's left, past the group's x, in h
+constexpr float kLabelX = 0.08f;       // the label's x past the group's, in w
+constexpr float kLabelDown = 0.018f;   // the label moved down, in h (4 of 480 pixels at h 3508)
+constexpr float kLabelGap = 0.025f;    // more space between the icon and its label, in h (about 4 pixels)
+struct ButtonPlan {
+    bool on = false;
+    int count = 0, next = 0;  // the groups, the next one's icon to draw
+    float group[4] = {};      // each group's x
+    float shift = 0;          // the last icon's move, for its label
+    float down = 0;
+    float gap = 0;            // the label's extra move right
+};
+ButtonPlan g_buttons;
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00224170);
+X86_FUNC(sub_00224170) {
+    const uint32_t entries = kernel::R32(ctx.esp + 4);
+    if (!g_popup_bar || base[entries + 0x40]) return __imp__sub_00224170(ctx, base);
+    constexpr uint32_t kMode = 0x42C91F, kNudgeX = 0x8756CC;
+    const uint32_t eax = ctx.eax;
+    kernel::CallGuest(ctx, kMode, {});
+    const bool mode2 = ctx.eax == 2;
+    ctx.eax = eax;
+    if (mode2) return __imp__sub_00224170(ctx, base);
+    const float x = std::bit_cast<float>(kernel::R32(ctx.esp + 8)) + std::bit_cast<float>(kernel::R32(kNudgeX));
+    const float w = std::bit_cast<float>(kernel::R32(ctx.esp + 0x10));
+    const float h = std::bit_cast<float>(kernel::R32(ctx.esp + 0x14));
+    // the labels' characters, as the game counts them
+    uint32_t chars[4] = {};
+    int count = 0, total = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t str = kernel::R32(entries + 0x10 + i * 8);
+        if (!str || !kernel::R16(str)) continue;
+        uint32_t n = 0;
+        while (n < 256 && kernel::R16(str + n * 2)) n++;
+        chars[count++] = n;
+        total += int(n);
+    }
+    if (!count) return __imp__sub_00224170(ctx, base);
+    const float span = 0.85f * w;
+    const float per = total ? ((span - float(count) * 50.0f) - (w * kLabelX + 100.0f)) / float(total) : 1.0f;
+    const float glyph = per < 180.0f ? per * 0.0047222222f : 0.85f;  // the labels' scale, as the game takes it
+    constexpr float kColumnsPerChar = 8.5f, kGameGlyph = 0.85f;
+    float width[4] = {}, sum = 0;
+    for (int i = 0; i < count; i++) {
+        const float label = float(chars[i]) * kColumnsPerChar * (glyph / kGameGlyph) * span / 256.0f;
+        width[i] = w * kLabelX + h * kLabelGap + label - h * kIconShows;  // the icon's left to the label's right
+        sum += width[i];
+    }
+    const float space = std::max(0.0f, w - sum) / float(count);  // each group's share, half either side
+    float at = x;
+    for (int i = 0; i < count; i++) {
+        g_buttons.group[i] = at + space * 0.5f - h * kIconShows;
+        at += space + width[i];
+    }
+    g_buttons.count = count;
+    g_buttons.next = 0;
+    g_buttons.down = kLabelDown * h;
+    g_buttons.gap = kLabelGap * h;
+    g_buttons.on = true;
+    __imp__sub_00224170(ctx, base);
+    g_buttons.on = false;
+}
+
+// 0x2237B0 (x, y, ...): a button's icon; in a planned layout its group moved to its place
+X86_EXTERN_FUNC(__imp__sub_002237B0);
+X86_FUNC(sub_002237B0) {
+    if (!g_buttons.on || g_buttons.next >= g_buttons.count) return __imp__sub_002237B0(ctx, base);
+    const uint32_t raw = kernel::R32(ctx.esp + 4);
+    const float h = g_buttons.down / kLabelDown;
+    const float game = std::bit_cast<float>(raw) + kIconX * h;  // the group's x as the game placed it
+    g_buttons.shift = g_buttons.group[g_buttons.next++] - game;
+    kernel::W32(ctx.esp + 4, std::bit_cast<uint32_t>(std::bit_cast<float>(raw) + g_buttons.shift));
+    __imp__sub_002237B0(ctx, base);
+    kernel::W32(ctx.esp + 4, raw);
+}
+
+// 0x223370 (x, y, string, ...): a button's label, after its icon: moved with it, a little further from it
+// (kLabelGap), and down to the key's middle
+X86_EXTERN_FUNC(__imp__sub_00223370);
+X86_FUNC(sub_00223370) {
+    if (!g_buttons.on || !g_buttons.next) return __imp__sub_00223370(ctx, base);
+    const uint32_t rx = kernel::R32(ctx.esp + 4), ry = kernel::R32(ctx.esp + 8);
+    kernel::W32(ctx.esp + 4, std::bit_cast<uint32_t>(std::bit_cast<float>(rx) + g_buttons.shift + g_buttons.gap));
+    kernel::W32(ctx.esp + 8, std::bit_cast<uint32_t>(std::bit_cast<float>(ry) - g_buttons.down));
+    __imp__sub_00223370(ctx, base);
+    kernel::W32(ctx.esp + 4, rx);
+    kernel::W32(ctx.esp + 8, ry);
+}
+
+// 0x224520 (x, y, w, h, colour): the bar over a popup's buttons (from 0x224170, x the left of the popup's words, w their
+// width). 0x223020 draws its glyph into a 256 wide texture, where the line takes columns 42 to 247 (capture 185345
+// 0595_810FC180), and lays that over the frame from x - 1550 (850 when 0x42C91F gives 2) at 1.5 w wide: the line ran
+// from the words' left to 0.2 w past their right, over the box's right side (draw 0595). In a centred frontend popup
+// it is made as wide as the words and laid over them
+X86_EXTERN_FUNC(__imp__sub_00224520);
+X86_FUNC(sub_00224520) {
+    if (!g_popup_bar) return __imp__sub_00224520(ctx, base);
+    constexpr uint32_t kMode = 0x42C91F;
+    constexpr float kLineOn = 42.0f / 256, kLineOff = 248.0f / 256, kWide = 1.5f;
+    const uint32_t eax = ctx.eax;
+    kernel::CallGuest(ctx, kMode, {});
+    const float lead = ctx.eax == 2 ? 850.0f : 1550.0f;
+    ctx.eax = eax;
+    const uint32_t x_raw = kernel::R32(ctx.esp + 4), w_raw = kernel::R32(ctx.esp + 0xC);
+    const float x = std::bit_cast<float>(x_raw), w = std::bit_cast<float>(w_raw);
+    const float bar = w / (kWide * (kLineOff - kLineOn));  // the w that makes the line w long
+    kernel::W32(ctx.esp + 4, std::bit_cast<uint32_t>(x + lead - kLineOn * kWide * bar));
+    kernel::W32(ctx.esp + 0xC, std::bit_cast<uint32_t>(bar));
+    __imp__sub_00224520(ctx, base);
+    kernel::W32(ctx.esp + 4, x_raw);
+    kernel::W32(ctx.esp + 0xC, w_raw);
 }
 
 // The MP Sneeker drone's view: 0x2A3FD0 shrinks each view with a drone screen up (objects 0x7B/0x7A found) into the

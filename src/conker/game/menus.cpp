@@ -2,6 +2,7 @@
 // Link Online, and the pause menu of a match drops Xbox Live and its Controller item becomes Options, which opens
 // the settings menu. The mouse works the game's menu lists.
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2062,9 +2063,13 @@ void menus::Message(uint32_t msg, uintptr_t wp, intptr_t lp) {
     if (g_typed.size() < kOskQueue) g_typed.push_back(code);
 }
 
-// 0x254F80: the keyboard drawn, its origin the third and fourth arguments
+// 0x254F80: the keyboard drawn, its origin the third and fourth arguments. Its box (a popup, 0x231050) is drawn in the
+// middle of the screen (display.cpp), so its keys and buttons (151 to 591 of 640 from origin 0, about 51 pixels right
+// of the middle) are moved there too: the clicks follow through g_osk_x
 X86_EXTERN_FUNC(__imp__sub_00254F80);
 X86_FUNC(sub_00254F80) {
+    constexpr float kOskMiddle = (kOskButtons0 + kOskKeys + 10 * kOskStep) / 2, kScreenMiddle = 320;
+    W32(ctx.esp + 0xC, std::bit_cast<uint32_t>(F32(ctx.esp + 0xC) + kScreenMiddle - kOskMiddle));
     g_osk_x = F32(ctx.esp + 0xC);
     g_osk_y = F32(ctx.esp + 0x10);
     __imp__sub_00254F80(ctx, base);
