@@ -66,6 +66,10 @@ constexpr float kDrag = 5.0f;        // velocity lost a second, as a rate
 constexpr float kStiff = 0.15f;      // resistance to folding: each pass's pull of every second joint apart
 constexpr float kTabDrag = 0.5f;     // the zipper pull's air drag: a metal pull barely feels the air
 constexpr float kTabBounce = 0.5f;   // the share of its speed into his chest it bounces back out with
+// how far the pull turns out from hanging as modelled, radians (~100 degrees): the slider's body stops it, so it never
+// tips over the top onto his chest above the hinge
+constexpr float kTabMaxTurn = 1.75f;
+constexpr float kTabStopBounce = 0.2f;  // the share of its speed into that stop it bounces back with
 constexpr uint32_t kTypePos = 0x35, kTypeIndex = 0x45, kTypeWeight = 0x44, kTypeUv = 0x25;
 constexpr uint32_t kResData = 4;  // a resource header's data address (physical)
 
@@ -243,6 +247,8 @@ struct TraceCounts {
     uint32_t draws = 0, found = 0, stepped = 0;
     float sag = 0;  // the first rope's bottom joint off its modelled place, world units
     std::vector<float> fall;  // the anchor's vertical accelerations below -100 units/s^2 (a jump's airtime: the game's gravity)
+    float tab_turn = 0, tab_chest = 0;  // the pull's largest turn out (radians), its chest's fastest speed (units/s)
+    uint32_t tab_stops = 0;            // substeps it reached the stop
 };
 TraceCounts g_counts;
 uint32_t g_strip_verts = 0;  // the last judged draw's vertices on the rope strip
@@ -505,12 +511,19 @@ void TabFrame(const Mesh& m, V3& down, V3& out) {
     if (out.z < 0) out = out * -1.0f;
 }
 
-// the pull's middle q (model space, from the pivot) turned no further toward his chest than modelled
+// q's turn (model space, from the pivot, x ignored) out from hanging as modelled: 0 hanging, positive out from his
+// chest, negative into it; past half a turn (over the top) it reads as below -pi/2
+float TabTurn(V3 q, V3 down, V3 out) { return std::atan2(Dot(q, out), Dot(q, down)); }
+
+// the pull's middle q (model space, from the pivot) turned no further toward his chest than modelled, nor further out
+// than the stop
 V3 TabClamp(const Mesh& m, V3 q) {
     V3 down, out;
     TabFrame(m, down, out);
     q.x = 0;
-    if (Dot(q, out) < 0) q = down * Len(q);
+    const float a = TabTurn(q, down, out), l = Len(q);
+    if (a < 0 && a > -1.5707964f) return down * l;
+    if (a < 0 || a > kTabMaxTurn) return (down * std::cos(kTabMaxTurn) + out * std::sin(kTabMaxTurn)) * l;
     return q;
 }
 
@@ -538,23 +551,39 @@ void StepTab(Rope& r, const Mesh& m, const Frame& f, const float inv[3][3], floa
     TabFrame(m, down, out);
     V3 qp = q;
     qp.x = 0;
-    if (Dot(qp, out) >= 0) {
+    const float turn = TabTurn(qp, down, out);
+    if (Tune().trace) {
+        g_counts.tab_turn = std::max(g_counts.tab_turn, turn < -1.5707964f ? turn + 6.2831855f : turn);
+        g_counts.tab_chest = std::max(g_counts.tab_chest, Len(chest) / h);
+    }
+    if (turn >= 0 && turn <= kTabMaxTurn) {
         r.tab_prev = r.tab;
         r.tab = f.Apply(m.pivot + qp * (arm / std::max(Len(qp), 1e-6f)));
         return;
     }
-    // into his chest: back to the modelled place, the speed into the chest (against the chest's own) turned back out
-    const V3 at = rest_now;
-    V3 n = Mul(f.a, out);
-    n = n * (1.0f / std::max(Len(n), 1e-6f));
-    const V3 moved = (piv + d) - r.tab;  // this substep's move, as it came in
-    const V3 rel = moved - chest;
-    const float into = Dot(rel, n);
-    // a slow touch (under 30 units/s: resting, gravity tipping it back) settles instead of shivering
-    const float e = into < -30.0f * h ? bounce : 0.0f;
-    const V3 out_move = into < 0 ? chest + rel - n * ((1.0f + e) * into) : moved;
-    r.tab = at;
-    r.tab_prev = at - out_move;
+    // at a stop: held there, the speed into it (against the chest's own) turned back, e of it
+    auto hit = [&](V3 at_model, V3 n_model, float e_hit) {
+        const V3 at = f.Apply(m.pivot + at_model * arm);
+        V3 n = Mul(f.a, n_model);
+        n = n * (1.0f / std::max(Len(n), 1e-6f));
+        const V3 moved = (piv + d) - r.tab;  // this substep's move, as it came in
+        const V3 rel = moved - chest;
+        const float into = Dot(rel, n);
+        // a slow touch (under 30 units/s: resting, gravity tipping it back) settles instead of shivering
+        const float e = into < -30.0f * h ? e_hit : 0.0f;
+        const V3 out_move = into < 0 ? chest + rel - n * ((1.0f + e) * into) : moved;
+        r.tab = at;
+        r.tab_prev = at - out_move;
+    };
+    if (turn < 0 && turn > -1.5707964f) {
+        // into his chest: back to the modelled place, bounced out from it
+        hit(down, out, bounce);
+        return;
+    }
+    // past the stop (or over the top): held at the stop, bounced back down from it
+    const float c = std::cos(kTabMaxTurn), sn = std::sin(kTabMaxTurn);
+    if (Tune().trace) g_counts.tab_stops++;
+    hit(down * c + out * sn, down * sn - out * c, kTabStopBounce);  // the normal: back toward hanging
 }
 
 // one substep of h seconds with the bone at f
@@ -703,6 +732,9 @@ void TraceLine() {
              g_counts.fall.size(), g_counts.fall[g_counts.fall.size() / 2], g_counts.fall.front(), g_counts.fall.back(),
              kGravity);
     }
+    LOGR("cords: zipper pull turned out to %.0f degrees at most (stop %.0f, reached %u substeps), chest at it up to "
+         "%.0f units/s",
+         g_counts.tab_turn * 57.29578f, kTabMaxTurn * 57.29578f, g_counts.tab_stops, g_counts.tab_chest);
     g_counts = {};
     g_watched = g_palette_runs = 0;
 }
