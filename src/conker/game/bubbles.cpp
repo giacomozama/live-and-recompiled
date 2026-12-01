@@ -1142,12 +1142,25 @@ void subtitles::BubbleIconQuad(X86Context& ctx) {
 }
 X86_EXTERN_FUNC(__imp__sub_003D4AD0);
 X86_FUNC(sub_003D4AD0) {
-    if (!g_words) return __imp__sub_003D4AD0(ctx, base);
+    if (!g_words && !g_bubble_words) return __imp__sub_003D4AD0(ctx, base);
     const uint16_t was = g_icon_code;
     g_icon_code = uint16_t(ctx.edx);
     __imp__sub_003D4AD0(ctx, base);
     g_icon_code = was;
 }
+namespace {
+// the icon about to be drawn as its key: the key's sprite on stage 0, with the keyboard prompts in use
+void KeyIcon(X86Context& ctx) {
+    if (!subtitles::KeyboardPrompts()) return;
+    const uint32_t key = subtitles::KeyboardSprite(g_icon_code);
+    if (!key) return;
+    const X86Context saved = ctx;
+    ctx.eax = 0;  // stage 0
+    kernel::CallGuest(ctx, kSetTexture, {key});
+    ctx = saved;
+}
+}  // namespace
+
 X86_EXTERN_FUNC(__imp__sub_00359210);
 X86_FUNC(sub_00359210) {
     if (R32(ctx.esp) != kIconDraw || !(g_words || g_bubble_words)) return __imp__sub_00359210(ctx, base);
@@ -1159,16 +1172,13 @@ X86_FUNC(sub_00359210) {
         __imp__sub_00359210(ctx, base);
         g_icon = false;
     };
-    if (!g_words) return draw();
+    if (!g_words) {
+        KeyIcon(ctx);
+        return draw();
+    }
     if (w > 0 && h > 0 && std::isfinite(x + y + w + h)) g_words_now.Add(x, y, x + w, y + h);
     if (g_unseen || g_hide_words) return kernel::Return(ctx, ctx.eax, 0);  // cdecl: the caller takes its arguments off
-    if (subtitles::KeyboardPrompts())
-        if (const uint32_t key = subtitles::KeyboardSprite(g_icon_code)) {
-            const X86Context saved = ctx;
-            ctx.eax = 0;  // stage 0
-            kernel::CallGuest(ctx, kSetTexture, {key});
-            ctx = saved;
-        }
+    KeyIcon(ctx);
     draw();
 }
 
@@ -1202,7 +1212,34 @@ uint32_t KeyText(uint32_t obj) {
     std::memset(mem::Base() + g_key_text + g_key_done.size() * 2, 0, 2);
     return g_key_text;
 }
+
+uint32_t g_wrap_text = 0;  // the page rewritten for the wrap (0xDFD90), kKeyTextChars chars
 }  // namespace
+
+// 0xDFD90 (cdecl: the page, the descriptor) wraps each page as it opens (0xE0850's and 0xE0CD0's next page) into the
+// descriptor's +8, which [obj+0x4C] points at, and the body is sized from those lines ([obj+0x60], [obj+0x64]). With
+// the keyboard prompts in use it wraps the page as it reads with keys (subtitles::KeyboardText), so the game's own
+// bubbles show it, wrapped and sized to it. [obj+0x48] keeps the page as it is (subtitles read it)
+X86_EXTERN_FUNC(__imp__sub_000DFD90);
+X86_FUNC(sub_000DFD90) {
+    const uint32_t page = R32(ctx.esp + 4);
+    if (!page || !subtitles::KeyboardPrompts()) return __imp__sub_000DFD90(ctx, base);
+    std::u16string raw;
+    for (uint32_t a = page; raw.size() < kKeyTextChars; a += 2) {
+        uint16_t c;
+        std::memcpy(&c, mem::Base() + a, 2);
+        if (!c || c == 0xBD) break;
+        raw.push_back(char16_t(c));
+    }
+    std::u16string done = subtitles::KeyboardText(raw);
+    if (done == raw || done.size() + 2 > kKeyTextChars) return __imp__sub_000DFD90(ctx, base);
+    if (!g_wrap_text) g_wrap_text = mem::AllocSystem(kKeyTextChars * 2);
+    if (!g_wrap_text) return __imp__sub_000DFD90(ctx, base);
+    done.push_back(char16_t(0xBD)), done.push_back(0);  // ended as the page was, at the paragraph
+    std::memcpy(mem::Base() + g_wrap_text, done.data(), done.size() * 2);
+    kernel::W32(ctx.esp + 4, g_wrap_text);
+    __imp__sub_000DFD90(ctx, base);  // (a callee may change its arguments: the caller only takes them off)
+}
 
 // 0xE2940, a bubble's words (eax the bubble): moved to the ellipse's middle, their box measured. Each line starts from
 // [obj+0x78] (0xE2940 takes [obj+0x58] off again) less the half width, at a height from [obj+0x7C]
