@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 struct X86Context;
 
@@ -25,6 +26,14 @@ void BubbleGlyph();
 // width and height, on the 640 by 480 frame), false when the body wasn't placed
 void BubblePlacing(uint32_t obj);
 bool BubblePlaced(float& x, float& y, float& w, float& h);
+
+// The keyboard prompts as subtitles show them, for the redrawn bubbles (game thread): player 1 last used the keyboard
+// or the mouse with the prompts on; a page's text as it reads with keys (a trigger pressed, not pulled, the sticks'
+// codes as their keys' names in letters); the key sprite for a button's code (0xFFA8 A ... 0xFFB0 R), 0 to keep the
+// game's icon
+bool KeyboardPrompts();
+std::u16string KeyboardText(const std::u16string& page);
+uint32_t KeyboardSprite(uint16_t code);
 
 // from ui::Draw, render thread with app::UiLock held: the bubbles' current pieces, and a hint's page whole in a panel
 void Draw();

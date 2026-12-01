@@ -1115,15 +1115,68 @@ X86_FUNC(sub_00356790) {
 // with an icon came out narrower than it is, and a page of icons alone had no box. Drawn unseen or hidden, not drawn:
 // the sweep's alpha 0 goes to the lines' draws, and the icon takes its alpha from 0xE2600 (the words' alpha, 255 in
 // the sweep)
+// With the keyboard prompts in use (subtitles::KeyboardPrompts) the icon is drawn as its key, as the subtitles show
+// it: its texture on stage 0 swapped for the key's sprite (0x359210 binds none of its own; 0x1F31B0 unbinds it after
+// the line), the code the font's handler lookup 0x3D4AD0 had in edx
+namespace {
 constexpr uint32_t kIconDraw = 0x1F4E79;  // 0x359210's return in 0x1F4BA0
+uint16_t g_icon_code = 0;                 // the special code the font is drawing (0x3D4AD0), 0 none
+}  // namespace
+X86_EXTERN_FUNC(__imp__sub_003D4AD0);
+X86_FUNC(sub_003D4AD0) {
+    if (!g_words) return __imp__sub_003D4AD0(ctx, base);
+    const uint16_t was = g_icon_code;
+    g_icon_code = uint16_t(ctx.edx);
+    __imp__sub_003D4AD0(ctx, base);
+    g_icon_code = was;
+}
 X86_EXTERN_FUNC(__imp__sub_00359210);
 X86_FUNC(sub_00359210) {
     if (!g_words || R32(ctx.esp) != kIconDraw) return __imp__sub_00359210(ctx, base);
     const float x = F(kBoxLeft), y = F(kBoxTop), w = F(kBoxWidth), h = F(kBoxHeight);
     if (w > 0 && h > 0 && std::isfinite(x + y + w + h)) g_words_now.Add(x, y, x + w, y + h);
     if (g_unseen || g_hide_words) return kernel::Return(ctx, ctx.eax, 0);  // cdecl: the caller takes its arguments off
+    if (subtitles::KeyboardPrompts())
+        if (const uint32_t key = subtitles::KeyboardSprite(g_icon_code)) {
+            const X86Context saved = ctx;
+            ctx.eax = 0;  // stage 0
+            kernel::CallGuest(ctx, kSetTexture, {key});
+            ctx = saved;
+        }
     __imp__sub_00359210(ctx, base);
 }
+
+// The page as it reads with keys (subtitles::KeyboardText: "pull the {L} trigger" a press of {L}, the sticks their
+// keys' names), while the keyboard prompts are in use: 0xE2940 reads the page from [obj+0x48] (its length) and
+// [obj+0x4C] (its lines, and their count, up to 0xBD or the end), both pointed at the page rewritten in a buffer of
+// the runtime's for the call, then put back. Read from [obj+0x4C] to the page's end
+namespace {
+constexpr uint32_t kPageNow = 0x4C;
+constexpr uint32_t kKeyTextChars = 4096;
+uint32_t g_key_text = 0;  // the buffer, kKeyTextChars chars
+std::u16string g_key_raw, g_key_done;  // the page last rewritten, and as it was rewritten
+
+// the rewritten page's address for the call, 0 to leave the page as it is
+uint32_t KeyText(uint32_t obj) {
+    if (!subtitles::KeyboardPrompts()) return 0;
+    const uint32_t from = R32(obj + kPageNow);
+    if (!from) return 0;
+    std::u16string raw;
+    for (uint32_t a = from; raw.size() < kKeyTextChars; a += 2) {
+        uint16_t c;
+        std::memcpy(&c, mem::Base() + a, 2);
+        if (!c || c == 0xBD) break;
+        raw.push_back(char16_t(c));
+    }
+    if (raw != g_key_raw) g_key_raw = raw, g_key_done = subtitles::KeyboardText(raw);
+    if (g_key_done == raw || g_key_done.size() + 1 > kKeyTextChars) return 0;
+    if (!g_key_text) g_key_text = mem::AllocSystem(kKeyTextChars * 2);
+    if (!g_key_text) return 0;
+    std::memcpy(mem::Base() + g_key_text, g_key_done.data(), g_key_done.size() * 2);
+    std::memset(mem::Base() + g_key_text + g_key_done.size() * 2, 0, 2);
+    return g_key_text;
+}
+}  // namespace
 
 // 0xE2940, a bubble's words (eax the bubble): moved to the ellipse's middle, their box measured. Each line starts from
 // [obj+0x78] (0xE2940 takes [obj+0x58] off again) less the half width, at a height from [obj+0x7C]
@@ -1141,7 +1194,10 @@ X86_FUNC(sub_000E2940) {
     g_words = true;
     g_words_now = {};
     g_hide_words = b.pending != 0 || b.gone;  // the next page's in the bubble as it was; the last one's, gone
+    const uint32_t page = R32(obj + kPage), now = R32(obj + kPageNow), keys = KeyText(obj);
+    if (keys) kernel::W32(obj + kPage, keys), kernel::W32(obj + kPageNow, keys);
     __imp__sub_000E2940(ctx, base);
+    if (keys) kernel::W32(obj + kPage, page), kernel::W32(obj + kPageNow, now);
     g_words = false;
     g_hide_words = false;
     PutF(obj + kTextX, x), PutF(obj + kTextY, y);

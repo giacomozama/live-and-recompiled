@@ -33,6 +33,7 @@
 #include "common/subtitles.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +43,7 @@
 
 #include "app/app.h"
 #include "audio/audio.h"
+#include "common/keyboard.h"
 #include "common/prompts.h"
 #include "core/input.h"
 #include "cpu/x86_ops.h"
@@ -395,6 +397,80 @@ std::u16string KbRewrite(std::u16string text) {
     return text;
 }
 
+// JOYSTICK, TXT_JOYSTICK, and KbRewrite's sticks that move and turn the camera
+bool IsStick(uint16_t c) { return c == 0xFFBE || c == 0xFFB1 || c == kLeftStick || c == kRightStick; }
+
+// a button's key for player 1 (a virtual-key code), as their controls drive it: of the keys of the actions on the
+// button (L and R the triggers) a mouse button first (B the right one, RT the left, in the default controls), else
+// the first. 0: none (a stick, Z, the arrows, an unbound button)
+int KeyVk(uint16_t code) {
+    using namespace keyboard;
+    int button = -1;
+    switch (code) {
+        case 0xFFA8: button = kButtonA; break;
+        case 0xFFA9: button = kButtonB; break;
+        case 0xFFBC: button = kButtonX; break;
+        case 0xFFBD: button = kButtonY; break;
+        case 0xFFAF: button = kButtonLT; break;
+        case 0xFFB0: button = kButtonRT; break;
+        default: return 0;
+    }
+    const int scheme = Scheme(0);
+    int key = 0;
+    for (int a = 0; a < kActions; a++) {
+        if (Drives(scheme, a) != button) continue;
+        for (int vk : g_keys[0][a]) {
+            const char* name = vk ? KeyName(vk) : nullptr;
+            if (!name) continue;
+            if (std::strncmp(name, "Mouse", 5) == 0) return vk;
+            if (!key) key = vk;
+        }
+    }
+    return key;
+}
+
+// a button's key's name for player 1 (KeyVk); the movement keys for the stick that moves (WASD), "Mouse" for the one
+// that turns the camera (a stick the text gives no side). Empty: the console's button stays
+std::string KeyLabel(uint16_t code) {
+    const bool left = code == kLeftStick;
+    using namespace keyboard;
+    const int scheme = Scheme(0);
+    auto first = [](int action) -> std::string {
+        for (int vk : g_keys[0][action])
+            if (const char* name = vk ? KeyName(vk) : nullptr) return name;
+        return {};
+    };
+    if (IsStick(code)) {
+        if (left == Southpaw(scheme)) return "Mouse";
+        std::string all, each[4];
+        bool short_names = true;
+        for (int i = 0; i < 4; i++) {
+            each[i] = first(std::array{kMoveUp, kMoveLeft, kMoveDown, kMoveRight}[size_t(i)]);
+            short_names = short_names && each[i].size() == 1;
+        }
+        if (short_names) return each[0] + each[1] + each[2] + each[3];
+        return each[0];
+    }
+    const char* name = KeyName(KeyVk(code));
+    return name ? name : std::string();
+}
+bool IsMouse(const std::string& key) { return key == "Mouse" || key == "Mouse 1" || key == "Mouse 2" || key == "Mouse 3"; }
+
+// the page as a redrawn bubble shows it with keys: KbRewrite's text, the sticks' codes as their keys' names in
+// letters (the game's font has no picture for them, nor for kLeftStick and kRightStick)
+std::u16string BubbleText(const std::u16string& page) {
+    const std::u16string text = KbRewrite(page);
+    std::u16string out;
+    for (const char16_t c : text) {
+        const std::string key = IsStick(c) ? KeyLabel(c) : std::string();
+        if (key.empty()) {
+            out.push_back(c == kLeftStick || c == kRightStick ? char16_t(0xFFBE) : c);
+            continue;
+        }
+        for (const char k : key) out.push_back(char16_t(static_cast<unsigned char>(k)));
+    }
+    return out;
+}
 struct Place {
     float x, y, w, h;
 };
@@ -559,6 +635,13 @@ X86_FUNC(sub_000E1880) {
     kernel::Return(ctx, ctx.eax, 0);
 }
 
+bool subtitles::KeyboardPrompts() { return KeyboardInUse(); }
+std::u16string subtitles::KeyboardText(const std::u16string& page) { return BubbleText(page); }
+uint32_t subtitles::KeyboardSprite(uint16_t code) {
+    const int vk = KeyVk(code);
+    return vk ? prompts::KeySprite(0, vk) : 0;
+}
+
 // [[hook]] 0x1B210: the voice line 0x1AF70 started is ready and plays (XACT's notification). Its clock starts
 X86_EXTERN_FUNC(__imp__sub_0001B210);
 X86_FUNC(sub_0001B210) {
@@ -627,59 +710,9 @@ bool IsIcon(uint16_t c) { return c >= 0xFFB2 && c <= 0xFFB5; }
 constexpr float kIconSize = 0.7f, kIconAdvance = 0.74f;
 // and shaking, each its own way: offset by up to this much of the text's size, turned by up to this many radians
 constexpr float kShake = 0.035f, kShakeTurn = 0.12f;
-// JOYSTICK, TXT_JOYSTICK, and KbRewrite's sticks that move and turn the camera
-bool IsStick(uint16_t c) { return c == 0xFFBE || c == 0xFFB1 || c == kLeftStick || c == kRightStick; }
 bool IsButton(uint16_t c) {
     return c == 0xFFA8 || c == 0xFFA9 || c == 0xFFBC || c == 0xFFBD || IsStick(c) || (c >= 0xFFAA && c <= 0xFFB0);
 }
-
-// a button's key for player 1, as their controls drive it: of the keys of the actions on the button (L and R the
-// triggers) a mouse button first (B the right one, RT the left, in the default controls), else the first; the
-// movement keys for the stick that moves (WASD), "Mouse" for the one that turns the camera (a stick the text gives
-// no side). Empty: the console's button stays (Z, the arrows, an unbound button)
-std::string KeyLabel(uint16_t code) {
-    const bool left = code == kLeftStick;
-    using namespace keyboard;
-    const int scheme = Scheme(0);
-    auto first = [](int action) -> std::string {
-        for (int vk : g_keys[0][action])
-            if (const char* name = vk ? KeyName(vk) : nullptr) return name;
-        return {};
-    };
-    if (IsStick(code)) {
-        if (left == Southpaw(scheme)) return "Mouse";
-        std::string all, each[4];
-        bool short_names = true;
-        for (int i = 0; i < 4; i++) {
-            each[i] = first(std::array{kMoveUp, kMoveLeft, kMoveDown, kMoveRight}[size_t(i)]);
-            short_names = short_names && each[i].size() == 1;
-        }
-        if (short_names) return each[0] + each[1] + each[2] + each[3];
-        return each[0];
-    }
-    int button = -1;
-    switch (code) {
-        case 0xFFA8: button = kButtonA; break;
-        case 0xFFA9: button = kButtonB; break;
-        case 0xFFBC: button = kButtonX; break;
-        case 0xFFBD: button = kButtonY; break;
-        case 0xFFAF: button = kButtonLT; break;
-        case 0xFFB0: button = kButtonRT; break;
-        default: return {};
-    }
-    std::string key;
-    for (int a = 0; a < kActions; a++) {
-        if (Drives(scheme, a) != button) continue;
-        for (int vk : g_keys[0][a]) {
-            const char* name = vk ? KeyName(vk) : nullptr;
-            if (!name) continue;
-            if (std::strncmp(name, "Mouse", 5) == 0) return name;
-            if (key.empty()) key = name;
-        }
-    }
-    return key;
-}
-bool IsMouse(const std::string& key) { return key == "Mouse" || key == "Mouse 1" || key == "Mouse 2" || key == "Mouse 3"; }
 bool IsTrigger(uint16_t c) { return c == 0xFFAF || c == 0xFFB0; }
 
 // the piece as words (wrapped only between them), each atom in its colour
