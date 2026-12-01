@@ -964,9 +964,12 @@ void ConkerHudTextEntryEnd(X86Context& ctx, uint8_t* base) {
 // its box's model at x 318, scale 0.69). The UI's camera is a fixed 4:3
 // one, so those boxes (not the keyboard's: its keys' words are drawn outside 0x231050) are also drawn 4:3 in the
 // middle of the display (gpu::kHudCentred, hud_split on), all of their draws in one scope, and the bar over their
-// buttons is centred on the box (sub_00224520). XBE_HUD_TRACE=1 logs each frontend popup's slot and x once
+// buttons is centred on the box (sub_00224520). XBE_HUD_TRACE=1 logs each frontend popup's slot and x once.
+// The buttons and bar of a popup (0x224630, the popups' draw: 0x224170, 0x224520) are laid out the same way in the
+// frontend and in a match's centred boxes (the match's "Quit?", capture 215731: its bar ran 135..560 of 640 past the
+// box's right side, Yes at the left and No in the middle); not in the other match popups (the four players' corners)
 namespace {
-bool g_popup_bar = false;  // a frontend popup is drawn: its button bar centred on it
+bool g_popup_bar = false;  // a frontend popup or a match's centred one is drawn: its buttons and bar laid out
 }  // namespace
 
 namespace {
@@ -1024,7 +1027,7 @@ X86_FUNC(sub_00231050) {
         for (const uint32_t a : kSubtitleX) WriteF32(base, a, ReadF32(base, a) - sign * subtitle_dx);
     };
     if (brief) move(1);
-    g_popup_bar = frontend;
+    g_popup_bar = true;
     __imp__sub_00231050(ctx, base);
     g_popup_bar = false;
     if (brief) move(-1);
@@ -1134,8 +1137,8 @@ X86_FUNC(sub_00290BF0) {
 // 0x224170 (entries, x, y, w, h): a popup's buttons, each an icon (0x2237B0) and a label (0x223370) for the up to four
 // strings at entries + 0x10 (8 bytes apart). The game lays them out from x across 0.85 w by their characters, so Yes
 // sat at the left and No in the middle (capture 185345), and the label's letters stood 4 pixels above the key's middle
-// (rows 337..349 against 337..357). In a centred frontend popup the groups (icon and label) are spaced around across
-// the words' width, x to x + w, as CSS flex's space-around (each with the same space either side), and the labels are
+// (rows 337..349 against 337..357). In a popup laid out (g_popup_bar) the groups (icon and label) are spaced around
+// across the words' width, x to x + w, as CSS flex's space-around (each with the same space either side), and the labels are
 // moved down to the keys' middle. A group's extent, measured in that capture (units of x, h 3508, w 7100): its icon
 // shows from its x + 0.05 h (the game's icon x is the group's x - 0.2104 h), its label from the group's x + 0.08 w,
 // about 8.5 of the label texture's 256 columns a character, the texture 0.85 w wide at a glyph scale of 0.85 (less
@@ -1236,8 +1239,8 @@ X86_FUNC(sub_00223370) {
 // 0x224520 (x, y, w, h, colour): the bar over a popup's buttons (from 0x224170, x the left of the popup's words, w their
 // width). 0x223020 draws its glyph into a 256 wide texture, where the line takes columns 42 to 247 (capture 185345
 // 0595_810FC180), and lays that over the frame from x - 1550 (850 when 0x42C91F gives 2) at 1.5 w wide: the line ran
-// from the words' left to 0.2 w past their right, over the box's right side (draw 0595). In a centred frontend popup
-// it is made as wide as the words and laid over them
+// from the words' left to 0.2 w past their right, over the box's right side (draw 0595). In a popup laid out
+// (g_popup_bar) it is made as wide as the words and laid over them
 X86_EXTERN_FUNC(__imp__sub_00224520);
 X86_FUNC(sub_00224520) {
     if (!g_popup_bar) return __imp__sub_00224520(ctx, base);
