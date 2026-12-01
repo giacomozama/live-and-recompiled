@@ -1109,6 +1109,22 @@ X86_FUNC(sub_00356790) {
     g_tail_x0 = F(kBoxLeft), g_tail_y0 = F(kBoxTop), g_tail_w = F(kBoxWidth), g_tail_h = F(kBoxHeight);
 }
 
+// A button's icon among the words (0xFFA8 A, 0xFFBC X and the rest, each code's handler 0x1F3600 registered with the
+// font calling 0x1F4BA0): a sprite placed by 0x3567E0 and drawn by 0x359210 from 0x1F4E74, its box on the frame in
+// 0x801740.. as the glyphs' are. Into the words' box, which the glyphs' quads alone made (ConkerTextQuad): a line
+// with an icon came out narrower than it is, and a page of icons alone had no box. Drawn unseen or hidden, not drawn:
+// the sweep's alpha 0 goes to the lines' draws, and the icon takes its alpha from 0xE2600 (the words' alpha, 255 in
+// the sweep)
+constexpr uint32_t kIconDraw = 0x1F4E79;  // 0x359210's return in 0x1F4BA0
+X86_EXTERN_FUNC(__imp__sub_00359210);
+X86_FUNC(sub_00359210) {
+    if (!g_words || R32(ctx.esp) != kIconDraw) return __imp__sub_00359210(ctx, base);
+    const float x = F(kBoxLeft), y = F(kBoxTop), w = F(kBoxWidth), h = F(kBoxHeight);
+    if (w > 0 && h > 0 && std::isfinite(x + y + w + h)) g_words_now.Add(x, y, x + w, y + h);
+    if (g_unseen || g_hide_words) return kernel::Return(ctx, ctx.eax, 0);  // cdecl: the caller takes its arguments off
+    __imp__sub_00359210(ctx, base);
+}
+
 // 0xE2940, a bubble's words (eax the bubble): moved to the ellipse's middle, their box measured. Each line starts from
 // [obj+0x78] (0xE2940 takes [obj+0x58] off again) less the half width, at a height from [obj+0x7C]
 X86_EXTERN_FUNC(__imp__sub_000E2940);
