@@ -44,7 +44,13 @@ struct Tag {
     uint8_t hud_mode = 0;
     // d3d::OutlinesAgain: the player outlines drawn over the frame again before this draw (g_outlines)
     bool outlines = false;
+    // hardware constant registers under 64 the draw reads beyond its program's own list (ProgramReads): a draw watch
+    // that weights vertices to registers below the program's palette, reached by a negative a0 (Conker's hoodie
+    // cords and zipper pull), so the in-between pictures blend them with the rest
+    uint64_t extra_reads = 0;
 };
+// d3d::SetDrawWatch's watch: extra_reads for the draw it is watching, taken into that draw's tag
+inline uint64_t g_next_extra_reads = 0;
 // the tag of the draw the title's thread hands the backend next (d3d::SetDrawTag), taken with it as it is recorded
 inline Tag g_draw_tag;
 // the tag of the draw the backend runs now (the render thread's copy of g_draw_tag), for the frame capture's lines

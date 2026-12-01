@@ -1868,6 +1868,7 @@ void BackendDraw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* i
     if (g_draw_watch) g_draw_watch(g_state, prim, start, count, indices);
     LodNote(prim, count);
     gpu::interp::g_draw_tag = TagOfDraw();
+    gpu::interp::g_draw_tag.extra_reads = std::exchange(gpu::interp::g_next_extra_reads, 0);
     if (!kRenderThread) gpu::interp::g_run_tag = gpu::interp::g_draw_tag;
     if (g_tag.label && diag::Perf()) {
         LabelCount& c = g_label_counts[g_tag.label];

@@ -41,6 +41,7 @@
 #include "common/hoodie_cords.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "gpu/interp.h"
 #include "gpu/state.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
@@ -788,6 +789,10 @@ void Watch(gpu::State& s, uint32_t prim, uint32_t, uint32_t count, const uint8_t
         g_counts.sag = Len(r->x[0][kSegments] - f.Apply(m->cord[0].rest[kSegments]));
     }
     WriteBones(s, *m, r);
+    // frame generation's in-between pictures blend the ropes' and the pull's bones too (else drawn where the frame
+    // ends while his chest is part way)
+    constexpr uint64_t kRopeRegs = ((uint64_t(1) << (kCords * kSegments * 3)) - 1) << kRegBase;
+    gpu::interp::g_next_extra_reads = kRopeRegs | uint64_t(7) << kTabReg;
 }
 
 }  // namespace

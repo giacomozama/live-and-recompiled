@@ -151,8 +151,23 @@ struct Reads {
     uint32_t relative = 192;
 };
 
-const Reads* ReadsOf(const State& s) {
+const Reads* ReadsOf(const State& s, uint64_t extra) {
     if (!((s.vs_handle & 1) && s.vs && !s.vs->program.empty())) return nullptr;
+    if (extra) {
+        // the program's own and the watch's (Tag::extra_reads): one entry per pair, the same each frame
+        EnsureProgramHash(s);
+        static std::unordered_map<uint64_t, std::unordered_map<uint64_t, Reads>> more;
+        auto [it, fresh] = more[s.vs->hash].try_emplace(extra);
+        if (fresh) {
+            it->second.bits = ProgramReads(s.vs->program);
+            it->second.relative = ProgramRelativeBase(s.vs->program);
+            for (size_t r = 0; r < 64; r++)
+                if (extra >> r & 1) it->second.bits.set(r);
+            for (size_t r = 0; r < 192; r++)
+                if (it->second.bits[r]) it->second.regs.push_back(uint8_t(r));
+        }
+        return &it->second;
+    }
     // hashed first: a program's first draw, before anything else hashed it, took the registers cached under 0, another
     // program's, and Distance went through more of them than its frame held (a crash at boot once a load's draws all
     // went into the first frame)
@@ -938,7 +953,7 @@ void Draw(const State& s, bool same, const Tag& tag, uint32_t prim, uint32_t sta
     Frame& cur = g_frames[g_cur];
     if (tag.key && !tag.group) cur.tags.Prefetch(tag.key);  // looked up after the work below
     int32_t leader = -1;
-    const Reads* reads = ReadsOf(s);
+    const Reads* reads = ReadsOf(s, tag.extra_reads);
     std::bitset<192> stale = Stale(s, reads);
     if (same && !Tracing() && Follows(cur, s, reads, leader)) {
         Snap& f = cur.snaps.emplace_back();
