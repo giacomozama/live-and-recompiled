@@ -67,10 +67,12 @@ constexpr float kDrag = 5.0f;        // velocity lost a second, as a rate
 constexpr float kStiff = 0.15f;      // resistance to folding: each pass's pull of every second joint apart
 constexpr float kTabDrag = 0.5f;     // the zipper pull's air drag: a metal pull barely feels the air
 constexpr float kTabBounce = 0.5f;   // the share of its speed into his chest it bounces back out with
-// how far the pull turns out from hanging as modelled, radians (~100 degrees): the slider's body stops it, so it never
-// tips over the top onto his chest above the hinge
-constexpr float kTabMaxTurn = 1.75f;
-constexpr float kTabStopBounce = 0.2f;  // the share of its speed into that stop it bounces back with
+// how far the pull turns out from hanging as modelled, radians (~150 degrees): over the top, lying on his chest above
+// the hinge (straight up, ~161 degrees, it touches). Not a stop short of that: lying on his back, gravity points past
+// any such stop (~-109 degrees, into his chest and toward his head), so a landing's bounce left the pull held there
+// standing up from his chest
+constexpr float kTabMaxTurn = 2.62f;
+constexpr float kTabStopBounce = 0.2f;  // the share of its speed into his chest above it bounces back with
 constexpr uint32_t kTypePos = 0x35, kTypeIndex = 0x45, kTypeWeight = 0x44, kTypeUv = 0x25;
 constexpr uint32_t kResData = 4;  // a resource header's data address (physical)
 
