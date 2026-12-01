@@ -1044,6 +1044,9 @@ X86_FUNC(sub_00231050) {
 // rectangle's left, 40 of its 640 parts in; here each line is centred in it: the glyphs (0x3D3981, their quad at
 // 0x807230) are moved by the line's width as the frame before measured it (the shadow's pass and the text's together). On the
 // first frame of a new text its glyphs are kept off the screen while they are measured
+// The full-screen brief's ([esp+0x24] 0, from 0x251E70: its area -10..640) rectangle ran 20..670, 30 pixels past the
+// screen's right side (the rectangle starts 30 of the 640 parts into the area and is the area's width; the dialog's
+// lands on its box's middle): there it is drawn across the area clipped to the screen, 0..640, the lines centred in it
 namespace {
 struct BriefLine {
     float top = 0, x0 = 1e9f, x1 = -1e9f;
@@ -1059,7 +1062,20 @@ BriefText g_brief_last, g_brief_now;  // as the frame before measured it, and th
 bool g_brief_known = false;           // the text is the one measured
 int g_brief_run = -1;                 // the line the run of glyphs being drawn is in, -1 before the first
 float g_brief_run_x = 0;              // the run's last glyph's left
+bool g_brief_rect = false;            // the full-screen brief's rectangle is next drawn, over g_brief_rect_x0..x1
+float g_brief_rect_x0 = 0, g_brief_rect_x1 = 0;
 }  // namespace
+
+// 0x3585F0 (x, y, w, h, ...): a filled rectangle; the full-screen brief's subtitle one placed over its area on the screen
+X86_EXTERN_FUNC(__imp__sub_003585F0);
+X86_FUNC(sub_003585F0) {
+    if (g_brief_rect) {
+        g_brief_rect = false;
+        kernel::W32(ctx.esp + 4, std::bit_cast<uint32_t>(g_brief_rect_x0));
+        kernel::W32(ctx.esp + 0xC, std::bit_cast<uint32_t>(g_brief_rect_x1 - g_brief_rect_x0));
+    }
+    __imp__sub_003585F0(ctx, base);
+}
 
 void display::BriefSubtitleGlyph() {
     if (!g_brief_drawing) return;
@@ -1112,10 +1128,19 @@ X86_FUNC(sub_00251420) {
     }
     g_brief_known = str == g_brief_last.str && g_brief_now.text == g_brief_last.text;
     g_brief_middle = x - 10.0f * part + 320.0f * part;
+    const bool full = (kernel::R32(ctx.esp + 0x24) & 0xFF) == 0;
+    if (full) {
+        // the area: the text starts 40 of its 640 parts in
+        g_brief_rect_x0 = std::max(x - 40.0f * part, 0.0f);
+        g_brief_rect_x1 = std::min(x + 600.0f * part, 640.0f);
+        g_brief_rect = g_brief_rect_x1 > g_brief_rect_x0;
+        if (g_brief_rect) g_brief_middle = (g_brief_rect_x0 + g_brief_rect_x1) * 0.5f;
+    }
     g_brief_run = -1;
     g_brief_drawing = true;
     __imp__sub_00251420(ctx, base);
     g_brief_drawing = false;
+    g_brief_rect = false;
     // the lines as the game placed them (measured before each glyph's move)
     g_brief_last = std::move(g_brief_now);
 }
