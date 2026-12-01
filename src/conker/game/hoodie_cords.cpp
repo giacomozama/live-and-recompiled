@@ -20,9 +20,11 @@
 // [0x81BD80], world matrices, 64 bytes, row vectors). The draw's slot 0 rows are found among the entries, which names
 // the bone. The bones map the program's positions (the shorts times 1/32, c[145] or c[144]) to the world.
 //
-// XBE_CORDS=0 leaves the cords as the game draws them. XBE_CORDS_TRACE=1: a line a second (meshes found, bone found,
-// the ropes' sag). The rope's settings (common/hoodie_cords.h) are in the Debug tab, XBE_CORDS_GRAVITY / _DRAG /
-// _STIFF / _SHAPE set them at start (world units: Conker is ~56 tall).
+// The zipper pull (its plate; the loop it hangs from stays on the hood) gets a bone of its own the same way, a weight
+// on a hinge across his chest that bounces off it.
+//
+// Settings hoodie_physics (cords::g_on, Tweaks). XBE_CORDS=0 leaves the cords as the game draws them whatever the
+// setting. XBE_CORDS_TRACE=1: a line a second (meshes found, bone found, the ropes' sag, his fall in a jump).
 #include "cpu/x86_ops.h"
 
 #include <algorithm>
@@ -54,6 +56,16 @@ constexpr uint32_t kPaletteReg = 108;  // the programs' c[a0 + 108]: D3D c12
 constexpr float kPosScale = 1.0f / 32.0f;  // the programs' position scale (c[145].x in the main pass, c[144].x shadow)
 // the rope strip of the atlas, in the texcoord shorts (1/16384 of the texture): 170..320 x 720..760 of 1024
 constexpr int kStripU0 = 170 * 16, kStripU1 = 320 * 16, kStripV0 = 720 * 16, kStripV1 = 760 * 16;
+// the zipper pull's plate on the atlas: 20..75 x 455..515 of 1024 (its loop, the slider's pin, stays on the hood)
+constexpr int kTabU0 = 20 * 16, kTabU1 = 75 * 16, kTabV0 = 455 * 16, kTabV1 = 515 * 16;
+constexpr uint32_t kTabReg = 12;  // hardware order: D3D c-84..c-82, the pull's own bone
+
+// the rope (world units: Conker is ~56 tall)
+constexpr float kGravity = 2000.0f;  // units/s^2: about Conker's own in a jump (traced 1750..2050)
+constexpr float kDrag = 5.0f;        // velocity lost a second, as a rate
+constexpr float kStiff = 0.15f;      // resistance to folding: each pass's pull of every second joint apart
+constexpr float kTabDrag = 0.5f;     // the zipper pull's air drag: a metal pull barely feels the air
+constexpr float kTabBounce = 0.5f;   // the share of its speed into his chest it bounces back out with
 constexpr uint32_t kTypePos = 0x35, kTypeIndex = 0x45, kTypeWeight = 0x44, kTypeUv = 0x25;
 constexpr uint32_t kResData = 4;  // a resource header's data address (physical)
 
@@ -65,11 +77,6 @@ struct Startup {
     bool on = true;
     bool trace = false;
 };
-
-float EnvFloat(const char* name, float def) {
-    const char* e = diag::Env(name);
-    return e && *e ? float(std::atof(e)) : def;
-}
 
 const Startup& Tune() {
     static const Startup t = [] {
@@ -195,9 +202,14 @@ struct Cord {
 struct Mesh {
     uint32_t key = 0;  // the position stream's guest address
     bool cords = false;
+    bool patched = false;  // its cords weighted to the ropes (then every draw of it needs their matrices)
     uint32_t anchor = 0;  // the a0 of the cords' top (slot 0: 0)
     Cord cord[kCords];
     uint32_t index_at = 0, index_stride = 0, weight_at = 0, weight_stride = 0;  // v1 and v2 streams, guest addresses
+    // the zipper pull: its plate's vertices, turning about the model's x through pivot (the top of the plate, where
+    // the slider's loop goes through it), its middle at mid as modelled
+    std::vector<uint32_t> tab;
+    V3 pivot, mid;
 };
 std::unordered_map<uint32_t, Mesh> g_meshes;  // by key
 
@@ -220,6 +232,10 @@ struct Rope {
     V3 x[kCords][kSegments + 1], prev[kCords][kSegments + 1];
     // the modelled lengths in the world (the bones scale the model: Conker's by a half), from the reset
     float len[kCords][kSegments]{}, bend[kCords][kSegments - 1]{};
+    V3 tab, tab_prev;  // the zipper pull's middle, a weight on its hinge
+    V3 tab_rest;       // where the chest held it as modelled at the last substep (the chest's own speed there)
+    bool tab_rest_known = false;
+    float tab_len = 0;
 };
 std::array<Rope, 4> g_ropes{};
 
@@ -350,6 +366,38 @@ const char* FindCords(const gpu::State& s, uint32_t count, const uint8_t* indice
             cd.w0[i] = uint8_t(std::lround((1.0f - f) * 255.0f));
         }
     }
+    // the zipper pull: the plate's triangles; its hinge across its top, the middle of its top tenth
+    m.tab.clear();
+    for (uint32_t t = 0; t + 2 < count; t += 3) {
+        uint16_t id[3];
+        std::memcpy(id, indices + t * 2, 6);
+        int su = 0, sv = 0;
+        for (uint16_t v : id) {
+            su += R16s(uv_at + v * uv.stride);
+            sv += R16s(uv_at + v * uv.stride + 2);
+        }
+        if (su < kTabU0 * 3 || su > kTabU1 * 3 || sv < kTabV0 * 3 || sv > kTabV1 * 3) continue;
+        m.tab.insert(m.tab.end(), id, id + 3);
+    }
+    std::sort(m.tab.begin(), m.tab.end());
+    m.tab.erase(std::unique(m.tab.begin(), m.tab.end()), m.tab.end());
+    if (m.tab.size() >= 16 && m.tab.size() <= 200) {
+        float top = -1e9f, bottom = 1e9f;
+        for (uint32_t v : m.tab) top = std::max(top, P(v).y), bottom = std::min(bottom, P(v).y);
+        const float h = top - bottom;
+        V3 hi, all;
+        int nh = 0;
+        for (uint32_t v : m.tab) {
+            const V3 p = P(v);
+            all = all + p;
+            if (p.y >= top - h * 0.1f) hi = hi + p, nh++;
+        }
+        m.pivot = hi * (1.0f / float(nh));
+        m.mid = all * (1.0f / float(m.tab.size()));
+        if (Len(m.mid - m.pivot) < 1e-3f) m.tab.clear();
+    } else {
+        m.tab.clear();
+    }
     m.index_at = idx_at;
     m.index_stride = idx.stride;
     m.weight_at = wt_at;
@@ -358,8 +406,9 @@ const char* FindCords(const gpu::State& s, uint32_t count, const uint8_t* indice
 }
 
 // the cords' vertices weighted to their chains (again if the model was loaded afresh over it)
-void Patch(const Mesh& m) {
+void Patch(Mesh& m) {
     const Cord& first = m.cord[0];
+    m.patched = true;
     if (R16s(m.index_at + first.verts[first.check] * m.index_stride) == first.ia[first.check]) return;
     for (int c = 0; c < kCords; c++) {
         const Cord& cd = m.cord[c];
@@ -370,8 +419,16 @@ void Patch(const Mesh& m) {
             std::memcpy(kernel::g_base + m.weight_at + cd.verts[i] * m.weight_stride, w, sizeof(w));
         }
     }
-    LOGR("cords: hoodie cords weighted to their ropes (%zu + %zu vertices, streams %08X %08X, anchor slot %u)",
-         m.cord[0].verts.size(), m.cord[1].verts.size(), m.index_at, m.weight_at, m.anchor / 3);
+    const int16_t tab_a0 = int16_t(int(kTabReg) - int(kPaletteReg));
+    for (uint32_t v : m.tab) {
+        const int16_t ids[4] = {tab_a0, tab_a0, 0, 0};
+        std::memcpy(kernel::g_base + m.index_at + v * m.index_stride, ids, sizeof(ids));
+        const uint8_t w[4] = {255, 0, 0, 0};
+        std::memcpy(kernel::g_base + m.weight_at + v * m.weight_stride, w, sizeof(w));
+    }
+    LOGR("cords: hoodie cords weighted to their ropes (%zu + %zu vertices, streams %08X %08X, anchor slot %u), "
+         "zipper pull %zu vertices",
+         m.cord[0].verts.size(), m.cord[1].verts.size(), m.index_at, m.weight_at, m.anchor / 3, m.tab.size());
 }
 
 // the bone whose palette entry the draw's slot has (its three rows), 0 if none of the frame's palettes has it
@@ -432,18 +489,80 @@ void Reset(Rope& r, const Mesh& m, const Frame& f) {
         for (int k = 0; k < kSegments; k++) r.len[c][k] = Len(r.x[c][k + 1] - r.x[c][k]);
         for (int k = 0; k + 2 <= kSegments; k++) r.bend[c][k] = Len(r.x[c][k + 2] - r.x[c][k]);
     }
+    r.tab = r.tab_prev = r.tab_rest = f.Apply(m.mid);
+    r.tab_rest_known = true;
+    r.tab_len = Len(r.tab - f.Apply(m.pivot));
     r.anchor = f;
     r.live = true;
 }
 
+// the pull's modelled direction (pivot to middle) and the way out from his chest across it, both in the y-z plane
+void TabFrame(const Mesh& m, V3& down, V3& out) {
+    down = m.mid - m.pivot;
+    down.x = 0;
+    down = down * (1.0f / std::max(Len(down), 1e-6f));
+    out = {0, down.z, -down.y};
+    if (out.z < 0) out = out * -1.0f;
+}
+
+// the pull's middle q (model space, from the pivot) turned no further toward his chest than modelled
+V3 TabClamp(const Mesh& m, V3 q) {
+    V3 down, out;
+    TabFrame(m, down, out);
+    q.x = 0;
+    if (Dot(q, out) < 0) q = down * Len(q);
+    return q;
+}
+
+// one substep of h seconds of the pull: a weight on a hinge across his chest (the bone's x), swinging only about it,
+// with little air drag (a metal pull) and bouncing off his chest, by its speed against the chest's there (running,
+// his chest bobs into it and knocks it out again)
+void StepTab(Rope& r, const Mesh& m, const Frame& f, const float inv[3][3], float h, V3 g) {
+    const float keep = std::exp(-kTabDrag * h), bounce = kTabBounce;
+    const V3 piv = f.Apply(m.pivot);
+    V3 axis = {f.a[0][0], f.a[1][0], f.a[2][0]};
+    axis = axis * (1.0f / std::max(Len(axis), 1e-6f));
+    const V3 v = (r.tab - r.tab_prev) * keep;
+    V3 d = r.tab + v + g - piv;
+    d = d - axis * Dot(d, axis);
+    const float l = Len(d);
+    if (l < 1e-6f) return;
+    d = d * (r.tab_len / l);
+    const float arm = Len(m.mid - m.pivot);
+    const V3 rest_now = f.Apply(m.mid);
+    const V3 chest = r.tab_rest_known ? rest_now - r.tab_rest : V3{};  // the chest's move at the pull this substep
+    r.tab_rest = rest_now;
+    r.tab_rest_known = true;
+    const V3 q = ToModel(f, inv, piv + d) - m.pivot;
+    V3 down, out;
+    TabFrame(m, down, out);
+    V3 qp = q;
+    qp.x = 0;
+    if (Dot(qp, out) >= 0) {
+        r.tab_prev = r.tab;
+        r.tab = f.Apply(m.pivot + qp * (arm / std::max(Len(qp), 1e-6f)));
+        return;
+    }
+    // into his chest: back to the modelled place, the speed into the chest (against the chest's own) turned back out
+    const V3 at = rest_now;
+    V3 n = Mul(f.a, out);
+    n = n * (1.0f / std::max(Len(n), 1e-6f));
+    const V3 moved = (piv + d) - r.tab;  // this substep's move, as it came in
+    const V3 rel = moved - chest;
+    const float into = Dot(rel, n);
+    // a slow touch (under 30 units/s: resting, gravity tipping it back) settles instead of shivering
+    const float e = into < -30.0f * h ? bounce : 0.0f;
+    const V3 out_move = into < 0 ? chest + rel - n * ((1.0f + e) * into) : moved;
+    r.tab = at;
+    r.tab_prev = at - out_move;
+}
+
 // one substep of h seconds with the bone at f
 void Step(Rope& r, const Mesh& m, const Frame& f, float h) {
-    const cords::Tuning& t = cords::Tune();
-    const float drag = t.drag.load(std::memory_order_relaxed), gravity = t.gravity.load(std::memory_order_relaxed),
-                stiff = t.stiff.load(std::memory_order_relaxed), spring = t.shape.load(std::memory_order_relaxed);
+    constexpr float drag = kDrag, gravity = kGravity, stiff = kStiff;
     float inv[3][3];
     if (!Invert(f, inv)) return;
-    const float keep = std::exp(-drag * h), shape = spring * h * h;
+    const float keep = std::exp(-drag * h);
     const V3 g{0, -gravity * h * h, 0};
     for (int c = 0; c < kCords; c++) {
         const Cord& cd = m.cord[c];
@@ -453,7 +572,6 @@ void Step(Rope& r, const Mesh& m, const Frame& f, float h) {
             const V3 v = (x[k] - p[k]) * keep;
             p[k] = x[k];
             x[k] = x[k] + v + g;
-            x[k] = x[k] + (f.Apply(cd.rest[k]) - x[k]) * shape;
         }
         x[0] = p[0] = f.Apply(cd.rest[0]);
         for (int pass = 0; pass < 6; pass++) {
@@ -491,6 +609,7 @@ void Step(Rope& r, const Mesh& m, const Frame& f, float h) {
             }
         }
     }
+    if (!m.tab.empty()) StepTab(r, m, f, inv, h, g);
 }
 
 // the rope stepped to now, by the bone at its current place
@@ -525,6 +644,14 @@ void Advance(Rope& r, const Mesh& m, const Frame& now_frame) {
 // the draw's segment matrices: slot rows P times each segment's turn onto the rope (or the modelled shape)
 void WriteBones(gpu::State& s, const Mesh& m, const Rope* r) {
     float P[3][4];
+    auto write = [&](uint32_t reg, const float R[3][3], V3 off) {
+        for (int i = 0; i < 3; i++) {
+            std::array<float, 4> row;
+            for (int j = 0; j < 3; j++) row[size_t(j)] = P[i][0] * R[0][j] + P[i][1] * R[1][j] + P[i][2] * R[2][j];
+            row[3] = P[i][0] * off.x + P[i][1] * off.y + P[i][2] * off.z + P[i][3];
+            s.vsc.set(reg + uint32_t(i), row);
+        }
+    };
     for (int i = 0; i < 3; i++) std::memcpy(P[i], s.vsc[kPaletteReg + m.anchor + uint32_t(i)].data(), 16);
     float inv[3][3];
     const bool roped = r && r->live && Invert(r->anchor, inv);
@@ -543,16 +670,19 @@ void WriteBones(gpu::State& s, const Mesh& m, const Rope* r) {
                     joint = a;
                 }
             }
-            const V3 off = joint - Mul(R, cd.rest[k]);
-            const uint32_t reg = kRegBase + uint32_t(c * kSegments + k) * 3;
-            for (int i = 0; i < 3; i++) {
-                std::array<float, 4> row;
-                for (int j = 0; j < 3; j++) row[size_t(j)] = P[i][0] * R[0][j] + P[i][1] * R[1][j] + P[i][2] * R[2][j];
-                row[3] = P[i][0] * off.x + P[i][1] * off.y + P[i][2] * off.z + P[i][3];
-                s.vsc.set(reg + uint32_t(i), row);
-            }
+            write(kRegBase + uint32_t(c * kSegments + k) * 3, R, joint - Mul(R, cd.rest[k]));
         }
     }
+    // the pull: turned about its hinge from its modelled direction onto the weight's
+    float T[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    if (roped && !m.tab.empty()) {
+        V3 down, out;
+        TabFrame(m, down, out);
+        const V3 q = TabClamp(m, ToModel(r->anchor, inv, r->tab) - m.pivot);
+        const float l = Len(q);
+        if (l > 1e-6f) TurnOnto(down, q * (1.0f / l), T);
+    }
+    write(kTabReg, T, m.pivot - Mul(T, m.pivot));
 }
 
 void TraceLine() {
@@ -571,7 +701,7 @@ void TraceLine() {
         std::sort(g_counts.fall.begin(), g_counts.fall.end());
         LOGR("cords: anchor falling %zu ticks, acceleration median %.0f, from %.0f to %.0f units/s^2 (rope gravity %.0f)",
              g_counts.fall.size(), g_counts.fall[g_counts.fall.size() / 2], g_counts.fall.front(), g_counts.fall.back(),
-             cords::Tune().gravity.load(std::memory_order_relaxed));
+             kGravity);
     }
     g_counts = {};
     g_watched = g_palette_runs = 0;
@@ -609,12 +739,14 @@ void Watch(gpu::State& s, uint32_t prim, uint32_t, uint32_t count, const uint8_t
         m = &(g_meshes[key] = std::move(fresh));
     }
     if (!m->cords) return;
+    // off: the cords left as the game weights them, or, once weighted to the ropes, drawn as modelled
+    if (!cords::g_on && !m->patched) return;
     Patch(*m);
     g_counts.draws++;
     const uint32_t bone = FindBone(s, m->anchor);
     Rope* r = nullptr;
     Frame f;
-    const bool physics = cords::Tune().physics.load(std::memory_order_relaxed);
+    const bool physics = cords::g_on;
     if (!physics)
         for (auto& rope : g_ropes) rope.live = false;  // set off: drawn as modelled; back on, they start from there
     if (physics && bone && ReadBone(bone, f)) {
@@ -628,18 +760,7 @@ void Watch(gpu::State& s, uint32_t prim, uint32_t, uint32_t count, const uint8_t
 
 }  // namespace
 
-cords::Tuning& cords::Tune() {
-    static Tuning t;
-    static const bool read = [] {
-        t.gravity = EnvFloat("XBE_CORDS_GRAVITY", kGravity);
-        t.drag = EnvFloat("XBE_CORDS_DRAG", kDrag);
-        t.stiff = EnvFloat("XBE_CORDS_STIFF", kStiff);
-        t.shape = EnvFloat("XBE_CORDS_SHAPE", kShape);
-        return true;
-    }();
-    (void)read;
-    return t;
-}
+bool cords::g_on = true;
 
 namespace {
 

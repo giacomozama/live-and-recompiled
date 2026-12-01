@@ -11,6 +11,7 @@
 #include "common/fur.h"
 #include "common/game_fonts.h"
 #include "common/grass.h"
+#include "common/hoodie_cords.h"
 #include "common/hud_art.h"
 #include "common/lighting.h"
 #include "common/link.h"
@@ -125,6 +126,7 @@ std::span<const app::Setting> Registry() {
         {"redrawn_bubbles", &subtitles::g_redraw, true, kNo},  // speech bubbles drawn again by the runtime, never with subtitles (bubbles.cpp)
         {"fade_loads", &loading::g_fade, true, kNo},  // a fade to black instead of loading screens (hooks.cpp)
         {"rope_physics", &rope::g_physics, true, {false, true, true, true}},  // ropes swing as a weighted chain (rope.cpp)
+        {"hoodie_physics", &cords::g_on, true, {false, true, true, true}},  // Conker's hoodie cords and zipper pull swing (hoodie_cords.cpp)
         {"achievements", &achievements::g_enabled, true, kNo},  // achievements are earned, locally (achievements.cpp)
 
         // multiplayer

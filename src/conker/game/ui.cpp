@@ -946,20 +946,6 @@ void Slider(const char* label, uint32_t* v, uint32_t min, uint32_t max, uint32_t
     ImGui::PopID();
 }
 
-// a float slider kept live in an atomic (a debug tuning value), with a Reset beside it greyed out at the default
-void FloatSlider(const char* label, std::atomic<float>* v, float min, float max, float def, const char* format) {
-    ImGui::PushID(label);
-    const float reset = ImGui::CalcTextSize(T("reset")).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-    Beside(label, reset + ImGui::GetStyle().ItemInnerSpacing.x);
-    float f = v->load(std::memory_order_relaxed);
-    if (ImGui::SliderFloat("##slider", &f, min, max, format)) v->store(f, std::memory_order_relaxed);
-    ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x);
-    ImGui::BeginDisabled(f == def);
-    if (ImGui::Button(T("reset"))) v->store(def, std::memory_order_relaxed);
-    ImGui::EndDisabled();
-    ImGui::PopID();
-}
-
 // one whose default, 0, is a level the display reports: shown as `shown` until moved, Reset taking it back to 0
 void DisplaySlider(const char* label, uint32_t* v, uint32_t min, uint32_t max, uint32_t shown) {
     ImGui::PushID(label);
@@ -2766,6 +2752,8 @@ void Draw(double fps) {
                     Hint("hint_loads_fade_to_black_and", true);
                     Check("rope_physics", &rope::g_physics);
                     Hint("hint_ropes_swing_realistically_when_conker", true);
+                    Check("hoodie_physics", &cords::g_on);
+                    Hint("hint_hoodie_physics", true);
                 }
                 end_tab();
             }
@@ -3035,18 +3023,6 @@ void Draw(double fps) {
                         gpu::g_cvd_sim.store(uint32_t(cvd), std::memory_order_relaxed);
                     ImGui::EndDisabled();
                     Hint(D3d11() ? NoVulkan() : "hint_shows_the_screen_as_seen", true);
-                }
-                if (Section("hoodie_cords")) {
-                    cords::Tuning& t = cords::Tune();
-                    bool physics = t.physics.load(std::memory_order_relaxed);
-                    if (Check("cords_physics", &physics)) t.physics.store(physics, std::memory_order_relaxed);
-                    ImGui::BeginDisabled(!physics);
-                    FloatSlider("cords_gravity", &t.gravity, 0.0f, 4000.0f, cords::kGravity, "%.0f");
-                    FloatSlider("cords_drag", &t.drag, 0.0f, 10.0f, cords::kDrag, "%.2f");
-                    FloatSlider("cords_stiffness", &t.stiff, 0.0f, 1.0f, cords::kStiff, "%.2f");
-                    FloatSlider("cords_shape", &t.shape, 0.0f, 200.0f, cords::kShape, "%.0f");
-                    ImGui::EndDisabled();
-                    Hint("hint_cords");
                 }
                 if (Section("warp")) DrawWarp();
                 end_tab();
