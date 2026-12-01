@@ -528,12 +528,13 @@ void ConkerFurTag(X86Context& ctx, uint8_t* base) {
     fur::TagShells(ctx.ebx);
 }
 
-// not in a multiplayer match ([0x76F0E0]): a match's players are all furry and all drawn with their full model
+// not in a multiplayer match ([0x7819D5]): a match's players are all furry and all drawn with their full model
 // (characters::g_max_lod), so every shell on every far player cost the render thread its 60 FPS in a busy fight
-// (log 2026-11-23: some 3000 draws a frame)
+// (log 2026-11-23: some 3000 draws a frame). [0x76F0E0] is a cutscene playing, not a match: tested here, it left the
+// Bull Paddock cow of cutscene 3 bare at 1197 (XBE_FUR_TRACE, 2026-12-01)
 static bool FurDistant() {
     static const char* env = diag::Env("XBE_FUR_DISTANT");
-    return env ? env[0] != '0' : fur::g_distant && !kernel::G<uint8_t>(0x76F0E0);
+    return env ? env[0] != '0' : fur::g_distant && !kernel::G<uint8_t>(0x7819D5);
 }
 
 // [[hook]] at 0x8210C, xmm0 the object's distance from the player and xmm3 R
@@ -543,7 +544,7 @@ void ConkerFurDistant(X86Context& ctx, uint8_t* base) {
     ctx.xmm[0].f[0] = std::min(ctx.xmm[0].f[0], ctx.xmm[3].f[0] * 0.4f);
 }
 
-// Beach Bloodbath (level 4, outside multiplayer [0x76F0E0]) draws its CombatSquirrels (type 0x58) with at most 4
+// Beach Bloodbath (level 4, outside a cutscene [0x76F0E0]) draws its CombatSquirrels (type 0x58) with at most 4
 // shells (esi, 16 elsewhere, then capped at 8) at half length ([esp+0xC], 0.5 for 1.0, multiplied into the length
 // scale at 0x82248), so a beach full of them ran on an Xbox: thin cheeks, no fur on the eyebrows, where the same model
 // in the bar (level 29) has its full coat. fur::g_distant gives them that back
