@@ -1912,7 +1912,7 @@ void menus::Pad(int port, input::Pad& pad) {
 // and _SCALE beside it, all looked up by 0x3F9CB0(table, key, &text) as the frontend loads. A value table holds
 // [table] its header (+4 the count), [table+4] its entries (6 bytes: the id, then the text's offset in characters)
 // and [table+8] the text; [table+0xC] set keeps them elsewhere. The first picture's label is LIVE ("Xbox Live") over
-// LIVE2 ("& Co"): the first time the frontend's table is seen, by a key ending _POSITION_X, their entries are pointed
+// LIVE2 ("& Co", German "& Co."): the first time the frontend's table is seen, by a key ending _POSITION_X, their entries are pointed
 // at "Multi" and a space (an empty string reads as missing).
 namespace {
 // a UTF-16 string in guest memory, up to 64 characters, non-ASCII as '?'
@@ -1947,7 +1947,7 @@ void Relabel(uint32_t table) {
     for (uint32_t i = 0; i < count; i++) {
         const uint32_t entry = entries + i * 6;
         const std::string was = Narrow(text + R32(entry + 2) * 2);
-        const uint32_t now = was == "Xbox Live" ? multiplayer : was == "& Co" ? blank : 0;  // 0 for Japanese
+        const uint32_t now = was == "Xbox Live" ? multiplayer : was == "& Co" || was == "& Co." ? blank : 0;  // German has the full stop; 0 for Japanese
         if (now) W32(entry + 2, (now - text) / 2);  // the offset wraps as the game adds it
     }
 }
