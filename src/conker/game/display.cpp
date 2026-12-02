@@ -609,7 +609,9 @@ void ConkerFrontendFrameAspect(X86Context& ctx, uint8_t*) {
 // from the widening its camera was built with to the frame's. XBE_ASPECT_TRACE=1 logs each caller once a level and
 // cutscene state (the titles and credits were told so). Not while the credits' drawer has run in the last half second,
 // in case they draw text list lines in their cutscene too. The Frontend's menu words, the text list's out of a cutscene,
-// stand in its scene as the titles do
+// stand in its scene as the titles do. Only in ThroneRoom: 0x1F3247 is 0x1F31B0, the one-string drawer speech bubbles
+// use too, and the text list's lines in other cutscenes (the $1,000,000, F3 captures 155143/155144) came out some 1.3x
+// too wide until a bubble opened and took the widening back out
 namespace {
 float ViewAspect(uint32_t view) {
     float a;
@@ -640,8 +642,10 @@ X86_FUNC(sub_003D2A40) {
     const auto now = std::chrono::steady_clock::now();
     if (from == kCredits) credits = now;
     constexpr int kFrontend = 29;  // the main menu's words (Multi, ...) stand in its scene, out of a cutscene
+    constexpr int kThroneRoom = 24;
+    const int level = warp::CurrentLevel();
     const bool titles = from == kTextList && now - credits > std::chrono::milliseconds(500) &&
-                        (base[0x76F0E0] == 1 || warp::CurrentLevel() == kFrontend);
+                        ((base[0x76F0E0] == 1 && level == kThroneRoom) || level == kFrontend);
     const float built = Widened(ViewAspect(view));
     float k;
     std::memcpy(&k, base + 0x8076B4, 4);
