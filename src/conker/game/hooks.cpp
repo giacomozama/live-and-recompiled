@@ -2402,3 +2402,30 @@ X86_FUNC(sub_00249ED0) {
     __imp__sub_00249ED0(ctx, base);
     base[rec + 8] = was;
 }
+
+// A character's world matrix is built before each draw (0x808F0, the character's index on the stack) from three
+// angles in degrees: x [+0x1C0], y [+0x114], z [+0x1CC]. The final arena's cutscene lays Berri's body down by playing
+// "stance" with x = -90, the standing pose tipped flat, then switches her to "deadpose2", already lying, and leaves x
+// at -90 through "Right, squirrel, I think you're coming vit me": the lying pose tipped again, head down through the
+// floor, feet up (the Xbox's own, as in its gameplay videos). While her animation is a "deadpose", x = -90 is drawn
+// as 0. The animation's name: entry [+0xA4] of her table [[char+0x74]+0x50], 12 bytes each, the name first.
+// (After Conker: Live & Recompiled's fix.)
+X86_EXTERN_FUNC(__imp__sub_000808F0);
+X86_FUNC(sub_000808F0) {
+    const uint32_t list = kernel::R32(0x84A5F8), idx = kernel::R32(ctx.esp + 4);
+    if (idx <= 0x80 && GuestRam(list)) {
+        const uint32_t c = list + idx * 0x6D0;
+        if (kernel::R32(c + 0x68) == 0x97 && kernel::R32(c + 0x1C0) == 0xC2B40000u) {  // -90.0f
+            const uint32_t anim = kernel::R32(c + 0xA4), kind = kernel::R32(c + 0x74);
+            if (anim < 0x100 && GuestRam(kind) && GuestRam(kernel::R32(kind + 0x50))) {
+                const uint32_t tbl = kernel::R32(kind + 0x50);
+                const uint32_t name = kernel::R32(tbl + anim * 12);
+                char text[64] = {};  // GuestName stops at 16 characters, short of "berimatrix\\deadpose"
+                if (GuestRam(name))
+                    for (uint32_t i = 0; i + 1 < sizeof text && base[name + i]; i++) text[i] = char(base[name + i]);
+                if (std::strstr(text, "berimatrix\\deadpose")) kernel::W32(c + 0x1C0, 0);  // set again every frame
+            }
+        }
+    }
+    __imp__sub_000808F0(ctx, base);
+}
