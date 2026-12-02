@@ -135,12 +135,13 @@ add_custom_target(version_header
 
 # The executables' icon on Windows (src/runtime/app/icon, tools/icon.py): icon.rc compiled by `zig rc` into a .res that
 # Game.exe's link line (and a player kit's, add_xbe_player_kit) and setup-windows.exe's take as an input. Linux
-# executables carry none: the windows set it from app/icon.h
+# executables carry none: the windows set it from app/icon.h. icon.rc includes no headers, so zig rc looks for no
+# system include folders (/:auto-includes none): its search for the Windows SDK's crashed on some machines
 if(WIN32)
     set(XBE_ICON_DIR ${XBE_ROOT_DIR}/src/runtime/app/icon)
     set(XBE_ICON_RES ${CMAKE_BINARY_DIR}/icon.res)
     add_custom_command(OUTPUT ${XBE_ICON_RES}
-        COMMAND ${ZIG_HOST_DIR}/zig${HOST_EXE} rc /fo ${XBE_ICON_RES} -- ${XBE_ICON_DIR}/icon.rc
+        COMMAND ${ZIG_HOST_DIR}/zig${HOST_EXE} rc /:auto-includes none /fo ${XBE_ICON_RES} -- ${XBE_ICON_DIR}/icon.rc
         DEPENDS ${XBE_ICON_DIR}/icon.rc ${XBE_ICON_DIR}/icon.ico
         WORKING_DIRECTORY ${XBE_ICON_DIR}
         COMMENT "Compiling the icon"
