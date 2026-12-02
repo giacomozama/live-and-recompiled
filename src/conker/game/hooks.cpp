@@ -2479,3 +2479,55 @@ X86_FUNC(sub_00204F40) {
     __imp__sub_00204F40(ctx, base);
     SlotTitle(2, pbuf, base);
 }
+
+// Two bullet effect makers (0xBEB70, 0xBF3B0) start the bullet's fly-by sound with 0x22D90 and keep its emitter's slot
+// (what CAudioSoundEmitterContainer_Add, 0x2E4F0, returns) at effect +0xF8; the effect's clean-up (0xBEB00, run by the
+// effect free 0x13D1C0) removes that slot (0x2E660). When the fly-by ended first the container had already dropped the
+// emitter and given the slot to the next sound, and the clean-up cut that sound off: Conker's "This isn't fun
+// anymore" at the It's War boat jump, three runs in eight at 120 FPS. The owner of each slot of the container the
+// clean-up uses ([[[0x847024]+0x40]+4], 0x80 slots) is noted: every Add there clears the slot's owner and one made by
+// 0x22D90 for the two makers (its returns 0xBF39D and 0xBF9C9, [esp+0x10] the effect's +0x60) sets it. The clean-up
+// removes the slot only while its owner is still the effect; otherwise +0xF8 is made -1, the makers' own "no sound",
+// first. (After Conker: Live & Recompiled's fix.)
+namespace {
+constexpr uint32_t kEmitSlots = 0x80;
+uint32_t g_emit_owner[kEmitSlots] = {};
+uint32_t g_emit_pending = 0;
+
+uint32_t EmitContainer() {
+    uint32_t m = kernel::R32(0x847024);
+    if (!m || !GuestRam(m) || !(m = kernel::R32(m + 0x40)) || !GuestRam(m)) return 0;
+    return kernel::R32(m + 4);
+}
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00022D90);
+X86_FUNC(sub_00022D90) {
+    const uint32_t ret = kernel::R32(ctx.esp);
+    g_emit_pending = (ret == 0xBF39D || ret == 0xBF9C9) ? kernel::R32(ctx.esp + 0x10) - 0x60 : 0;
+    __imp__sub_00022D90(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_0002E4F0);
+X86_FUNC(sub_0002E4F0) {  // stdcall (container, emitter), returns the slot
+    const uint32_t cont = kernel::R32(ctx.esp + 4);
+    const uint32_t own = kernel::R32(ctx.esp) == 0x22F7C ? g_emit_pending : 0;
+    g_emit_pending = 0;
+    __imp__sub_0002E4F0(ctx, base);
+    if (ctx.eax < kEmitSlots && cont == EmitContainer()) g_emit_owner[ctx.eax] = own;
+}
+
+X86_EXTERN_FUNC(__imp__sub_000BEB00);
+X86_FUNC(sub_000BEB00) {  // cdecl (effect)
+    const uint32_t fx = kernel::R32(ctx.esp + 4);
+    if (fx && GuestRam(fx)) {
+        const uint32_t slot = kernel::R32(fx + 0xF8);
+        if (slot < kEmitSlots) {
+            if (g_emit_owner[slot] == fx)
+                g_emit_owner[slot] = 0;
+            else
+                kernel::W32(fx + 0xF8, 0xFFFFFFFFu);
+        }
+    }
+    __imp__sub_000BEB00(ctx, base);
+}
