@@ -73,11 +73,11 @@ uint64_t Fnv(const uint8_t* p, size_t n) {
 fs::path Folder() { return app::DataDir() / "savestates"; }
 fs::path SlotFile(int slot) { return Folder() / ("slot" + std::to_string(slot + 1) + ".state"); }
 
-void Finish(Op op, int slot, bool ok, const std::string& status, bool empty = false) {
+void Finish(Op op, int slot, bool ok, const std::string& status, bool empty = false, Why why = Why::None) {
     LOGR("savestate: slot %d: %s", slot + 1, status.c_str());
     std::lock_guard<std::mutex> lock(g_lock);
     g_status = status;
-    g_last = {g_last.serial + 1, op, slot, ok, empty};
+    g_last = {g_last.serial + 1, op, slot, ok, empty, why};
 }
 
 // a state file's header and description, without its parts
@@ -207,22 +207,23 @@ void Load(kernel::Thread& t, int slot, uint64_t chain, std::chrono::steady_clock
         auto read = std::make_shared<std::vector<uint8_t>>();
         std::error_code ec;
         if (!fs::exists(SlotFile(slot), ec)) return Finish(Op::Load, slot, false, "no state in this slot", true);
-        if (!ReadFile(SlotFile(slot), *read)) return Finish(Op::Load, slot, false, "could not read the state's file");
+        if (!ReadFile(SlotFile(slot), *read)) return Finish(Op::Load, slot, false, "could not read the state's file", false, Why::File);
         bytes = read;
     }
     const std::vector<uint8_t>& b = *bytes;
-    if (b.size() < sizeof(Header)) return Finish(Op::Load, slot, false, "the state's file is too short");
+    if (b.size() < sizeof(Header)) return Finish(Op::Load, slot, false, "the state's file is too short", false, Why::File);
     Header h;
     std::memcpy(&h, b.data(), sizeof(h));
     if (std::memcmp(h.magic, kMagic, 8) || h.header_size != sizeof(Header))
-        return Finish(Op::Load, slot, false, "not a state file");
-    if (h.version != kVersion) return Finish(Op::Load, slot, false, "a state from another version");
+        return Finish(Op::Load, slot, false, "not a state file", false, Why::File);
+    if (h.version != kVersion) return Finish(Op::Load, slot, false, "a state from another version", false, Why::Version);
     if (h.payload_size > b.size() - sizeof(Header) ||
         Fnv(b.data() + b.size() - h.payload_size, h.payload_size) != h.payload_hash)
-        return Finish(Op::Load, slot, false, "the state's file is damaged");
+        return Finish(Op::Load, slot, false, "the state's file is damaged", false, Why::File);
     if (h.chain != chain || h.esp != t.ctx->esp)
         return Finish(Op::Load, slot, false,
-                      "refused: the game is not where the state was saved, or the state is from another build");
+                      "refused: the game is not where the state was saved, or the state is from another build", false,
+                      Why::Place);
     serial::Reader r(b.data() + b.size() - h.payload_size, h.payload_size);
     X86Context ctx;
     r.Tag("CTX1");
@@ -231,7 +232,7 @@ void Load(kernel::Thread& t, int slot, uint64_t chain, std::chrono::steady_clock
     d3d::Idle();
     kernel::DropPendingIo();
     // the objects first: a file the state has open that is gone refuses the state before anything has changed
-    if (!r.ok() || !kernel::LoadObjects(r)) return Finish(Op::Load, slot, false, "refused: " + r.error());
+    if (!r.ok() || !kernel::LoadObjects(r)) return Finish(Op::Load, slot, false, "refused: " + r.error(), false, Why::Missing);
     // from here the file was checked whole: a part failing is a bug, and the game is in no state to go on
     if (mem::Load(r, {}) && d3d::Load(r) && dsound::Load(r) && r.Tag("GAME")) {
         if (r.Pod<uint32_t>() != Registry().size()) r.Fail("the game's parts differ");
@@ -280,11 +281,11 @@ void Run(Op op, int slot) {
     kernel::FlushPendingIo();
     while (kernel::PendingIoCount() && std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500))
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (op == Op::Save && kernel::PendingIoCount()) return Finish(op, slot, false, "refused: reads still in flight");
+    if (op == Op::Save && kernel::PendingIoCount()) return Finish(op, slot, false, "refused: reads still in flight", false, Why::Busy);
     // no host thread in guest code or guest memory from here
     std::unique_lock<std::shared_timed_mutex> gate(kernel::GuestGate(), std::defer_lock);
     if (!gate.try_lock_for(std::chrono::seconds(1)))
-        return Finish(op, slot, false, "refused: a host thread is busy in guest code");
+        return Finish(op, slot, false, "refused: a host thread is busy in guest code", false, Why::Busy);
     if (op == Op::Save)
         Save(*t, slot, chain, start);
     else

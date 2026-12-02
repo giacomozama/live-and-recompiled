@@ -1867,11 +1867,19 @@ bool DrawSaveStateToast() {
     if (!shown.serial || t > kStay + kOut) return false;
     const float alpha = t < kStay ? 1.0f : 1.0f - float((t - kStay) / kOut);
     char text[160];
-    std::snprintf(text, sizeof text, T(shown.ok ? (shown.op == savestate::Op::Save ? "state_saved" : "state_loaded")
-                                       : shown.empty ? "no_state_saved"
-                                       : shown.op == savestate::Op::Save ? "state_not_saved"
-                                                                         : "state_not_loaded"),
-                  shown.slot + 1);
+    // a refusal says why, where the runtime knew (savestate::Why)
+    using Why = savestate::Why;
+    const bool save = shown.op == savestate::Op::Save;
+    const char* key = shown.ok      ? (save ? "state_saved" : "state_loaded")
+                      : shown.empty ? "no_state_saved"
+                      : shown.why == Why::Busy ? (save ? "state_not_saved_busy" : "state_not_loaded_busy")
+                      : save                   ? "state_not_saved"
+                      : shown.why == Why::Place   ? "state_not_loaded_place"
+                      : shown.why == Why::File    ? "state_not_loaded_file"
+                      : shown.why == Why::Version ? "state_not_loaded_version"
+                      : shown.why == Why::Missing ? "state_not_loaded_missing"
+                                                  : "state_not_loaded";
+    std::snprintf(text, sizeof text, T(key), shown.slot + 1);
     DrawTopToast(text, alpha);
     return true;
 }

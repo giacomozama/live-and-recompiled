@@ -38,6 +38,16 @@ struct SlotInfo {
 };
 SlotInfo Slot(int slot);  // any thread
 
+// why a request was refused, for a notice that says it
+enum class Why : uint8_t {
+    None,
+    Place,    // a load where the state was not saved (the call chain or stack differ): a loading screen, another build
+    File,     // the slot's file unreadable, short, not a state or damaged
+    Version,  // a state from another version of the format
+    Busy,     // the game could not stop for it just then (reads in flight, a host thread in guest code)
+    Missing,  // a file the state had open is gone
+};
+
 // the last request's outcome, for a notice: serial counts requests done (0 none yet)
 struct Outcome {
     uint32_t serial = 0;
@@ -45,6 +55,7 @@ struct Outcome {
     int slot = 0;
     bool ok = false;
     bool empty = false;  // a load from a slot with no state
+    Why why = Why::None;
 };
 Outcome Last();
 std::string Status();  // what the last request did, in words, for the menu
