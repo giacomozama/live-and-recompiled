@@ -2329,3 +2329,76 @@ X86_FUNC(sub_0055144B) {
     }
     __imp__sub_0055144B(ctx, base);
 }
+
+// Sound emitters that end after a set number of 60 Hz ticks, a looped one (0x30730, ecx the emitter, its countdown
+// at [[+0x48]+4]) and a timed one (0x30BC0, its own +0x48), count down by the frame's ticks [0x7FA208] in the pause
+// menu too, where the game's time stands still: a long sound (the It's War boss missile's 37 s beep) ended early
+// after a few pauses. While paused ([0x7FA275]) the countdown is given back this frame's ticks before the update
+// takes them, so it holds. The looped update skips its subtraction only on paths that free the countdown and end the
+// emitter, so the extra ticks cannot pile up. (After Conker: Live & Recompiled's fix.)
+X86_EXTERN_FUNC(__imp__sub_00030730);
+X86_FUNC(sub_00030730) {
+    if (base[0x7FA275]) {
+        const uint32_t desc = kernel::R32(ctx.ecx + 0x48);
+        if (desc > 0x10000 && mem::IsCommitted(desc) && int32_t(kernel::R32(desc + 4)) >= 1)
+            kernel::W32(desc + 4, kernel::R32(desc + 4) + kernel::R32(0x7FA208));
+    }
+    __imp__sub_00030730(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_00030BC0);
+X86_FUNC(sub_00030BC0) {
+    if (base[0x7FA275] && int32_t(kernel::R32(ctx.ecx + 0x48)) >= 1)
+        kernel::W32(ctx.ecx + 0x48, kernel::R32(ctx.ecx + 0x48) + kernel::R32(0x7FA208));
+    __imp__sub_00030BC0(ctx, base);
+}
+
+// The UI page draw (0x24D170, eax the page) moves its clock [0x849C40] and every element's animation by dt [0x7FA21C],
+// or by a fixed 1/30 s when dt is 0, which it is while paused: the pause screen's animations (the Quit? box's Yes / No
+// flash) ran one 30 FPS frame per frame, four times real time at 120. Paused, dt is this frame's step [0x7FA24C] / 30
+// for the call (1/30 at 30 FPS as before), then 0 again. Nothing else in the UI code reads dt. (After Conker: Live &
+// Recompiled's fix.)
+X86_EXTERN_FUNC(__imp__sub_0024D170);
+X86_FUNC(sub_0024D170) {
+    float step, dt;
+    std::memcpy(&step, base + 0x7FA24C, 4);
+    std::memcpy(&dt, base + 0x7FA21C, 4);
+    if (!base[0x7FA275] || dt != 0.0f || !(step > 0.0f)) {
+        __imp__sub_0024D170(ctx, base);
+        return;
+    }
+    const float scaled = step / 30.0f, zero = 0.0f;
+    std::memcpy(base + 0x7FA21C, &scaled, 4);
+    __imp__sub_0024D170(ctx, base);
+    std::memcpy(base + 0x7FA21C, &zero, 4);
+}
+
+// A UI list's input (0x249ED0, eax the list) turns the pad's state into four answers: up and down move the cursor
+// [list+0x24], left and right set the item's toggle. A sideways list (the byte [list+0x29], the pause screen's Quit?
+// Yes / No) swaps the stick's axes, so stick left goes to Yes and right to No, but not the D-pad's bits (the input
+// record [[0x8470FC + pad*4] + 8], 1 up, 2 down, 4 left, 8 right; pad [0x776558], the record 0x75A0B4 for 2 and up):
+// the D-pad and the arrow keys moved it only with down (Yes) and up (No). In such a list the D-pad's bits are swapped
+// for the call as the stick's axes are: left counts as down, right as up, up as right and down as left. Not while
+// [0x862D08] holds. (After Conker: Live & Recompiled's fix.)
+X86_EXTERN_FUNC(__imp__sub_00249ED0);
+X86_FUNC(sub_00249ED0) {
+    const uint32_t pad = base[0x776558];
+    uint32_t rec = 0;
+    if (base[ctx.eax + 0x29] && !base[0x862D08]) {
+        if (pad < 2) {
+            const uint32_t input = kernel::R32(0x8470FC + pad * 4);
+            if (input > 0x10000 && mem::IsCommitted(input + 8)) rec = kernel::R32(input + 8);
+        } else {
+            rec = 0x75A0B4;
+        }
+    }
+    if (!rec || !mem::IsCommitted(rec + 8)) {
+        __imp__sub_00249ED0(ctx, base);
+        return;
+    }
+    const uint8_t was = base[rec + 8];
+    base[rec + 8] = uint8_t((was & ~0x0Fu) | (was & 1u ? 8u : 0u) | (was & 2u ? 4u : 0u) | (was & 4u ? 2u : 0u) |
+                            (was & 8u ? 1u : 0u));
+    __imp__sub_00249ED0(ctx, base);
+    base[rec + 8] = was;
+}
