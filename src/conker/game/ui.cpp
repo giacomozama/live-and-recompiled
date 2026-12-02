@@ -39,6 +39,7 @@
 #include "common/cutscenes.h"
 #include "common/game_fonts.h"
 #include "common/display.h"
+#include "common/photo.h"
 #include "common/fur.h"
 #include "common/gamepad.h"
 #include "common/grass.h"
@@ -1197,7 +1198,8 @@ void DrawKeys(int player) {
                     {kLookRight, "look_right"}, {kZoom, "zoom_story"}}},
         {"weapons", 1, 0, {{kAttack, "attack_fire"}, {kAim, "aim_equip_weapon"}, {kWeaponMode, "first_person_mode"},
                      {kReload, "reload"}, {kUse, "use_story"}}},
-        {"game", 0, 1, {{kPause, "pause"}, {kQuit, "quit_title_menu"}, {kHideHud, "hide_hud"}}},
+        {"game", 0, 1, {{kPause, "pause"}, {kQuit, "quit_title_menu"}, {kHideHud, "hide_hud"},
+                  {kPhotoMode, "photo_mode"}}},
         {"multiplayer", 1, 1, {{kAbility, "abilities"}, {kCycle, "cycle_equipped_hold"}, {kVote, "vote_kick"},
                          {kChat, "chat_shift_everyone"}}},
     };
@@ -1315,10 +1317,12 @@ void DrawSaveState() {
         const savestate::SlotInfo info = savestate::Slot(i);
         if (ImGui::RadioButton("##slot", pick == i)) g_state_slot.store(pick = i);
         ImGui::SameLine();
+        ImGui::BeginDisabled(photo::Active());  // photo mode's pause and camera are not the game's to keep
         if (ImGui::Button(T("save_state"))) {
             g_state_slot.store(pick = i);
             savestate::Request(savestate::Op::Save, i);
         }
+        ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(!info.used);
         if (ImGui::Button(T("load_state"))) {
@@ -1843,9 +1847,11 @@ void DrawCalibration(app::Settings& s) {
     if (g_calib_step.load() < 0) shown = -1, gpu::g_calibrate.store(0, std::memory_order_relaxed);
 }
 
+void DrawTopToast(const char* text, float alpha, int row = 0);
+
 // a save state's outcome (F5, F6, the General tab's buttons): one line at the top's middle for two seconds, fading
-// out over the last half
-void DrawSaveStateToast() {
+// out over the last half; true while it shows
+bool DrawSaveStateToast() {
     static uint32_t seen = 0;
     static double since = -100.0;
     static savestate::Outcome shown;
@@ -1858,7 +1864,7 @@ void DrawSaveStateToast() {
     }
     constexpr double kStay = 1.5, kOut = 0.5;
     const double t = now - since;
-    if (!shown.serial || t > kStay + kOut) return;
+    if (!shown.serial || t > kStay + kOut) return false;
     const float alpha = t < kStay ? 1.0f : 1.0f - float((t - kStay) / kOut);
     char text[160];
     std::snprintf(text, sizeof text, T(shown.ok ? (shown.op == savestate::Op::Save ? "state_saved" : "state_loaded")
@@ -1866,6 +1872,46 @@ void DrawSaveStateToast() {
                                        : shown.op == savestate::Op::Save ? "state_not_saved"
                                                                          : "state_not_loaded"),
                   shown.slot + 1);
+    DrawTopToast(text, alpha);
+    return true;
+}
+
+// a notice (Notice, any thread; photo mode coming and going, DrawNoticeToast): the save state's toast, as one line
+std::atomic<const char*> g_notice{nullptr};
+std::atomic<uint32_t> g_notice_serial{0};
+void Notice(const char* key) {
+    g_notice.store(key);
+    g_notice_serial.fetch_add(1);
+}
+
+// below the save state's when that shows too (a load that ended photo mode)
+void DrawNoticeToast(bool below) {
+    // photo mode on and off (the Photo mode key, or a load that ended it), or an ask it refused
+    static bool photo_was = false;
+    static uint32_t refused_seen = 0;
+    const bool photo_on = photo::Active();
+    if (photo_on != photo_was) Notice(photo_on ? "photo_mode_on" : "photo_mode_off");
+    photo_was = photo_on;
+    const uint32_t refused = photo::Refusals();
+    if (refused != refused_seen) Notice("photo_mode_unavailable");
+    refused_seen = refused;
+    static uint32_t seen = 0;
+    static double since = -100.0;
+    static const char* shown = nullptr;
+    const double now = ImGui::GetTime();
+    if (const uint32_t serial = g_notice_serial.load(); serial != seen) {
+        seen = serial;
+        shown = g_notice.load();
+        since = now;
+    }
+    constexpr double kStay = 1.5, kOut = 0.5;
+    const double t = now - since;
+    if (!shown || t > kStay + kOut) return;
+    DrawTopToast(T(shown), t < kStay ? 1.0f : 1.0f - float((t - kStay) / kOut), below ? 1 : 0);
+}
+
+// one line at the top's middle (row 1 under row 0's), framed as the menu's window, at the opacity given
+void DrawTopToast(const char* text, float alpha, int row) {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const ImGuiStyle& style = ImGui::GetStyle();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -1873,7 +1919,8 @@ void DrawSaveStateToast() {
     const ImVec2 size = ImGui::GetFont()->CalcTextSizeA(font, FLT_MAX, 0.0f, text);
     const float pad = std::round(font * 0.7f);
     const float w = std::round(size.x + pad * 2.0f), h = std::round(size.y + pad * 1.2f);
-    const ImVec2 lo(std::round((display.x - w) * 0.5f), std::round(font * 2.0f)), hi(lo.x + w, lo.y + h);
+    const ImVec2 lo(std::round((display.x - w) * 0.5f), std::round(font * 2.0f + float(row) * (h + font * 0.5f))),
+        hi(lo.x + w, lo.y + h);
     ImVec4 bg = style.Colors[ImGuiCol_WindowBg];
     bg.w = std::max(bg.w, 0.92f) * alpha;
     if (g_decorations) DrawFrame(dl, lo, hi, style.WindowRounding, alpha);
@@ -2123,7 +2170,7 @@ void Draw(double fps) {
     }
 
     DrawAchievementToast();
-    DrawSaveStateToast();
+    DrawNoticeToast(DrawSaveStateToast());
 
     // the prompt alone: a modal over the game, which is held. It goes when Cancel, B or Esc shut it
     if (quit && !open) {
@@ -3438,16 +3485,25 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     switch (msg) {
         case app::kMsgKeyDown:
             // F5 saves a state to the slot picked in the General tab, F6 loads it (app/savestate.cpp), not in a
-            // multiplayer match; the game takes the key too, should it be bound
-            if ((wp == kF5 || wp == kF6) && !(lp & (1 << 30)) && !g_rebinding.load() && !warp::Multiplayer())
-                savestate::Request(wp == kF5 ? savestate::Op::Save : savestate::Op::Load, g_state_slot.load());
-            // the Hide HUD key, any player's (keyboard::kHideHud); not while a rebind waits for its key or a name is
-            // typed on the on-screen keyboard (chat's line took its keys above)
+            // multiplayer match; no save in photo mode (its pause is not the game's own, nor its camera), a notice
+            // says so; the game takes the key too, should it be bound
+            if ((wp == kF5 || wp == kF6) && !(lp & (1 << 30)) && !g_rebinding.load() && !warp::Multiplayer()) {
+                if (wp == kF5 && photo::Active())
+                    Notice("no_save_photo_mode");
+                else
+                    savestate::Request(wp == kF5 ? savestate::Op::Save : savestate::Op::Load, g_state_slot.load());
+            }
+            // the Hide HUD and Photo mode keys, any player's (keyboard::kHideHud, kPhotoMode); not while a rebind
+            // waits for its key or a name is typed on the on-screen keyboard (chat's line took its keys above)
             if (!(lp & (1 << 30)) && !g_rebinding.load() && !menus::Typing()) {
-                bool hide_key = false;
-                for (int port = 0; port < input::kPorts; port++)
-                    for (int vk : keyboard::g_keys[port][keyboard::kHideHud]) hide_key |= vk && vk == int(wp);
-                if (hide_key) display::ToggleHud();
+                auto bound = [&](keyboard::Action action) {
+                    for (int port = 0; port < input::kPorts; port++)
+                        for (int vk : keyboard::g_keys[port][action])
+                            if (vk && vk == int(wp)) return true;
+                    return false;
+                };
+                if (bound(keyboard::kHideHud)) display::ToggleHud();
+                if (bound(keyboard::kPhotoMode)) photo::Toggle();
             }
             // not on auto repeat; the menu window and the game both take the key, the menu only when open
             // Escape cancels a rebind waiting for its key instead (PollRebind)

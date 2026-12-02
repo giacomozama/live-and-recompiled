@@ -29,6 +29,7 @@
 //
 // On the headless harness there is no window and no mouse, so everything but the option globals compiles out.
 #include "common/mouse.h"
+#include "common/photo.h"
 #include "core/diag.h"
 
 #include "common/display.h"
@@ -1003,6 +1004,11 @@ void Pad(int port, input::Pad& pad) {
         g_wheel[port] = {};
         return;
     }
+    // photo mode flies the camera with the motion (PhotoLook); the paused game gets no stick from it
+    if (photo::Active()) {
+        l.x.Reset(), l.y.Reset();
+        return;
+    }
     // a match's weapon wheel held open: the motion moves a point round the left stick (see WheelStick)
     if (WheelOpen(port, now)) {
         l.x.Reset(), l.y.Reset();
@@ -1109,6 +1115,22 @@ void Pad(int port, input::Pad& pad) {
     LOG_FIRST(1, "mouse: look drives the right stick");
 }
 
+void PhotoLook(int only, float& yaw, float& pitch) {
+    yaw = pitch = 0;
+    if (!g_held.load()) return;
+    std::lock_guard lock(g_lock);
+    for (int port = 0; port < kPorts; port++) {
+        Motion& m = g_motion[port];
+        if (g_look[port] && (only < 0 || port == only)) {
+            yaw += float(m.dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+            // raw y grows downward
+            const float y = float(-m.dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
+            pitch += g_invert_y[port] ? -y : y;
+        }
+        m.dx = m.dy = 0;
+    }
+}
+
 }  // namespace mouse
 
 #else  // no window or mouse here (the headless harness)
@@ -1131,6 +1153,8 @@ bool GameMenu() { return false; }
 void Refresh(void*) {}
 
 void Pad(int, input::Pad&) {}
+
+void PhotoLook(int, float& yaw, float& pitch) { yaw = pitch = 0; }
 
 void Turn(uint32_t, uint32_t, uint32_t, uint32_t) {}
 

@@ -39,6 +39,7 @@
 // four player split screen, whose quarters each have a HUD of their own (the present interval byte 0x6C0268, 3 there).
 // The setting hud_split (display::g_hud_split) turns it off, as does XBE_HUD_SPLIT=0.
 #include "common/display.h"
+#include "common/photo.h"
 #include "core/diag.h"
 
 #include <algorithm>
@@ -176,7 +177,10 @@ void ToggleHud() {
     LOGI("display: HUD %s", hidden ? "hidden" : "shown");
 }
 // in a level, not the frontend: its menus are drawn through some of the same routines
-bool HudHidden() { return g_hud_hidden.load(std::memory_order_relaxed) && !warp::Frontend(); }
+// (photo mode hides it too)
+bool HudHidden() {
+    return (g_hud_hidden.load(std::memory_order_relaxed) || photo::Active()) && !warp::Frontend();
+}
 bool MatchPauseCentred() {
     constexpr uint32_t kMatchPauseUp = 0x862D90;  // set while a match's pause menu is up (0x1F77C0)
     // the match's cylinder menu (the pause menu's, the spawn point choice's, the results'): 0x204770 draws it while

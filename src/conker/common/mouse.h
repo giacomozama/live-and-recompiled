@@ -36,6 +36,11 @@ void InMenu();
 bool GameMenu();
 
 // from keyboard::Pad: the last frame's motion of the port's mice as the camera's stick, while the cursor is held
+// (none while photo mode flies the camera: PhotoLook takes it)
 void Pad(int port, input::Pad& pad);
+
+// photo mode (photo_mode.cpp): the port's mouse motion since the last call (-1 every looking player's), in degrees at
+// their sensitivity (right and up positive, their invert setting followed), taken; game thread
+void PhotoLook(int port, float& yaw, float& pitch);
 
 }  // namespace mouse

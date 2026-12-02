@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "common/photo.h"
 #include "common/warp.h"
 #include "core/diag.h"
 #include "cpu/x86_ops.h"
@@ -43,6 +44,11 @@ bool ConkerPauseFrame(X86Context& ctx, uint8_t* base) {
         const char* e = diag::Env("XBE_PAUSE_PICTURE");
         return e && e[0] == '0';
     }();
+    // photo mode pauses the game with no menu and moves its camera: the scenes are drawn each frame
+    if (photo::Frame(ctx, base)) {
+        g_kept = false;
+        return false;
+    }
     if (off || warp::Frontend() || !d3d::PausePictures()) {
         g_kept = false;
         return false;

@@ -112,7 +112,7 @@ constexpr ActionInfo kInfo[kActions] = {
     {"vote", "Vote", 'V'},                  {"chat", "Chat", 'T'},
     {"walk", "Walk", kLShift},   {"creep", "Creep", kLAlt},
     {"pause", "Pause", kEnter},             {"quit", "Quit", kBackspace},
-    {"hide_hud", "Hide HUD", kF10},
+    {"hide_hud", "Hide HUD", kF10},         {"photo_mode", "Photo mode", 'P'},
 };
 
 // the scheme each port's player has, as the game last picked it (SetScheme); Emily's until a match picks one
