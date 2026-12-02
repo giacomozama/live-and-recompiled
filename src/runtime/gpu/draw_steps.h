@@ -151,7 +151,8 @@ protected:
         FillSurfaceConstants(s, extent, c);
         if (app::Get().fog != app::Fog::Disabled) FillFogConstants(s, sh.prog, c);
         FillCombinerConstants(s, c);
-        FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, c);
+        static constexpr float kGlowBoxes[4] = {};  // every wide read the glow chain's shrink
+        FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, kGlowBoxes, c);
         if (sh.shading) FillShadingConstants(s, sh.shading, c);
         if (!sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes)) {
             PsoKey blend_key{};

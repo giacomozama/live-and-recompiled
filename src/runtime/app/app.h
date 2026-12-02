@@ -96,6 +96,9 @@ struct Settings {
     bool smooth_lightmaps{};
     uint32_t lightmap_smoothing{};     // how far along an edge each texel averages, in lightmap texels (1 to 10)
     uint32_t lightmap_size{};          // the largest a smoothed lightmap gets across: 256 to 2048, powers of two
+    // the characters' shadow silhouettes drawn larger than the render scale and read back down, so their edges are
+    // anti-aliased (the Vulkan renderer's silhouettes_)
+    bool smooth_character_shadows{};
     // the texture pack's pictures drawn in place of the title's textures (gpu/texture_pack.h); the folder is read at
     // launch, this switches between them and the game's own at once
     bool texture_pack{};

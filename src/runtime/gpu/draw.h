@@ -431,9 +431,10 @@ void FillSurfaceConstants(const State& s, GuestExtent size, DrawConstants& c);
 void FillPointConstants(const State& s, bool vertex_program, bool stage0, DrawConstants& c);
 void FillCombinerConstants(const State& s, DrawConstants& c);
 // per stage: rt it samples a render target, exact one read where it lies (no half texel back), k Extension::Sample's,
-// wide host texels per console texel of a target read into a smaller one (0 otherwise)
+// wide host texels per console texel of an upscaled target read through spreadtap (0 otherwise), box the console
+// texels each of its taps averages (0: kGlowBoxTexels, the glow chain's shrinks)
 void FillTextureConstants(const State& s, const bool rt[4], const bool exact[4], const float k[4],
-                          const float wide[4], DrawConstants& c);
+                          const float wide[4], const float box[4], DrawConstants& c);
 void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);
 // the draw's triangles are drawn as patches: its program's g_program_shading entry tessellates, and is on;
 // before the draw is assembled (the shaders are chosen after)

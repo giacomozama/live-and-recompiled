@@ -769,7 +769,8 @@ namespace {
 
 constexpr float kGlowBoxTexels = 3.0f;  // console texels across the box each wide tap averages
 
-void FillTexelConstants(int i, const TextureDesc& d, bool rt, bool exact, float k, float wide, DrawConstants& c) {
+void FillTexelConstants(int i, const TextureDesc& d, bool rt, bool exact, float k, float wide, float box,
+                        DrawConstants& c) {
     c.texsize[i][0] = float(d.width);
     c.texsize[i][1] = float(d.height);
     // the console samples pixels at integer positions, D3D12 and Vulkan half a pixel on: targets are read half a
@@ -779,11 +780,12 @@ void FillTexelConstants(int i, const TextureDesc& d, bool rt, bool exact, float 
         c.texsize[i][2] = -0.5f / (float(d.width) * k);
         c.texsize[i][3] = -0.5f / (float(d.height) * k);
     }
-    // a 3 console texel box per tap keeps the console chain's glow width and brightness
+    // a 3 console texel box per tap keeps the console chain's glow width and brightness; other reads name their own
     if (wide > 0) {
-        float n = std::ceil(kGlowBoxTexels * wide * 0.5f);
-        c.spread[i][0] = kGlowBoxTexels / (n * float(d.width) * k);
-        c.spread[i][1] = kGlowBoxTexels / (n * float(d.height) * k);
+        if (box <= 0) box = kGlowBoxTexels;
+        float n = std::max(1.0f, std::ceil(box * wide * 0.5f));
+        c.spread[i][0] = box / (n * float(d.width) * k);
+        c.spread[i][1] = box / (n * float(d.height) * k);
         c.spread[i][2] = n;
     }
 }
@@ -791,11 +793,11 @@ void FillTexelConstants(int i, const TextureDesc& d, bool rt, bool exact, float 
 }  // namespace
 
 void FillTextureConstants(const State& s, const bool rt[4], const bool exact[4], const float k[4],
-                          const float wide[4], DrawConstants& c) {
+                          const float wide[4], const float box[4], DrawConstants& c) {
     for (int i = 0; i < 4; i++) {
         TextureDesc d;
         if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d))
-            FillTexelConstants(i, d, rt[i], exact[i], k[i], wide[i], c);
+            FillTexelConstants(i, d, rt[i], exact[i], k[i], wide[i], box[i], c);
         const auto& t = s.tss[size_t(i)];
         c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
         c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);

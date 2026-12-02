@@ -2704,6 +2704,10 @@ void Draw(double fps) {
                             s.lightmap_size = kSizes[size];
                         Hint("hint_the_largest_a_smoothed_shadow", true);
                     }
+                    ImGui::BeginDisabled(D3d11());
+                    Check("smooth_character_shadows", &s.smooth_character_shadows);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_shadows_under_characters", true);
                     int fog = int(s.fog);
                     if (Segmented("fog", &fog, {"enabled", "disabled", "tint_only"})) s.fog = app::Fog(fog);
                     Hint("hint_disabled_clears_the_haze_over", true);

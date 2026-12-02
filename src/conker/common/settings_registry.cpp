@@ -96,6 +96,7 @@ std::span<const app::Setting> Registry() {
         {"smooth_lightmaps", &s.smooth_lightmaps, true, {false, true, true, true}},
         Setting{"lightmap_smoothing", &s.lightmap_smoothing, 5, {5, 5, 5, 5}}.Range(1, 10),
         {"lightmap_size", &s.lightmap_size, 512, {512, 512, 512, 1024}},
+        {"smooth_character_shadows", &s.smooth_character_shadows, true, {false, true, true, true}},
         {"fog", &s.fog, Fog::Enabled, {Fog::Enabled, Fog::Enabled, Fog::Enabled, Fog::Enabled}},
 
         // fur and detail

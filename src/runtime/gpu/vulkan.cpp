@@ -674,7 +674,8 @@ struct DrawTextures {
     // earlier draw makes no pixel shader of its own (and no upload). All four outside Draw's paths
     uint32_t kept = 0xF;
     float k[4] = {1, 1, 1, 1};  // texels per render scale texel
-    float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
+    float wide[4] = {};         // host texels per console texel of a target read through spreadtap, 0 otherwise
+    float box[4] = {};          // console texels each of those taps averages, 0 for the glow chain's 3
     bool exact[4] = {};         // stage samples a target where it lies, without the half texel back
     bool smooth[4] = {};        // stage samples a smoothed lightmap (Tex::lm): its levels are ours, filtered across
     uint32_t lod[4] = {};       // levels a texture pack's picture has above the title's level 0 (Tex::pack_img)
@@ -1794,6 +1795,24 @@ private:
     uint32_t cap_seq_ = 0;    // the frame's number in its run of captures
     uint32_t cap_rt_ = 0;
     std::unordered_set<uint32_t> cap_seen_;
+    // Shadow silhouettes: small targets the casters are drawn into black, multiplied onto the ground under them (F3
+    // capture 150902_0: Conker's 028B8980, 512x384 at 1440p, read by 0303). Drawn without anti-aliasing at about the
+    // size they cover on the screen, their edge was a staircase the title's one texel blur didn't hide. Once a draw
+    // multiplies one onto the frame its target is made again SilhouetteSupersample() times larger, and its reads
+    // average that back down (BindTargetTexture)
+    std::unordered_set<uint32_t> silhouettes_;
+    static float SilhouetteSupersample() {
+        static const float n = [] {
+            const char* v = diag::Env("XBE_SHADOW_SS");  // 1 leaves them at the render scale, for an A/B
+            return v ? std::clamp(float(std::atof(v)), 1.0f, 4.0f) : 2.0f;
+        }();
+        return n;
+    }
+    // the silhouettes' size past the render scale: smooth_character_shadows, the factor XBE_SHADOW_SS (2 unset)
+    float TargetBoost(const Target& t) const {
+        return !t.depth && app::Get().smooth_character_shadows && silhouettes_.count(t.data) ? SilhouetteSupersample()
+                                                                                             : 1.0f;
+    }
     std::unordered_set<uint64_t> cap_sh_;
     std::array<std::array<float, 4>, 192> cap_vsc_{};  // the vertex constants at the last captured draw
     decltype(DrawConstants::pc) cap_pc_{};              // the pixel constants at the last captured draw
@@ -3662,8 +3681,9 @@ VkExtent2D VulkanBackend::FrameGrabExtent() {
 // the image of a new target at render scale, cleared (t.data set: the frame grab's is the frame's size)
 bool VulkanBackend::CreateTargetResource(Target& t) {
     const app::Scale& sc = t.gw == guest_w_ && t.gh == guest_h_ ? scale_ : aside_;
-    t.w = std::max(1u, uint32_t(std::lround(t.gw * sc.x)));
-    t.h = std::max(1u, uint32_t(std::lround(t.gh * sc.y)));
+    const float boost = TargetBoost(t);
+    t.w = std::max(1u, uint32_t(std::lround(t.gw * sc.x * boost)));
+    t.h = std::max(1u, uint32_t(std::lround(t.gh * sc.y * boost)));
     t.grab = false;
     if (!t.depth && FrameGrab(t.data)) {
         const VkExtent2D e = FrameGrabExtent();
@@ -3839,7 +3859,11 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
         // image goes back after; made again, hud_saved_ held the freed target (a segfault launching the drone)
         if (depth || HudGrabbed(have)) return &have;
         if (!FrameGrab(slot.data)) {
-            if (!have.grab) return &have;
+            // a silhouette found since it was made, or smooth_character_shadows switched: made again at its size
+            // (the title clears it before drawing it)
+            const bool resize_due = silhouettes_.count(have.data) &&
+                                    have.w != std::max(1u, uint32_t(std::lround(have.gw * aside_.x * TargetBoost(have))));
+            if (!have.grab && !resize_due) return &have;
         } else {
             const VkExtent2D e = FrameGrabExtent();
             if (have.w == e.width && have.h == e.height) return &have;
@@ -4806,6 +4830,32 @@ Image* VulkanBackend::BindTargetTexture(const State& s, int stage, const Texture
     if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh) && !into_grab) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
+    }
+    // a shadow silhouette (silhouettes_): multiplied onto the frame (DST_COLOR * src + ZERO, or ZERO + SRC_COLOR *
+    // dst) from a small target of its own
+    auto sm = [&](uint32_t method) { return s.simple[method >> 2]; };
+    const bool multiplies = sm(kMBlendEnable) && ((sm(kMSrcBlend) == 0x306 && sm(kMDestBlend) == 0) ||
+                                                  (sm(kMSrcBlend) == 0 && sm(kMDestBlend) == 0x300));
+    const bool off_frame = t.gw != guest_w_ || t.gh != guest_h_;
+    if (!t.depth && multiplies && off_frame && rt && rt != &t && rt->gw == guest_w_ && rt->gh == guest_h_ &&
+        app::Get().smooth_character_shadows && SilhouetteSupersample() > 1.0f && silhouettes_.insert(t.data).second)
+        LOG_FIRST(16, "vulkan: shadow silhouette %08X (%ux%u) drawn %gx larger from the next frame", t.data, t.gw,
+                  t.gh, SilhouetteSupersample());
+    const float boost = TargetBoost(t);
+    if (boost > 1.0f && k > kUpscaledMin && !t.grab) {
+        if (feedback) {
+            // its softening (0x3EB67B, draws 0024 and 0025 of 150902_0) reads four stages a console texel apart; each
+            // tap averages its console texel, as the console's read it, else the edge came out four sharp copies
+            stages.wide[stage] = k;
+            stages.box[stage] = 1;
+            info.flags |= kTexWide;
+        } else if (multiplies) {
+            // laid onto the ground: each tap averages the boost's texels, one render scale texel, so the edge is
+            // anti-aliased, no softer than drawn at the render scale
+            stages.wide[stage] = k;
+            stages.box[stage] = boost / k;
+            info.flags |= kTexWide;
+        }
     }
     if (t.depth) info.shadow = ShadowDepthKind(d.format);
     if (!t.depth && &t == fur_glow_rt_ && fur_glow_frame_ == frame_) info.flags |= kTexFurGlow;  // kept on stage 0 alone
@@ -5864,6 +5914,7 @@ Image* VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stage
     stages.rt[stage] = false;
     stages.k[stage] = 1;
     stages.wide[stage] = 0;
+    stages.box[stage] = 0;
     stages.exact[stage] = false;
     stages.smooth[stage] = false;
     stages.lod[stage] = 0;
@@ -6129,7 +6180,7 @@ void VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
         std::memcpy(c.fog, world_fog_, sizeof(world_fog_));
     }
     FillCombinerConstants(s, c);
-    FillTextureConstants(s, stages.rt, stages.exact, stages.k, stages.wide, c);
+    FillTextureConstants(s, stages.rt, stages.exact, stages.k, stages.wide, stages.box, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
