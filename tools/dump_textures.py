@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Dump the game's textures to PNG by their asset names, for redrawing HUD art (crosshairs, frames, bars) as vectors.
+"""Dump the game's textures to PNG by their asset names, as a texture pack's starting point or for redrawing HUD art
+(crosshairs, frames, bars) as vectors.
 
-    tools/hud_sprites.py OUT [FILTER ...]
+    tools/dump_textures.py OUT [FILTER ...]
 
 With no FILTER every texture is written, a texture pack's raw material: the unnamed ones too (level and model
 textures, most of the disc's) as OUT/unnamed/<package>/<key>.png, once each across packages.

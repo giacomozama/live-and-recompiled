@@ -10,7 +10,7 @@
 // Texture packs: pictures drawn in place of the title's textures, found by a hash of each texture's contents (Key).
 // They live in ConfigDir/textures, in any folders under it, as PNGs any power of two times the texture's size (1x for
 // a retouch, the same factor both ways). A file is found by its name: <key>.png (16 hex digits), or, beside an
-// index.tsv as tools/hud_sprites.py writes it with the dump, by the path the index gives the texture
+// index.tsv as tools/dump_textures.py writes it with the dump, by the path the index gives the texture
 // (<name>.png, an animated one's frames <name>.<frame>.png), so an upscaled copy of the dump works as it is.
 // Each picture is made ready off the render thread (its levels, BC1 or BC3 where it has alpha) and kept in
 // CacheDir/texture_pack until the PNG changes. Vulkan only.
@@ -35,7 +35,7 @@ std::string Folder();
 
 // whether a texture of this layout is ever looked up: 2D, swizzled or compressed, a colour format, 16 to 1024 a side
 bool Eligible(const TextureDesc& d);
-// its key: the format, the size and the palette's hash, then level 0's bytes (tools/hud_sprites.py pack_key)
+// its key: the format, the size and the palette's hash, then level 0's bytes (tools/dump_textures.py pack_key)
 uint64_t Key(const TextureDesc& d, const uint8_t* guest, uint64_t palette_hash);
 
 enum class State : uint8_t { None, Pending, Ready };

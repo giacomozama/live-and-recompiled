@@ -725,6 +725,17 @@ void NoticeCard(std::initializer_list<const char*> lines, bool info, bool separa
 }
 void WarningCard(const char* text, bool separated = false) { NoticeCard({text}, false, separated); }
 void InfoCard(std::initializer_list<const char*> lines, bool separated = false) { NoticeCard(lines, true, separated); }
+// a folder's path under the info card that tells what goes in it: set in from the card's sides and down from it
+void FolderLine(const std::string& dir) {
+    const float side = std::round(ImGui::GetStyle().ItemSpacing.x * 1.5f);
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
+    ImGui::Indent(side);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - side);
+    ImGui::TextWrapped("%s", dir.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Unindent(side);
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
+}
 
 // what comes before a setting: a line between it and the one above, or under a section's header the room such a line
 // gives (a table's cells and a row's later widgets are no settings of their own)
@@ -2678,22 +2689,6 @@ void Draw(double fps) {
                     Check("redrawn_hud", &hud_art::g_on);
                     ImGui::EndDisabled();
                     Hint(D3d11() ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
-                    // the pack's folder is read as the renderer starts (gpu/texture_pack.h): greyed out without one
-                    const size_t pack_files = gpu::pack::Files();
-                    ImGui::BeginDisabled(D3d11() || !pack_files);
-                    Check("texture_pack", &s.texture_pack);
-                    ImGui::EndDisabled();
-                    if (D3d11()) {
-                        Hint(NoVulkan(), true);
-                    } else {
-                        static char pack_line[1024];
-                        const std::string folder = gpu::pack::Folder();
-                        if (!pack_files)
-                            std::snprintf(pack_line, sizeof pack_line, T("hint_no_texture_pack"), folder.c_str());
-                        else
-                            std::snprintf(pack_line, sizeof pack_line, T("hint_texture_pack"), pack_files, folder.c_str());
-                        Hint(pack_line, true);
-                    }
                 }
                 end_tab();
             }
@@ -2974,25 +2969,54 @@ void Draw(double fps) {
                     if (app::ModsChanged())
                         WarningCard("hint_restart_the_game_to_use");
                 }
+                if (Section("texture_pack")) {
+                    // the folder is read once, as the renderer starts (gpu/texture_pack.h): the Vulkan renderer alone
+                    if (D3d11()) {
+                        WarningCard(NoVulkan());
+                    } else if (const size_t pack_files = gpu::pack::Files()) {
+                        static char count[128];
+                        std::snprintf(count, sizeof count, T("pack_pictures"), pack_files);
+                        // as much room over it as under it to the line before the toggle, as the toggle has between
+                        // the line and the card's bottom (measured on a capture: 25 pixels each way at 1440p)
+                        SettingGap();
+                        const ImGuiStyle& st = ImGui::GetStyle();
+                        const ImVec2 at = ImGui::GetCursorScreenPos();
+                        const float top = std::round(at.y + st.ItemSpacing.y * 0.3f);
+                        ImGui::SetCursorScreenPos(ImVec2(at.x, top));
+                        const float h = RichText(count, ImGui::GetContentRegionAvail().x, true);
+                        ImGui::SetCursorScreenPos(ImVec2(at.x, std::round(top + h + st.ItemSpacing.y + st.FramePadding.y) - 1.0f));
+                        Check("enabled", &s.texture_pack);
+                    } else {
+                        SettingGap();
+                        ImGui::TextDisabled("%s", T("hint_no_texture_pack_installed"));
+                    }
+                }
                 if (Section("installing")) {
+                    SubHeading("mods");
                     static std::string dir;
                     if (dir.empty()) dir = app::ModsDir().string();
                     InfoCard({"hint_put_each_mod_in_its",
-                              "hint_the_game_s_own_files"}, true);
-                    {
-                        // set in from the card's sides and down from its header
-                        const float side = std::round(ImGui::GetStyle().ItemSpacing.x * 1.5f);
-                        ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
-                        ImGui::Indent(side);
-                        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - side);
-                        ImGui::TextWrapped("%s", dir.c_str());
-                        ImGui::PopTextWrapPos();
-                        ImGui::Unindent(side);
-                    }
-                    ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
+                              "hint_the_game_s_own_files"});
+                    FolderLine(dir);
                     if (ImGui::Button(T("rescan"))) app::ScanMods();
                     ImGui::SameLine();
                     if (ImGui::Button(T("open_folder"))) app::OpenFolder(app::ModsDir());
+
+                    SubHeading("texture_pack");
+                    static std::string folder;
+                    if (folder.empty()) folder = gpu::pack::Folder();
+                    InfoCard({"hint_put_a_texture_pack_s_pictures",
+                              "hint_each_picture_is_a_png",
+                              "hint_a_picture_is_the_texture_s",
+                              "hint_new_pictures_are_read_from"});
+                    FolderLine(folder);
+                    ImGui::PushID("texture_pack");  // the mods' button above has the same name
+                    if (ImGui::Button(T("open_folder"))) {
+                        std::error_code ec;
+                        std::filesystem::create_directories(folder, ec);  // made on the first ask, as the mods' is
+                        app::OpenFolder(folder);
+                    }
+                    ImGui::PopID();
                 }
                 end_tab();
             }

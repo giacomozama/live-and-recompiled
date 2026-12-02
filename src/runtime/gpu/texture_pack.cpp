@@ -1,7 +1,7 @@
 // Texture packs (texture_pack.h): the folder's pictures found by key, made ready on workers, kept on disk.
 //
 // ConfigDir/textures/**/<key>.png         a picture by its key
-// ConfigDir/textures/**/index.tsv          the dump's index (tools/hud_sprites.py): name, package, format, size, frames,
+// ConfigDir/textures/**/index.tsv          the dump's index (tools/dump_textures.py): name, package, format, size, frames,
 //                                          keys (one per frame, "-" none); <name>.png and <name>.<frame>.png beside it
 // CacheDir/texture_pack/<key>.bin          a picture made ready: its levels' blocks, kept while the PNG's size and
 //                                          time match
