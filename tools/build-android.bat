@@ -27,6 +27,12 @@ where git >nul 2>nul || (echo git is missing: winget install --id Git.Git -e& ex
 if not defined ANDROID_HOME if defined ANDROID_SDK_ROOT set "ANDROID_HOME=%ANDROID_SDK_ROOT%"
 if not defined ANDROID_HOME if exist "%LOCALAPPDATA%\Android\Sdk" set "ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk"
 if not defined ANDROID_HOME (echo No Android SDK: install Android Studio, or set ANDROID_HOME& exit /b 1)
+rem the NDK: ANDROID_NDK_HOME, else the newest under the SDK's ndk folder (Android Studio's SDK Manager, SDK Tools tab,
+rem "NDK (Side by side)")
+if not defined ANDROID_NDK_HOME if exist "%ANDROID_HOME%\ndk" for /f "delims=" %%d in ('dir /b /ad /o:n "%ANDROID_HOME%\ndk"') do set "ANDROID_NDK_HOME=%ANDROID_HOME%\ndk\%%d"
+if not defined ANDROID_NDK_HOME (echo No Android NDK in %ANDROID_HOME%\ndk: in Android Studio, SDK Manager, SDK Tools tab, tick "NDK (Side by side)" and Apply& exit /b 1)
+echo       SDK %ANDROID_HOME%
+echo       NDK %ANDROID_NDK_HOME%
 if not defined JAVA_HOME if exist "%ProgramFiles%\Android\Android Studio\jbr" set "JAVA_HOME=%ProgramFiles%\Android\Android Studio\jbr"
 if not defined JAVA_HOME (echo No JDK: set JAVA_HOME to a JDK 17 to 21, or install Android Studio& exit /b 1)
 
@@ -35,6 +41,8 @@ cmake -DWHAT=zig-windows -P "%ROOT%\tools\configure.cmake" || goto :fail
 cmake --build "%ROOT%\out\build\zig-windows" --target xbe_recomp %JOBS% || goto :fail
 
 echo [2/3] libmain.so for Android
+rem a configure that stopped before writing build.ninja is configured again from scratch
+if exist "%ROOT%\out\build\zig-android" if not exist "%ROOT%\out\build\zig-android\build.ninja" rmdir /s /q "%ROOT%\out\build\zig-android"
 cmake -DWHAT=zig-android -P "%ROOT%\tools\configure.cmake" || goto :fail
 cmake --build "%ROOT%\out\build\zig-android" --target Game %JOBS% || goto :fail
 if not exist "%ROOT%\out\build\zig-android\apk\arm64-v8a" mkdir "%ROOT%\out\build\zig-android\apk\arm64-v8a"
