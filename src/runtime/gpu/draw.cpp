@@ -342,7 +342,7 @@ void EndShadingFrame() {
     g_shading_clock_before = g_shading_clock;
     g_shading_clock = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
     for (const ProgramWatch& w : g_program_watch)
-        if (w.frame) w.frame();
+        if (w.frame && (!w.on || *w.on)) w.frame();
     if (g_dof_idle < 2) g_dof_idle++;
     if (g_focus_idle < 2 && ++g_focus_idle == 2) {  // no depth of field lately: nothing blurs
         std::fill(std::begin(g_focus), std::end(g_focus), 0.0f);

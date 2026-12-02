@@ -714,13 +714,14 @@ void water::Init() {
                                       .screen = true,
                                       .post = kPoolPost,
                                       .coords = kPoolCoords});
-    gpu::g_program_watch.push_back({.match = kRingMatch, .seen = Seen, .frame = Frame});
-    gpu::g_program_watch.push_back({.match = kMatch, .seen = SeenWater, .spread = true, .vertices = kSurfaceSamples});
-    gpu::g_program_watch.push_back({.match = kSkinMatch, .seen = SeenSkin, .regs = 0xF, .spread = true});
+    gpu::g_program_watch.push_back({.match = kRingMatch, .seen = Seen, .frame = Frame, .on = &g_dynamic});
+    gpu::g_program_watch.push_back({.match = kMatch, .seen = SeenWater, .spread = true, .vertices = kSurfaceSamples, .on = &g_dynamic});
+    gpu::g_program_watch.push_back({.match = kSkinMatch, .seen = SeenSkin, .regs = 0xF, .spread = true, .on = &g_dynamic});
     gpu::g_program_watch.push_back({.match = kPoolMatch,
                                     .seen = SeenPool,
                                     .regs = 0xA,
                                     .spread = true,
                                     .vertices = kSurfaceSamples,
-                                    .also = kPoolScale});
+                                    .also = kPoolScale,
+                                    .on = &g_dynamic});
 }

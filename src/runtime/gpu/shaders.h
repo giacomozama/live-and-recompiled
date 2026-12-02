@@ -187,7 +187,7 @@ struct ProgramWatch {
     bool spread = false;     // vertices spread over the draw rather than its first
     uint32_t vertices = 16;  // at most
     const char* also = "";
-    const bool* on = nullptr;  // when set, the watch looks only while it holds (render thread)
+    const bool* on = nullptr;  // when set, the watch looks (seen and frame) only while it holds (render thread)
 };
 inline std::vector<ProgramWatch> g_program_watch;  // filled before the title boots, unchanged after
 
