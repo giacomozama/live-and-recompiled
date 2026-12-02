@@ -48,6 +48,7 @@
 #include <iterator>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdarg>
 #include <atomic>
 #include <chrono>
@@ -165,6 +166,17 @@ uint32_t Ticks() { return g_ticks.load(std::memory_order_relaxed); }
 uint32_t g_fov;
 uint32_t g_look_up;
 bool g_hud_split;
+
+namespace {
+std::atomic<bool> g_hud_hidden{false};
+}
+void ToggleHud() {
+    const bool hidden = !g_hud_hidden.load();
+    g_hud_hidden.store(hidden);
+    LOGI("display: HUD %s", hidden ? "hidden" : "shown");
+}
+// in a level, not the frontend: its menus are drawn through some of the same routines
+bool HudHidden() { return g_hud_hidden.load(std::memory_order_relaxed) && !warp::Frontend(); }
 bool MatchPauseCentred() {
     constexpr uint32_t kMatchPauseUp = 0x862D90;  // set while a match's pause menu is up (0x1F77C0)
     // the match's cylinder menu (the pause menu's, the spawn point choice's, the results'): 0x204770 draws it while
@@ -741,7 +753,28 @@ void HudNoteF(const char* fmt, ...) {
     d3d::HudNote(text);
 }
 
+// The HUD hidden (display::ToggleHud): its draws left out (d3d::HideDraws) while the game makes them, so all it does
+// besides drawing (the weapon wheel's state, the text it lists) goes on as ever. Game thread
+int g_hide_depth = 0;            // the hidden spans open, nested (the scene graph's text made inside a layer object)
+int g_hud_depth = 0;             // the HUD's spans open, hidden or not
+bool g_layer_hud = false;        // the layer object being drawn is the HUD's
+bool g_layer_hidden = false;     // the layer object being drawn is hidden
+bool g_text_hidden = false;      // the text entry being drawn is hidden
+// text entries the HUD made, by address, whether hidden then or not: drawn later in the frame (0x1F2BC0), outside the
+// span that made them, and some are made once and kept, their words changed in place (a match's clock)
+std::unordered_set<uint32_t> g_hud_text;
+
+void HideBegin() {
+    if (g_hide_depth++ == 0) d3d::HideDraws(true);
+}
+void HideEnd() {
+    if (g_hide_depth > 0 && --g_hide_depth == 0) d3d::HideDraws(false);
+}
+
 }  // namespace
+
+void display::HideHudBegin() { HideBegin(); }
+void display::HideHudEnd() { HideEnd(); }
 
 // 0x2A60B0, the frame's menus drawn over the game (0x201E20 and the text list's first pass): with a match's pause menu
 // or its cylinder up (the spawn point choice, the results after it: 0x204770 from 0x204970 or 0x207B70, the cylinder
@@ -757,6 +790,30 @@ X86_FUNC(sub_002A60B0) {
     __imp__sub_002A60B0(ctx, base);
     g_pause_scoped = false;
     d3d::HudScopeEnd();
+}
+
+// 0x37C020, a view's HUD: its scene graph (the widgets, 0x37E230 each node) and the radar's markers. From the frame's
+// drawing 0x2A3FD0, once a view, before the effect layers' 2D pass
+X86_EXTERN_FUNC(__imp__sub_0037C020);
+X86_FUNC(sub_0037C020) {
+    const bool hide = display::HudHidden();
+    if (hide) HideBegin();
+    g_hud_depth++;
+    __imp__sub_0037C020(ctx, base);
+    g_hud_depth--;
+    if (hide) HideEnd();
+}
+
+// 0x347330, a match's tags over the players for a view (from 0x2A5CDA): names or markers, rank emblems, team icons and
+// the health bars (0x346C90 from its end, player_tags.cpp), hidden with the HUD
+X86_EXTERN_FUNC(__imp__sub_00347330);
+X86_FUNC(sub_00347330) {
+    const bool hide = display::HudHidden();
+    if (hide) HideBegin();
+    g_hud_depth++;
+    __imp__sub_00347330(ctx, base);
+    g_hud_depth--;
+    if (hide) HideEnd();
 }
 
 X86_EXTERN_FUNC(__imp__sub_0037E230);
@@ -785,12 +842,20 @@ X86_FUNC(sub_0037E230) {
 
 // [[hook]] before 0x0D9AAF, an effect layer's object drawn: ebx the layer, esi the object, ebp its draw routine
 void ConkerHudLayerObject(X86Context& ctx, uint8_t* base) {
+    const bool hud = std::find(std::begin(kHudLayers), std::end(kHudLayers), ctx.ebx) != std::end(kHudLayers);
+    if (hud) {
+        g_hud_depth++;
+        g_layer_hud = true;
+        if (display::HudHidden()) {
+            HideBegin();
+            g_layer_hidden = true;
+        }
+    }
     if (!HudScopes()) return;
     g_layer_scoped = true;
     if (HudTrace())
         HudNoteF("hud layer %u object %08X kind %02X draw %06X", ctx.ebx, ctx.esi, base[ctx.esi + kLayerObjectKind],
                  ctx.ebp);
-    const bool hud = std::find(std::begin(kHudLayers), std::end(kHudLayers), ctx.ebx) != std::end(kHudLayers);
     if (!hud) {
         d3d::HudScope(ctx.esi, gpu::kHudStretched);
     } else if (ctx.ebx == kHudLayerCrosshair && base[ctx.esi + kLayerObjectKind] == kKindPlayerMarker) {
@@ -808,6 +873,8 @@ void ConkerHudLayerObject(X86Context& ctx, uint8_t* base) {
 // [[hook]] before 0x0D9AB1, after it
 void ConkerHudLayerObjectEnd(X86Context& ctx, uint8_t* base) {
     (void)ctx, (void)base;
+    if (std::exchange(g_layer_hidden, false)) HideEnd();
+    if (std::exchange(g_layer_hud, false) && g_hud_depth > 0) g_hud_depth--;
     if (!std::exchange(g_layer_scoped, false)) return;
     d3d::HudScopeEnd();
     g_hud_object = 0;
@@ -897,6 +964,18 @@ X86_FUNC(sub_001F26E0) {
 void ConkerHudTextMade(X86Context& ctx, uint8_t* base) {
     (void)base;
     menus::HudTextMade(ctx.edx);
+    // HUD text a game's logic lists itself, outside the HUD's drawing (0x1F25F0's return address): a match's countdown
+    // in the middle at the top, "0:26" (0x3674B0, a mode's routine, "m:ss" centred; capture 103048)
+    constexpr uint32_t kHudTextSites[] = {0x368785};
+    const bool hud_site = std::find(std::begin(kHudTextSites), std::end(kHudTextSites), g_text_site) !=
+                          std::end(kHudTextSites);
+    if (g_hud_depth > 0 || hud_site) {
+        // the list's entries come from a pool, so this stays small; the cap only guards against a leak
+        if (g_hud_text.size() > 65536) g_hud_text.clear();
+        g_hud_text.insert(ctx.edx);
+    } else if (!g_hud_text.empty()) {
+        g_hud_text.erase(ctx.edx);  // the address made again by something else
+    }
     if (!HudScopes()) return;
     const uint32_t e = ctx.edx;
     const auto [scope, mode] = d3d::HudScopeNow();
@@ -919,6 +998,10 @@ void ConkerHudTextMade(X86Context& ctx, uint8_t* base) {
 // [[hook]] before 0x1F2F7B in 0x1F2BC0, a text entry about to be drawn: esi the entry
 void ConkerHudTextEntry(X86Context& ctx, uint8_t* base) {
     menus::HudTextDrawing(ctx.esi);
+    if (display::HudHidden() && g_hud_text.count(ctx.esi)) {
+        HideBegin();
+        g_text_hidden = true;
+    }
     if (!HudScopes()) return;
     const uint32_t e = ctx.esi;
     TextMade made{e, gpu::kHudEdge};
@@ -948,6 +1031,7 @@ void ConkerHudTextEntry(X86Context& ctx, uint8_t* base) {
 void ConkerHudTextEntryEnd(X86Context& ctx, uint8_t* base) {
     (void)ctx, (void)base;
     menus::HudTextDrawn();
+    if (std::exchange(g_text_hidden, false)) HideEnd();
     if (std::exchange(g_text_scope, false)) d3d::HudScopeEnd();
 }
 

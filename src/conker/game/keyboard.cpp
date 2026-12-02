@@ -80,7 +80,7 @@ namespace {
 // Windows only
 enum : int {
     kUp = 0x26, kDown = 0x28, kLeft = 0x25, kRight = 0x27,
-    kSpace = 0x20, kEnter = 0x0D, kBackspace = 0x08, kTab = 0x09, kEscape = 0x1B, kF1 = 0x70,
+    kSpace = 0x20, kEnter = 0x0D, kBackspace = 0x08, kTab = 0x09, kEscape = 0x1B, kF1 = 0x70, kF10 = 0x79,
     kLShift = 0xA0, kLCtrl = 0xA2, kLAlt = 0xA4,
     kMouse1 = 0x01, kMouse2 = 0x02, kMouse3 = 0x04,
 };
@@ -112,6 +112,7 @@ constexpr ActionInfo kInfo[kActions] = {
     {"vote", "Vote", 'V'},                  {"chat", "Chat", 'T'},
     {"walk", "Walk", kLShift},   {"creep", "Creep", kLAlt},
     {"pause", "Pause", kEnter},             {"quit", "Quit", kBackspace},
+    {"hide_hud", "Hide HUD", kF10},
 };
 
 // the scheme each port's player has, as the game last picked it (SetScheme); Emily's until a match picks one

@@ -1197,7 +1197,7 @@ void DrawKeys(int player) {
                     {kLookRight, "look_right"}, {kZoom, "zoom_story"}}},
         {"weapons", 1, 0, {{kAttack, "attack_fire"}, {kAim, "aim_equip_weapon"}, {kWeaponMode, "first_person_mode"},
                      {kReload, "reload"}, {kUse, "use_story"}}},
-        {"game", 0, 1, {{kPause, "pause"}, {kQuit, "quit_title_menu"}}},
+        {"game", 0, 1, {{kPause, "pause"}, {kQuit, "quit_title_menu"}, {kHideHud, "hide_hud"}}},
         {"multiplayer", 1, 1, {{kAbility, "abilities"}, {kCycle, "cycle_equipped_hold"}, {kVote, "vote_kick"},
                          {kChat, "chat_shift_everyone"}}},
     };
@@ -3441,6 +3441,14 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
             // multiplayer match; the game takes the key too, should it be bound
             if ((wp == kF5 || wp == kF6) && !(lp & (1 << 30)) && !g_rebinding.load() && !warp::Multiplayer())
                 savestate::Request(wp == kF5 ? savestate::Op::Save : savestate::Op::Load, g_state_slot.load());
+            // the Hide HUD key, any player's (keyboard::kHideHud); not while a rebind waits for its key or a name is
+            // typed on the on-screen keyboard (chat's line took its keys above)
+            if (!(lp & (1 << 30)) && !g_rebinding.load() && !menus::Typing()) {
+                bool hide_key = false;
+                for (int port = 0; port < input::kPorts; port++)
+                    for (int vk : keyboard::g_keys[port][keyboard::kHideHud]) hide_key |= vk && vk == int(wp);
+                if (hide_key) display::ToggleHud();
+            }
             // not on auto repeat; the menu window and the game both take the key, the menu only when open
             // Escape cancels a rebind waiting for its key instead (PollRebind)
             // F1 opens and shuts the menu; Esc shuts it or the prompt, and otherwise is the game's Start (EscStart)

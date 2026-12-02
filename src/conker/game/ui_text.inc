@@ -1124,6 +1124,7 @@ constexpr Line kLines[] = {
     {"pause", "Pause", "Pause", "Pause", "Pausa", "Pausa", "ポーズ"},
     {"quit_title_menu", "Quit (title menu)", "Beenden (Titelmenü)", "Quitter (menu titre)", "Salir (menú principal)",
      "Esci (menu del titolo)", "終了（タイトルメニュー）"},
+    {"hide_hud", "Hide HUD", "HUD ausblenden", "Masquer le HUD", "Ocultar HUD", "Nascondi HUD", "HUD表示切り替え"},
     {"hint_press", "press...", "drücken...", "appuyer...", "pulsa...", "premi...", "入力待ち..."},
     {"default_s", "Default: %s", "Standard: %s", "Par défaut : %s", "Predeterminado: %s", "Predefinito: %s", "初期設定：%s"},
     {"default_keys", "Default keys", "Standardtasten", "Touches par défaut", "Teclas predeterminadas", "Tasti predefiniti",

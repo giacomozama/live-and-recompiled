@@ -70,6 +70,16 @@ extern bool g_hud_split;
 // (hud_split on; its draws are 0x2A60B0's), for the mouse on it to be taken there too. Game thread
 bool MatchPauseCentred();
 
+// The Hide HUD key (keyboard::kHideHud, any player's): the HUD left out of the picture until pressed again, in play
+// and in a match (display.cpp: the HUD's scene graph 0x37C020, its effect layers' objects, the tags over players
+// 0x347330 and the text they make; the speech bubbles, subtitles.cpp's 0xE1880); menus and subtitles stay. Not saved.
+// ToggleHud from any thread
+void ToggleHud();
+bool HudHidden();
+// a span of the game's drawing left out with the HUD (spans nest), opened only while HudHidden. Game thread
+void HideHudBegin();
+void HideHudEnd();
+
 // settings.toml sharp_drone_view: the screen grab (0x3EB67B, laid over the MP Sneeker drone's whole view, refracted by
 // water and heat) made at the frame's size and copied into pixel for pixel, and the drone's haze (0x1D9790) skipped;
 // off, the grab is 256x256 and filtered, the haze pulses as on the console (display.cpp). Read each frame

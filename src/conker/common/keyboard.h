@@ -27,6 +27,7 @@ enum Action : int {
     kWalk, kCreep,  // held, the movement keys tilt the stick to g_walk_percent / g_creep_percent (keys are digital)
     kPause,
     kQuit,  // the console's Back, on the pub's pictures only, where it asks to quit (no Xbox Live here)
+    kHideHud,  // hides and shows the HUD (display::ToggleHud, ui.cpp): any player's; no button
     kActions
 };
 

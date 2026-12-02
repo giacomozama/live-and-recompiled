@@ -1053,6 +1053,7 @@ void d3d::SetVertexConstant(uint32_t reg, const std::array<float, 4>& v) {
 
 namespace {
 bool g_opaque = false;  // d3d::OpaqueDraws
+bool g_hide = false;    // d3d::HideDraws
 uint8_t g_outline_mark = 0;  // d3d::OutlineMark
 // d3d::OutlineObject: 0 outside an object, 1 in one, 2 in one whose draws leave the marks (a glowing effect)
 uint8_t g_outline_object = 0;
@@ -1085,6 +1086,12 @@ void d3d::OpaqueDraws(bool on) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     g_opaque = on;
+}
+
+void d3d::HideDraws(bool on) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    g_hide = on;
 }
 
 void d3d::OutlinesAgain() {
@@ -1883,7 +1890,7 @@ void NoteDepth(uint32_t v, uint32_t from) {
 }
 
 void BackendDraw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
-    if (!g_backend) return;
+    if (!g_backend || g_hide) return;
     if (g_draw_watch) g_draw_watch(g_state, prim, start, count, indices);
     LodNote(prim, count);
     gpu::interp::g_draw_tag = TagOfDraw();

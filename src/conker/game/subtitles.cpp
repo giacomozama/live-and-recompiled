@@ -43,6 +43,7 @@
 
 #include "app/app.h"
 #include "audio/audio.h"
+#include "common/display.h"
 #include "common/keyboard.h"
 #include "common/prompts.h"
 #include "core/input.h"
@@ -625,10 +626,14 @@ X86_FUNC(sub_000E1880) {
         return;
     }
     if (!subtitles::g_on) {
+        // the Hide HUD key hides the bubbles too: drawn as ever (their sizes eased, words measured), left out
+        const bool hide = display::HudHidden();
+        if (hide) display::HideHudBegin();
         subtitles::BubbleDrawing(R32(ctx.esp + 4));
         subtitles::BubbleMeasure(ctx);
         __imp__sub_000E1880(ctx, base);
         subtitles::BubbleDrawing(0);
+        if (hide) display::HideHudEnd();
         return;
     }
     Capture(R32(ctx.esp + 4));

@@ -97,6 +97,10 @@ void SetDrawWatch(DrawWatch watch);
 // title draws see-through, wanted opaque). The commands pushed before are read first. Game thread
 void OpaqueDraws(bool on);
 
+// The draws the title pushes next, until a false, are left out: read off its commands (their state and textures
+// taken as ever) but not drawn (a game's HUD hidden by a key). The commands pushed before are read first. Game thread
+void HideDraws(bool on);
+
 // While gpu::g_outlines is on, the draws the title pushes next carry this outline mark (1 green, 2 red, 3 light
 // blue, 0 none): each that tests and writes depth writes it into the stencil's top two bits where it passes, and every
 // other one that writes depth writes 0 there; see-through ones (no depth written) leave the marks. A draw testing the
