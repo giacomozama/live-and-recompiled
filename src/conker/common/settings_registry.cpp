@@ -9,6 +9,7 @@
 #include "common/cutscenes.h"
 #include "common/display.h"
 #include "common/fur.h"
+#include "common/glow.h"
 #include "common/game_fonts.h"
 #include "common/grass.h"
 #include "common/hoodie_cords.h"
@@ -86,6 +87,7 @@ std::span<const app::Setting> Registry() {
         Setting{"chromatic_aberration", &s.chromatic_aberration, 0, {0, 0, 0, 0}}.Range(0, 100),
         Setting{"ambient_occlusion", &s.ambient_occlusion, 0, {0, 0, 50, 100}}.Range(0, 100),
         Setting{"ambient_occlusion_radius", &s.ambient_occlusion_radius, 30, {50, 50, 50, 50}}.Range(5, 200),
+        Setting{"glow", &glow::g_percent, 100, {100, 100, 100, 100}}.Range(0, 200),  // the game's glow, % of its strength (glow.cpp)
         Setting{"motion_blur", &s.motion_blur, 0, {0, 0, 0, 0}}.Range(0, 100),
 
         // lighting

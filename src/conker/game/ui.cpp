@@ -53,6 +53,7 @@
 #include "common/prompts.h"
 #include "common/reflection.h"
 #include "common/rope.h"
+#include "common/glow.h"
 #include "common/vignette.h"
 #include "common/hud_art.h"
 #include "common/warp.h"
@@ -2674,6 +2675,8 @@ void Draw(double fps) {
                         SettingSlider("ambient_occlusion_reach", &s.ambient_occlusion_radius);
                         Hint("hint_how_far_from_a_surface");
                     }
+                    SettingSlider("glow", &glow::g_percent);
+                    Hint("hint_how_strong_the_game_s_glow");
                     SettingSlider("motion_blur", &s.motion_blur);
                     Hint("hint_blurs_the_picture_as_the");
                 }
