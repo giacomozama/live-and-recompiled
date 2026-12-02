@@ -1,5 +1,5 @@
 // Windows D3D11 backend. Device/swap-chain setup adapted from xboxrecomp's
-// src/d3d/d3d8_device.c (MIT, sp00nznet and contributors). See D3D11-NOTICE.txt.
+// src/d3d/d3d8_device.c (MIT, sp00nznet and contributors). See THIRD_PARTY.txt.
 // Conker's own XDK state, vertex/texture decoders and HLSL translators are retained.
 #ifdef _WIN32
 #include <windows.h>
