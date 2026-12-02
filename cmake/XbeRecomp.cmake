@@ -114,6 +114,15 @@ if(XBE_PDB)
     string(REPLACE "-g0" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 endif()
 
+# the build's version (generated/version.h, cmake/version.cmake): the checkout's `git describe`, read again every build;
+# the settings menu and Setup's window show it. Outside the tools' block below: the game's own host library takes it
+# on Android too
+set(VERSION_H ${CMAKE_BINARY_DIR}/generated/version.h)
+add_custom_target(version_header
+    COMMAND ${CMAKE_COMMAND} -DROOT=${XBE_ROOT_DIR} -DOUT=${VERSION_H} -P ${XBE_ROOT_DIR}/cmake/version.cmake
+    BYPRODUCTS ${VERSION_H}
+    VERBATIM)
+
 if(NOT ANDROID)
 # x86 to C++ recompiler
 file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS ${XBE_ROOT_DIR}/src/recomp/*.cpp)
@@ -127,14 +136,6 @@ add_executable(xbe_symbols ${XBE_ROOT_DIR}/src/symbols/main.cpp)
 target_include_directories(xbe_symbols PRIVATE ${XBE_ROOT_DIR}/src/runtime)
 target_compile_definitions(xbe_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xbe_symbols PRIVATE Zydis tomlplusplus::tomlplusplus)
-
-# the build's version (generated/version.h, cmake/version.cmake): the checkout's `git describe`, read again every build;
-# the settings menu and Setup's window show it
-set(VERSION_H ${CMAKE_BINARY_DIR}/generated/version.h)
-add_custom_target(version_header
-    COMMAND ${CMAKE_COMMAND} -DROOT=${XBE_ROOT_DIR} -DOUT=${VERSION_H} -P ${XBE_ROOT_DIR}/cmake/version.cmake
-    BYPRODUCTS ${VERSION_H}
-    VERBATIM)
 
 # The executables' icon on Windows (src/runtime/app/icon, tools/icon.py): icon.rc compiled by `zig rc` into a .res that
 # Game.exe's link line (and a player kit's, add_xbe_player_kit) and setup-windows.exe's take as an input. Linux
