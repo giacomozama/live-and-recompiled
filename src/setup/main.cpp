@@ -1288,7 +1288,7 @@ const char kOptions[] =
     "                     (default: removed when done; the compiler is always removed)\n"
     "  --portable         keep the game's settings and saves in the game folder (default: the user's folders)\n"
     "  --shortcut         add a desktop icon (Windows) or a launcher in ~/.local/share/applications (Linux,\n"
-    "                     or under $XDG_DATA_HOME) for the game\n"
+    "                     or under $XDG_DATA_HOME) for the game; on a Steam Deck, add it to Steam's library\n"
     "  --debug-features   link the game with the debug features: the XBE_* variables, the F3 to F8 keys and the\n"
     "                     settings menu's Debug tab (default: without them)\n"
     "  --launcher         start the game; when it is not built yet, or was built by another version of Setup or\n"

@@ -14,8 +14,11 @@
 #else
 #include <miniz.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 
 #include "app/icon.h"
 #endif
@@ -98,9 +101,136 @@ bool WritePng(const fs::path& path) {
     return ok;
 }
 
+// Steam's binary VDF: a type byte, a NUL-ended name, then the value
+void Str(std::string& o, const char* key, const std::string& v) {
+    o += '\x01';
+    o += key;
+    o += '\0';
+    o += v;
+    o += '\0';
+}
+
+void Int(std::string& o, const char* key, uint32_t v) {
+    o += '\x02';
+    o += key;
+    o += '\0';
+    for (int i = 0; i < 4; i++) o += char((v >> (8 * i)) & 0xFF);
+}
+
+// the game as an entry of shortcuts.vdf, number `index`
+std::string Entry(unsigned index, const fs::path& exe, const std::string& icon) {
+    std::string quoted = "\"" + exe.string() + "\"";
+    std::string name = "Live & Recompiled";
+    // the id Steam gives a non-Steam game: the CRC of the quoted exe and the name, top bit set
+    std::string key = quoted + name;
+    uint32_t appid = uint32_t(mz_crc32(0, reinterpret_cast<const unsigned char*>(key.data()), key.size())) | 0x80000000u;
+
+    std::string o;
+    o += '\0';
+    o += std::to_string(index);
+    o += '\0';
+    Int(o, "appid", appid);
+    Str(o, "AppName", name);
+    Str(o, "Exe", quoted);
+    Str(o, "StartDir", "\"" + exe.parent_path().string() + "\"");
+    Str(o, "icon", icon);
+    Str(o, "ShortcutPath", "");
+    Str(o, "LaunchOptions", "");
+    Int(o, "IsHidden", 0);
+    Int(o, "AllowDesktopConfig", 1);
+    Int(o, "AllowOverlay", 1);
+    Int(o, "OpenVR", 0);
+    Int(o, "Devkit", 0);
+    Str(o, "DevkitGameID", "");
+    Int(o, "LastPlayTime", 0);
+    o += '\0';
+    o += "tags";
+    o += '\0';
+    o += '\x08';
+    o += '\x08';
+    return o;
+}
+
+// adds the game to one shortcuts.vdf; true when it is there afterwards
+bool AddToVdf(const fs::path& vdf, const fs::path& exe, const std::string& icon, std::string& error) {
+    std::string data;
+    std::error_code ec;
+    if (fs::exists(vdf, ec)) {
+        std::ifstream in(vdf, std::ios::binary);
+        data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (data.size() < 2 || data.compare(data.size() - 2, 2, "\x08\x08") != 0 ||
+            data.compare(0, 11, std::string("\0shortcuts\0", 11)) != 0) {
+            error = vdf.string() + " is not in the form expected";
+            return false;
+        }
+        std::string quoted = "\"" + exe.string() + "\"";
+        if (data.find(std::string("\x01" "Exe\0", 5) + quoted + std::string("\0", 1)) != std::string::npos) return true;
+        fs::copy_file(vdf, vdf.string() + ".bak", fs::copy_options::overwrite_existing, ec);
+        data.resize(data.size() - 2);  // the ends of the list and of the file
+    } else {
+        data = std::string("\0shortcuts\0", 11);
+    }
+    // the next entry number: one past the largest "\0N\0\x02appid" met
+    unsigned next = 0;
+    const std::string tail = std::string("\0", 1) + "\x02" + "appid";
+    for (size_t at = data.find(tail); at != std::string::npos; at = data.find(tail, at + 1)) {
+        size_t start = at;
+        while (start > 0 && data[start - 1] >= '0' && data[start - 1] <= '9') start--;
+        if (start == at || start == 0 || data[start - 1] != '\0') continue;
+        next = std::max(next, unsigned(std::strtoul(data.substr(start, at - start).c_str(), nullptr, 10)) + 1);
+    }
+    data += Entry(next, exe, icon);
+    data += "\x08\x08";
+
+    fs::create_directories(vdf.parent_path(), ec);
+    std::ofstream f(vdf, std::ios::binary | std::ios::trunc);
+    if (!f.write(data.data(), std::streamsize(data.size())) || !f.flush()) {
+        error = "cannot write " + vdf.string();
+        return false;
+    }
+    return true;
+}
+
+// the Steam Deck's way: an entry in each Steam account's library. The file is read when Steam starts, so a Steam
+// that is running shows it after its next start (switching to Game Mode starts it)
+bool AddToSteam(const fs::path& exe, fs::path& made, std::string& error) {
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] != '/') {
+        error = "HOME is not set";
+        return false;
+    }
+    std::error_code ec;
+    fs::path steam;
+    for (const char* rel : {".local/share/Steam", ".steam/steam", ".steam/root"}) {
+        if (fs::is_directory(fs::path(home) / rel / "userdata", ec)) {
+            steam = fs::path(home) / rel;
+            break;
+        }
+    }
+    if (steam.empty()) {
+        error = "Steam has no accounts here yet; sign in to Steam once and run Setup again";
+        return false;
+    }
+    fs::path icon = exe.parent_path() / "icon.png";
+    std::string icon_path = WritePng(icon) ? icon.string() : "";
+    bool any = false;
+    for (const auto& d : fs::directory_iterator(steam / "userdata", ec)) {
+        std::string id = d.path().filename().string();
+        // accounts are numbers; 0 and anonymous are Steam's own
+        if (!d.is_directory() || id.empty() || id == "0" || id.find_first_not_of("0123456789") != std::string::npos) continue;
+        fs::path vdf = d.path() / "config" / "shortcuts.vdf";
+        if (!AddToVdf(vdf, exe, icon_path, error)) return false;
+        made = vdf;
+        any = true;
+    }
+    if (!any) error = "Steam has no accounts here yet; sign in to Steam once and run Setup again";
+    return any;
+}
+
 }  // namespace
 
 bool Add(const fs::path& exe, fs::path& made, std::string& error) {
+    if (OnSteamDeck()) return AddToSteam(exe, made, error);
     // $XDG_DATA_HOME when it is an absolute path, else ~/.local/share, as the base directory spec has it
     const char* data = std::getenv("XDG_DATA_HOME");
     const char* home = std::getenv("HOME");

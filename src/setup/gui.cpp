@@ -30,6 +30,7 @@
 
 #include "app/icon.h"
 #include "setup.h"
+#include "shortcut.h"
 #include "version.h"
 
 namespace fs = std::filesystem;
@@ -525,7 +526,8 @@ int RunWindow(const Options& defaults) {
 #ifdef _WIN32
     const char* shortcut_label = "Add a desktop icon";
 #else
-    const char* shortcut_label = "Add the game to the applications menu";
+    const char* shortcut_label =
+        shortcut::OnSteamDeck() ? "Add the game to Steam" : "Add the game to the applications menu";
 #endif
     u.shortcut = new CheckBox(M, y, W - 2 * M, row_h, shortcut_label);
     u.shortcut->value(defaults.shortcut);
