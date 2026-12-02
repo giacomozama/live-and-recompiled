@@ -55,13 +55,15 @@ endif()
 # Zig reads where libc is from a file named by ZIG_LIBC; the compiler and the linker are started through `cmake -E env`
 # with it set, so a plain ninja run has it too (and CMake's own checks, which read this file again)
 set(XBE_ANDROID_LIBC ${CMAKE_BINARY_DIR}/zig-android-libc.txt)
-file(WRITE ${XBE_ANDROID_LIBC} "include_dir=${XBE_ANDROID_SYSROOT}/usr/include
-sys_include_dir=${XBE_ANDROID_SYSROOT}/usr/include/aarch64-linux-android
-crt_dir=${XBE_ANDROID_SYSROOT}/usr/lib/aarch64-linux-android/${XBE_ANDROID_API}
-msvc_lib_dir=
-kernel32_lib_dir=
-gcc_dir=
-")
+# each line ended by "\n" spelled out: a checkout with Windows line ends (Git's core.autocrlf) put a carriage return
+# at the end of each path, and Zig looked for crtbegin_dynamic.o in a folder whose name ended in one
+file(WRITE ${XBE_ANDROID_LIBC}
+    "include_dir=${XBE_ANDROID_SYSROOT}/usr/include\n"
+    "sys_include_dir=${XBE_ANDROID_SYSROOT}/usr/include/aarch64-linux-android\n"
+    "crt_dir=${XBE_ANDROID_SYSROOT}/usr/lib/aarch64-linux-android/${XBE_ANDROID_API}\n"
+    "msvc_lib_dir=\n"
+    "kernel32_lib_dir=\n"
+    "gcc_dir=\n")
 foreach(lang C CXX)
     set(CMAKE_${lang}_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env ZIG_LIBC=${XBE_ANDROID_LIBC})
     set(CMAKE_${lang}_LINKER_LAUNCHER ${CMAKE_COMMAND} -E env ZIG_LIBC=${XBE_ANDROID_LIBC})
