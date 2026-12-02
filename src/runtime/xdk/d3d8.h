@@ -119,6 +119,13 @@ uint8_t OutlineObject(uint8_t scope);
 // commands pushed before are read first. Game thread
 void OutlinesAgain();
 
+// The next draw the title pushes is a 2D shape the runtime placed on the CPU about (x, y), on the frame as its vertices
+// are, that moves whole with that point (a redrawn speech bubble about its middle): in the pictures frame generation
+// draws between two frames its vertices go part way from where the frame before had id's point, as small sprites'
+// do from their own vertices (interp::MoveVertices). id names the shape from frame to frame: another id (or none the
+// frame before) draws it as the frame has it. The commands pushed before are read first. Game thread
+void MoveWhole(uint32_t id, float x, float y);
+
 // Whether a title's loading screen, about to be drawn into the front buffer, should be drawn. Each one shown is a
 // Present the loader waits on, and those drawn unshown still cost the GPU their whole picture in the first frame
 // after, so none is: the first ask since the last Swap fades the picture to black, later ones keep the window black,

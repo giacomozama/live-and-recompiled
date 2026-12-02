@@ -33,6 +33,7 @@
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "xdk/d3d8.h"
 
 namespace {
 
@@ -135,6 +136,9 @@ struct Bubble {
     std::chrono::steady_clock::time_point turn_at{}, seen_at{};
     std::chrono::steady_clock::time_point at{};  // when it last drew
     uint32_t seen = 0;                           // the frame it last drew in
+    // bumped each time it takes its place at once (a new page, opening again): with the object, names it to frame
+    // generation (d3d::MoveWhole), which draws it moved part way only from a frame with the same
+    uint32_t cuts = 0;
 };
 std::unordered_map<uint32_t, Bubble> g_bubbles;
 uint32_t g_frame = 0;
@@ -547,6 +551,7 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
     const float dt = std::chrono::duration<float>(now - bub.at).count();
     const bool fresh = bub.at == std::chrono::steady_clock::time_point{} || dt > 0.5f || shown < 0.15f || snap;
     const float k = fresh ? 1.0f : 1.0f - std::exp(-std::max(dt, 0.0f) / 0.05f);
+    if (bub.at == std::chrono::steady_clock::time_point{} || dt > 0.5f || snap) bub.cuts++;
     bub.at = now;
     auto ease = [&](float& was, float to) { was += (to - was) * k; };
     ease(bub.width, width), ease(bub.tall, height);
@@ -897,6 +902,11 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
     kernel::W32(kColorOp, kModulate), kernel::W32(kColorArg1, kDiffuse), kernel::W32(kColorArg2, kTexture);
     kernel::W32(kAlphaOp, kModulate), kernel::W32(kAlphaArg1, kDiffuse), kernel::W32(kAlphaArg2, kTexture);
     kernel::W32(kDirty, R32(kDirty) | kDirtyStages);
+    // In the pictures frame generation draws between frames the words, small sprites, go part way from where they
+    // were; the body, too big for that, goes with its middle (capture 160651: the words moved each picture, the body
+    // every other one, sliding under them)
+    const uint32_t id = (g_obj ^ bub.cuts * 0x9E3779B1u) | 1u;
+    d3d::MoveWhole(id, cx, cy);
     const X86Context saved = ctx;
     kernel::CallGuest(ctx, kDrawVerticesUP, {kTriangleList, uint32_t(v.size()), g_vertices, uint32_t(sizeof(Vertex))});
     ctx = saved;

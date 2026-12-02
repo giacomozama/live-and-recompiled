@@ -48,6 +48,10 @@ struct Tag {
     // that weights vertices to registers below the program's palette, reached by a negative a0 (Conker's hoodie
     // cords and zipper pull), so the in-between pictures blend them with the rest
     uint64_t extra_reads = 0;
+    // d3d::MoveWhole: a 2D shape moved whole with its point (move_x, move_y) on the frame, named move_id from frame to
+    // frame (0 none)
+    uint32_t move_id = 0;
+    float move_x = 0, move_y = 0;
 };
 // d3d::SetDrawWatch's watch: extra_reads for the draw it is watching, taken into that draw's tag
 inline uint64_t g_next_extra_reads = 0;

@@ -56,8 +56,9 @@ constexpr size_t kPoolBytes = 32u << 20;
 // resource headers the render thread reads: common, data, lock, format, size
 constexpr uint32_t kHeaderBytes = 20, kHeaderSlot = 32;
 constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a copy is renewed after half a ring
-// guest memory for the 2D draws frame generation moves part way (interp::MoveVertices): their vertices, their headers
-constexpr uint32_t kMoveRing = 1u << 20, kMoveHeaders = 1u << 16;
+// guest memory for the 2D draws frame generation moves part way (interp::MoveVertices): their vertices (a redrawn
+// bubble's up to 65536 of 28 bytes), their headers
+constexpr uint32_t kMoveRing = 4u << 20, kMoveHeaders = 1u << 16;
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 

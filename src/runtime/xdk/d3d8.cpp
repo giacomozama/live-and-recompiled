@@ -682,6 +682,9 @@ void GuestStack(std::array<uint32_t, 10>& out) {
 std::vector<std::pair<uint32_t, uint8_t>> g_hud_scopes;  // d3d::HudScope's, outermost first
 
 bool g_outlines_again = false;  // d3d::OutlinesAgain, for the next draw's tag (TagOfDraw)
+// d3d::MoveWhole's, for the next draw's tag (TagOfDraw); id 0 none
+uint32_t g_move_id = 0;
+float g_move_x = 0, g_move_y = 0;
 
 gpu::interp::Tag TagOfDraw() {
     gpu::interp::Tag t;
@@ -696,6 +699,8 @@ gpu::interp::Tag TagOfDraw() {
         t.hud[i] = g_hud_scopes[g_hud_scopes.size() - 1 - i].first;
     if (!g_hud_scopes.empty()) t.hud_mode = g_hud_scopes.back().second;
     t.outlines = std::exchange(g_outlines_again, false);
+    t.move_id = std::exchange(g_move_id, 0u);
+    t.move_x = g_move_x, t.move_y = g_move_y;
     if (!g_tag.piece) return t;
     uint64_t key = (uint64_t(g_tag.object) << 32 | g_tag.piece) * 0x9E3779B97F4A7C15ull;
     if (g_tag.group) {
@@ -1098,6 +1103,12 @@ void d3d::OutlinesAgain() {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     g_outlines_again = true;
+}
+
+void d3d::MoveWhole(uint32_t id, float x, float y) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    g_move_id = id, g_move_x = x, g_move_y = y;
 }
 
 void d3d::OutlineMark(uint8_t mark) {

@@ -267,6 +267,17 @@ struct Frame {
     std::vector<Snap> snaps;  // with nothing to free: a frame's tens of thousands cleared at once
     std::vector<std::array<float, 4>> values;  // the snaps' constants
     std::vector<uint8_t> raw;                  // their vertices, of those kept (Snap::raw_at)
+    // the shapes moved whole (d3d::MoveWhole): each one's id and point, its first draw's
+    struct MovedWhole {
+        uint32_t id;
+        float x, y;
+    };
+    std::vector<MovedWhole> moves;
+    const MovedWhole* Move(uint32_t id) const {
+        for (const MovedWhole& m : moves)
+            if (m.id == id) return &m;
+        return nullptr;
+    }
     std::vector<uint8_t> indices;              // their indices, of those kept (Snap::idx_at)
     // per material, on its first draw (BuildExtra): the frame before's triangles no draw of it has now, as a
     // triangle list in extra_idx (offset, count of indices), worked out once a frame
@@ -308,6 +319,7 @@ struct Frame {
         snaps.clear();
         values.clear();
         raw.clear();
+        moves.clear();
         indices.clear();
         extra_idx.clear();
         extra_at.clear();
@@ -707,6 +719,8 @@ bool Follows(const Frame& cur, const State& s, const Reads* reads, int32_t& lead
 // untagged draw (a tagged one is a model's, whose mesh stays put) of at most kMoveVertices vertices from one stream,
 // its position floats. XBE_INTERP_VERTICES=0 keeps none
 constexpr uint32_t kMoveVertices = 64;
+// a shape moved whole with its point (d3d::MoveWhole: a redrawn speech bubble, a thought's cloud some 25000)
+constexpr uint32_t kMoveWholeVertices = 65536;
 bool Moving() {
     static const bool on = [] {
         const char* e = diag::Env("XBE_INTERP_VERTICES");
@@ -747,7 +761,8 @@ void KeepIndices(Frame& cur, Snap& sn, const State& s, uint32_t prim, uint32_t c
 }
 
 void KeepVertices(Frame& cur, Snap& sn, const State& s, uint32_t start, uint32_t count, const uint8_t* indices) {
-    if ((sn.tag.key && !sn.tag.group) || !count || !Moving() || count > (indices ? 6 * kMoveVertices : kMoveVertices)) return;
+    const uint32_t most = sn.tag.move_id ? kMoveWholeVertices : kMoveVertices;
+    if ((sn.tag.key && !sn.tag.group) || !count || !Moving() || count > (indices ? 6 * most : most)) return;
     InputAt at;
     if (!InputPlace(s, 0, at) || !at.alone || (at.type & 15) != 2 || !(at.type >> 4) || (at.type >> 4) > 4 ||
         !at.stride || at.stride > 0xFFFF || at.offset + (at.type >> 4) * 4 > at.stride)
@@ -762,7 +777,7 @@ void KeepVertices(Frame& cur, Snap& sn, const State& s, uint32_t start, uint32_t
         }
         first = s.base_vertex + lo, last = s.base_vertex + hi;
     }
-    if (last - first >= kMoveVertices) return;
+    if (last - first >= most) return;
     uint32_t va = mem::VirtualFromPhysical(kernel::R32(s.streams[at.stream].vb + kResData));
     uint32_t bytes = (last - first + 1) * at.stride;
     sn.raw_at = uint32_t(cur.raw.size());
@@ -922,7 +937,7 @@ void Settle(const Frame& prev, Frame& cur) {
     for (uint32_t n = 0; n < cur.snaps.size(); n++) {
         Snap& sn = cur.snaps[n];
         sn.from = sn.paired = -1;
-        if (!sn.verts) continue;
+        if (!sn.verts || sn.tag.move_id) continue;  // moved by its point (MoveVertices), touching nothing
         const Snap* was = MovedFrom(prev, cur, n);
         SpriteBox box;
         sn.still = was ? Judge(prev, cur, sn, *was, box) : "";
@@ -956,6 +971,7 @@ void Draw(const State& s, bool same, const Tag& tag, uint32_t prim, uint32_t sta
           const uint8_t* indices) {
     Frame& cur = g_frames[g_cur];
     if (tag.key && !tag.group) cur.tags.Prefetch(tag.key);  // looked up after the work below
+    if (tag.move_id && !cur.Move(tag.move_id)) cur.moves.push_back({tag.move_id, tag.move_x, tag.move_y});
     int32_t leader = -1;
     const Reads* reads = ReadsOf(s, tag.extra_reads);
     std::bitset<192> stale = Stale(s, reads);
@@ -2608,16 +2624,39 @@ void MoveRing(uint32_t data, uint32_t data_size, uint32_t headers, uint32_t head
     g_move_headers = headers, g_move_headers_size = headers_size;
 }
 
+// a shape's move part way (d3d::MoveWhole), on the frame
+struct Shift {
+    float dx = 0, dy = 0;
+    bool on = false;
+};
+
 bool MoveVertices(uint32_t n, float t, Blended how, State& s, uint32_t& start, Undo& undo) {
     const Frame& cur = g_frames[g_cur];
     const Frame& prev = g_frames[g_cur ^ 1];
-    if (!g_move_data || n >= cur.snaps.size() || how == Blended::kNotFound || how == Blended::kJumped) return false;
+    if (!g_move_data || n >= cur.snaps.size() || how == Blended::kJumped) return false;
     const Snap& sn = cur.snaps[n];
     if (!sn.verts) return false;
+    // A shape moved whole with its point (d3d::MoveWhole): its vertices as the frame has them, off by where the frame
+    // before had the point, part way. Found or not: a redrawn bubble's draws, constants alike, pair with any 2D draw.
+    // The words over it are small sprites moved part way from their own: with the body left at 60, they slid across it
+    const Shift shift = [&] {
+        Shift no{};
+        if (!sn.tag.move_id) return no;
+        const Frame::MovedWhole* a = prev.Move(sn.tag.move_id);
+        const Frame::MovedWhole* b = cur.Move(sn.tag.move_id);
+        if (!a || !b) return no;
+        const float dx = (a->x - b->x) * (1 - t), dy = (a->y - b->y) * (1 - t);
+        // further than the bubbles' cut to another speaker (bubbles.cpp kJump): a shape shown somewhere else
+        constexpr float kJump = 40.0f;
+        if (!std::isfinite(dx + dy) || std::hypot(a->x - b->x, a->y - b->y) > kJump) return no;
+        return Shift{dx, dy, true};
+    }();
+    if (sn.tag.move_id && !shift.on) return false;
+    if (!shift.on && how == Blended::kNotFound) return false;
     // judged before the frame's pictures (Settle); a draw held, or with nothing to move, is drawn as the frame has it
     const Snap* was = sn.from >= 0 ? &prev.snaps[size_t(sn.from)] : nullptr;
     bool watch = g_pass.on && Watched(ProgramOf(s));
-    if (!was || sn.still) {
+    if (!shift.on && (!was || sn.still)) {
         if (watch && was && sn.still && *sn.still) {
             char line[160];
             snprintf(line, sizeof(line), "\n    draw %u program %016llX: %u vertices kept as the frame has them: %s", n,
@@ -2627,8 +2666,8 @@ bool MoveVertices(uint32_t n, float t, Blended how, State& s, uint32_t& start, U
         return false;
     }
     uint32_t comps = sn.type >> 4;
-    const uint8_t* a = prev.raw.data() + was->raw_at + sn.offset;
     const uint8_t* b = cur.raw.data() + sn.raw_at + sn.offset;
+    const uint8_t* a = shift.on ? b : prev.raw.data() + was->raw_at + sn.offset;
     std::array<float, 4> step{}, lo{}, hi{};
     // this frame's vertices with their positions part way, and a header of the stream's pointing at them
     uint32_t bytes = sn.verts * sn.stride, room = (bytes + 63) & ~63u;
@@ -2645,9 +2684,10 @@ bool MoveVertices(uint32_t n, float t, Blended how, State& s, uint32_t& start, U
             float x, y;
             std::memcpy(&x, a + v * sn.stride + c * 4, 4);
             std::memcpy(&y, b + v * sn.stride + c * 4, 4);
-            float z = x + (y - x) * t;
+            const float by = c == 0 ? shift.dx : c == 1 ? shift.dy : 0.0f;  // a shape's, its point's move part way
+            float z = shift.on ? y + by : x + (y - x) * t;
             std::memcpy(out + v * sn.stride + sn.offset + c * 4, &z, 4);
-            if (!v) step[c] = y - x, lo[c] = hi[c] = y;
+            if (!v) step[c] = shift.on ? -by : y - x, lo[c] = hi[c] = y;
             lo[c] = std::min(lo[c], y), hi[c] = std::max(hi[c], y);
         }
     State::Stream& st = s.streams[sn.stream];
@@ -2662,7 +2702,14 @@ bool MoveVertices(uint32_t n, float t, Blended how, State& s, uint32_t& start, U
     else start -= sn.first;
     if (g_pass.on) {
         g_pass.moved++;
-        if (watch) {
+        if (watch && shift.on) {
+            char line[200];
+            snprintf(line, sizeof(line),
+                     "\n    draw %u program %016llX: %u vertices moved whole with their point (%08X), off by (%g %g) at "
+                     "t %g",
+                     n, (unsigned long long)ProgramOf(s), sn.verts, sn.tag.move_id, shift.dx, shift.dy, t);
+            g_pass.watched += line;
+        } else if (watch) {
             char line[320];
             int32_t lead = sn.leader < 0 ? int32_t(n) : sn.leader;
             snprintf(line, sizeof(line),
