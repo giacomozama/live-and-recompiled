@@ -23,13 +23,14 @@ set_source_files_properties(${XBE_GAME_SRC}/common/prompts.cpp ${XBE_GAME_SRC}/c
 
 # the redrawn HUD art's pictures: rasterized from the SVGs under src/conker/common/hud_art/svg by tools/hud_art.py
 # (resvg, numpy and Pillow) into the build folder, never committed; hud_art.cpp embeds them through the art.inc there.
+# Python runs with -E -P, not -I, so numpy and Pillow from pip install --user (the user site) are found too.
 # A player kit carries them in its prebuilt host library
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(RESVG resvg REQUIRED)
 set(HUD_ART_DIR ${CMAKE_BINARY_DIR}/generated/hud_art)
 file(GLOB_RECURSE HUD_ART_SVGS CONFIGURE_DEPENDS ${XBE_GAME_SRC}/common/hud_art/svg/*.svg)
 add_custom_command(OUTPUT ${HUD_ART_DIR}/art.inc
-    COMMAND ${CMAKE_COMMAND} -E env "PATH=$ENV{PATH}" ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/hud_art.py ${HUD_ART_DIR}
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=$ENV{PATH}" ${Python3_EXECUTABLE} -E -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/hud_art.py ${HUD_ART_DIR}
     DEPENDS ${HUD_ART_SVGS} ${CMAKE_CURRENT_SOURCE_DIR}/tools/hud_art.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/sight_glow.py
     COMMENT "Rasterizing the redrawn HUD art"
     VERBATIM)
