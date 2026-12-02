@@ -2429,3 +2429,53 @@ X86_FUNC(sub_000808F0) {
     }
     __imp__sub_000808F0(ctx, base);
 }
+
+// The main menu's boards Game 1 to 3 are titled by callbacks (0x204E80, 0x204EE0, 0x204F40, cdecl: the element, the
+// address of the text buffer's pointer, the colour) that copy their slot's found save's name ([[0x84B120 + 4 slot]+8]),
+// else the slot's name in the current language ([record+0x2C4], what an empty slot shows). A save is named in the
+// language it was made in, so one made in English still said "Game 1" in German. After the game's copy the title is
+// the language's name always; the save keeps its own (0x352EB0 finds slot and language by it, the folders follow
+// it). In Japanese ([0x7FA1DC] 2) the slot's own name is "Game 1" too: ゲーム 1 to 3, the game's word. (After Conker: Live &
+// Recompiled's fix.)
+namespace {
+void SlotTitle(uint32_t slot, uint32_t pbuf, uint8_t* base) {
+    using kernel::R32;
+    const uint32_t dst = GuestRam(pbuf) ? R32(pbuf) : 0, rec = R32(0x84B120 + 4 * slot);
+    if (!GuestRam(dst) || !GuestRam(rec)) return;
+    auto put = [&](uint32_t i, uint16_t c) { std::memcpy(base + dst + 2 * i, &c, 2); };
+    if (R32(0x7FA1DC) == 2) {
+        static const uint16_t jp[] = {0x30B2, 0x30FC, 0x30E0, ' '};  // ゲーム
+        for (uint32_t i = 0; i < 4; i++) put(i, jp[i]);
+        put(4, uint16_t('1' + slot));
+        put(5, 0);
+        return;
+    }
+    const uint32_t src = R32(rec + 0x2C4);
+    if (!GuestRam(src) || !kernel::R16(src)) return;
+    for (uint32_t i = 0; i < 31; i++) {
+        const uint16_t c = kernel::R16(src + 2 * i);
+        put(i, c);
+        if (!c) return;
+    }
+    put(31, 0);
+}
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00204E80);
+X86_FUNC(sub_00204E80) {
+    const uint32_t pbuf = kernel::R32(ctx.esp + 8);
+    __imp__sub_00204E80(ctx, base);
+    SlotTitle(0, pbuf, base);
+}
+X86_EXTERN_FUNC(__imp__sub_00204EE0);
+X86_FUNC(sub_00204EE0) {
+    const uint32_t pbuf = kernel::R32(ctx.esp + 8);
+    __imp__sub_00204EE0(ctx, base);
+    SlotTitle(1, pbuf, base);
+}
+X86_EXTERN_FUNC(__imp__sub_00204F40);
+X86_FUNC(sub_00204F40) {
+    const uint32_t pbuf = kernel::R32(ctx.esp + 8);
+    __imp__sub_00204F40(ctx, base);
+    SlotTitle(2, pbuf, base);
+}
