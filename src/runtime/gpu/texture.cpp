@@ -454,10 +454,18 @@ void MarkDirty(uint32_t res) {
     g_dirty[data] = ++g_epoch;
 }
 
+// the epoch every address had at the last MarkAllDirty, below any it was given after
+static uint64_t g_all_epoch = 0;
+
 uint64_t DirtyEpoch(uint32_t data) {
     std::lock_guard<std::mutex> lock(g_dirty_lock);
     auto it = g_dirty.find(data);
-    return it == g_dirty.end() ? 0 : it->second;
+    return it == g_dirty.end() ? g_all_epoch : std::max(it->second, g_all_epoch);
+}
+
+void MarkAllDirty() {
+    std::lock_guard<std::mutex> lock(g_dirty_lock);
+    g_all_epoch = ++g_epoch;
 }
 
 std::atomic<bool> g_font_atlases{false};

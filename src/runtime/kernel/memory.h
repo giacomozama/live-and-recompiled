@@ -1,6 +1,13 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <vector>
+
+namespace serial {
+class Writer;
+class Reader;
+}  // namespace serial
 
 namespace mem {
 
@@ -14,6 +21,8 @@ constexpr uint32_t kKernelDataBase = 0x80000000;   // first physical megabyte ho
 constexpr uint32_t kKernelDataSize = 0x00100000;
 constexpr uint32_t kSystemBase = 0xB0000000;       // pool, system memory, thread blocks
 constexpr uint32_t kSystemSize = 0x10000000;
+constexpr uint32_t kHostBase = 0xC0000000;         // the host's own blocks (AllocHost*), which no state touches
+constexpr uint32_t kHostSize = 0x10000000;
 constexpr uint32_t kStackBase = 0xD0000000;
 constexpr uint32_t kStackSize = 0x10000000;
 constexpr uint32_t kGpuRegisterBase = 0xFD000000;  // NV2A register window, backed by scratch
@@ -47,11 +56,29 @@ uint32_t AllocationSize(uint32_t va);  // any allocator, 0 if unknown
 uint32_t AllocSystem(uint32_t size, uint32_t align = 16);
 void FreeSystem(uint32_t va);
 
+// Blocks the host makes for itself (stand-in textures, vertex copies, rings, cached headers), not the title's, in a
+// range of their own (kHostBase) that save states neither copy nor put back, so a block made after a save never
+// sits where the state has the title's. Not physical memory: their addresses go into headers as they are
+// (PhysicalFromVirtual and VirtualFromPhysical pass them through). Freed with FreeSystem or FreeContiguous
+uint32_t AllocHostSystem(uint32_t size, uint32_t align = 16);
+uint32_t AllocHostContiguous(uint32_t size);
+
 uint32_t AllocStack(uint32_t size);  // returns the top, guard below the bottom
 void FreeStack(uint32_t top);
 
 uint32_t PhysicalFromVirtual(uint32_t va);
 uint32_t VirtualFromPhysical(uint32_t pa);
+
+// Save states (app/savestate.cpp): every page the guest can reach (the committed ones, physical memory, the GPU
+// and APU register windows, all-zero pages left out) and the allocators' books. Load puts them back: pages committed
+// since are decommitted, pages committed then and not now committed again. The keep ranges (the host threads' stacks
+// and blocks) keep their bytes and stay allocated; the host's own range is not touched. False, nothing changed, when
+// the state's memory part doesn't read whole. Both with no guest code running.
+struct KeepRange {
+    uint32_t va, size;
+};
+void Save(serial::Writer& w, size_t* bytes = nullptr);
+bool Load(serial::Reader& r, const std::vector<KeepRange>& keep);
 
 struct Stats {
     uint32_t total_pages, available_pages, virtual_committed, contiguous_used, system_used;

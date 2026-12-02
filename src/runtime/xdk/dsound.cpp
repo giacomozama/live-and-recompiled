@@ -18,6 +18,7 @@
 #include "kernel/memory.h"
 #include "xbe/xbe.h"
 #include "xdk/d3d8.h"
+#include "core/serial.h"
 #include "xdk/dsfx.h"
 #include "xdk/dsound.h"
 #include "xdk/hle.h"
@@ -1139,6 +1140,8 @@ void Start() {
         constexpr int64_t kPumpMs = 250;
         for (;;) {
             std::vector<Done> done;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));  // a save state waiting on the gate gets it
+            GuestGateHold gate;  // taken before the lock, as a save state takes them
             {
                 std::unique_lock<std::recursive_mutex> lock(g_lock);
                 g_done_cv.wait_for(lock, std::chrono::milliseconds(50));
@@ -1307,6 +1310,68 @@ void dsound::SetVoice3d(uint32_t obj, uint32_t changed, const Voice3dTerms& t) {
         v->pan3d = std::sin(t.azimuth * 3.14159265f / 180.0f);
     }
     if (changed & k3dFilter) std::copy(t.filter, t.filter + 2, h.filter);
+}
+
+// save states: a voice field by field; a field added to Voice is to be added to the list too, which the size check
+// is there to say. Its submix is the render's scratch and starts empty
+static_assert(sizeof(Voice) == 2352, "Voice changed: save its new fields in kVoiceFields");
+#define VOICE_FIELDS(X)                                                                                               \
+    X(obj) X(stream) X(refs) X(tag) X(channels) X(bits) X(align) X(rate) X(data) X(bytes) X(loop_start) X(loop_len)    \
+    X(play_start) X(play_len) X(owned) X(playing) X(looping) X(paused) X(sync) X(active) X(ending) X(hold) X(starved)  \
+    X(flushing) X(releasing) X(released) X(pos) X(has_pitch) X(pitch) X(flags) X(max_packets) X(callback) X(context)  \
+    X(volume) X(headroom) X(nbins) X(bin) X(bin_mb) X(mixin) X(out) X(is3d) X(mode) X(p) X(min_dist) X(max_dist)      \
+    X(calc3d) X(pan3d) X(t3d) X(energy) X(recent) X(fed) X(done) X(born) X(lp) X(ea) X(ef) X(lfo) X(fmode) X(fc) X(fq) \
+    X(svf) X(tick) X(amp_from) X(amp_to) X(mod_pitch) X(mod_fc) X(in_release) X(rel_speed) X(rel_at) X(rel_polls)     \
+    X(rel_late) X(stop_polls) X(win) X(win_fill) X(win_f) X(win_seen) X(block) X(decoded)
+
+void dsound::Save(serial::Writer& w) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    w.Tag("DSN1");
+    w.Pod(uint32_t(g_voices.size()));
+    for (auto& [key, v] : g_voices) {
+        w.Pod(key);
+#define SAVE_FIELD(f) w.Pod(v.f);
+        VOICE_FIELDS(SAVE_FIELD)
+#undef SAVE_FIELD
+        w.Pod(uint32_t(v.packets.size()));
+        for (const Packet& p : v.packets) w.Pod(p);
+        w.Vec(v.curve);
+    }
+    w.Pod(g_listener), w.Pod(g_front), w.Pod(g_top);
+    w.Pod(uint32_t(g_done.size()));
+    for (const Done& d : g_done) w.Pod(d);
+    w.Pod(g_bin_headroom);
+    dsfx::Save(w);
+}
+
+bool dsound::Load(serial::Reader& r) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!r.Tag("DSN1")) return false;
+    std::map<uint32_t, Voice> voices;
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+        Voice& v = voices[r.Pod<uint32_t>()];
+#define LOAD_FIELD(f) r.Pod(v.f);
+        VOICE_FIELDS(LOAD_FIELD)
+#undef LOAD_FIELD
+        for (uint32_t m = r.Pod<uint32_t>(), k = 0; k < m && r.ok(); k++) v.packets.push_back(r.Pod<Packet>());
+        r.Vec(v.curve);
+        v.win_fill = -1;  // the resampler starts its window afresh
+        v.block = -1;
+    }
+    float listener[3], front[3], top[3];
+    r.Pod(listener), r.Pod(front), r.Pod(top);
+    std::deque<Done> done;
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) done.push_back(r.Pod<Done>());
+    std::array<uint8_t, kBins> headroom;
+    r.Pod(headroom);
+    if (!r.ok() || !dsfx::Load(r)) return false;
+    g_voices = std::move(voices);
+    std::copy(listener, listener + 3, g_listener);
+    std::copy(front, front + 3, g_front);
+    std::copy(top, top + 3, g_top);
+    g_done = std::move(done);
+    g_bin_headroom = headroom;
+    return true;
 }
 
 void dsound::LogState() {

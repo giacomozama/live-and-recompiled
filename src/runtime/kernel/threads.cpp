@@ -26,13 +26,22 @@ std::atomic<uint32_t> g_next_id{0x10};
 constexpr uint32_t kKpcrSize = 0x400;
 constexpr uint32_t kEthreadSize = 0x200;
 
-void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size) {
+// host: a host thread's (StartHostThread), in the host's own range, which save states leave alone: one made at
+// another moment in another session never lands where a state has the title's memory
+void SetupGuestBlocks(Thread& t, uint32_t stack_size, uint32_t tls_size, bool host = false) {
     stack_size = std::max<uint32_t>(stack_size, 0x10000);
     tls_size = (tls_size + 3) & ~3u;
-    t.stack_top = mem::AllocStack(stack_size + tls_size + 0x1000);
+    if (host) {
+        const uint32_t total = (stack_size + tls_size + 0x1000 + 0xFFF) & ~0xFFFu;
+        t.stack_top = mem::AllocHostContiguous(total) + total;
+        t.kpcr = mem::AllocHostSystem(kKpcrSize, 64);
+        t.ethread = mem::AllocHostSystem(kEthreadSize, 64);
+    } else {
+        t.stack_top = mem::AllocStack(stack_size + tls_size + 0x1000);
+        t.kpcr = mem::AllocSystem(kKpcrSize, 64);
+        t.ethread = mem::AllocSystem(kEthreadSize, 64);
+    }
     t.stack_size = stack_size;
-    t.kpcr = mem::AllocSystem(kKpcrSize, 64);
-    t.ethread = mem::AllocSystem(kEthreadSize, 64);
     // TLS sits at the top of the stack: StackBase + tls_index * 4 must equal TlsData
     t.tls = t.stack_top - tls_size;
     uint32_t k = t.kpcr;
@@ -132,6 +141,18 @@ std::vector<ThreadRef> Threads() {
     return g_threads;
 }
 
+static std::vector<ThreadRef> g_host_threads;  // under g_threads_lock
+
+std::vector<ThreadRef> HostThreads() {
+    std::lock_guard<std::mutex> lock(g_threads_lock);
+    return g_host_threads;
+}
+
+std::shared_timed_mutex& GuestGate() {
+    static std::shared_timed_mutex m;
+    return m;
+}
+
 struct StartInfo {
     uint32_t system_routine, start_routine, start_context;
 };
@@ -145,6 +166,7 @@ ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_r
     SetupGuestBlocks(*t, stack_size, tls_size);
     Bind(t, t->ethread);
     if (suspended) t->suspend = 1;
+    t->start = start_routine;  // the title's own routine; a system routine is the XAPI's startup around it
     std::lock_guard<std::mutex> lock(g_start_lock);
     g_start[t.get()] = {system_routine, start_routine, start_context};
     return t;
@@ -186,8 +208,13 @@ void StartThread(ThreadRef t) {
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
     auto t = std::make_shared<Thread>();
     t->id = g_next_id.fetch_add(4);
-    SetupGuestBlocks(*t, 0x20000, 0x100);
+    t->host_name = name;
+    SetupGuestBlocks(*t, 0x20000, 0x100, true);
     Bind(t, t->ethread);
+    {
+        std::lock_guard<std::mutex> lock(g_threads_lock);
+        g_host_threads.push_back(t);
+    }
     std::string n = name;
     Spawn([t, fn, n] {
         t_current = t;

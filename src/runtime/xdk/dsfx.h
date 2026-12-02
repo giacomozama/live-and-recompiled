@@ -7,6 +7,11 @@
 // state sizes and replaced by a host version that reads its parameters from the same state words its DSP code reads
 // (loaded from the image, changed by SetEffectData), so the routing and levels are the image's own. The reverb is
 // the exception: its host version is driven by the I3DL2 listener instead. Callers hold dsound's lock.
+namespace serial {
+class Writer;
+class Reader;
+}  // namespace serial
+
 namespace dsfx {
 
 constexpr uint32_t kFrame = 32;  // samples per GP frame
@@ -38,5 +43,9 @@ struct I3dl2 {
     float reverb_delay, diffusion, density, hf_reference;
 };
 void SetI3dl2(const I3dl2& listener);
+
+// save states: the effects' host state; Load false, nothing changed, when it doesn't read whole. Under dsound's lock
+void Save(serial::Writer& w);
+bool Load(serial::Reader& r);
 
 }  // namespace dsfx

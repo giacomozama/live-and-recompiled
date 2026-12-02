@@ -877,7 +877,7 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
         if (!std::exchange(told, true)) LOGR("bubbles: %zu vertices, room for %u: not drawn", v.size(), kCapacity);
         return;
     }
-    if (!g_vertices) g_vertices = mem::AllocSystem(kCapacity * sizeof(Vertex));
+    if (!g_vertices) g_vertices = mem::AllocHostSystem(kCapacity * sizeof(Vertex));
     if (!g_vertices) return;
     std::memcpy(mem::Base() + g_vertices, v.data(), v.size() * sizeof(Vertex));
     // colour and alpha from the vertices, times the texture's middle: the speech bubble's body's (a thought's body's
@@ -1206,7 +1206,7 @@ uint32_t KeyText(uint32_t obj) {
     }
     if (raw != g_key_raw) g_key_raw = raw, g_key_done = subtitles::KeyboardText(raw);
     if (g_key_done == raw || g_key_done.size() + 1 > kKeyTextChars) return 0;
-    if (!g_key_text) g_key_text = mem::AllocSystem(kKeyTextChars * 2);
+    if (!g_key_text) g_key_text = mem::AllocHostSystem(kKeyTextChars * 2);
     if (!g_key_text) return 0;
     std::memcpy(mem::Base() + g_key_text, g_key_done.data(), g_key_done.size() * 2);
     std::memset(mem::Base() + g_key_text + g_key_done.size() * 2, 0, 2);
@@ -1233,7 +1233,7 @@ X86_FUNC(sub_000DFD90) {
     }
     std::u16string done = subtitles::KeyboardText(raw);
     if (done == raw || done.size() + 2 > kKeyTextChars) return __imp__sub_000DFD90(ctx, base);
-    if (!g_wrap_text) g_wrap_text = mem::AllocSystem(kKeyTextChars * 2);
+    if (!g_wrap_text) g_wrap_text = mem::AllocHostSystem(kKeyTextChars * 2);
     if (!g_wrap_text) return __imp__sub_000DFD90(ctx, base);
     done.push_back(char16_t(0xBD)), done.push_back(0);  // ended as the page was, at the paragraph
     std::memcpy(mem::Base() + g_wrap_text, done.data(), done.size() * 2);

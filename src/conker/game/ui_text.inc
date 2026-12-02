@@ -1645,6 +1645,43 @@ constexpr Line kLines[] = {
      "Muestra la pantalla tal como la ve una persona con una deficiencia de la visión del color: sin conos rojos (protanopía), sin conos verdes (deuteranopía), sin conos azules (tritanopía) o sin color. Este menú conserva sus colores. No se guarda.",
      "Mostra lo schermo come lo vede chi ha una deficienza della visione dei colori: senza coni rossi (protanopia), senza coni verdi (deuteranopia), senza coni blu (tritanopia) o senza alcun colore. Questo menu mantiene i suoi colori. Non viene salvato.",
      "色覚特性のある人の見え方で画面を表示します：赤錐体なし（1型）、緑錐体なし（2型）、青錐体なし（3型）、または色なし。このメニューの色は変わりません。保存されません。"},
+    {"save_states", "Save states", "Speicherstände", "Sauvegardes d'état", "Estados guardados", "Salvataggi di stato",
+     "ステートセーブ"},
+    {"save_state", "Save state", "Zustand speichern", "Sauvegarder l'état", "Guardar estado", "Salva stato",
+     "ステートセーブ"},
+    {"load_state", "Load state", "Zustand laden", "Charger l'état", "Cargar estado", "Carica stato", "ステートロード"},
+    {"warning_save_states", "A saved state only loads in the very same version of the game that saved it.",
+     "Ein gespeicherter Zustand lädt nur in genau der Version des Spiels, die ihn gespeichert hat.",
+     "Un état sauvegardé ne se charge que dans la même version exacte du jeu qui l'a sauvegardé.",
+     "Un estado guardado solo se carga en la misma versión exacta del juego que lo guardó.",
+     "Uno stato salvato si carica solo nella stessa identica versione del gioco che lo ha salvato.",
+     "セーブしたステートは、セーブしたときとまったく同じバージョンのゲームでのみロードできます。"},
+    {"hint_save_state", "Save your spot in the game and come back to it whenever you like. Pick a slot, then press Save or "
+     "Load. F5 saves and F6 loads the picked slot without opening this menu. Not available in a multiplayer match.",
+     "Speichere deine Stelle im Spiel und kehre jederzeit dorthin zurück. Wähle einen Platz und drücke Speichern oder "
+     "Laden. F5 speichert und F6 lädt den gewählten Platz, ohne dieses Menü zu öffnen. Nicht in einem "
+     "Mehrspieler-Match verfügbar.",
+     "Sauvegarde ton point dans le jeu et reviens-y quand tu veux. Choisis un emplacement, puis appuie sur Sauvegarder "
+     "ou Charger. F5 sauvegarde et F6 charge l'emplacement choisi sans ouvrir ce menu. Indisponible en match "
+     "multijoueur.",
+     "Guarda tu punto en el juego y vuelve a él cuando quieras. Elige una ranura y pulsa Guardar o Cargar. F5 guarda y "
+     "F6 carga la ranura elegida sin abrir este menú. No disponible en una partida multijugador.",
+     "Salva il tuo punto nel gioco e tornaci quando vuoi. Scegli uno slot, poi premi Salva o Carica. F5 salva e F6 "
+     "carica lo slot scelto senza aprire questo menu. Non disponibile in una partita multigiocatore.",
+     "ゲームの今の場所をセーブして、いつでもそこに戻れます。スロットを選んで、セーブかロードを押してください。F5で選んだスロットにセーブ、F6でロードでき、このメニューを開く必要はありません。マルチプレイの対戦中は使えません。"},
+    {"state_saved", "State saved to slot %d", "Zustand in Platz %d gespeichert", "État sauvegardé dans l'emplacement %d",
+     "Estado guardado en la ranura %d", "Stato salvato nello slot %d", "スロット%dにステートをセーブしました"},
+    {"state_loaded", "State loaded from slot %d", "Zustand aus Platz %d geladen", "État chargé depuis l'emplacement %d",
+     "Estado cargado de la ranura %d", "Stato caricato dallo slot %d", "スロット%dからステートをロードしました"},
+    {"no_state_saved", "Slot %d is empty", "Platz %d ist leer", "L'emplacement %d est vide", "La ranura %d está vacía",
+     "Lo slot %d è vuoto", "スロット%dは空です"},
+    {"state_not_saved", "State not saved to slot %d", "Zustand nicht in Platz %d gespeichert",
+     "État non sauvegardé dans l'emplacement %d", "Estado no guardado en la ranura %d", "Stato non salvato nello slot %d",
+     "スロット%dにステートをセーブできませんでした"},
+    {"state_not_loaded", "State in slot %d not loaded here", "Zustand aus Platz %d hier nicht geladen",
+     "État de l'emplacement %d non chargé ici", "Estado de la ranura %d no cargado aquí",
+     "Stato dello slot %d non caricato qui", "スロット%dのステートはここではロードできません"},
+    {"empty_slot", "Empty", "Leer", "Vide", "Vacía", "Vuoto", "空き"},
     {"warp", "Warp",
      "Warp",
      "Téléportation",

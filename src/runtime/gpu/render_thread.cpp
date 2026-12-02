@@ -168,9 +168,9 @@ class Threaded final : public Backend {
 public:
     explicit Threaded(std::unique_ptr<Backend> inner)
         : inner_(std::move(inner)), ranges_(StateRanges()), word_kinds_(WordKinds()) {
-        ring_ = mem::AllocSystem(kHeaderRing, 64);
-        interp::MoveRing(mem::AllocContiguous(kMoveRing, 0, 0xFFFFFFFF, 0x1000), kMoveRing,
-                         mem::AllocSystem(kMoveHeaders, 64), kMoveHeaders);
+        ring_ = mem::AllocHostSystem(kHeaderRing, 64);
+        interp::MoveRing(mem::AllocHostContiguous(kMoveRing), kMoveRing,
+                         mem::AllocHostSystem(kMoveHeaders, 64), kMoveHeaders);
         cur_ = NewBatch();
         std::thread([this] { Run(); }).detach();
         if (RecordAside()) std::thread([this] { RecordLoop(); }).detach();

@@ -500,7 +500,7 @@ void ConkerMedBeams(X86Context& ctx, uint8_t* base) {
     if (verts.empty()) return;
     if (trace) LOGR("medbeam: drawing %zu vertices in view %u", verts.size(), view);
 
-    if (!g_vertices) g_vertices = mem::AllocSystem(kCapacity);
+    if (!g_vertices) g_vertices = mem::AllocHostSystem(kCapacity);
     if (!g_vertices) return;
     if (verts.size() > kCapacity / sizeof(Vertex)) verts.resize(kCapacity / sizeof(Vertex) / 3 * 3);
     const uint32_t bytes = uint32_t(verts.size() * sizeof(Vertex));

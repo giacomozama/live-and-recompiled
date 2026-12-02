@@ -19,6 +19,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "app/savestate.h"
+#include "core/serial.h"
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/input.h"
@@ -54,7 +56,7 @@ uint32_t GuestText(const char* s) {
         else if (c >= 0xC0 && p[0]) c = char16_t((c & 0x1F) << 6 | (p[0] & 0x3F)), p += 1;
         text += c;
     }
-    const uint32_t va = mem::AllocSystem(uint32_t(text.size() + 1) * 2);
+    const uint32_t va = mem::AllocHostSystem(uint32_t(text.size() + 1) * 2);
     for (size_t i = 0; i <= text.size(); i++) kernel::G<uint16_t>(va + uint32_t(i) * 2) = text.c_str()[i];
     return va;
 }
@@ -146,7 +148,7 @@ void ConkerOnlineItems(X86Context& ctx, uint8_t* base) {
     if (!g_online_items) {
         uint32_t n = 0;
         while (R32(kOnlineItems + n * 12)) n++;
-        const uint32_t list = mem::AllocSystem((n + 2) * 12);
+        const uint32_t list = mem::AllocHostSystem((n + 2) * 12);
         for (uint32_t k = 0; k < n * 12; k += 4) W32(list + k, R32(kOnlineItems + k));
         const uint32_t options = list + n * 12;
         W32(options, kOnlineOptionsSlot);
@@ -584,6 +586,28 @@ struct ButtonIcon {
 };
 std::mutex g_button_icon_lock;
 std::unordered_map<uint32_t, ButtonIcon> g_button_icons;  // by the D3D texture, under g_button_icon_lock
+// a save state: the icons as they were where the state was saved
+[[maybe_unused]] const bool g_button_icons_saved =
+    (savestate::Register(
+         "BICN",
+         [](serial::Writer& w) {
+             std::lock_guard lock(g_button_icon_lock);
+             w.Pod(uint32_t(g_button_icons.size()));
+             for (auto& [tex, icon] : g_button_icons) w.Pod(tex), w.Pod(icon.face), w.Pod(icon.texels);
+         },
+         [](serial::Reader& r) {
+             std::unordered_map<uint32_t, ButtonIcon> icons;
+             for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+                 const uint32_t tex = r.Pod<uint32_t>();
+                 ButtonIcon& icon = icons[tex];
+                 r.Pod(icon.face), r.Pod(icon.texels);
+             }
+             if (!r.ok()) return false;
+             std::lock_guard lock(g_button_icon_lock);
+             g_button_icons = std::move(icons);
+             return true;
+         }),
+     true);
 constexpr uint32_t kResourceTexture = 0x24;
 
 // the face button an icon's resource name is (its last path part, before any extension, any case), -1 none
@@ -828,7 +852,7 @@ uint32_t KeyAlpha(uint32_t color) { return std::min(0xFFu, (color >> 24) * 2) <<
 // a key's square of side size (of the quad's) centred at u, v on the quad with these corners (top left, top right,
 // bottom left), written as four corners to out (allocated the first time)
 void KeySquare(uint8_t* base, uint32_t& out, uint32_t tl, uint32_t tr, uint32_t bl, float u, float v, float size) {
-    if (!out) out = mem::AllocSystem(32);
+    if (!out) out = mem::AllocHostSystem(32);
     const float x = F32(tl), y = F32(tl + 4);
     const float ux = F32(tr) - x, uy = F32(tr + 4) - y, vx = F32(bl) - x, vy = F32(bl + 4) - y;
     const float h = size / 2;
@@ -950,7 +974,7 @@ void menus::ActionPrompt(X86Context& ctx, uint8_t* base, void (*draw)(X86Context
     if (const auto it = g_label_width.find(Label(R32(esp + 0xC))); it != g_label_width.end()) width = it->second;
     // from the icon's left side to the label's right, about the icon's middle
     const float shift = (kPromptLabel + width - kPromptHalf * scale) / 2;
-    if (!g_prompt_pairs) g_prompt_pairs = mem::AllocSystem(16);
+    if (!g_prompt_pairs) g_prompt_pairs = mem::AllocHostSystem(16);
     WF32(g_prompt_pairs, sx), WF32(g_prompt_pairs + 4, ox - shift);
     WF32(g_prompt_pairs + 8, sy), WF32(g_prompt_pairs + 12, oy);
     ctx.ecx = g_prompt_pairs, ctx.eax = g_prompt_pairs + 8;

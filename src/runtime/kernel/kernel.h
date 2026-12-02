@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -17,6 +18,11 @@
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "kernel/memory.h"
+
+namespace serial {
+class Writer;
+class Reader;
+}  // namespace serial
 
 namespace kernel {
 
@@ -121,6 +127,10 @@ struct Object {
     bool owned_body = false;
     explicit Object(ObjType t) : type(t) {}
     virtual ~Object() = default;
+    // save states: what the object is (0 one the kernel rebuilds from the fields above: events, semaphores, mutants,
+    // timers and the like; 1 a thread; 2 a file; 3 a symbolic link) and what it keeps beyond those fields
+    virtual uint8_t SavedKind() const { return 0; }
+    virtual void SaveMore(serial::Writer&) const {}
 };
 using ObjectRef = std::shared_ptr<Object>;
 
@@ -144,6 +154,21 @@ struct ObjectCounts {
     size_t handles, by_pointer, names, names_dead;
 };
 ObjectCounts CountObjects();
+// Save states: the handle and pointer tables, the names, every object's dispatcher state and what SaveMore keeps,
+// the armed timers (their time left), the queued DPCs and the title's threads' APCs. Load builds the objects again
+// (files reopened at their positions) and the tables over them; the title's threads are the live ones, which must
+// be the threads the state was saved with (the same blocks). False, nothing changed, when the part doesn't read
+// whole or a thread or file can't be had. The host threads' objects are left out and stay as they are
+void SaveObjects(serial::Writer& w);
+bool LoadObjects(serial::Reader& r);
+// files.cpp: a file (kind 2) or symbolic link (3) built again from its SaveMore; null, the reader failed, if not
+ObjectRef LoadFileObject(uint8_t kind, serial::Reader& r);
+// the guest's clocks, held while a state is taken or put back
+void SaveClock(serial::Writer& w);
+void LoadClock(serial::Reader& r);
+// the asynchronous reads not yet completed (files.cpp); a save state waits for none, a load drops what's left
+size_t PendingIoCount();
+void DropPendingIo();
 
 // dispatcher
 std::mutex& DispatchLock();
@@ -181,6 +206,7 @@ void SetTimer(ObjectRef timer, int64_t due, int32_t period_ms, uint32_t dpc, std
 bool CancelTimer(Object& timer);
 
 // threads
+struct ParkRecord;
 struct Thread : Object {
     uint32_t id = 0;
     uint32_t kpcr = 0, ethread = 0, stack_top = 0, stack_size = 0, tls = 0;
@@ -191,9 +217,35 @@ struct Thread : Object {
     std::deque<std::array<uint32_t, 4>> apcs;  // routine, arg1, arg2, arg3
     std::condition_variable resume_cv;
     X86Context* ctx = nullptr;
+    uint8_t SavedKind() const override { return 1; }
+    uint32_t start = 0;     // the routine it was started at, for diagnostics and save states
+    std::string host_name;  // a host thread's (StartHostThread), empty for the title's
+    std::atomic<ParkRecord*> park{nullptr};  // XBE_PARK_TRACE: where it last blocked (park.cpp), made by the thread, kept
     Thread() : Object(ObjType::Thread) {}
 };
 using ThreadRef = std::shared_ptr<Thread>;
+
+// XBE_PARK_TRACE set: where each guest thread blocks (kernel waits, delays, yields, the title's Swap) with its host
+// call chain (one host frame per guest call, the shape a save state's threads must be parked in to be loaded) and the
+// return addresses on its guest stack. Logged in full when the host menu opens, and a line each time the set of
+// places changes. Groundwork for save states.
+bool ParkTraceOn();
+void ParkEnter(const char* what);
+void ParkLeave();
+struct ParkScope {
+    bool on;
+    explicit ParkScope(const char* what) : on(ParkTraceOn()) {
+        if (on) ParkEnter(what);
+    }
+    ~ParkScope() {
+        if (on) ParkLeave();
+    }
+};
+// the calling thread's host call chain within the game's module, hashed: a loaded save state needs the one it was
+// saved at
+uint64_t HostChainSignature();
+void ParkLog(const char* why);  // every guest thread in full
+void ParkTick();                // the title thread at each Swap: a line when the set of places changed
 
 Thread* Current();
 ThreadRef CurrentRef();
@@ -212,13 +264,21 @@ void SuspendPoint();           // blocks the current thread while it is suspende
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+// the host threads that run guest code (StartHostThread: DPCs, the vertical blank, the dsound pump)
+std::vector<ThreadRef> HostThreads();
+// Save states: the host threads that touch guest memory or run guest code hold this shared while they do; a save or
+// a load holds it alone
+std::shared_timed_mutex& GuestGate();
+struct GuestGateHold {
+    std::shared_lock<std::shared_timed_mutex> lock{GuestGate()};
+};
 
 // the guest's clocks (tick count, interrupt time, performance counter, time stamp counter, the APU's sample counter)
 // in nanoseconds from the first read. Hold stops them, the title thread held at its next Swap (d3d8.cpp) and the
 // audio silent, as a host menu is up; let go, they run on from where they stopped. Any thread
 int64_t ClockNs();
 // HoldFor holds for a reason of its own, kept until each reason lets go: Hold is the host menu's, kHoldFreeze F7's
-enum : uint32_t { kHoldMenu = 1, kHoldFreeze = 2 };
+enum : uint32_t { kHoldMenu = 1, kHoldFreeze = 2, kHoldSaveState = 4 };
 void Hold(bool on);
 void HoldFor(uint32_t reason, bool on);
 bool Held();

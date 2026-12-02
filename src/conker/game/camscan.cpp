@@ -8,10 +8,10 @@
 // value that eases after the stick is let go is not marked). An angle the stick turns collects votes on every pass
 // the stick is held; a position or a sine flips sign with the quadrant and cancels out.
 //
-// Use: stand still in a level, F6, then hold the right stick (or the mouse with mouse look on) left, right, up and
+// Use: stand still in a level, F2, then hold the right stick (or the mouse with mouse look on) left, right, up and
 // down for a few seconds each, resting between. F7 logs the best candidates, each with the image globals that point
 // a little below it (an object holding it) and, for the best pitch ones, the nearest pointers to it anywhere in
-// memory, as "camscan:" lines. F8 then nudges each pitch candidate in turn and logs what follows it (see Probe). F6
+// memory, as "camscan:" lines. F8 then nudges each pitch candidate in turn and logs what follows it (see Probe). F2
 // again starts over (and takes in pages committed since).
 //
 // Found so far: the player camera is [[0x8470DC] + 4], yaw at +0x60 (mouse.cpp turns it). Its +0x970 moves with the
@@ -243,14 +243,14 @@ void Tick(const input::Pad& pad) {
     if (!enabled) return;
     static std::once_flag started;
     std::call_once(started, [] {
-        LOGR("camscan: on; F6 starts over, F7 logs the candidates, F8 probes them");
+        LOGR("camscan: on; F2 starts over, F7 logs the candidates, F8 probes them");
         std::thread(Run).detach();
     });
     g_rx = pad.rx;
     g_ry = pad.ry;
-    static bool f6 = false, f7 = false, f8 = false;
-    constexpr int kF6 = 0x75, kF7 = 0x76, kF8 = 0x77;  // virtual-key codes
-    if (Pressed(kF6, f6)) g_reset = true;
+    static bool f2 = false, f7 = false, f8 = false;
+    constexpr int kF2 = 0x71, kF7 = 0x76, kF8 = 0x77;  // virtual-key codes (F5 and F6 are the save states')
+    if (Pressed(kF2, f2)) g_reset = true;
     if (Pressed(kF7, f7)) g_dump = true;
     if (Pressed(kF8, f8)) g_probe = true;
 }

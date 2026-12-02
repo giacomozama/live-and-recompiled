@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 
+namespace serial {
+class Writer;
+class Reader;
+}  // namespace serial
+
 namespace dsound {
 
 // A title that runs the XDK's own 3D calculator (XACT does) hands each voice the result through the library's
@@ -34,5 +39,11 @@ void SetVoice3d(uint32_t obj, uint32_t changed, const Voice3dTerms& t);
 
 // F3: every voice's state and how long since the mixer, DirectSoundDoWork and each voice last moved
 void LogState();
+
+// Save states: every voice (buffers and streams, their packets, positions, envelopes and filters), the listener,
+// the callbacks waiting to run, the mix bins' headroom and the effects' state. Load puts them back; false, nothing
+// changed, when the part doesn't read whole
+void Save(serial::Writer& w);
+bool Load(serial::Reader& r);
 
 }  // namespace dsound

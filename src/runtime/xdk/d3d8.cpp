@@ -24,6 +24,8 @@
 #include "gpu/backend.h"
 #include "gpu/interp.h"
 #include "gpu/shaders.h"
+#include "app/savestate.h"
+#include "core/serial.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "xdk/d3d8.h"
@@ -343,11 +345,12 @@ constexpr bool kVBlank = XDK_CDevice_VBlankCount != xdk::kUnknown && XDK_CDevice
 // what the library's vertical blank interrupt leaves for the title: count, event, callback
 void VerticalBlank(X86Context& ctx) {
     using clock = std::chrono::steady_clock;
-    uint32_t info = mem::AllocSystem(12), shown = 0;
+    uint32_t info = mem::AllocHostSystem(12), shown = 0;
     auto next = clock::now();
     for (;;) {
         next = std::max(next + std::chrono::microseconds(16667), clock::now());
         std::this_thread::sleep_until(next);
+        GuestGateHold gate;
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
         SetDev(XDK_CDevice_VBlankCount, count);
         ObjectRef event = FromPointer(kDevice + XDK_CDevice_VBlankEvent);
@@ -362,7 +365,9 @@ void VerticalBlank(X86Context& ctx) {
         }
         shown = swaps;
         // the title clears the event in its own memory before a wait, which the host object does not see
+        gate.lock.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        gate.lock.lock();
         ResetEvent(*event);
     }
 }
@@ -1294,7 +1299,21 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     // keep whole (the freeze came mid-frame) runs on, kept, up to twice; then the picture is only shown again
     static int unkept = 0;  // frames run on since the freeze for want of one kept
     if (!gpu::g_freeze.load()) unkept = 0;
-    while (g_backend && (kernel::Held() || gpu::g_freeze.load())) {
+    // XBE_PARK_TRACE: the title thread is parked here, where a save state would be taken; the other threads are logged
+    // once they've had a moment to block too
+    kernel::ParkScope park("swap");
+    kernel::ParkTick();
+    bool park_log = park.on && kernel::Held();
+    auto park_log_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    for (;;) {
+        // a save or a load asked for (the host menu, its keys): here at every Swap, held or not, from this one call,
+        // as a state loads only into the host call chain it was saved at
+        savestate::Poll();
+        if (!g_backend || !(kernel::Held() || gpu::g_freeze.load())) break;
+        if (park_log && std::chrono::steady_clock::now() >= park_log_at) {
+            park_log = false;
+            kernel::ParkLog("host menu open");
+        }
         if (!gpu::g_freeze.load()) {
             kernel::HoldFor(kernel::kHoldFreeze, false);
             g_backend->Redisplay();
@@ -1552,7 +1571,7 @@ HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
     // texture methods from 0x1B00, 0x40 per stage
     uint32_t stage = (((a[0] & 0x1FFC) - 0x1B00) >> 6) & 3, cur = g_state.textures[stage];
     uint32_t& h = headers[stage];
-    if (!h) h = mem::AllocSystem(20);
+    if (!h) h = mem::AllocHostSystem(20);
     if (cur && cur != h) std::memcpy(HostPtr(h), HostPtr(cur), 20);
     W32(h + 4, a[1]);
     W32(h + 12, a[2]);
@@ -2100,8 +2119,8 @@ uint32_t g_up_ring = 0, g_up_pos = 0, g_up_header = 0, g_up_fence[2] = {};
 
 uint32_t UpVertices(const void* src, uint32_t bytes) {
     if (!g_up_ring) {
-        g_up_ring = mem::AllocContiguous(kUpRing, 0, 0xFFFFFFFF, 0x1000);
-        g_up_header = mem::AllocSystem(20);
+        g_up_ring = mem::AllocHostContiguous(kUpRing);
+        g_up_header = mem::AllocHostSystem(20);
         std::memset(HostPtr(g_up_header), 0, 20);
         W32(g_up_header, 1);  // a vertex buffer, one reference
     }
@@ -2320,7 +2339,7 @@ uint32_t InlineTexture(uint32_t offset, uint32_t format) {
     static std::unordered_map<uint64_t, uint32_t> headers;
     uint32_t& h = headers[uint64_t(offset) << 32 | format];
     if (h) return h;
-    h = mem::AllocSystem(20);
+    h = mem::AllocHostSystem(20);
     W32(h + 0, 0x01040001);            // D3DPixelContainer
     W32(h + 4, offset | 0x80000000u);  // Describe() maps the physical view back to the virtual address
     W32(h + 8, 0);
@@ -2858,7 +2877,7 @@ void Walk(uint32_t end) {
                 // NV097_SET_VERTEX_DATA_ARRAY_OFFSET: the title binds vertex buffers inline, 16 slots 0x40 apart.
                 // bits 30:0 are the data address (xemu: offset = parameter & 0x7fffffff, bit 31 selects DMA ctx).
                 uint32_t slot = (m - 0x1720) / 4, &h = g_vb_header[slot];
-                if (!h) h = mem::AllocSystem(16, 16);
+                if (!h) h = mem::AllocHostSystem(16, 16);
                 W32(h + 4, v & 0x7FFFFFFF);
                 g_state.streams[slot].vb = h;
                 continue;
@@ -3102,3 +3121,174 @@ HLE_STDCALL(D3DDevice_End, 0) {
     SetDev(XDK_CDevice_Flags, Dev(XDK_CDevice_Flags) & ~0x1800u);
     return 0;
 }
+
+namespace d3d {
+
+void Idle() {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!g_backend) return;
+    if (uint32_t f = g_backend->Fence()) g_backend->WaitFence(f - 1);
+}
+
+// save states: the bound state field by field (the shaders by number); a field added to gpu::State is to be added
+// here too, which this size check is there to say
+static_assert(sizeof(gpu::State) == 46904, "gpu::State changed: save its new fields in d3d::Save and Load");
+
+namespace {
+void SaveState(serial::Writer& w, const gpu::State& s) {
+    w.Pod(s.simple), w.Pod(s.rs), w.Pod(s.tss), w.Pod(s.textures), w.Pod(s.palettes), w.Pod(s.streams);
+    w.Pod(s.index_buffer), w.Pod(s.index_data), w.Pod(s.base_vertex), w.Pod(s.vs_handle);
+    w.Pod(s.vsc), w.Pod(s.psc), w.Pod(s.viewport), w.Pod(s.rt), w.Pod(s.zs), w.Pod(s.scissor_count), w.Pod(s.scissors);
+    w.Pod(s.transforms), w.Pod(s.material), w.Pod(s.lights), w.Pod(s.light_enable), w.Pod(s.ss_offset_x);
+    w.Pod(s.ss_offset_y), w.Pod(s.zscale), w.Pod(s.chip_fog), w.Pod(s.fog_enable), w.Pod(s.fog_mode), w.Pod(s.fog_param);
+    w.Pod(s.chip_tfactor);
+}
+void LoadState(serial::Reader& r, gpu::State& s) {
+    r.Pod(s.simple), r.Pod(s.rs), r.Pod(s.tss), r.Pod(s.textures), r.Pod(s.palettes), r.Pod(s.streams);
+    r.Pod(s.index_buffer), r.Pod(s.index_data), r.Pod(s.base_vertex), r.Pod(s.vs_handle);
+    r.Pod(s.vsc), r.Pod(s.psc), r.Pod(s.viewport), r.Pod(s.rt), r.Pod(s.zs), r.Pod(s.scissor_count), r.Pod(s.scissors);
+    r.Pod(s.transforms), r.Pod(s.material), r.Pod(s.lights), r.Pod(s.light_enable), r.Pod(s.ss_offset_x);
+    r.Pod(s.ss_offset_y), r.Pod(s.zscale), r.Pod(s.chip_fog), r.Pod(s.fog_enable), r.Pod(s.fog_mode), r.Pod(s.fog_param);
+    r.Pod(s.chip_tfactor);
+}
+void SaveVs(serial::Writer& w, const gpu::VertexShader& v) {
+    w.Pod(v.handle), w.Vec(v.decl), w.Vec(v.program), w.Pod(v.program_type), w.Pod(v.hash), w.Pod(v.inputs);
+    w.Pod(v.stream_stride);
+    w.Pod(uint32_t(v.constants.size()));
+    for (auto& [reg, c] : v.constants) w.Pod(reg), w.Pod(c);
+}
+void LoadVs(serial::Reader& r, gpu::VertexShader& v) {
+    r.Pod(v.handle), r.Vec(v.decl), r.Vec(v.program), r.Pod(v.program_type), r.Pod(v.hash), r.Pod(v.inputs);
+    r.Pod(v.stream_stride);
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+        uint32_t reg = r.Pod<uint32_t>();
+        v.constants.emplace_back(reg, r.Pod<std::array<float, 4>>());
+    }
+}
+// shaders numbered once: the tables' and the bound one, which may be one the table no longer has
+template <typename T>
+std::vector<std::shared_ptr<T>> Numbered(const std::unordered_map<uint32_t, std::shared_ptr<T>>& table,
+                                         const std::shared_ptr<T>& bound) {
+    std::vector<std::shared_ptr<T>> all;
+    for (auto& [k, v] : table)
+        if (v && std::find(all.begin(), all.end(), v) == all.end()) all.push_back(v);
+    if (bound && std::find(all.begin(), all.end(), bound) == all.end()) all.push_back(bound);
+    return all;
+}
+template <typename T>
+uint32_t NumberOf(const std::vector<std::shared_ptr<T>>& all, const std::shared_ptr<T>& v) {
+    auto it = std::find(all.begin(), all.end(), v);
+    return v && it != all.end() ? uint32_t(it - all.begin()) : ~0u;
+}
+}  // namespace
+
+void Save(serial::Writer& w) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    w.Tag("D3D1");
+    SaveState(w, g_state);
+    const auto vs = Numbered(g_vs, g_state.vs);
+    const auto ps = Numbered(g_ps, g_state.ps);
+    w.Pod(uint32_t(vs.size()));
+    for (auto& v : vs) SaveVs(w, *v);
+    w.Pod(uint32_t(ps.size()));
+    for (auto& p : ps) w.Pod(p->handle), w.Pod(p->def);
+    w.Pod(uint32_t(g_vs.size()));
+    for (auto& [k, v] : g_vs) w.Pod(k), w.Pod(NumberOf(vs, v));
+    w.Pod(uint32_t(g_ps.size()));
+    for (auto& [k, p] : g_ps) w.Pod(k), w.Pod(NumberOf(ps, p));
+    w.Pod(NumberOf(vs, g_state.vs));
+    w.Pod(NumberOf(ps, g_state.ps));
+    w.Pod(g_buffers), w.Pod(g_buffer_count), w.Pod(g_depth), w.Pod(g_scratch_push), w.Pod(g_scratch_size), w.Pod(g_walk);
+    w.Pod(g_push_begin), w.Pod(g_interval), w.Pod(g_ps_handle), w.Pod(g_ps_final), w.Pod(g_chip_program);
+    w.Pod(g_spec_raw), w.Pod(g_spec_value), w.Pod(g_combiner_pinned), w.Pod(g_combiner_tss), w.Pod(g_own_constants);
+    w.Pod(g_prog), w.Pod(g_prog_load), w.Pod(g_prog_start), w.Pod(g_vs_const_reg), w.Pod(g_next_texture);
+}
+
+bool Load(serial::Reader& r) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!r.Tag("D3D1")) return false;
+    // read whole first
+    gpu::State state;
+    LoadState(r, state);
+    std::vector<std::shared_ptr<gpu::VertexShader>> vs(r.Pod<uint32_t>());
+    if (vs.size() > 100000) r.Fail("shader count out of range");
+    for (auto& v : vs) {
+        if (!r.ok()) break;
+        v = std::make_shared<gpu::VertexShader>();
+        LoadVs(r, *v);
+    }
+    std::vector<std::shared_ptr<gpu::PixelShader>> ps(r.ok() ? r.Pod<uint32_t>() : 0);
+    if (ps.size() > 100000) r.Fail("shader count out of range");
+    for (auto& p : ps) {
+        if (!r.ok()) break;
+        p = std::make_shared<gpu::PixelShader>();
+        r.Pod(p->handle), r.Pod(p->def);
+    }
+    auto pick = [&](auto& all, uint32_t n) -> std::remove_reference_t<decltype(all[0])> {
+        if (n == ~0u) return nullptr;
+        if (n >= all.size()) {
+            r.Fail("shader number out of range");
+            return nullptr;
+        }
+        return all[n];
+    };
+    std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> vs_table;
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+        uint32_t k = r.Pod<uint32_t>();
+        vs_table[k] = pick(vs, r.Pod<uint32_t>());
+    }
+    std::unordered_map<uint32_t, std::shared_ptr<gpu::PixelShader>> ps_table;
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+        uint32_t k = r.Pod<uint32_t>();
+        ps_table[k] = pick(ps, r.Pod<uint32_t>());
+    }
+    state.vs = pick(vs, r.Pod<uint32_t>());
+    state.ps = pick(ps, r.Pod<uint32_t>());
+    std::array<uint32_t, 3> buffers;
+    uint32_t buffer_count, depth, scratch_push, scratch_size, walk, push_begin, interval, ps_handle, spec_value;
+    bool ps_final, chip_program, spec_raw, combiner_pinned, own_constants;
+    decltype(g_combiner_tss) combiner_tss;
+    uint32_t prog[kProgramSlots][4], prog_load, prog_start, vs_const_reg, next_texture[4];
+    r.Pod(buffers), r.Pod(buffer_count), r.Pod(depth), r.Pod(scratch_push), r.Pod(scratch_size), r.Pod(walk);
+    r.Pod(push_begin), r.Pod(interval), r.Pod(ps_handle), r.Pod(ps_final), r.Pod(chip_program);
+    r.Pod(spec_raw), r.Pod(spec_value), r.Pod(combiner_pinned), r.Pod(combiner_tss), r.Pod(own_constants);
+    r.Raw(prog, sizeof(prog)), r.Pod(prog_load), r.Pod(prog_start), r.Pod(vs_const_reg), r.Raw(next_texture, sizeof(next_texture));
+    if (!r.ok()) return false;
+
+    g_state = std::move(state);
+    // every block compared again by the render thread
+    g_state.simple.dirty = g_state.simple.kAll;
+    g_state.rs.dirty = g_state.rs.kAll;
+    g_state.tss.dirty = g_state.tss.kAll;
+    g_state.vsc.dirty = g_state.vsc.kAll;
+    g_state.psc.dirty = g_state.psc.kAll;
+    g_vs = std::move(vs_table);
+    g_ps = std::move(ps_table);
+    g_buffers = buffers;
+    g_buffer_count = buffer_count;
+    g_depth = depth;
+    g_scratch_push = scratch_push;
+    g_scratch_size = scratch_size;
+    g_walk = walk;
+    g_push_begin = push_begin;
+    g_interval = interval;
+    g_ps_handle = ps_handle;
+    g_ps_final = ps_final;
+    g_chip_program = chip_program;
+    g_chip_dirty = true;
+    g_spec_raw = spec_raw;
+    g_spec_value = spec_value;
+    g_combiner_pinned = combiner_pinned;
+    g_combiner_tss = combiner_tss;
+    g_own_constants = own_constants;
+    std::memcpy(g_prog, prog, sizeof(g_prog));
+    g_prog_load = prog_load;
+    g_prog_start = prog_start;
+    g_vs_const_reg = vs_const_reg;
+    std::memcpy(g_next_texture, next_texture, sizeof(g_next_texture));
+    gpu::MarkAllDirty();
+    return true;
+}
+
+}  // namespace d3d

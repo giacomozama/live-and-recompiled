@@ -29,6 +29,7 @@
 #include <imgui_internal.h>  // ImGuiItemFlags_NoNav
 
 #include "app/app.h"
+#include "app/savestate.h"
 #include "audio/audio.h"
 #include "common/achievements.h"
 #include "common/medbeam.h"
@@ -83,7 +84,7 @@ namespace {
 constexpr uint32_t kTitle = app::kMsgApp + 0x40;
 
 // virtual-key codes the menu reads
-constexpr int kMouse1 = 0x01, kEscape = 0x1B, kF1 = 0x70;
+constexpr int kMouse1 = 0x01, kEscape = 0x1B, kF1 = 0x70, kF5 = 0x74, kF6 = 0x75;
 
 std::atomic<bool> g_open{false};
 float g_fade = 1.0f;  // the menu's alpha as it fades in; render thread only
@@ -1292,6 +1293,56 @@ void DrawKeys(int player) {
     }
 }
 
+// the General tab: save states in slots (app/savestate.cpp, taken and put back at the title's next Swap); not in a
+// multiplayer match
+std::atomic<int> g_state_slot{0};  // the slot F5 and F6 use, the one last picked here
+
+// a state's slot is labelled with the level it was saved in
+[[maybe_unused]] const bool g_state_describe = (savestate::SetDescribe([] {
+                                                    const char* name = warp::LevelName(warp::CurrentLevel());
+                                                    return std::string(name ? name : "");
+                                                }),
+                                                true);
+
+void DrawSaveState() {
+    WarningCard("warning_save_states");
+    const bool match = warp::Multiplayer();
+    ImGui::BeginDisabled(match);
+    int pick = g_state_slot.load();
+    for (int i = 0; i < savestate::kSlots; i++) {
+        SettingGap();  // each slot a row of its own, spaced and lined as the settings are
+        ImGui::PushID(i);
+        const savestate::SlotInfo info = savestate::Slot(i);
+        if (ImGui::RadioButton("##slot", pick == i)) g_state_slot.store(pick = i);
+        ImGui::SameLine();
+        if (ImGui::Button(T("save_state"))) {
+            g_state_slot.store(pick = i);
+            savestate::Request(savestate::Op::Save, i);
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!info.used);
+        if (ImGui::Button(T("load_state"))) {
+            g_state_slot.store(pick = i);
+            savestate::Request(savestate::Op::Load, i);
+            Close();  // back to the game, which the load puts where the state was
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (info.used) {
+            char when[32] = "";
+            const std::time_t t = std::time_t(info.saved);
+            if (const std::tm* tm = std::localtime(&t)) std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", tm);
+            ImGui::Text("%d  %s  %s", i + 1, when, info.what.c_str());
+        } else {
+            ImGui::TextDisabled("%d  %s", i + 1, T("empty_slot"));
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndDisabled();
+    SettingGap();  // lined off from the last slot, as a setting from the next
+    Hint("hint_save_state");
+}
+
 // the Debug tab: warps to a checkpoint, a level or a cutscene (warp.cpp runs them on the main thread)
 // a titled part inside a card: the full-width line the settings have between them, then its title
 void SubHeading(const char* title) {
@@ -1792,6 +1843,46 @@ void DrawCalibration(app::Settings& s) {
     if (g_calib_step.load() < 0) shown = -1, gpu::g_calibrate.store(0, std::memory_order_relaxed);
 }
 
+// a save state's outcome (F5, F6, the General tab's buttons): one line at the top's middle for two seconds, fading
+// out over the last half
+void DrawSaveStateToast() {
+    static uint32_t seen = 0;
+    static double since = -100.0;
+    static savestate::Outcome shown;
+    const savestate::Outcome last = savestate::Last();
+    const double now = ImGui::GetTime();
+    if (last.serial != seen) {
+        seen = last.serial;
+        shown = last;
+        since = now;
+    }
+    constexpr double kStay = 1.5, kOut = 0.5;
+    const double t = now - since;
+    if (!shown.serial || t > kStay + kOut) return;
+    const float alpha = t < kStay ? 1.0f : 1.0f - float((t - kStay) / kOut);
+    char text[160];
+    std::snprintf(text, sizeof text, T(shown.ok ? (shown.op == savestate::Op::Save ? "state_saved" : "state_loaded")
+                                       : shown.empty ? "no_state_saved"
+                                       : shown.op == savestate::Op::Save ? "state_not_saved"
+                                                                         : "state_not_loaded"),
+                  shown.slot + 1);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float font = std::round(ImGui::GetFontSize() * 1.2f);
+    const ImVec2 size = ImGui::GetFont()->CalcTextSizeA(font, FLT_MAX, 0.0f, text);
+    const float pad = std::round(font * 0.7f);
+    const float w = std::round(size.x + pad * 2.0f), h = std::round(size.y + pad * 1.2f);
+    const ImVec2 lo(std::round((display.x - w) * 0.5f), std::round(font * 2.0f)), hi(lo.x + w, lo.y + h);
+    ImVec4 bg = style.Colors[ImGuiCol_WindowBg];
+    bg.w = std::max(bg.w, 0.92f) * alpha;
+    if (g_decorations) DrawFrame(dl, lo, hi, style.WindowRounding, alpha);
+    dl->AddRectFilled(lo, hi, ImGui::ColorConvertFloat4ToU32(bg), style.WindowRounding);
+    dl->AddRect(lo, hi, ImGui::GetColorU32(ImGuiCol_Border, alpha), style.WindowRounding, 0, 1.0f);
+    dl->AddText(ImGui::GetFont(), font, ImVec2(lo.x + pad, lo.y + std::round((h - size.y) * 0.5f)),
+                IM_COL32(255, 255, 255, int(245 * alpha)), text);
+}
+
 // the toast for each achievement as it is earned: a card at the bottom's middle, framed and shadowed as the menu's
 // window, that glides up and fades in, stays, then sinks a little as it fades out. It moves by fractions of a pixel
 // (whole pixels stepped visibly at the slow end of the ease) and settles on whole ones
@@ -2032,6 +2123,7 @@ void Draw(double fps) {
     }
 
     DrawAchievementToast();
+    DrawSaveStateToast();
 
     // the prompt alone: a modal over the game, which is held. It goes when Cancel, B or Esc shut it
     if (quit && !open) {
@@ -2236,6 +2328,7 @@ void Draw(double fps) {
                     Check("menu_decorations", &g_decorations);
                     Hint("hint_a_fine_light_and_dark", true);
                 }
+                if (Section("save_states")) DrawSaveState();
                 end_tab();
             }
 
@@ -3344,6 +3437,10 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     }
     switch (msg) {
         case app::kMsgKeyDown:
+            // F5 saves a state to the slot picked in the General tab, F6 loads it (app/savestate.cpp), not in a
+            // multiplayer match; the game takes the key too, should it be bound
+            if ((wp == kF5 || wp == kF6) && !(lp & (1 << 30)) && !g_rebinding.load() && !warp::Multiplayer())
+                savestate::Request(wp == kF5 ? savestate::Op::Save : savestate::Op::Load, g_state_slot.load());
             // not on auto repeat; the menu window and the game both take the key, the menu only when open
             // Escape cancels a rebind waiting for its key instead (PollRebind)
             // F1 opens and shuts the menu; Esc shuts it or the prompt, and otherwise is the game's Start (EscStart)

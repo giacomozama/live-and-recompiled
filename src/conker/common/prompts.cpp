@@ -59,7 +59,7 @@ uint32_t Texture(const Sprite& s) {
     uint32_t log2 = 0;
     while ((1u << log2) < std::max(w, h) && log2 < 11) log2++;
     const uint32_t side = 1u << log2, bytes = side * side * 4;
-    const uint32_t data = mem::AllocContiguous(bytes, 0, 0xFFFFFFFF, 0x1000);
+    const uint32_t data = mem::AllocHostContiguous(bytes);
     if (!data) {
         SDL_DestroySurface(argb);
         return 0;
@@ -75,7 +75,7 @@ uint32_t Texture(const Sprite& s) {
     SDL_DestroySurface(argb);
     // D3DPixelContainer: Common (a texture, one reference), Data (physical), Lock, Format, Size (0: swizzled)
     constexpr uint32_t kTextureCommon = 0x00040001, kA8R8G8B8 = 0x06;
-    const uint32_t header = mem::AllocSystem(20);
+    const uint32_t header = mem::AllocHostSystem(20);
     uint32_t* hdr = reinterpret_cast<uint32_t*>(mem::Base() + header);
     hdr[0] = kTextureCommon;
     hdr[1] = mem::PhysicalFromVirtual(data);

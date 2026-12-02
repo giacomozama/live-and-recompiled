@@ -8,6 +8,7 @@
 
 #include "core/loadtrace.h"
 #include "core/log.h"
+#include "core/serial.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -202,12 +203,29 @@ public:
 
     void Forget(uint32_t a) { used_.erase(a); }
 
+    // a block made outside these books' present state (save states): taken again where it is still free
+    bool Claim(uint32_t a, uint32_t size) {
+        if (used_.count(a)) return true;
+        if (!IsFree(a, size)) return false;
+        Take(a, size);
+        return true;
+    }
+
     uint32_t SizeOf(uint32_t a) const {
         auto it = used_.find(a);
         return it == used_.end() ? 0 : it->second;
     }
 
     size_t Pieces() const { return free_.size(); }
+
+    void Save(serial::Writer& w) const {
+        w.Map(free_);
+        w.Map(used_);
+    }
+    void Load(serial::Reader& r) {
+        r.Map(free_);
+        r.Map(used_);
+    }
 
     uint64_t Used() const {
         uint64_t n = 0;
@@ -224,7 +242,7 @@ private:
     std::map<uint32_t, uint32_t> used_;
 };
 
-static Ranges g_contig, g_system, g_stacks;
+static Ranges g_contig, g_system, g_stacks, g_host;
 static std::map<uint32_t, uint32_t> g_stack_tops;
 static bool g_ranges_ready = false;
 
@@ -242,6 +260,7 @@ static void EnsureRanges() {
     g_contig.Init(kContiguousBase + kKernelDataSize, kPhysicalSize - kKernelDataSize);
     g_system.Init(kSystemBase, kSystemSize);
     g_stacks.Init(kStackBase, kStackSize);
+    g_host.Init(kHostBase, kHostSize);
     g_user.Init(kUserLow, kUserHigh - kUserLow);
     Commit(kKernelDataBase, kKernelDataSize);
 }
@@ -379,10 +398,39 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
     return a;
 }
 
+static bool InHost(uint32_t va) { return va >= kHostBase && va - kHostBase < kHostSize; }
+
+static uint32_t AllocHost(uint32_t size, uint32_t align) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    uint32_t a = g_host.Alloc(size, align, kHostBase, kHostBase + kHostSize - 1, false);
+    if (!a) {
+        LOGE("memory: host block of %X bytes failed, %llu KB in use", size, (unsigned long long)(g_host.Used() >> 10));
+        return 0;
+    }
+    Commit(a, size);
+    std::memset(g_base + a, 0, size);
+    return a;
+}
+
+uint32_t AllocHostContiguous(uint32_t size) {
+    size = (size + kPage - 1) & ~(kPage - 1);
+    return AllocHost(size ? size : kPage, kPage);
+}
+
+uint32_t AllocHostSystem(uint32_t size, uint32_t align) {
+    size = (size + 15) & ~15u;
+    return AllocHost(size ? size : 16, std::max<uint32_t>(align, 16));
+}
+
 void FreeContiguous(uint32_t va) {
     loadtrace::Scope trace(loadtrace::kAlloc, loadtrace::kAllocMain);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t size;
+    if (InHost(va)) {
+        if (g_host.Free(va, &size)) Decommit(va, size);
+        return;
+    }
     if (g_contig.Free(va, &size)) Decommit(va, size);
 }
 
@@ -402,6 +450,10 @@ uint32_t AllocSystem(uint32_t size, uint32_t align) {
 void FreeSystem(uint32_t va) {
     loadtrace::Scope trace(loadtrace::kAlloc, loadtrace::kAllocMain);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (InHost(va)) {
+        g_host.Free(va);
+        return;
+    }
     g_system.Free(va);
 }
 
@@ -430,6 +482,7 @@ uint32_t AllocationSize(uint32_t va) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     if (uint32_t s = g_contig.SizeOf(va)) return s;
     if (uint32_t s = g_system.SizeOf(va)) return s;
+    if (uint32_t s = g_host.SizeOf(va)) return s;
     uint32_t start;
     if (Reservation* r = FindReservation(va, &start)) return r->size - (va - start);
     return 0;
@@ -443,6 +496,149 @@ uint32_t PhysicalFromVirtual(uint32_t va) {
 uint32_t VirtualFromPhysical(uint32_t pa) {
     if (pa < kPhysicalSize) return kContiguousBase | pa;
     return pa;
+}
+
+// the pages a save state copies: committed ones by the map, physical memory and the register windows always
+static bool Reachable(uint32_t page) {
+    uint32_t va = page << 12;
+    if (InPhysical(va) && va >= kWriteCombineBase) return false;  // the same memory as at kContiguousBase
+    if (InPhysical(va)) return true;
+    if (va >= kGpuRegisterBase && va < kGpuRegisterBase + kGpuRegisterSize) return true;
+    if (va >= kApuRegisterBase && va < kApuRegisterBase + kApuRegisterSize) return true;
+    if (InHost(va)) return false;
+    return g_committed[page] != 0;
+}
+
+static bool Zero(const uint8_t* p) {
+    uint64_t acc = 0;
+    for (size_t i = 0; i < kPage; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        acc |= v;
+    }
+    return acc == 0;
+}
+
+void Save(serial::Writer& w, size_t* bytes) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    w.Tag("MEM1");
+    w.Vec(g_committed);
+    std::vector<uint32_t> pages;
+    for (uint32_t page = 0; page < 0x100000; page++)
+        if (Reachable(page) && !Zero(g_base + (size_t(page) << 12))) pages.push_back(page);
+    w.Vec(pages);
+    for (uint32_t page : pages) w.Raw(g_base + (size_t(page) << 12), kPage);
+    if (bytes) *bytes = pages.size() * kPage;
+    g_contig.Save(w);
+    g_system.Save(w);
+    g_stacks.Save(w);
+    g_user.Save(w);
+    w.Map(g_stack_tops);
+    w.Pod(uint32_t(g_reserved.size()));
+    for (auto& [va, r] : g_reserved) {
+        w.Pod(va);
+        w.Pod(r.size);
+        w.Pod(r.protect);
+        w.Vec(r.commit);
+    }
+}
+
+bool Load(serial::Reader& r, const std::vector<KeepRange>& keep) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    // all of it read before anything changes: a state that fails part way leaves memory as it was
+    if (!r.Tag("MEM1")) return false;
+    std::vector<uint8_t> committed;
+    r.Vec(committed);
+    std::vector<uint32_t> pages;
+    r.Vec(pages);
+    const uint8_t* data = r.Take(pages.size() * kPage);
+    Ranges contig, system, stacks, user;
+    contig.Load(r);
+    system.Load(r);
+    stacks.Load(r);
+    user.Load(r);
+    std::map<uint32_t, uint32_t> stack_tops;
+    r.Map(stack_tops);
+    std::map<uint32_t, Reservation> reserved;
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+        uint32_t va = r.Pod<uint32_t>();
+        Reservation& res = reserved[va];
+        r.Pod(res.size);
+        r.Pod(res.protect);
+        r.Vec(res.commit);
+    }
+    if (!r.ok() || committed.size() != g_committed.size() || !data) {
+        r.Fail(r.ok() ? "memory part malformed" : r.error());
+        return false;
+    }
+    for (size_t i = 1; i < pages.size(); i++)
+        if (pages[i] <= pages[i - 1] || pages[i] >= 0x100000) {
+            r.Fail("memory pages out of order");
+            return false;
+        }
+    // the kept bytes aside, as their pages are written over
+    std::vector<std::vector<uint8_t>> kept;
+    for (const KeepRange& k : keep) {
+        const uint8_t* p = g_base + k.va;
+        kept.emplace_back(IsCommitted(k.va) ? std::vector<uint8_t>(p, p + k.size) : std::vector<uint8_t>(k.size, 0));
+    }
+    // the commit map as it was: runs of pages that differ, decommitted or committed together
+    for (uint32_t page = 0; page < 0x100000;) {
+        uint8_t want = committed[page];
+        if (g_committed[page] == want || InPhysical(page << 12) || InHost(page << 12)) {
+            page++;
+            continue;
+        }
+        uint32_t end = page;
+        while (end < 0x100000 && g_committed[end] != want && committed[end] == want && !InPhysical(end << 12) &&
+               !InHost(end << 12))
+            end++;
+        if (want)
+            Commit(page << 12, (end - page) << 12);
+        else
+            Decommit(page << 12, (end - page) << 12);
+        page = end;
+    }
+    // every reachable page: its saved bytes, or zero
+    size_t next = 0;
+    for (uint32_t page = 0; page < 0x100000; page++) {
+        if (!Reachable(page)) continue;
+        uint8_t* p = g_base + (size_t(page) << 12);
+        if (next < pages.size() && pages[next] == page) {
+            std::memcpy(p, data + next * kPage, kPage);
+            next++;
+        } else {
+            std::memset(p, 0, kPage);
+        }
+    }
+    g_contig = std::move(contig);
+    g_system = std::move(system);
+    g_stacks = std::move(stacks);
+    g_user = std::move(user);
+    g_stack_tops = std::move(stack_tops);
+    g_reserved = std::move(reserved);
+    // what has to stay: back in the books where the saved ones have it free, committed, its bytes as they were
+    for (size_t i = 0; i < keep.size(); i++) {
+        const KeepRange& k = keep[i];
+        bool ok;
+        if (k.va >= kStackBase && k.va < kStackBase + kStackSize) {
+            ok = g_stacks.Claim(k.va, k.size);
+            if (ok) g_stack_tops[k.va + k.size] = k.va;
+        } else if (k.va >= kSystemBase && k.va < kSystemBase + kSystemSize) {
+            ok = g_system.Claim(k.va, k.size);
+        } else if (InPhysical(k.va)) {
+            ok = g_contig.Claim(k.va, k.size);
+        } else {
+            ok = true;  // user space: reservations are the title's own
+        }
+        if (!ok) LOGE("memory: save state: %08X+%X kept by the host overlaps an allocation in the state", k.va, k.size);
+        uint32_t first = k.va & ~(kPage - 1);
+        Commit(first, k.va + k.size - first);
+        std::memcpy(g_base + k.va, kept[i].data(), k.size);
+    }
+    return true;
 }
 
 Counts CountRanges() {

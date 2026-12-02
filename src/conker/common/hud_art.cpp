@@ -35,6 +35,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "app/savestate.h"
+#include "core/serial.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/texture.h"
@@ -141,6 +143,15 @@ void UntagAll() {
     g_known.clear();
 }
 
+// a loaded save state: every tag found again at the next walk, from the memory as loaded
+[[maybe_unused]] const bool g_savestate = (savestate::Register(
+                                               "HART", [](serial::Writer&) {},
+                                               [](serial::Reader&) {
+                                                   UntagAll();
+                                                   return true;
+                                               }),
+                                           true);
+
 void Walk() {
     if (!hud_art::g_on) {
         if (!g_tagged.empty()) UntagAll();
@@ -212,8 +223,8 @@ uint32_t StandIn(int s) {
     if (made[s] || g_full_index[s] < 0) return made[s];
     constexpr uint32_t kTextureCommon = 0x00040001, kA8R8G8B8 = 0x06, kSide = 4, kLog2 = 2;
     const uint32_t bytes = kSide * kSide * 4;
-    const uint32_t data = mem::AllocContiguous(bytes, 0, 0xFFFFFFFF, 0x1000);
-    const uint32_t header = data ? mem::AllocSystem(20) : 0;
+    const uint32_t data = mem::AllocHostContiguous(bytes);
+    const uint32_t header = data ? mem::AllocHostSystem(20) : 0;
     if (!header) return 0;
     std::memset(mem::Base() + data, 0, bytes);
     // D3DPixelContainer: Common, Data (physical), Lock, Format (DMA channel A, two dimensions, the format, one level,
@@ -313,7 +324,7 @@ void hud_art::QuadDraw(X86Context& ctx, int uv_offset) {
     const float mid = m[0][0] * 0.5f + m[0][1] * 0.5f + m[0][2];
     if (!art.full_png && narrow == 1.0f) return;
     static uint32_t copy = 0;
-    if (!copy) copy = mem::AllocSystem(kMaxVertices * kMaxStride);
+    if (!copy) copy = mem::AllocHostSystem(kMaxVertices * kMaxStride);
     const uint32_t standin = art.full_png ? StandIn(s) : 0;
     if (!copy || (art.full_png && !standin)) return;
     std::memcpy(mem::Base() + copy, mem::Base() + data, count * stride);
@@ -340,7 +351,7 @@ uint32_t hud_art::HudQuad(X86Context& ctx) {
     if (!art.full_png) return 0;
     const uint32_t standin = StandIn(s);
     static uint32_t grown = 0;
-    if (!grown) grown = mem::AllocSystem(32);
+    if (!grown) grown = mem::AllocHostSystem(32);
     if (!standin || !grown) return 0;
     // the corners: top left, top right, bottom left, bottom right, each an x and a y; the quad's texture coordinates
     // are 0..1 over them (0x1CA7F0), so the full picture's corners lie at -l..1+r by -t..1+b of the square

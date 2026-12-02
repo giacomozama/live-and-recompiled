@@ -210,14 +210,14 @@ int g_shown = -1;        // the byte as last set here, -1 before
 
 uint32_t Block() {
     if (g_block) return g_block;
-    g_block = mem::AllocSystem(0x30);
+    g_block = mem::AllocHostSystem(0x30);
     const uint32_t value = g_block, row = g_block + 0x10, byte = g_block + 0x20;
     kernel::W32(value, kOnOffVtable);
     kernel::W32(value + 4, 1);  // this file's reference: the list never frees it
     kernel::W32(value + 8, byte);
     kernel::W32(value + 0xC, 0);  // not inverted: on is friendly fire on
     static const char16_t kKey[] = u"FT_Adv_FriendlyFire";
-    g_key = mem::AllocSystem(sizeof kKey);
+    g_key = mem::AllocHostSystem(sizeof kKey);
     for (size_t i = 0; i < sizeof kKey / 2; i++) kernel::G<uint16_t>(g_key + uint32_t(i) * 2) = kKey[i];
     kernel::W32(row, value);
     kernel::W32(row + 4, g_key);
@@ -233,7 +233,7 @@ uint32_t Label() {
     static uint32_t english = 0;
     if (!english) {
         static const char16_t kText[] = u"Friendly Fire";
-        english = mem::AllocSystem(sizeof kText);
+        english = mem::AllocHostSystem(sizeof kText);
         for (size_t i = 0; i < sizeof kText / 2; i++) kernel::G<uint16_t>(english + uint32_t(i) * 2) = kText[i];
     }
     return english;

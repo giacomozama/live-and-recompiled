@@ -4,10 +4,15 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #include "gpu/state.h"
 
 struct X86Context;
+namespace serial {
+class Writer;
+class Reader;
+}  // namespace serial
 namespace gpu {
 class Backend;
 }
@@ -16,6 +21,14 @@ namespace d3d {
 
 gpu::State& State();
 std::recursive_mutex& Lock();
+
+// Save states: the device state the HLE keeps on the host (bound state, shaders by handle, surfaces, the chip's
+// program memory, the push buffer read point). Load puts it back with every state block marked changed and every
+// texture to be hashed again; false, nothing changed, when the part doesn't read whole. Title thread, at its Swap
+void Save(serial::Writer& w);
+bool Load(serial::Reader& r);
+// waits until the render thread is done with every frame presented, which read guest memory as they draw
+void Idle();
 
 // A title whose library flushes deferred state itself (D3D_DirtyFlags) and has that flush replaced: the D3D states
 // the flush would have pushed for these dirty bits take the chip back from the title's own raw writes.

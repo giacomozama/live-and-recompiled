@@ -58,6 +58,8 @@ bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, u
 // the title locked a resource, the next bind re-uploads it
 void MarkDirty(uint32_t resource);
 uint64_t DirtyEpoch(uint32_t data_va);
+// every address's epoch moves on, as after a save state is loaded: each texture and target hashes its bytes again
+void MarkAllDirty();
 
 // A level's baked lightmap (lightmap.cpp), w by h BGRA texels (rows w * 4 bytes), for the Vulkan renderer's lightmap
 // smoother, which makes it larger with each texel averaged along the light's edges through it (a gaussian of along

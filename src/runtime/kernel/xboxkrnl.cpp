@@ -7,6 +7,7 @@
 #include "app/app.h"
 #include "audio/audio.h"
 #include "core/loadtrace.h"
+#include "core/serial.h"
 #include "kernel/crypto.h"
 #include "kernel/exports.h"
 #include "xbe/xbe.h"
@@ -110,6 +111,23 @@ void HoldFor(uint32_t reason, bool on) {
 }
 
 bool Held() { return g_clock_frozen.load() >= 0; }
+
+// taken and put back while held (the host menu is up): the clocks stand where the state left them, and run on from
+// there once let go
+void SaveClock(serial::Writer& w) {
+    w.Tag("CLK1");
+    w.Pod(ClockNs());
+}
+
+void LoadClock(serial::Reader& r) {
+    if (!r.Tag("CLK1")) return;
+    const int64_t at = r.Pod<int64_t>();
+    if (!r.ok()) return;
+    if (g_clock_frozen.load() >= 0)
+        g_clock_frozen.store(at);
+    else
+        g_clock_offset.store(HostNs() - at);
+}
 
 uint32_t g_tick_count_va = 0;
 uint32_t g_launch_data_page_va = 0;
@@ -301,6 +319,7 @@ KERNEL_EXPORT(151, KeStallExecutionProcessor, 1) {
 
 KERNEL_EXPORT(99, KeDelayExecutionThread, 3) {
     loadtrace::Scope trace(loadtrace::kDelay, loadtrace::kKinds, true);
+    ParkScope park("delay");
     int64_t interval = int64_t(R64(a[2]));
     bool alertable = a[1] & 0xFF;
     Thread* t = Current();
@@ -893,6 +912,7 @@ KERNEL_EXPORT(92, KeAlertResumeThread, 1) { return kimpl_KeResumeThread(ctx, a);
 
 KERNEL_EXPORT(238, NtYieldExecution, 0) {
     loadtrace::Scope trace(loadtrace::kYield, loadtrace::kKinds, true);
+    ParkScope park("yield");
     FlushPendingIo();
     SuspendPoint();
     std::this_thread::yield();

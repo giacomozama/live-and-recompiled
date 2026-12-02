@@ -138,8 +138,8 @@ uint32_t FindClip(const char* name) {
 // The instance's pose for another clip at a fraction of it, into g_pose; esi is put back by the caller
 bool SampleInto(X86Context& ctx, uint32_t instance, uint32_t clip, float at) {
     if (!g_instance) {
-        g_instance = mem::AllocSystem(kInstanceBytes, 16);
-        g_pose = mem::AllocSystem(kPoseBytes, 16);
+        g_instance = mem::AllocHostSystem(kInstanceBytes, 16);
+        g_pose = mem::AllocHostSystem(kPoseBytes, 16);
         if (!g_instance || !g_pose) return false;
     }
     const uint32_t floats = R32(instance + 0x168) & 0xFFFF;

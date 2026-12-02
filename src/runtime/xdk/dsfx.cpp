@@ -6,9 +6,11 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 #include "app/app.h"
 #include "core/log.h"
+#include "core/serial.h"
 #include "xdk/layout.h"
 
 namespace dsfx {
@@ -313,6 +315,49 @@ void SetI3dl2(const I3dl2& l) {
         p.p[k] = (1 - r) / (1 + r);
         p.scale[k] = std::sqrt(1 - p.fb[k] * p.fb[k]) * 0.5f;
     }
+}
+
+// save states: the effects' host state (filter memories, delay lines, the reverb's lines and parameters, the temp
+// buffers); their state words are guest memory and go with it. Load takes the effects only for the image loaded,
+// which is loaded once, at boot
+void Save(serial::Writer& w) {
+    w.Tag("DSFX");
+    w.Pod(uint32_t(g_fx.size()));
+    for (const Effect& e : g_fx) {
+        w.Pod(e.kind), w.Pod(e.base), w.Pod(e.h), w.Pod(e.delay), w.Pod(e.f), w.Pod(e.n);
+        const Reverb& v = e.rev;
+        w.Vec(v.in), w.Pod(v.in_pos), w.Pod(v.shelf);
+        for (auto& a : v.ap) w.Vec(a);
+        w.Pod(v.ap_pos);
+        for (auto& l : v.line) w.Vec(l);
+        w.Pod(v.pos), w.Pod(v.damp);
+    }
+    w.Pod(g_rev);
+    w.Raw(g_buf, sizeof(g_buf));
+}
+
+bool Load(serial::Reader& r) {
+    if (!r.Tag("DSFX")) return false;
+    std::vector<Effect> fx(r.Pod<uint32_t>());
+    if (fx.size() > 4096) r.Fail("effect count out of range");
+    for (Effect& e : fx) {
+        if (!r.ok()) break;
+        r.Pod(e.kind), r.Pod(e.base), r.Pod(e.h), r.Pod(e.delay), r.Pod(e.f), r.Pod(e.n);
+        Reverb& v = e.rev;
+        r.Vec(v.in), r.Pod(v.in_pos), r.Pod(v.shelf);
+        for (auto& a : v.ap) r.Vec(a);
+        r.Pod(v.ap_pos);
+        for (auto& l : v.line) r.Vec(l);
+        r.Pod(v.pos), r.Pod(v.damp);
+    }
+    Late rev;
+    r.Pod(rev);
+    const uint8_t* buf = r.Take(sizeof(g_buf));
+    if (!r.ok()) return false;
+    if (fx.size() == g_fx.size()) g_fx = std::move(fx);
+    g_rev = rev;
+    std::memcpy(g_buf, buf, sizeof(g_buf));
+    return true;
 }
 
 }  // namespace dsfx

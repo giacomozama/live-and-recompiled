@@ -9,9 +9,11 @@
 #include <deque>
 #include <map>
 #include <thread>
+#include <tuple>
 
 #include "core/loadtrace.h"
 #include "core/diag.h"
+#include "core/serial.h"
 #include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
@@ -102,6 +104,9 @@ struct File : Object {
     bool async = false;  // opened without FILE_SYNCHRONOUS_IO_*: a read completes after the call returns
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
     File() : Object(ObjType::File) {}
+    // save states: what it was opened as and where the title is in it and in a folder's listing (LoadFileObject)
+    uint8_t SavedKind() const override { return 2; }
+    void SaveMore(serial::Writer& w) const override;
     ~File() override {
         if (fp) std::fclose(fp);
         if (delete_on_close) {
@@ -115,7 +120,44 @@ struct File : Object {
 struct Link : Object {
     std::string target;
     Link() : Object(ObjType::SymLink) {}
+    uint8_t SavedKind() const override { return 3; }
+    void SaveMore(serial::Writer& w) const override {
+        w.Tag("LINK");
+        w.Str(target);
+    }
 };
+
+// a host path as UTF-8 and back, for save states
+std::string PathText(const fs::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+fs::path PathOf(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+
+void File::SaveMore(serial::Writer& w) const {
+    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(io));
+    w.Tag("FILE");
+    w.Str(PathText(host));
+    w.Str(xbox);
+    w.Pod(uint8_t(entry != nullptr));
+    w.Pod(dir);
+    w.Pod(readonly);
+    w.Pod(on_cd);
+    w.Str(cd);
+    w.Pod(pos);
+    w.Pod(uint8_t(fp != nullptr));
+    w.Pod(delete_on_close);
+    w.Pod(async);
+    w.Pod(listed);
+    w.Pod(uint64_t(next));
+    w.Pod(uint32_t(listing.size()));
+    for (const Listed& l : listing) {
+        w.Str(l.name);
+        w.Pod(l.time);
+        w.Pod(l.size);
+        w.Pod(l.dir);
+    }
+}
 
 uint64_t ToFileTime(fs::file_time_type t) {
     using namespace std::chrono;
@@ -783,7 +825,10 @@ uint32_t Defer(const std::shared_ptr<File>& f, uint32_t status, uint32_t n, uint
                 PendingIo p = std::move(g_io.front());
                 g_io.pop_front();
                 lock.unlock();
-                CompleteIo(p);
+                {
+                    GuestGateHold gate;
+                    CompleteIo(p);
+                }
                 lock.lock();
             }
         }).detach();
@@ -812,6 +857,16 @@ void FlushPendingIo() {
         }
     }
     for (const PendingIo& p : due) CompleteIo(p);
+}
+
+size_t PendingIoCount() {
+    std::lock_guard<std::mutex> lock(g_io_lock);
+    return g_io.size();
+}
+
+void DropPendingIo() {
+    std::lock_guard<std::mutex> lock(g_io_lock);
+    g_io.clear();
 }
 
 void LogPendingIo() {
@@ -1175,6 +1230,59 @@ KERNEL_EXPORT(215, NtQuerySymbolicLinkObject, 3) {
     std::memcpy(HostPtr(R32(str + 4)), t.data(), t.size());
     W16(str, uint16_t(t.size()));
     return kSuccess;
+}
+
+// a save state's file or symbolic link, opened again as it was: the disc's entry found by its path again, a host
+// file reopened without being emptied or made (for writing where it was, read only where it can't be). A file
+// gone since is refused: the title would read what isn't there
+ObjectRef LoadFileObject(uint8_t kind, serial::Reader& r) {
+    if (kind == 3) {
+        if (!r.Tag("LINK")) return nullptr;
+        auto l = std::make_shared<Link>();
+        l->target = r.Str();
+        return r.ok() ? l : nullptr;
+    }
+    if (!r.Tag("FILE")) return nullptr;
+    auto f = std::make_shared<File>();
+    f->host = PathOf(r.Str());
+    f->xbox = r.Str();
+    const bool on_disc = r.Pod<uint8_t>();
+    r.Pod(f->dir);
+    r.Pod(f->readonly);
+    r.Pod(f->on_cd);
+    f->cd = r.Str();
+    r.Pod(f->pos);
+    const bool open = r.Pod<uint8_t>();
+    r.Pod(f->delete_on_close);
+    r.Pod(f->async);
+    r.Pod(f->listed);
+    f->next = size_t(r.Pod<uint64_t>());
+    const uint32_t n = r.Pod<uint32_t>();
+    for (uint32_t i = 0; i < n && r.ok(); i++) {
+        Listed l;
+        l.name = r.Str();
+        r.Pod(l.time);
+        r.Pod(l.size);
+        r.Pod(l.dir);
+        f->listing.push_back(std::move(l));
+    }
+    if (!r.ok()) return nullptr;
+    if (on_disc) {
+        Target t = Resolve(f->xbox, 0);
+        f->entry = t.disc ? t.entry : nullptr;
+        if (!f->entry) {
+            r.Fail("a file the state has open is not on the disc: " + f->xbox);
+            return nullptr;
+        }
+    } else if (open) {
+        f->fp = std::fopen(f->host.string().c_str(), f->readonly ? "rb" : "r+b");
+        if (!f->fp && !f->readonly) f->fp = std::fopen(f->host.string().c_str(), "rb");
+        if (!f->fp) {
+            r.Fail("a file the state has open is gone: " + f->xbox);
+            return nullptr;
+        }
+    }
+    return f;
 }
 
 }  // namespace kernel
