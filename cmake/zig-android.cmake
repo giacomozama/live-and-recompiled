@@ -85,6 +85,9 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# no precompiled headers (SDL's): zig cc on a Windows host doesn't take CMake's -Xclang -emit-pch line for this
+# target, it links the header's object instead ("ld.lld: ... cmake_pch.h.o: unknown file type")
+set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
 
 # ARMv8.2: every phone with Vulkan 1.3 has it, and it brings the atomics without the outline calls; -fPIC on the compile
 # line itself, as the player kit's compile of the game code (add_xbe_android_kit) takes these flags as they are
