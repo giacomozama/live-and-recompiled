@@ -1548,11 +1548,105 @@ X86_FUNC(sub_0053AD90) {
     __imp__sub_0053AD90(ctx, base);
 }
 
+// The fire imp's back (the main menu's fireplace): its model has no triangles over a kite of four vertices in the
+// middle of its back, so the fire behind shows through, in the Xbox's data too. The model is one recorded push buffer
+// (0x60F8 bytes) whose first body piece is a strip of 1084 indices from vertex 332; the kite's corners 121, 44, 251
+// (top) and 38 (bottom) are in it. The BEGIN_END(0) that closes that strip becomes a jump to a block of ours that
+// closes it, draws the two triangles (the same vertex arrays and bone constants, wound as their neighbours) and jumps
+// back past the two words. Found by the strip's indices at each run (0x53AE30), so a buffer loaded anew is patched
+// again. (After Conker: Live & Recompiled's fix.)
+namespace {
+constexpr uint32_t kImpSize = 0x60F8, kImpStrip = 1084, kImpHash = 0xE7E194F6u, kImpSlots = 16, kImpSlotBytes = 64;
+uint32_t g_imp_block = 0, g_imp_next = 0;
+uint32_t g_imp_ends[kImpSlots] = {};
+
+// the BEGIN_END(0) closing the body strip, 0 when this is not the imp's buffer or it is patched already
+uint32_t ImpStripEnd(uint32_t data, uint32_t size) {
+    using kernel::R32;
+    const uint32_t end = data + size - 4;
+    uint32_t va = data, n = 0, h = 0, first = 0;
+    bool in_strip = false;
+    while (va < end) {
+        const uint32_t w = R32(va);
+        if ((w & 3u) == 1u) {  // a jump inside the buffer
+            const uint32_t t = (w & 0x0FFFFFFCu) | (data & 0xF0000000u);
+            if (t <= va || t > end) return 0;
+            va = t;
+            continue;
+        }
+        if ((w & 0x00030003u) != 0u) return 0;
+        const uint32_t m = w & 0x1FFFu, cnt = (w >> 18) & 0x7FFu;
+        if (m == 0x17FCu && cnt == 1u) {  // BEGIN_END
+            const uint32_t prim = R32(va + 4);
+            if (prim == 6u) {
+                in_strip = true;
+                n = 0;
+                h = 2166136261u;
+            } else if (prim == 0u && in_strip) {
+                if (n == kImpStrip && first == 332u && h == kImpHash) return va;
+                in_strip = false;
+            }
+        } else if (in_strip && (m == 0x1800u || m == 0x1808u)) {
+            for (uint32_t i = 0; i < cnt; i++) {
+                const uint32_t d = R32(va + 4 + i * 4u);
+                uint32_t v[2] = {d & 0xFFFFu, d >> 16};
+                const uint32_t per = m == 0x1800u ? 2u : 1u;
+                if (m == 0x1808u) v[0] = d;
+                for (uint32_t k = 0; k < per; k++) {
+                    if (n == 0) first = v[k];
+                    h = (h ^ v[k]) * 16777619u;
+                    n++;
+                }
+            }
+        }
+        va += 4 + cnt * 4u;
+    }
+    return 0;
+}
+}  // namespace
+
+void FillImpBack(uint32_t pb) {
+    using kernel::R32;
+    using kernel::W32;
+    if (!pb || !mem::IsCommitted(pb) || R32(pb + 12) != kImpSize) return;
+    uint32_t data = R32(pb + 4);
+    if (data < 0x80000000u) {
+        if (!mem::IsCommitted(data)) return;
+        data = mem::PhysicalFromVirtual(data) | 0x80000000u;  // the view the walk jumps in
+    }
+    if (!mem::IsCommitted(data) || !mem::IsCommitted(data + kImpSize - 1)) return;
+    const uint32_t e = ImpStripEnd(data, kImpSize);
+    if (!e) return;  // not the imp, or done
+    if (!g_imp_block) {
+        g_imp_block = mem::AllocContiguous(kImpSlots * kImpSlotBytes, 0, 0xFFFFFFFF, 0x1000);
+        if (!g_imp_block) return;
+    }
+    uint32_t slot = 0;
+    while (slot < kImpSlots && g_imp_ends[slot] != e) slot++;
+    if (slot == kImpSlots) slot = g_imp_next++ % kImpSlots;
+    const uint32_t b = g_imp_block + slot * kImpSlotBytes;
+    static const uint16_t tri[6] = {121, 44, 38, 44, 251, 38};
+    W32(b + 0, 0x000417FCu);  // end the strip
+    W32(b + 4, 0);
+    W32(b + 8, 0x000417FCu);  // triangles
+    W32(b + 12, 5);
+    W32(b + 16, 0x400C1800u);  // ARRAY_ELEMENT16 x3, six indices
+    for (uint32_t i = 0; i < 3; i++) W32(b + 20 + i * 4u, uint32_t(tri[2 * i]) | uint32_t(tri[2 * i + 1]) << 16);
+    W32(b + 32, 0x000417FCu);
+    W32(b + 36, 0);
+    W32(b + 40, ((e + 8u) & 0x0FFFFFFFu) | 1u);  // back past the two words
+    g_imp_ends[slot] = e;
+    std::atomic_thread_fence(std::memory_order_release);
+    W32(e, (mem::PhysicalFromVirtual(b) & 0x0FFFFFFFu) | 1u);
+    LOGI("fire imp's back filled: push buffer %08X data %08X strip end %08X -> %08X", pb, data, e, b);
+}
+
 // 0x53AE30: RunPushBuffer(push buffer, fixup), stdcall; the D3DPushBuffer's data at +4. XBE_LOD_TRACE logs who first
 // ran each buffer and which stop and start from frame to frame, to tie a model's detail switch (the walk's push
 // buffer) to the code that picked it. From the model node renderer (0x3F3510, returning to 0x3F3602) esi is the node.
 X86_EXTERN_FUNC(__imp__sub_0053AE30);
 X86_FUNC(sub_0053AE30) {
+    FillImpBack(kernel::R32(ctx.esp + 4));
     if (d3d::LodTrace())
         if (uint32_t pb = kernel::R32(ctx.esp + 4))
             d3d::LodTraceRun(ctx, kernel::R32(pb + 4), kernel::R32(ctx.esp) == 0x3F3602 ? ctx.esi : 0);
