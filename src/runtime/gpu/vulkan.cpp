@@ -11633,7 +11633,14 @@ void VulkanBackend::Present(const Surface& front) {
         if (!i) first = fence_value_;
         const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(gen_period_ * spacing * double(i)));
-        held_.push_back({bi, now + offset, i && !swap_vsync_ ? first : 0, offset});
+        // timed from the GPU finishing the first with V-Sync too: a GPU slower than the pictures' spacing (Lab, 11 ms a
+        // frame at 120) had both ready in one refresh, and the compositor showed the later alone (present trace: done
+        // 1-2 ms apart). XBE_GEN_GPU_TIMED=0: with V-Sync timed from their submission, as before
+        static const bool vsync_timed = [] {
+            const char* e = diag::Env("XBE_GEN_GPU_TIMED");
+            return !(e && *e == '0');
+        }();
+        held_.push_back({bi, now + offset, i && (!swap_vsync_ || vsync_timed) ? first : 0, offset});
     }
     if (AcquireTrace())
         LOGR("acquire trace: present %llu: %zu pictures, pictures a frame %u, %zu held after, %s; submitted %llu (main "
