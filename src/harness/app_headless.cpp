@@ -84,5 +84,6 @@ void HoldMouse(bool) {}
 void TextInput(bool) {}
 bool Alert(const std::wstring&, bool) { return false; }
 std::vector<Mode> DisplayModes() { return {Desktop()}; }
+std::vector<std::string> Monitors() { return {}; }
 
 }  // namespace app

@@ -44,6 +44,7 @@ std::span<const app::Setting> Registry() {
     static const Setting kSettings[] = {
         // display
         {"display_mode", &s.display_mode, DisplayMode::Borderless, kNo},
+        {"monitor", &s.monitor, "", kNo},
         {"width", &s.width, 0, kNo},
         {"height", &s.height, 0, kNo},
         {"aspect", &s.aspect, "auto", kNo},

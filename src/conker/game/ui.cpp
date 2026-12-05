@@ -265,10 +265,28 @@ struct PadEdges {
 } g_pad;
 
 
-// the display's modes, asked once
+// the monitor setting's display's modes, asked again when the setting changes
 const std::vector<app::Mode>& Modes() {
-    static const std::vector<app::Mode> modes = app::DisplayModes();
+    static std::vector<app::Mode> modes;
+    static std::string monitor;
+    static bool asked = false;
+    if (!asked || monitor != app::Get().monitor) {
+        modes = app::DisplayModes();
+        monitor = app::Get().monitor;
+        asked = true;
+    }
     return modes;
+}
+
+// the connected displays, asked again once a second while the menu shows them
+const std::vector<std::string>& Monitors() {
+    static std::vector<std::string> monitors;
+    static double next = -1;
+    if (ImGui::GetTime() >= next) {
+        monitors = app::Monitors();
+        next = ImGui::GetTime() + 1.0;
+    }
+    return monitors;
 }
 
 // the keyboard action waiting for its new key, -1 none, whose and which of its keys; render thread only
@@ -2398,6 +2416,28 @@ void Draw(double fps) {
                         app::ApplyDisplay();
                     }
                     Hint("hint_how_the_game_window_is_placed");
+
+                    // the display to show the game on, by name; Automatic, the one the window is on
+                    const std::vector<std::string>& monitors = Monitors();
+                    if (monitors.size() > 1 || !s.monitor.empty()) {
+                        bool missing = !s.monitor.empty() &&
+                                       std::find(monitors.begin(), monitors.end(), s.monitor) == monitors.end();
+                        if (ImGui::BeginCombo(Beside("monitor"), s.monitor.empty() ? T("automatic") : s.monitor.c_str())) {
+                            if (ImGui::Selectable(T("automatic"), s.monitor.empty())) {
+                                s.monitor.clear();
+                                app::ApplyDisplay();
+                            }
+                            for (const std::string& m : monitors)
+                                if (ImGui::Selectable(m.c_str(), m == s.monitor) && m != s.monitor) {
+                                    s.monitor = m;
+                                    s.width = s.height = 0;  // another display's modes: its desktop one
+                                    app::ApplyDisplay();
+                                }
+                            if (missing) ImGui::Selectable(s.monitor.c_str(), true, ImGuiSelectableFlags_Disabled);
+                            ImGui::EndCombo();
+                        }
+                        Hint("hint_the_display_the_game_is_shown_on");
+                    }
 
                     const std::vector<app::Mode>& modes = Modes();
                     std::string res = T("desktop");

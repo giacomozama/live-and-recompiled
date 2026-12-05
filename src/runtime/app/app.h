@@ -36,6 +36,8 @@ struct ModEntry {
 // their defaults are the game's (GameInfo::settings): nothing reads them before Load
 struct Settings {
     DisplayMode display_mode{};
+    // the display the game is shown on, by the name app::Monitors gives it; "" the one the window is on
+    std::string monitor{};
     uint32_t width{}, height{};      // 0 is the desktop mode
     uint32_t render_percent{};       // of the size the frame is shown at (RenderScale)
     // a temporal upscaler over the frame's pictures, which then sets the render size itself: "off", "dlss" (an NVIDIA
@@ -274,8 +276,10 @@ void HoldMouse(bool hold);                  // window thread: the cursor hidden,
 void TextInput(bool on);
 // a message box over the game; ask: Yes and No, true for Yes
 bool Alert(const std::wstring& text, bool ask = false);
-// the display's modes, de-duplicated by size, largest first
+// the display's modes (the monitor setting's display), de-duplicated by size, largest first
 std::vector<Mode> DisplayModes();
+// the connected displays' names for the monitor setting, a second of the same name with " #2" and so on
+std::vector<std::string> Monitors();
 #ifdef _WIN32
 // the graphics driver's version for the adapter with this PCI vendor and device ID, its four parts packed 16 bits each
 // (31.0.101.2135 is 0x001F000000650857), 0 when Windows does not say

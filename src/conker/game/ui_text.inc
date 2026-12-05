@@ -480,6 +480,7 @@ constexpr Line kLines[] = {
      "La forma de la imagen. **Auto** sigue la ventana o la pantalla.",
      "La forma dell'immagine. **Auto** segue la finestra o lo schermo.",
      "画像の縦横比です。**自動**ではウィンドウまたは画面に合わせます。"},
+    {"hint_the_display_the_game_is_shown_on", "The monitor the game is shown on. Automatic keeps the one the window is on.", "Der Monitor, auf dem das Spiel angezeigt wird. Automatisch behält den, auf dem das Fenster ist.", "L'écran sur lequel le jeu s'affiche. Automatique garde celui où se trouve la fenêtre.", "El monitor en el que se muestra el juego. Automático mantiene aquel en el que está la ventana.", "Il monitor su cui viene mostrato il gioco. Automatico mantiene quello su cui si trova la finestra.", "ゲームを表示するモニターです。自動ではウィンドウのあるモニターのままです。"},
     {"hint_the_graphics_card_the_game", "The graphics card the game draws with.", "Die Grafikkarte, mit der das Spiel zeichnet.", "La carte graphique utilisée par le jeu.", "La tarjeta gráfica con la que dibuja el juego.", "La scheda grafica con cui il gioco disegna.", "ゲームが描画に使うグラフィックスカードです。"},
     {"hint_vulkan_is_the_default_direct3d_opengl", "**Vulkan** is the default. **Direct3D 11** and **OpenGL** are for graphics cards without Vulkan; what they can't draw is greyed out in this menu.",
      "**Vulkan** ist der Standard. **Direct3D 11** und **OpenGL** sind für Grafikkarten ohne Vulkan; was sie nicht zeichnen können, ist in diesem Menü ausgegraut.",

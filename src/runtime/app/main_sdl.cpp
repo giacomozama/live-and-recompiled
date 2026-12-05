@@ -172,6 +172,34 @@ std::string Utf8(const std::wstring& w) {
     return s;
 }
 
+// the connected displays with the names the monitor setting keeps: a second of the same name gets " #2", and so on
+std::vector<std::pair<SDL_DisplayID, std::string>> NamedDisplays() {
+    std::vector<std::pair<SDL_DisplayID, std::string>> v;
+    int n = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
+        for (int i = 0; i < n; i++) {
+            const char* name = SDL_GetDisplayName(ids[i]);
+            std::string base = name && *name ? name : "Display " + std::to_string(i + 1);
+            std::string unique = base;
+            for (int k = 2; std::any_of(v.begin(), v.end(), [&](const auto& e) { return e.second == unique; }); k++)
+                unique = base + " #" + std::to_string(k);
+            v.emplace_back(ids[i], std::move(unique));
+        }
+        SDL_free(ids);
+    }
+    return v;
+}
+
+// the monitor setting's display; the window's when the setting is "" or names one not connected
+SDL_DisplayID TargetDisplay() {
+    const std::string& want = Get().monitor;
+    if (!want.empty())
+        for (const auto& [id, name] : NamedDisplays())
+            if (name == want) return id;
+    SDL_DisplayID d = g_window ? SDL_GetDisplayForWindow(g_window) : 0;
+    return d ? d : SDL_GetPrimaryDisplay();
+}
+
 void StoreDesktop() {
     SDL_DisplayID d = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
     if (const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(d))
@@ -199,22 +227,41 @@ void DumpThreads() {
 // window thread only
 void ApplyNow() {
     const Settings& s = Get();
-    Mode out = Output();
     if (s.display_mode == DisplayMode::Windowed) {
+        // the window keeps the size it had windowed (1280x720 at first, then as resized), centred on the monitor
+        // setting's display
+        const SDL_DisplayID target = TargetDisplay();
         SDL_SetWindowFullscreen(g_window, false);
-        SDL_SetWindowSize(g_window, int(out.width), int(out.height));
-        SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(target), SDL_WINDOWPOS_CENTERED_DISPLAY(target));
         return;
     }
-    // fullscreen at the mode the settings name, the desktop's own one when that is it; borderless keeps the desktop's
+    // fullscreen at the mode the settings name, the desktop's own one when that is it; borderless keeps the desktop's.
+    // Both on the monitor setting's display: the window goes there first, out of fullscreen if it is on another
+    // (an exclusive fullscreen window ignores a move), and borderless fullscreen takes the display the window is on
+    const SDL_DisplayID target = TargetDisplay();
+    const bool move = SDL_GetDisplayForWindow(g_window) != target;
+    if (move) {
+        if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) {
+            SDL_SetWindowFullscreen(g_window, false);
+            SDL_SyncWindow(g_window);
+        }
+        SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(target), SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+        SDL_SyncWindow(g_window);
+    }
     SDL_DisplayMode mode{};
-    Mode desk = Desktop();
-    bool change = s.display_mode == DisplayMode::Fullscreen && s.width && s.height &&
-                  (s.width != desk.width || s.height != desk.height) &&
-                  SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(g_window), int(s.width), int(s.height), 0,
-                                                      true, &mode);
+    const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(target);
+    const bool change = s.display_mode == DisplayMode::Fullscreen && s.width && s.height && desk &&
+                        (int(s.width) != desk->w || int(s.height) != desk->h) &&
+                        SDL_GetClosestFullscreenDisplayMode(target, int(s.width), int(s.height), 0, true, &mode);
     SDL_SetWindowFullscreenMode(g_window, change ? &mode : nullptr);
     SDL_SetWindowFullscreen(g_window, true);
+    // where the system kept the window from moving while windowed (Wayland), a borderless fullscreen one moves now
+    if (move) {
+        SDL_SyncWindow(g_window);
+        if (SDL_GetDisplayForWindow(g_window) != target)
+            SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(target), SDL_WINDOWPOS_CENTERED_DISPLAY(target));
+    }
+    StoreDesktop();
 }
 
 // to GameInfo::message; true: the game took it
@@ -774,7 +821,7 @@ Mode Desktop() {
 std::vector<Mode> DisplayModes() {
     std::vector<Mode> v;
     int n = 0;
-    SDL_DisplayID d = g_window ? SDL_GetDisplayForWindow(g_window) : SDL_GetPrimaryDisplay();
+    SDL_DisplayID d = TargetDisplay();
     if (SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(d, &n)) {
         for (int i = 0; i < n; i++) {
             Mode m{uint32_t(modes[i]->w), uint32_t(modes[i]->h)};
@@ -789,6 +836,12 @@ std::vector<Mode> DisplayModes() {
     std::sort(v.begin(), v.end(), [](const Mode& a, const Mode& b) {
         return a.width != b.width ? a.width > b.width : a.height > b.height;
     });
+    return v;
+}
+
+std::vector<std::string> Monitors() {
+    std::vector<std::string> v;
+    for (auto& [id, name] : NamedDisplays()) v.push_back(std::move(name));
     return v;
 }
 
