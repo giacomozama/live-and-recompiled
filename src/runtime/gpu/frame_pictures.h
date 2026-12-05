@@ -38,7 +38,7 @@ protected:
     static uint32_t PicturesWanted() {
         const auto& set = app::Get();
         const uint32_t wanted = std::clamp(set.frame_generation, 1u, 4u);
-        if (!set.vsync || wanted == 1) return wanted;
+        if (!app::Vsync(set) || wanted == 1) return wanted;
         // A 60 Hz display with VSync can present one picture per 60 Hz game frame.
         return std::min(wanted, std::max(1u, (app::MonitorRefresh() + 1) / 60));
     }
@@ -46,7 +46,7 @@ protected:
     void KeepFirst(const Surface& front) {
         if (next_picture_ < generated_count_ && last_picture_ >= 0) Backend().DisplayKept(last_picture_, true);
         generated_count_ = std::clamp(app::Get().frame_generation, 2u, 4u);
-        if (app::Get().vsync) generated_count_ = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, generated_count_);
+        if (app::Vsync(app::Get())) generated_count_ = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, generated_count_);
         next_picture_ = generated_count_;
         taken_ = 0;
         keeping_pictures_ = true;

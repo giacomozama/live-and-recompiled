@@ -1623,7 +1623,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             gl::BindVertexArray(vao_);
             gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_.buffer);
         }
-        const int vsync = app::Get().vsync ? 1 : 0;
+        const int vsync = app::Vsync(app::Get()) ? 1 : 0;
         if (vsync != vsync_) {
             SDL_GL_SetSwapInterval(vsync);
             vsync_ = vsync;

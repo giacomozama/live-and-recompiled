@@ -1220,7 +1220,7 @@ class D3D11Backend final : public Backend, Targets<D3D11Backend, Image>, FramePi
                 return;
         }
         PerfScope timing{g_perf.swap};
-        HRESULT hr=swap_->Present(app::Get().vsync?1:0,0);
+        HRESULT hr=swap_->Present(app::Vsync(app::Get())?1:0,0);
         if(FAILED(hr)) { Check(hr,"present"); Check(dev_->GetDeviceRemovedReason(),"device removed reason"); }
         if (hr == S_OK && count) CountPicture();
     }

@@ -2515,7 +2515,8 @@ void Draw(double fps) {
                     ImGui::EndDisabled();
                     Hint(locked ? "hint_can_t_be_changed_during" :
                                   "hint_rates_past_the_monitor_s", true);
-                    // forced on past the monitor's refresh (app::VsyncForced): shown on and greyed, the setting kept
+                    // forced on with frame generation and past the monitor's refresh (app::VsyncForced): shown on and
+                    // greyed, the setting kept
                     if (app::VsyncForced(app::Get())) {
                         bool on = true;
                         ImGui::BeginDisabled();
@@ -2529,7 +2530,7 @@ void Draw(double fps) {
                     // past the monitor's refresh rate with vsync the pictures go one a refresh (VulkanBackend::InStep)
                     // (vsync forced on there)
                     const app::Settings& now = app::Get();
-                    if (now.frame_generation > 1 && app::VsyncForced(now)) {
+                    if (now.frame_generation > 1 && app::PastRefresh(now)) {
                         int timing = s.picture_timing_exact ? 1 : 0;
                         ImGui::BeginDisabled(D3d11());
                         if (Segmented("picture_timing", &timing, {"lighter", "exact"}))
