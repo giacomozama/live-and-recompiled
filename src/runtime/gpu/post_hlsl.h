@@ -17,8 +17,9 @@ namespace gpu {
 // taken up to p.z x white above p.w where the mask (t1 when q.x, the picture's 3D, vp its viewport) has them.
 // r.x 4: the calibration's peak pattern (g_calibrate) in the picture's place, r.y its square in white's times, r.zw
 // the window
-// mask: 1 where the finished picture (t0) is still the 3D picture as the 2D came to draw over it (t1), else 0; when
-// p.x, no more than the mask so far (t2, HdrTrack)
+// mask: r 1 where the finished picture (t0) is still the 3D picture as the 2D came to draw over it (t1), else 0.
+// g also where it is that picture only darkened, by at most half (black drawn see-through: a speech bubble's shadow),
+// the share of it left; the highlights follow it, scaled. When p.x, both no more than the mask so far (t2, HdrTrack)
 inline const char* kHdrHlsl = R"(
 cbuffer B : register(b1) { float4 p; float4 vp; float4 q; float4 r; };
 Texture2D img : register(t0);
@@ -60,12 +61,16 @@ float4 encode(O i) : SV_Target {
         float n = all(v <= 0.05) ? 1 / p.x : all(v <= 0.15) ? r.y : 0;
         lin = pow(saturate(u.rgb), p.y) + n * (1 - u.a);
     } else if (q.x > 0 && u.a < 1) {
-        float m = aux.SampleLevel(ls, (i.p.xy - vp.xy) * vp.zw, 0).r;
+        // k the share of the 3D left. Highlights taken from the 3D as it was and darkened after (s, linear): taken
+        // from the darkened picture, a faint shadow over a light cut them off and showed as a solid dark patch
+        float k = aux.SampleLevel(ls, (i.p.xy - vp.xy) * vp.zw, 0).g;
+        float m = saturate(k * 2);
         if (m > 0) {
+            float s = pow(clamp(k, 0.5, 1.0), p.y);
             // a step of triangular dither: the 8 bit picture's steps are stretched with its highlights
             float d = (Hash(i.p.xy + q.z) + Hash(i.p.xy + q.z + 17.0) - 1) / 255.0;
             float3 gl = pow(saturate(g + d), p.y);
-            lin += (Expand(gl) - pow(saturate(g), p.y)) * ((1 - u.a) * m);
+            lin += (Expand(min(gl / s, 1.0)) * s - pow(saturate(g), p.y)) * ((1 - u.a) * m);
         }
     }
     const float3x3 to2020 = {0.627404, 0.329283, 0.043313,
@@ -76,8 +81,20 @@ float4 encode(O i) : SV_Target {
 }
 float4 mask(O i) : SV_Target {
     int3 px = int3(int2(i.p.xy), 0);
-    float m = any(abs(img.Load(px).rgb - aux.Load(px).rgb) > 0.5 / 255.0) ? 0 : 1;
-    return p.x > 0 ? min(m, ui.Load(px).r) : m;
+    float3 f = img.Load(px).rgb, c = aux.Load(px).rgb;
+    float m = any(abs(f - c) > 0.5 / 255.0) ? 0 : 1;
+    float k = m;
+    if (m == 0) {
+        float was = max(c.r, max(c.g, c.b));
+        float left = max(f.r, max(f.g, f.b)) / max(was, 1.0 / 255.0);
+        if (left >= 0.5 && left < 1 && all(abs(f - c * left) < 1.5 / 255.0)) k = left;
+    }
+    if (p.x > 0) {
+        float2 before = ui.Load(px).rg;
+        m = min(m, before.r);
+        k *= before.g;
+    }
+    return float4(m, k, 0, 1);
 }
 )";
 

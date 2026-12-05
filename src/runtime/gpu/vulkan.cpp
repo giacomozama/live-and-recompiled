@@ -9398,7 +9398,7 @@ void VulkanBackend::MakeHdrMask(Target& t, ImageRef& mask, ImageRef* copy) {
 bool VulkanBackend::HdrCompare(Target& t, ImageRef& dst) {
     if (!dst || dst->w != t.w || dst->h != t.h) {
         if (dst) Retire(std::exchange(dst, nullptr));
-        dst = NewImage({.fmt = VK_FORMAT_R8_UNORM, .w = t.w, .h = t.h,
+        dst = NewImage({.fmt = VK_FORMAT_R8G8_UNORM, .w = t.w, .h = t.h,
                         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!dst) return false;
     }
@@ -9410,7 +9410,7 @@ bool VulkanBackend::HdrCompare(Target& t, ImageRef& dst) {
     if (part) Transition(*part, kRead);
     const VkImageView views[3] = {t.res->Sampled(), hdr_3d_->view, part ? part->view : VK_NULL_HANDLE};
     const float p[8] = {part ? 1.0f : 0.0f};
-    Pass(kHdrHlsl, "mask", VK_FORMAT_R8_UNORM, *dst, t.w, t.h, views, p, -1);
+    Pass(kHdrHlsl, "mask", VK_FORMAT_R8G8_UNORM, *dst, t.w, t.h, views, p, -1);
     Transition(*dst, kRead);
     return true;
 }
