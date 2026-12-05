@@ -21,15 +21,20 @@ trademarks of their respective owners.
 
 - **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30.
 - **Any aspect ratio** - Play the game at any aspect ratio.
-- **Better graphics** - Vulkan rendering at any resolution (with Direct3D 11 on Windows and OpenGL 4.0+ renderers as options for weaker machines, picked under Graphics, Display), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS (RTX cards), per-pixel lighting, ambient occlusion, smooth baked shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
+- **Better graphics** - Vulkan rendering at any resolution (with D3D11 on Windows and OpenGL 4.0+ renderers as options for weaker machines, picked under Graphics, Display), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS, per-pixel lighting, ambient occlusion, smooth baked and character shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
 - **Redone fur** - Optional strand-based fur with hair lighting, tuned per character.
 - **Redrawn HUD and text** - Vector-drawn sights, menu and multiplayer HUD art, redrawn speech bubbles or subtitles, and high-quality fonts.
 - **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons.
-- **Multiplayer** - Full multiplayer support, with local split-screen, LAN autodiscovery and direct IP over the internet. It adds text chat, a Friendly Fire match option, accessibility options, netcode fixes, a visible medgun beam, high quality character models.
+- **Multiplayer** - Full multiplayer support, with local split-screen, LAN autodiscovery and direct IP over the internet. It adds text chat, a Friendly Fire match option, accessibility options, a controller aim assist toggle, netcode fixes, a visible medgun beam, high quality character models.
+- **Save states** - Five slots, saved with F5 and loaded with F6. A state only loads in the build that saved it.
+- **Photo mode** - Press P to freeze the game and fly the camera around (single player and local one-view matches). F10 hides
+  the HUD during play.
 - **Achievements** - Local achievements, kept with your saves.
 - **Mods** - Convenient, plug-and-play modding layer to easily install mods, such as the [Decensor Patch/Mod](https://github.com/nastys/conker-live-and-reloaded-decensor) by nastys.
+- **Texture packs** - Replace the game's textures with your own pictures (Vulkan only). See [TEXTURE_PACKS.md](TEXTURE_PACKS.md).
 - **Quality of life** - Bypass loading screens and skip any cutscene without having seen it once first, by holding any button. Optional English speech bubbles in the throne monologues.
-- **Fixes to the original game** - Fixed animation and rendering glitches and improved rope physics.
+- **Improvements to the original game** - Bugfixes, animation improvements, improved rope physics, real hoodie cord and zipper physics.
+- **Steam Deck** - Runs the Linux release, and Setup can add the game to your Steam library.
 - **Settings menu** - A comprehensive settings menu worthy of a PC game, translated into the game's languages, with a first-launch welcome screen offering graphics presets.
 
 The settings are in the Esc menu and in `settings.toml`.
@@ -78,7 +83,8 @@ Then it is two steps: run Setup, run the game.
 
    Tick **Add a desktop icon** (Windows) or **Add the game to the applications menu** (Linux, a `.desktop` file in
    `~/.local/share/applications`, or under `$XDG_DATA_HOME`) for a shortcut to the game; on the console it is
-   `--shortcut`.
+   `--shortcut`. On a Steam Deck the option is **Add the game to Steam**, which adds a non-Steam game to your library (restart
+   Steam to see it).
 
    Press Start. Setup checks your copy is a supported version, unpacks the compiler (first time only), recompiles
    the game and writes the executable. This takes a few minutes. Nothing of the game is uploaded.
