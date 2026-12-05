@@ -914,18 +914,19 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
 // runs while [0x7819D5] is set) it looks for a target in a cone ahead with a clear line to it and sets the turn's
 // friction at +0x34 (0x2F99A0 scales both of the frame's turns by 1 minus it), a strength at +0x38 and the yaw's and
 // pitch's pull at +0x3C/+0x40 (the yaw's pull times the strength is added to the yaw's turn, unless turning fast).
-// A player looking with the mouse gets none of it: the values the game leaves when it sees no target. The target
-// itself (+0x0C) stays, for whatever else follows it.
+// A player looking with the mouse gets none of it, nor one who turned it off (gamepad::g_aim_assist): the values the
+// game leaves when it sees no target. The target itself (+0x0C) stays, for whatever else follows it.
 void AimAssist(uint32_t actions, uint32_t assist) {
     constexpr uint32_t kPlayer1Actions = 0x763260, kActionsSize = 0x1B0;
     constexpr uint32_t kFriction = 0x34, kPullPitch = 0x40;
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
-    if (port >= uint32_t(kPorts) || !g_look[port] || !g_held.load() || !input::Has(int(port), input::Kind::Mouse))
-        return;
+    if (port >= uint32_t(kPorts)) return;
+    const bool mouse = g_look[port] && g_held.load() && input::Has(int(port), input::Kind::Mouse);
+    if (!mouse && gamepad::g_aim_assist[port]) return;
     if (!Readable(assist + kFriction, kPullPitch + 4 - kFriction)) return;
     for (uint32_t at = kFriction; at <= kPullPitch; at += 4) WF(assist + at, 0.0f);
-    LOG_FIRST(1, "mouse: no aim assist for the mouse");
+    LOG_FIRST(1, "mouse: no aim assist (%s)", mouse ? "the mouse" : "turned off");
 }
 
 // 0x3F4E0 (the player in eax), before it runs. In a tank the driver aims it: their camera, [player+0x3E4], keeps
@@ -1205,8 +1206,8 @@ X86_FUNC(sub_002F99A0) {
     mouse::Turn(actions, turn, ret, player);
 }
 
-// 0x2F9FC0 (the turn's aim assist in esi, from 0x2F99A0 only): a match's aim assist, none for the mouse
-// (mouse::AimAssist)
+// 0x2F9FC0 (the turn's aim assist in esi, from 0x2F99A0 only): a match's aim assist, none for the mouse or a player
+// who turned it off (mouse::AimAssist)
 X86_EXTERN_FUNC(__imp__sub_002F9FC0);
 X86_FUNC(sub_002F9FC0) {
     const uint32_t assist = ctx.esi;

@@ -469,6 +469,7 @@ void Load(const void* table) {
         g_creep_percent[p] = std::clamp((*player)["creep_percent"].value_or(g_creep_percent[p]), kTiltMin, kTiltMax - kTiltGap);
         g_walk_percent[p] = std::clamp((*player)["walk_percent"].value_or(g_walk_percent[p]), g_creep_percent[p] + kTiltGap, kTiltMax);
         gamepad::g_invert_aim[p] = (*player)["invert_aim"].value_or(gamepad::g_invert_aim[p]);
+        gamepad::g_aim_assist[p] = (*player)["aim_assist"].value_or(gamepad::g_aim_assist[p]);
         gamepad::g_vibration[p] = (*player)["vibration"].value_or(gamepad::g_vibration[p]);
         gamepad::g_vibration_percent[p] =
             std::min((*player)["vibration_percent"].value_or(gamepad::g_vibration_percent[p]), 100u);
@@ -494,6 +495,7 @@ void Save(void* table) {
         if (!player) player = t.insert_or_assign(PlayerTable(p), toml::table{}).first->second.as_table();
         SaveMouse(*player, p);
         player->insert_or_assign("invert_aim", gamepad::g_invert_aim[p]);
+        player->insert_or_assign("aim_assist", gamepad::g_aim_assist[p]);
         player->insert_or_assign("vibration", gamepad::g_vibration[p]);
         player->insert_or_assign("vibration_percent", int64_t(gamepad::g_vibration_percent[p]));
         player->insert_or_assign("move_stick_percent", int64_t(gamepad::g_move_stick_percent[p]));

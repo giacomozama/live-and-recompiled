@@ -35,6 +35,7 @@
 // single player's alone, and the mouse takes the profile's invert (MatchInvert) in place of its own. The strength
 // (Rumble) applies in both: the game has no setting for it.
 bool gamepad::g_invert_aim[input::kPorts] = {};
+bool gamepad::g_aim_assist[input::kPorts] = {true, true, true, true};
 bool gamepad::g_vibration[input::kPorts] = {true, true, true, true};
 uint32_t gamepad::g_vibration_percent[input::kPorts] = {100, 100, 100, 100};
 

@@ -1145,6 +1145,8 @@ void DrawController(int player) {
     Slider("camera_stick_y", &gamepad::g_look_stick_y_percent[player], kStickMin, gamepad::kLookYMax, kStickDefault);
     Hint("hint_camera_stick_speed");
     Slider("camera_dead_zone", &gamepad::g_look_stick_dead_zone[player], 0, kDeadZoneMax, kDeadZoneDefault);
+    Check("aim_assist", &gamepad::g_aim_assist[player]);
+    Hint("hint_aim_assist", true);
     WarningCard("hint_single_player_only_invert_aim", true);
     Check("invert_aim", &gamepad::g_invert_aim[player]);
     Hint("hint_up_on_the_right_stick", true);

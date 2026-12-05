@@ -5,13 +5,16 @@
 #include "core/input.h"
 
 // The game's own two options, Invert Aim and Vibration, set per player from the settings menu, which its Options
-// pages open instead (src/conker/game/gamepad.cpp). Single player's alone: in a match the player's profile has its own
-// (the game's menu for it), which the game reads instead.
+// pages open instead (src/conker/game/gamepad.cpp). Those two are single player's alone: in a match the player's
+// profile has its own (the game's menu for it), which the game reads instead.
 namespace gamepad {
 
 // [playerN] invert_aim: the right stick's up aims down while aiming (the game's Invert Aim; the camera and the mouse
 // keep theirs)
 extern bool g_invert_aim[input::kPorts];
+// [playerN] aim_assist: a multiplayer match's aim assist for the player's stick (mouse::AimAssist; the mouse never
+// gets it)
+extern bool g_aim_assist[input::kPorts];
 // [playerN] vibration: the player's controller rumbles (the game's Vibration)
 extern bool g_vibration[input::kPorts];
 // [playerN] vibration_percent: how hard it rumbles, 0..100 of the game's strength (in a match too)
