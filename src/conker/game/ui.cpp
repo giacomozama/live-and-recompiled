@@ -32,6 +32,7 @@
 #include "app/savestate.h"
 #include "audio/audio.h"
 #include "common/achievements.h"
+#include "common/bat_combo.h"
 #include "common/medbeam.h"
 #include "common/characters.h"
 #include "common/chat.h"
@@ -2043,6 +2044,7 @@ void Draw(double fps) {
     MenuStyle();
     chat::Draw(T("team"), T("all"));  // under the menu
     subtitles::Draw();  // the speech bubbles as subtitles, under the menu too
+    bat_combo::Draw();  // the bat combo's timing ring
     PadFrame(g_open.load(), g_quit.load());
     const bool open = g_open.load();
     const bool quit = g_quit.load();
@@ -2948,6 +2950,14 @@ void Draw(double fps) {
                     Hint("hint_ropes_swing_realistically_when_conker", true);
                     Check("hoodie_physics", &cords::g_on);
                     Hint("hint_hoodie_physics", true);
+                    int bat = int(std::min<uint32_t>(bat_combo::g_mode, bat_combo::kModes - 1));
+                    if (Segmented("bat_combo", &bat, {"original", "bat_hold", "bat_mash", "bat_indicator"}))
+                        bat_combo::g_mode = uint32_t(bat);
+                    Hint(bat == bat_combo::kHold     ? "hint_bat_hold"
+                         : bat == bat_combo::kMash   ? "hint_bat_mash"
+                         : bat == bat_combo::kIndicator ? "hint_bat_indicator"
+                                                        : "hint_bat_original",
+                         true);
                 }
                 end_tab();
             }

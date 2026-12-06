@@ -1,0 +1,231 @@
+// The baseball bat's three-hit combo, made easier to time (settings.toml bat_combo, bat_combo::Mode). Single player only:
+// in a match every press reaches the game as it is.
+//
+// The combo, in 0x329E80 (esi the player, ecx the control's mode, which takes presses only at 0x53 and 0x54; stack:
+// the player's state record, whose +0x38 points to the player's actions; called once a tick from the bat's state
+// 0x32A300). Its fields are in the player's weapon record W = [player+0x568]:
+//   +0x548  the combo's table group, 1 while a combo runs, 0 none
+//   +0x54C  the swing to come, 1 to 3
+//   +0x558  a byte that blocks the judging (seen 0)
+//   +0x55C  a lockout in seconds: 0.5 after a miss, no swing starts until it runs out
+//   +0x560  T, seconds left to press for the next swing
+//   +0x564  the window: a press counts while T is under it
+//   +0x568  a press taken, its swing queued: it starts once the swing playing ([player+0xA4], the clip) passes a frame
+// The timers count down by the frame's seconds ([0x7FA21C], 0x2D57E3), so they hold at any frame rate. The first press
+// starts swing 1 at once and sets T = (a + b) / 60 and the window b / 60 from the swing's row of the table at 0x74A3B8
+// (0x60 bytes a row: the clips, their rates, then a at +0x50, b at +0x54 and the queued swing's start frame at +0x58).
+// The next press is judged by T: while T is at the window or over it (the first a ticks) it is too early, and the
+// combo ends with the 0.5 s lockout; under it the press is taken and T is set again from the next row. Pressing too
+// late lets T run out, which ends it with the lockout too. A press while a swing is queued starts the combo over from
+// swing 1. Rows: swing 1 a 15 b 20 (16), swing 2 a 12 b 13 (17), swing 3 a 0 (the end). The actions' +0x24 is the
+// attack's press this tick, +0x28 the attack held (0x4D470: the pad's buttons 0x8000, RT in single player).
+//
+// The modes work on what 0x329E80 sees, put back after it returns:
+//   kHold       attack held: a press each time the window opens, so one press and holding swings all three
+//   kMash       a press that would be too early, or come while a swing is queued, never reaches the game
+//   kIndicator  the game's timing, shown by a ring at the centre of the screen (Draw)
+//
+// XBE_BAT_TRACE=1 logs every press the combo sees, before and after, and what the mode did to it.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <mutex>
+
+#include "common/bat_combo.h"
+#include "core/diag.h"
+#include "core/log.h"
+#include "cpu/x86_ops.h"
+#include "kernel/kernel.h"
+
+uint32_t bat_combo::g_mode;
+
+namespace {
+
+using kernel::G;
+
+constexpr uint32_t kMatchFlag = 0x7819D5;
+constexpr uint32_t kActions = 0x763260, kActionsSize = 0x1B0, kActionSlots = 21;
+constexpr uint32_t kPress = 0x24, kHeld = 0x28, kAttack = 0x8000;
+constexpr uint32_t kWeapon = 0x568, kClip = 0xA4;
+constexpr uint32_t kGroup = 0x548, kSwing = 0x54C, kBlock = 0x558, kLockout = 0x55C, kLeft = 0x560, kWindow = 0x564,
+                   kQueued = 0x568;
+
+bool Tracing() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_BAT_TRACE");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+
+double Now() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct Combo {
+    uint32_t group = 0, swing = 0;
+    bool block = false, queued = false;
+    float lockout = 0, left = 0, window = 0;
+
+    static Combo Read(uint32_t w) {
+        Combo c;
+        c.group = kernel::R32(w + kGroup);
+        c.swing = kernel::R32(w + kSwing);
+        c.block = G<uint8_t>(w + kBlock) != 0;
+        c.queued = G<uint8_t>(w + kQueued) != 0;
+        c.lockout = G<float>(w + kLockout);
+        c.left = G<float>(w + kLeft);
+        c.window = G<float>(w + kWindow);
+        return c;
+    }
+    // a combo runs, between two swings
+    bool Running() const { return int32_t(group) > 0 && left > 0.0f; }
+    // a press now would be judged by T, not start the combo over
+    bool Judged() const { return Running() && !block && lockout == 0.0f && !queued; }
+    bool InWindow() const { return Judged() && left < window; }
+};
+
+// what Draw shows, from the game thread
+struct Shown {
+    std::mutex lock;
+    double at = -1;       // when the combo was last seen, host seconds
+    bool judged = false;  // waiting for the next press
+    float left = 0, window = 0, total = 0;  // T, the window, T when it was last set
+    double missed = -1, taken = -1;  // when a press was last too early or late, and last taken
+} g_shown;
+
+void Publish(const Combo& before, const Combo& after) {
+    const double now = Now();
+    std::lock_guard lock(g_shown.lock);
+    if (after.left > g_shown.left + 1e-4f || !g_shown.judged) g_shown.total = after.left;
+    g_shown.at = now;
+    g_shown.judged = after.Judged();
+    g_shown.left = after.left;
+    g_shown.window = after.window;
+    if (before.lockout == 0.0f && after.lockout > 0.0f) g_shown.missed = now;
+    if (!before.queued && after.queued && before.Running()) g_shown.taken = now;
+}
+
+const char* kModeNames[] = {"original", "hold", "mash", "indicator"};
+
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00329E80);
+X86_FUNC(sub_00329E80) {
+    const uint32_t mode = bat_combo::g_mode;
+    const uint32_t player = ctx.esi;
+    const uint32_t state = kernel::R32(ctx.esp + 4);
+    const uint32_t actions = state ? kernel::R32(state + 0x38) : 0;
+    const bool ours = mode != bat_combo::kOriginal && mode < bat_combo::kModes && !G<uint8_t>(kMatchFlag) && player &&
+                      actions >= kActions && actions < kActions + kActionSlots * kActionsSize &&
+                      (actions - kActions) % kActionsSize == 0;
+    if (!ours && !Tracing()) {
+        __imp__sub_00329E80(ctx, base);
+        return;
+    }
+    const uint32_t w = kernel::R32(player + kWeapon);
+    const Combo before = Combo::Read(w);
+    const uint32_t press = actions ? kernel::R32(actions + kPress) : 0;
+    const uint32_t held = actions ? kernel::R32(actions + kHeld) : 0;
+    uint32_t sent = press;
+    if (ours) {
+        switch (mode) {
+            case bat_combo::kHold:
+                if (!(press & kAttack) && (held & kAttack) && before.InWindow()) sent = press | kAttack;
+                break;
+            case bat_combo::kMash:
+                if ((press & kAttack) && before.Running() && !before.InWindow()) sent = press & ~kAttack;
+                break;
+            default:
+                break;
+        }
+        if (sent != press) kernel::W32(actions + kPress, sent);
+    }
+
+    const uint32_t ecx = ctx.ecx;
+    const uint32_t clip = kernel::R32(player + kClip);
+    __imp__sub_00329E80(ctx, base);
+
+    if (sent != press) kernel::W32(actions + kPress, press);
+    const Combo after = Combo::Read(w);
+    if (ours && mode == bat_combo::kIndicator) Publish(before, after);
+
+    if (Tracing() && ((press | sent) & kAttack)) {
+        LOGR("bat: %s press%s (mode %#x clip %#x) group %u swing %u T %.3f window %.3f lockout %.2f queued %d -> group "
+             "%u swing %u T %.3f window %.3f lockout %.2f queued %d",
+             kModeNames[std::min<uint32_t>(mode, bat_combo::kModes - 1)],
+             sent == press ? "" : (sent & kAttack) ? " (added)" : " (dropped)", ecx, clip, before.group,
+             before.swing, before.left, before.window, before.lockout, before.queued, after.group, after.swing,
+             after.left, after.window, after.lockout, after.queued);
+    }
+}
+
+#if __has_include(<imgui.h>) && !defined(XBE_HEADLESS)
+
+#include <imgui.h>
+
+#include "common/display.h"
+#include "common/photo.h"
+
+void bat_combo::Draw() {
+    if (g_mode != kIndicator || display::HudHidden() || photo::Active()) return;
+    double at, missed, taken;
+    bool judged;
+    float left, window, total;
+    {
+        std::lock_guard lock(g_shown.lock);
+        at = g_shown.at, missed = g_shown.missed, taken = g_shown.taken;
+        judged = g_shown.judged, left = g_shown.left, window = g_shown.window, total = g_shown.total;
+    }
+    const double now = Now();
+    const double age = now - at;
+    if (at < 0 || age > 0.2) return;  // not in the bat's state this moment, or the game is paused
+
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const ImVec2 c(std::round(display.x * 0.5f), std::round(display.y * 0.5f));
+    const float r = std::max(10.0f, std::round(display.y * 0.028f));
+    const float line = std::max(2.0f, std::round(display.y / 300.0f));
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    constexpr int kSegments = 48;
+    constexpr float kPi = 3.14159265f;
+    auto ring = [&](float radius, ImU32 col, float thick) {
+        dl->AddCircle(c, radius + 0.5f * thick, IM_COL32(0, 0, 0, (col >> IM_COL32_A_SHIFT & 0xFF) / 2), kSegments,
+                      thick + 2.0f);
+        dl->AddCircle(c, radius + 0.5f * thick, col, kSegments, thick);
+    };
+    auto rgba = [](int r, int g, int b, float a) { return IM_COL32(r, g, b, int(std::clamp(a, 0.0f, 1.0f) * 255.0f)); };
+
+    // a press just taken: a green ring opening out; one missed: a red one
+    auto flash = [&](double when, double length, int cr, int cg, int cb) {
+        const float u = float((now - when) / length);
+        if (when < 0 || u < 0.0f || u >= 1.0f) return;
+        ring(r * (1.0f + 0.6f * u), rgba(cr, cg, cb, 1.0f - u), line * 1.5f);
+    };
+    flash(taken, 0.25, 90, 230, 110);
+    flash(missed, 0.4, 235, 70, 60);
+    if (!judged) return;
+
+    const float t = std::max(0.0f, left - float(age));  // T now, run on from when it was read
+    if (t >= window) {
+        // too early: the target ring dim, a ring closing on it as the window nears
+        const float span = std::max(total - window, 1e-3f);
+        const float u = std::clamp((total - t) / span, 0.0f, 1.0f);
+        ring(r, rgba(255, 255, 255, 0.35f), line);
+        ring(r * (1.0f + 1.6f * (1.0f - u)), rgba(255, 255, 255, 0.25f + 0.6f * u), line);
+    } else {
+        // the window: the ring green and thick, its arc the time left in it
+        const float u = std::clamp(t / std::max(window, 1e-3f), 0.0f, 1.0f);
+        ring(r, rgba(90, 230, 110, 0.35f), line * 2.0f);
+        const float top = -kPi * 0.5f;
+        dl->PathArcTo(c, r + line, top, top + 2.0f * kPi * u, kSegments);
+        dl->PathStroke(rgba(90, 230, 110, 1.0f), 0, line * 2.0f);
+    }
+}
+
+#else  // no ImGui here (the headless harness)
+
+void bat_combo::Draw() {}
+
+#endif

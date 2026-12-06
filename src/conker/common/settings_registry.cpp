@@ -5,6 +5,7 @@
 #include "common/settings_registry.h"
 
 #include "common/achievements.h"
+#include "common/bat_combo.h"
 #include "common/characters.h"
 #include "common/cutscenes.h"
 #include "common/display.h"
@@ -131,6 +132,7 @@ std::span<const app::Setting> Registry() {
         {"fade_loads", &loading::g_fade, true, kNo},  // a fade to black instead of loading screens (hooks.cpp)
         {"rope_physics", &rope::g_physics, true, {false, true, true, true}},  // ropes swing as a weighted chain (rope.cpp)
         {"hoodie_physics", &cords::g_on, true, {false, true, true, true}},  // Conker's hoodie cords and zipper pull swing (hoodie_cords.cpp)
+        Setting{"bat_combo", &bat_combo::g_mode, bat_combo::kOriginal, kNo}.Range(0, bat_combo::kModes - 1),  // the bat's three-hit combo: 0 the game's timing, 1 hold, 2 mash, 3 indicator (bat_combo.cpp)
         {"achievements", &achievements::g_enabled, true, kNo},  // achievements are earned, locally (achievements.cpp)
 
         // multiplayer

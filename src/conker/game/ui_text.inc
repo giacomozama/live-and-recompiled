@@ -815,6 +815,46 @@ constexpr Line kLines[] = {
      "I lacci e il tiretto della zip della felpa di Conker oscillano quando si muove.",
      "コンカーが動くと、パーカーのコードとジッパーがゆれます。"},
 
+    {"bat_combo", "Bat combo", "Schläger-Kombo", "Combo de batte", "Combo de bate", "Combo della mazza", "バットのコンボ"},
+    {"bat_hold", "Hold down", "Gedrückt halten", "Maintenir", "Mantener", "Tieni premuto", "長押し"},
+    {"bat_mash", "Mash", "Hämmern", "Marteler", "Machacar", "Martellare", "連打"},
+    {"bat_indicator", "Indicator", "Anzeige", "Indicateur", "Indicador", "Indicatore", "インジケーター"},
+    {"hint_bat_original", "The baseball bat's three-hit combo is timed as in the original game: press too early or too "
+     "late and it starts over.",
+     "Die Dreifach-Kombo mit dem Baseballschläger ist wie im Originalspiel getimt: zu früh oder zu spät gedrückt, und "
+     "sie beginnt von vorn.",
+     "Le combo en trois coups de la batte de baseball a le timing du jeu d'origine : trop tôt ou trop tard, et il "
+     "recommence.",
+     "El combo de tres golpes del bate de béisbol tiene el ritmo del juego original: si pulsas demasiado pronto o "
+     "demasiado tarde, vuelve a empezar.",
+     "La combo di tre colpi della mazza da baseball ha i tempi del gioco originale: troppo presto o troppo tardi e "
+     "ricomincia.",
+     "野球バットの3連打コンボは元のゲームと同じタイミングです。早すぎても遅すぎても最初からやり直しです。"},
+    {"hint_bat_hold", "Hold attack after the first swing of the baseball bat: the second and third follow at the right "
+     "moment.",
+     "Nach dem ersten Schwung mit dem Baseballschläger Angriff gedrückt halten: der zweite und dritte folgen im "
+     "richtigen Moment.",
+     "Maintenez l'attaque après le premier coup de batte : le deuxième et le troisième suivent au bon moment.",
+     "Mantén el ataque tras el primer golpe de bate: el segundo y el tercero llegan en el momento justo.",
+     "Tieni premuto l'attacco dopo il primo colpo di mazza: il secondo e il terzo seguono al momento giusto.",
+     "バットの1振り目のあと攻撃を押し続けると、2振り目と3振り目がちょうどいいタイミングで続きます。"},
+    {"hint_bat_mash", "Press attack as fast as you like: presses that come too early no longer end the baseball bat's "
+     "combo.",
+     "Drück Angriff so schnell du willst: zu frühe Eingaben beenden die Baseballschläger-Kombo nicht mehr.",
+     "Appuyez sur l'attaque aussi vite que vous voulez : les appuis trop tôt n'interrompent plus le combo de batte.",
+     "Pulsa el ataque tan rápido como quieras: las pulsaciones demasiado pronto ya no cortan el combo de bate.",
+     "Premi l'attacco quanto vuoi: le pressioni troppo anticipate non interrompono più la combo con la mazza.",
+     "攻撃を好きなだけ連打できます。早すぎる入力でバットのコンボが途切れなくなります。"},
+    {"hint_bat_indicator", "A ring in the centre of the screen shows when to press for the next swing of the baseball "
+     "bat: press while it is green.",
+     "Ein Ring in der Bildmitte zeigt, wann der nächste Schwung mit dem Baseballschläger gedrückt werden muss: drücken, "
+     "solange er grün ist.",
+     "Un anneau au centre de l'écran indique quand lancer le coup de batte suivant : appuyez pendant qu'il est vert.",
+     "Un anillo en el centro de la pantalla indica cuándo pulsar para el siguiente golpe de bate: pulsa mientras esté "
+     "verde.",
+     "Un anello al centro dello schermo indica quando premere per il colpo di mazza successivo: premi finché è verde.",
+     "画面中央のリングが、バットの次の一振りを押すタイミングを示します。緑のあいだに押してください。"},
+
     // audio
     {"volume", "Volume %", "Lautstärke %", "Volume %", "Volumen %", "Volume %", "音量 %"},
     {"output_device", "Output device", "Ausgabegerät", "Périphérique de sortie", "Dispositivo de salida", "Dispositivo di uscita",
