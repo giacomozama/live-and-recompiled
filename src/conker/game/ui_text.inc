@@ -854,6 +854,19 @@ constexpr Line kLines[] = {
      "verde.",
      "Un anello al centro dello schermo indica quando premere per il colpo di mazza successivo: premi finché è verde.",
      "画面中央のリングが、バットの次の一振りを押すタイミングを示します。緑のあいだに押してください。"},
+    {"sneeker_indicator", "Sneeker combo indicator", "Sneeker-Kombo-Anzeige", "Indicateur de combo du Sneeker",
+     "Indicador de combo del Sneeker", "Indicatore della combo dello Sneeker", "スニーカーのコンボのインジケーター"},
+    {"hint_sneeker_indicator", "As a Sneeker, a ring in the centre of the screen shows when to press for the next swing of "
+     "the katana or saber: press while it is green. With one view on screen.",
+     "Als Sneeker zeigt ein Ring in der Bildmitte, wann der nächste Schwung mit Katana oder Säbel gedrückt werden muss: "
+     "drücken, solange er grün ist. Mit nur einer Ansicht auf dem Bildschirm.",
+     "En Sneeker, un anneau au centre de l'écran indique quand lancer le coup suivant du katana ou du sabre : appuyez "
+     "pendant qu'il est vert. Avec une seule vue à l'écran.",
+     "Como Sneeker, un anillo en el centro de la pantalla indica cuándo pulsar para el siguiente golpe de katana o sable: "
+     "pulsa mientras esté verde. Con una sola vista en pantalla.",
+     "Come Sneeker, un anello al centro dello schermo indica quando premere per il colpo successivo di katana o sciabola: "
+     "premi finché è verde. Con una sola visuale sullo schermo.",
+     "スニーカーのとき、画面中央のリングが刀やサーベルの次の一振りを押すタイミングを示します。緑のあいだに押してください。画面が1つのときのみ。"},
 
     // audio
     {"volume", "Volume %", "Lautstärke %", "Volume %", "Volumen %", "Volume %", "音量 %"},

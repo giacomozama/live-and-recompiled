@@ -3135,6 +3135,8 @@ void Draw(double fps) {
                     if (Segmented("team_colors", &team, {"green_red", "blue_orange"}))
                         display::g_team_colors = uint32_t(team);
                     Hint("hint_the_colors_a_match_tells", true);
+                    Check("sneeker_indicator", &bat_combo::g_sneeker);
+                    Hint("hint_sneeker_indicator", true);
                     Check("readable_menu_hints", &menus::g_bright_hints);
                     Hint("hint_the_hints_above_and_below", true);
                 }

@@ -26,6 +26,17 @@
 //   kIndicator  the game's timing, shown by a ring at the centre of the screen (Draw), which collapses into the
 //               centre once the press for swing 3 is taken
 //
+// The Sneeker's katana and saber in a match have the same combo, with the same weapon record fields and timing (15 20,
+// 12 13, then the end); ecx the state record, stack: the player, eax the control's mode, the press the actions' +0x24:
+//   katana  0x321990, mode 0x12 the combo's; its clips' table 0x74A158, rows from 0x74A1A8
+//   saber   0x322BF0, any mode but 9; table 0x74A290, rows from 0x74A2E0. A press standing still ([W+0x390], the measured
+//           walk speed, 0) plays one swing (0x322A50); moving it starts the combo; with a target in reach (0x3227E0) a
+//           special (clip 0x5C6). The clip names Conker's table (0x71F930) gives its ids, the Demolisher's HandsOut
+//           and Berserk ones, are not a match's: the katana's ids name knife jumps there too
+// Only the ring applies there, its own setting (g_sneeker, the Multiplayer tab), for a player on a local pad (actions
+// slots 0 to 3; bots and system link peers have others) with one view on screen: the modes that change presses stay
+// out of matches.
+//
 // XBE_BAT_TRACE=1 logs every press the combo sees, before and after, and what the mode did to it.
 #include <algorithm>
 #include <chrono>
@@ -40,12 +51,14 @@
 #include "kernel/kernel.h"
 
 uint32_t bat_combo::g_mode;
+bool bat_combo::g_sneeker;
 
 namespace {
 
 using kernel::G;
 
 constexpr uint32_t kMatchFlag = 0x7819D5;
+constexpr uint32_t kViewsLess1 = 0x84A144;  // the views on screen, less one
 constexpr uint32_t kActions = 0x763260, kActionsSize = 0x1B0, kActionSlots = 21;
 constexpr uint32_t kPress = 0x24, kHeld = 0x28, kAttack = 0x8000;
 constexpr uint32_t kWeapon = 0x568, kClip = 0xA4;
@@ -93,17 +106,19 @@ struct Shown {
     std::mutex lock;
     double at = -1;       // when the combo was last seen, host seconds
     bool judged = false;  // waiting for the next press
+    bool katana = false;  // the Sneeker's katana or saber's (bat_combo::g_sneeker), else the bat's (kIndicator)
     float left = 0, window = 0, total = 0;  // T, the window, T when it was last set
     double missed = -1, taken = -1;  // when a press was last too early or late, and last taken for swing 2
     double done = -1;                // when the press for swing 3 was taken: the combo complete
 } g_shown;
 
 // pressed: the attack's press reached the game this tick
-void Publish(const Combo& before, const Combo& after, bool pressed) {
+void Publish(const Combo& before, const Combo& after, bool pressed, bool katana) {
     const double now = Now();
     std::lock_guard lock(g_shown.lock);
     if (after.left > g_shown.left + 1e-4f || !g_shown.judged) g_shown.total = after.left;
     g_shown.at = now;
+    g_shown.katana = katana;
     g_shown.judged = after.Judged();
     g_shown.left = after.left;
     g_shown.window = after.window;
@@ -157,7 +172,7 @@ X86_FUNC(sub_00329E80) {
 
     if (sent != press) kernel::W32(actions + kPress, press);
     const Combo after = Combo::Read(w);
-    if (ours && mode == bat_combo::kIndicator) Publish(before, after, (sent & kAttack) != 0);
+    if (ours && mode == bat_combo::kIndicator) Publish(before, after, (sent & kAttack) != 0, false);
 
     if (Tracing() && ((press | sent) & kAttack)) {
         LOGR("bat: %s press%s (mode %#x clip %#x) group %u swing %u T %.3f window %.3f lockout %.2f queued %d -> group "
@@ -169,6 +184,42 @@ X86_FUNC(sub_00329E80) {
     }
 }
 
+// a class's combo in a match (the Sneeker's katana and saber): the indicator alone, for a player on a local pad with
+// one view on screen. judged: eax is the control's mode that takes the combo
+static void ClassCombo(X86Context& ctx, uint8_t* base, void (*original)(X86Context&, uint8_t*), bool judged,
+                       const char* name) {
+    const uint32_t player = kernel::R32(ctx.esp + 4);
+    const uint32_t state = ctx.ecx;
+    const uint32_t actions = state ? kernel::R32(state + 0x38) : 0;
+    const bool local = player && actions >= kActions && actions < kActions + 4 * kActionsSize &&
+                       (actions - kActions) % kActionsSize == 0 && kernel::R32(kViewsLess1) == 0;
+    const bool shown = bat_combo::g_sneeker && local && judged;
+    if (!shown && !(Tracing() && judged && player && actions)) {
+        original(ctx, base);
+        return;
+    }
+    const uint32_t w = kernel::R32(player + kWeapon);
+    const uint32_t press = kernel::R32(actions + kPress);
+    const Combo before = Combo::Read(w);
+    const uint32_t clip = kernel::R32(player + kClip);
+    original(ctx, base);
+    const Combo after = Combo::Read(w);
+    if (shown) Publish(before, after, press != 0, true);
+    if (Tracing() && press) {
+        LOGR("bat: %s press (actions %#x slot %d, views %u%s, clip %#x) group %u swing %u T %.3f window %.3f lockout "
+             "%.2f queued %d -> group %u swing %u T %.3f window %.3f lockout %.2f queued %d",
+             name, actions, int(actions - kActions) / int(kActionsSize), kernel::R32(kViewsLess1) + 1,
+             shown ? ", shown" : "", clip, before.group, before.swing, before.left, before.window, before.lockout, before.queued,
+             after.group, after.swing, after.left, after.window, after.lockout, after.queued);
+    }
+}
+
+X86_EXTERN_FUNC(__imp__sub_00321990);
+X86_FUNC(sub_00321990) { ClassCombo(ctx, base, __imp__sub_00321990, ctx.eax == 0x12, "katana"); }
+
+X86_EXTERN_FUNC(__imp__sub_00322BF0);
+X86_FUNC(sub_00322BF0) { ClassCombo(ctx, base, __imp__sub_00322BF0, ctx.eax != 9, "saber"); }
+
 #if __has_include(<imgui.h>) && !defined(XBE_HEADLESS)
 
 #include <imgui.h>
@@ -177,18 +228,18 @@ X86_FUNC(sub_00329E80) {
 #include "common/photo.h"
 
 void bat_combo::Draw() {
-    if (g_mode != kIndicator || display::HudHidden() || photo::Active()) return;
+    if ((g_mode != kIndicator && !g_sneeker) || display::HudHidden() || photo::Active()) return;
     double at, missed, taken, done;
-    bool judged;
+    bool judged, katana;
     float left, window, total;
     {
         std::lock_guard lock(g_shown.lock);
         at = g_shown.at, missed = g_shown.missed, taken = g_shown.taken, done = g_shown.done;
-        judged = g_shown.judged, left = g_shown.left, window = g_shown.window, total = g_shown.total;
+        judged = g_shown.judged, katana = g_shown.katana, left = g_shown.left, window = g_shown.window, total = g_shown.total;
     }
     const double now = Now();
     const double age = now - at;
-    if (at < 0) return;
+    if (at < 0 || !(katana ? g_sneeker : g_mode == kIndicator)) return;
 
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const ImVec2 c(std::round(display.x * 0.5f), std::round(display.y * 0.5f));
