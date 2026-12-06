@@ -23,7 +23,8 @@
 // The modes work on what 0x329E80 sees, put back after it returns:
 //   kHold       attack held: a press each time the window opens, so one press and holding swings all three
 //   kMash       a press that would be too early, or come while a swing is queued, never reaches the game
-//   kIndicator  the game's timing, shown by a ring at the centre of the screen (Draw)
+//   kIndicator  the game's timing, shown by a ring at the centre of the screen (Draw), which collapses into the
+//               centre once the press for swing 3 is taken
 //
 // XBE_BAT_TRACE=1 logs every press the combo sees, before and after, and what the mode did to it.
 #include <algorithm>
@@ -93,10 +94,12 @@ struct Shown {
     double at = -1;       // when the combo was last seen, host seconds
     bool judged = false;  // waiting for the next press
     float left = 0, window = 0, total = 0;  // T, the window, T when it was last set
-    double missed = -1, taken = -1;  // when a press was last too early or late, and last taken
+    double missed = -1, taken = -1;  // when a press was last too early or late, and last taken for swing 2
+    double done = -1;                // when the press for swing 3 was taken: the combo complete
 } g_shown;
 
-void Publish(const Combo& before, const Combo& after) {
+// pressed: the attack's press reached the game this tick
+void Publish(const Combo& before, const Combo& after, bool pressed) {
     const double now = Now();
     std::lock_guard lock(g_shown.lock);
     if (after.left > g_shown.left + 1e-4f || !g_shown.judged) g_shown.total = after.left;
@@ -105,7 +108,11 @@ void Publish(const Combo& before, const Combo& after) {
     g_shown.left = after.left;
     g_shown.window = after.window;
     if (before.lockout == 0.0f && after.lockout > 0.0f) g_shown.missed = now;
-    if (!before.queued && after.queued && before.Running()) g_shown.taken = now;
+    // taken: judged in the window, and the game queued the swing or started it (swing 3's starts at once and ends the
+    // combo, group 0)
+    const bool taken = pressed && before.InWindow() && after.lockout == 0.0f &&
+                       (after.queued || after.swing != before.swing || after.group != before.group);
+    if (taken) (before.swing >= 3 ? g_shown.done : g_shown.taken) = now;
 }
 
 const char* kModeNames[] = {"original", "hold", "mash", "indicator"};
@@ -150,7 +157,7 @@ X86_FUNC(sub_00329E80) {
 
     if (sent != press) kernel::W32(actions + kPress, press);
     const Combo after = Combo::Read(w);
-    if (ours && mode == bat_combo::kIndicator) Publish(before, after);
+    if (ours && mode == bat_combo::kIndicator) Publish(before, after, (sent & kAttack) != 0);
 
     if (Tracing() && ((press | sent) & kAttack)) {
         LOGR("bat: %s press%s (mode %#x clip %#x) group %u swing %u T %.3f window %.3f lockout %.2f queued %d -> group "
@@ -171,17 +178,17 @@ X86_FUNC(sub_00329E80) {
 
 void bat_combo::Draw() {
     if (g_mode != kIndicator || display::HudHidden() || photo::Active()) return;
-    double at, missed, taken;
+    double at, missed, taken, done;
     bool judged;
     float left, window, total;
     {
         std::lock_guard lock(g_shown.lock);
-        at = g_shown.at, missed = g_shown.missed, taken = g_shown.taken;
+        at = g_shown.at, missed = g_shown.missed, taken = g_shown.taken, done = g_shown.done;
         judged = g_shown.judged, left = g_shown.left, window = g_shown.window, total = g_shown.total;
     }
     const double now = Now();
     const double age = now - at;
-    if (at < 0 || age > 0.2) return;  // not in the bat's state this moment, or the game is paused
+    if (at < 0) return;
 
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const ImVec2 c(std::round(display.x * 0.5f), std::round(display.y * 0.5f));
@@ -190,11 +197,20 @@ void bat_combo::Draw() {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     constexpr int kSegments = 48;
     constexpr float kPi = 3.14159265f;
-    auto ring = [&](float radius, ImU32 col, float thick) {
-        dl->AddCircle(c, radius + 0.5f * thick, IM_COL32(0, 0, 0, (col >> IM_COL32_A_SHIFT & 0xFF) / 2), kSegments,
-                      thick + 2.0f);
-        dl->AddCircle(c, radius + 0.5f * thick, col, kSegments, thick);
+    // an arc from a0 to a1 (radians, the whole circle closed), thick wide outwards from radius, over a dark copy of
+    // itself a pixel wider each side for contrast on bright scenes: both stroke the one path, so they stay centred
+    auto arc = [&](float radius, float a0, float a1, ImU32 col, float thick) {
+        const bool whole = a1 - a0 >= 2.0f * kPi - 1e-4f;
+        const int segments = std::max(2, int(std::ceil(float(kSegments) * (a1 - a0) / (2.0f * kPi))));
+        if (whole) a1 = a0 + 2.0f * kPi * float(kSegments - 1) / float(kSegments);
+        const ImDrawFlags flags = whole ? ImDrawFlags_Closed : ImDrawFlags_None;
+        const float mid = radius + 0.5f * thick;
+        dl->PathArcTo(c, mid, a0, a1, whole ? kSegments - 1 : segments);
+        dl->PathStroke(IM_COL32(0, 0, 0, (col >> IM_COL32_A_SHIFT & 0xFF) / 2), flags, thick + 2.0f);
+        dl->PathArcTo(c, mid, a0, a1, whole ? kSegments - 1 : segments);
+        dl->PathStroke(col, flags, thick);
     };
+    auto ring = [&](float radius, ImU32 col, float thick) { arc(radius, 0.0f, 2.0f * kPi, col, thick); };
     auto rgba = [](int r, int g, int b, float a) { return IM_COL32(r, g, b, int(std::clamp(a, 0.0f, 1.0f) * 255.0f)); };
 
     // a press just taken: a green ring opening out; one missed: a red one
@@ -205,7 +221,19 @@ void bat_combo::Draw() {
     };
     flash(taken, 0.25, 90, 230, 110);
     flash(missed, 0.4, 235, 70, 60);
-    if (!judged) return;
+
+    // the combo complete: the green ring collapses into the centre, faster as it goes
+    constexpr double kCollapse = 0.3;
+    if (const float u = float((now - done) / kCollapse); done >= 0 && u >= 0.0f && u < 1.0f) {
+        const float e = u * u;
+        const float alpha = u < 0.7f ? 1.0f : (1.0f - u) / 0.3f;
+        ring(r * (1.0f - e), rgba(90, 230, 110, alpha), line * 2.0f * (1.0f - 0.5f * e));
+        dl->AddCircleFilled(c, line * (1.0f + 1.5f * e), rgba(90, 230, 110, alpha), 16);
+    }
+
+    // the flashes play out after the bat's state stops judging (swing 3's start ends the calls); the ring only while
+    // they go on: not in the bat's state this moment, or the game is paused
+    if (!judged || age > 0.2) return;
 
     const float t = std::max(0.0f, left - float(age));  // T now, run on from when it was read
     if (t >= window) {
@@ -219,8 +247,7 @@ void bat_combo::Draw() {
         const float u = std::clamp(t / std::max(window, 1e-3f), 0.0f, 1.0f);
         ring(r, rgba(90, 230, 110, 0.35f), line * 2.0f);
         const float top = -kPi * 0.5f;
-        dl->PathArcTo(c, r + line, top, top + 2.0f * kPi * u, kSegments);
-        dl->PathStroke(rgba(90, 230, 110, 1.0f), 0, line * 2.0f);
+        if (u > 0.0f) arc(r, top, top + 2.0f * kPi * u, rgba(90, 230, 110, 1.0f), line * 2.0f);
     }
 }
 
