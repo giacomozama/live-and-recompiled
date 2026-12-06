@@ -7304,6 +7304,15 @@ bool OldAoNoise() {
     }();
     return on;
 }
+// XBE_AO_OLD_FOLD=1: each occlusion tap counted by its cosine past 0.1, as before shallow folds and layers laid over a
+// surface were left alone
+bool OldAoFold() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_AO_OLD_FOLD");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
 }  // namespace
 
 // the occlusion's passes over the frame, by the depth buffer its last 3D draw with a view tested
@@ -7347,7 +7356,7 @@ void VulkanBackend::ApplyOcclusion() {
                    float(t->gw), float(t->gh), (o[2] - s[2] * zr[2]) / post_zscale_, s[2] * zr[3] / post_zscale_,
                    s[0], s[1], o[0], o[1],
                    x[0], x[2], x[3], OldAoNoise() ? 1.0f : 0.0f,
-                   y[1], y[2], y[3], 0};
+                   y[1], y[2], y[3], OldAoFold() ? 1.0f : 0.0f};
     Image& frame = *occlusion_tmp_[0];
     Image& occ = *occlusion_tmp_[1];
     Image& blur = *occlusion_tmp_[2];

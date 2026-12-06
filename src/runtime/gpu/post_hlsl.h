@@ -260,7 +260,8 @@ float4 grade(O i) : SV_Target {
 // apply (the picture at t0, the occlusion at t1) darkens the picture by it. b1: px the picture's 1 / size, the reach,
 // the strength; frame the guest size and A, B of depth = A + B / w; vp the viewport's x y scale and offset; pr and pr2
 // the projection's x row (x, z, w) and y row (y, z, w); pr.w 1 turns each pixel's spiral by the gradient noise it had
-// before the 4x4 tile (XBE_AO_OLD_NOISE, Vulkan), 0 otherwise
+// before the 4x4 tile (XBE_AO_OLD_NOISE, Vulkan), 0 otherwise; pr2.w 1 counts each tap by its cosine past 0.1 as before
+// the fold threshold and the layer test (XBE_AO_OLD_FOLD, Vulkan), 0 otherwise
 inline const char* kOcclusionHlsl = R"(
 cbuffer B : register(b1) { float4 px; float4 frame; float4 vp; float4 pr; float4 pr2; };
 Texture2D a : register(t0);
@@ -285,15 +286,20 @@ float3 ViewAt(float2 uv) {
     float2 clip = (uv * frame.xy - vp.zw) * w / vp.xy;
     return float3((clip.x - pr.y * z - pr.z) / pr.x, (clip.y - pr2.y * z - pr2.z) / pr2.x, z);
 }
+// the normal at the depth texel holding uv, whose position is p, facing the camera: the neighbour on the nearer side of
+// each axis, so an edge doesn't bend it
+float3 NormalAt(float2 uv, float3 p) {
+    uv = Snap(uv);
+    float3 r = ViewAt(uv + float2(px.x, 0)) - p, l = p - ViewAt(uv - float2(px.x, 0));
+    float3 u = ViewAt(uv + float2(0, px.y)) - p, d = p - ViewAt(uv - float2(0, px.y));
+    float3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(d.z) ? u : d));
+    return dot(n, p) > 0 ? -n : n;
+}
 float4 occlusion(O i) : SV_Target {
     float2 uv = Base(i.p);
     if (DepthAt(uv) >= 0.9999999) return 1;
     float3 p = ViewAt(uv);
-    // the neighbour on the nearer side of each axis, so an edge doesn't bend the normal
-    float3 r = ViewAt(uv + float2(px.x, 0)) - p, l = p - ViewAt(uv - float2(px.x, 0));
-    float3 u = ViewAt(uv + float2(0, px.y)) - p, d = p - ViewAt(uv - float2(0, px.y));
-    float3 n = normalize(cross(abs(r.z) < abs(l.z) ? r : l, abs(u.z) < abs(d.z) ? u : d));
-    if (dot(n, p) > 0) n = -n;
+    float3 n = NormalAt(uv, p);
     // the reach in guest pixels; under two it would sample the pixel's own surface
     float reach = px.z, w = -p.z;
     float rpx = reach * abs(pr.x * vp.x) / w;
@@ -311,10 +317,28 @@ float4 occlusion(O i) : SV_Target {
     [unroll] for (int k = 0; k < kTaps; k++) {
         float f = (k + 0.5) / kTaps, ang = f * 7 * 6.2831853 + turn;  // seven turns
         float2 q = uv + rpx * f * float2(cos(ang), sin(ang)) / frame.xy;
-        float3 v = ViewAt(q) - p;
-        float vv = dot(v, v), fall = max(1 - vv / r2, 0);
-        sum += fall * max(dot(v, n) * rsqrt(vv + 1e-4 * r2) - 0.1, 0);
+        float3 t = ViewAt(q), v = t - p;
+        float vv = dot(v, v), fall = max(1 - vv / r2, 0), c = dot(v, n) * rsqrt(vv + 1e-4 * r2);
+        float e = max(c - 0.5, 0);
+        if (pr2.w > 0.5) {
+            sum += fall * max(c - 0.1, 0);
+        } else {
+            [branch] if (e * fall > 0) {
+                // a tap on a surface facing as this one does is a layer laid over it, not something standing out of
+                // it: the leaves the caves lay as sheets some 19 units off their walls (F3 capture 181740_0) drew
+                // their outlines on the wall round them. Under a table or a ledge the occluder faces the other way,
+                // and a wall into the floor or the next facet of a fold at least 45 degrees off, so those still count
+                float layer = smoothstep(0.75, 0.95, dot(NormalAt(q, t), n));
+                sum += fall * e * e * 7.2 * (1 - layer);
+            }
+        }
     }
+    // a tap counts by the square of how far its cosine to the normal passes 0.5, so where two flat faces of one
+    // surface meet in a shallow fold, which the game shades as one smooth surface (the caves' rock, its facets folded
+    // by up to some 45 degrees), the occlusion leaves it be: a fold's darkness was some 0.65 at the crease from 45
+    // degrees up, as deep as a corner's, and drew the walls' facets in dark lines (F3 captures 180346_0, 180353_0).
+    // Now folds to 40 degrees take none, 45 a tenth of it, corners of 65 degrees and more (a wall into the floor,
+    // something stood on the ground) as much as they had, the sevenfold making up for the square
     // a linear falloff and thrice the sum: with the square of it and twice, a contact shadow darkened by a fifth at most
     float o = saturate(1 - px.w * 3 * sum / kTaps);
     return lerp(1, o, saturate(rpx / 2 - 1));
