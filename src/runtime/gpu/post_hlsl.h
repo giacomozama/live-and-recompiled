@@ -259,7 +259,8 @@ float4 grade(O i) : SV_Target {
 // ground (F3 capture 093203_0);
 // apply (the picture at t0, the occlusion at t1) darkens the picture by it. b1: px the picture's 1 / size, the reach,
 // the strength; frame the guest size and A, B of depth = A + B / w; vp the viewport's x y scale and offset; pr and pr2
-// the projection's x row (x, z, w) and y row (y, z, w)
+// the projection's x row (x, z, w) and y row (y, z, w); pr.w 1 turns each pixel's spiral by the gradient noise it had
+// before the 4x4 tile (XBE_AO_OLD_NOISE, Vulkan), 0 otherwise
 inline const char* kOcclusionHlsl = R"(
 cbuffer B : register(b1) { float4 px; float4 frame; float4 vp; float4 pr; float4 pr2; };
 Texture2D a : register(t0);
@@ -297,7 +298,14 @@ float4 occlusion(O i) : SV_Target {
     float reach = px.z, w = -p.z;
     float rpx = reach * abs(pr.x * vp.x) / w;
     if (rpx < 2) return 1;
-    float turn = 6.2831853 * frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))));
+    // the spiral's turn, per pixel from a 4x4 tile: each four pixels along a row or a column hold all four quarter
+    // turns, so the blur, which at a crease between two surfaces runs along it alone, evens them out there. The
+    // gradient noise it had came round again every 9 pixels along a row, past the blur's reach: the crease where the
+    // cave's wall goes into the river (F3 capture 172748_0) was shaded in dashes some 18 pixels apart, fixed to the
+    // screen, its darkness swinging by some 18% (the passes run over the capture's depth)
+    uint2 q = uint2(i.p.xy) & 3;
+    float turn = pr.w > 0.5 ? 6.2831853 * frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))))
+                            : 6.2831853 * ((((q.x + q.y) & 3) * 4 + q.x) + 0.5) / 16;
     float sum = 0, r2 = reach * reach;
     const int kTaps = 12;
     [unroll] for (int k = 0; k < kTaps; k++) {

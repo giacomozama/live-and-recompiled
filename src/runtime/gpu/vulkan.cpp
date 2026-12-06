@@ -7294,6 +7294,18 @@ void VulkanBackend::Fsr3Reactive() {
     if (ok) fsr_reactive_frame_[slot] = presents_ + 1;
 }
 
+// XBE_AO_OLD_NOISE=1: the occlusion's spiral turned per pixel by the gradient noise it had before the 4x4 tile, for
+// comparing the two
+namespace {
+bool OldAoNoise() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_AO_OLD_NOISE");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+}  // namespace
+
 // the occlusion's passes over the frame, by the depth buffer its last 3D draw with a view tested
 void VulkanBackend::ApplyOcclusion() {
     occlusion_done_ = true;
@@ -7334,7 +7346,7 @@ void VulkanBackend::ApplyOcclusion() {
     float p[20] = {1.0f / t->w, 1.0f / t->h, float(set.ambient_occlusion_radius), set.ambient_occlusion / 100.0f,
                    float(t->gw), float(t->gh), (o[2] - s[2] * zr[2]) / post_zscale_, s[2] * zr[3] / post_zscale_,
                    s[0], s[1], o[0], o[1],
-                   x[0], x[2], x[3], 0,
+                   x[0], x[2], x[3], OldAoNoise() ? 1.0f : 0.0f,
                    y[1], y[2], y[3], 0};
     Image& frame = *occlusion_tmp_[0];
     Image& occ = *occlusion_tmp_[1];
