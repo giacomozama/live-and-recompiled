@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 struct X86Context;
 
@@ -26,5 +27,9 @@ void QuadDraw(X86Context& ctx, int uv_offset);
 // moved out by the picture's margins and the stand-in texture set. Returns the game's texture to set back once the
 // quad is drawn, 0 if nothing changed
 uint32_t HudQuad(X86Context& ctx);
+
+// a redrawn picture by its texture's name (e.g. "globaleffects\\modeIcons\\MPgrenade") as RGBA texels, for the
+// overlay's own drawing; false if there is none
+bool Picture(const char* name, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h);
 
 }  // namespace hud_art

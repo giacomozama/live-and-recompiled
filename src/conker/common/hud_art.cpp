@@ -405,6 +405,26 @@ void hud_art::Poll() {
     }
 }
 
+bool hud_art::Picture(const char* name, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h) {
+    for (size_t i = 0; i < kCount; i++) {
+        if (std::strcmp(kArt[i].name, name) != 0) continue;
+        SDL_Surface* loaded = SDL_LoadPNG_IO(SDL_IOFromConstMem(kArt[i].png, kArt[i].size), true);
+        if (!loaded) return false;
+        SDL_Surface* conv = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_ABGR8888);  // R, G, B, A in memory
+        SDL_DestroySurface(loaded);
+        if (!conv) return false;
+        w = uint32_t(conv->w);
+        h = uint32_t(conv->h);
+        rgba.resize(size_t(w) * h * 4);
+        for (uint32_t y = 0; y < h; y++)
+            std::memcpy(&rgba[size_t(y) * w * 4], static_cast<const uint8_t*>(conv->pixels) + size_t(y) * size_t(conv->pitch),
+                        size_t(w) * 4);
+        SDL_DestroySurface(conv);
+        return true;
+    }
+    return false;
+}
+
 #else
 
 bool hud_art::g_on;
@@ -412,5 +432,6 @@ void hud_art::Init() {}
 void hud_art::Poll() {}
 void hud_art::QuadDraw(X86Context&, int) {}
 uint32_t hud_art::HudQuad(X86Context&) { return 0; }
+bool hud_art::Picture(const char*, std::vector<uint8_t>&, uint32_t&, uint32_t&) { return false; }
 
 #endif

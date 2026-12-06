@@ -6,6 +6,7 @@
 
 #include "common/achievements.h"
 #include "common/bat_combo.h"
+#include "common/grenade_alert.h"
 #include "common/characters.h"
 #include "common/cutscenes.h"
 #include "common/display.h"
@@ -148,6 +149,7 @@ std::span<const app::Setting> Registry() {
         {"sharp_drone_view", &display::g_sharp_drone, true, kNo},  // the Sneeker drone's view sharp, no haze (display.cpp)
         {"no_friendly_fire", &syslink::g_no_friendly_fire, false, kNo},  // a match's teammates don't hurt each other; online the host's (friendly_fire.cpp)
         {"sneeker_indicator", &bat_combo::g_sneeker, false, kNo},  // a ring times the Sneeker's katana and saber combo in a match (bat_combo.cpp)
+        {"grenade_alert", &grenade_alert::g_enabled, true, kNo},  // a match's "grenade nearby" icons round the view's centre (grenade_alert.cpp)
         {"bright_menu_hints", &menus::g_bright_hints, true, kNo},  // solid page hints (menus.cpp)
 
         // audio

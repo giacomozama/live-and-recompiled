@@ -33,6 +33,7 @@
 #include "audio/audio.h"
 #include "common/achievements.h"
 #include "common/bat_combo.h"
+#include "common/grenade_alert.h"
 #include "common/medbeam.h"
 #include "common/characters.h"
 #include "common/chat.h"
@@ -2045,6 +2046,7 @@ void Draw(double fps) {
     chat::Draw(T("team"), T("all"));  // under the menu
     subtitles::Draw();  // the speech bubbles as subtitles, under the menu too
     bat_combo::Draw();  // the bat combo's timing ring
+    grenade_alert::Draw();  // a match's grenade nearby icons
     PadFrame(g_open.load(), g_quit.load());
     const bool open = g_open.load();
     const bool quit = g_quit.load();
@@ -3137,6 +3139,8 @@ void Draw(double fps) {
                     Hint("hint_the_colors_a_match_tells", true);
                     Check("sneeker_indicator", &bat_combo::g_sneeker);
                     Hint("hint_sneeker_indicator", true);
+                    Check("grenade_alert", &grenade_alert::g_enabled);
+                    Hint("hint_grenade_alert", true);
                     Check("readable_menu_hints", &menus::g_bright_hints);
                     Hint("hint_the_hints_above_and_below", true);
                 }

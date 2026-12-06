@@ -867,6 +867,20 @@ constexpr Line kLines[] = {
      "Come Sneeker, un anello al centro dello schermo indica quando premere per il colpo successivo di katana o sciabola: "
      "premi finché è verde. Con una sola visuale sullo schermo.",
      "スニーカーのとき、画面中央のリングが刀やサーベルの次の一振りを押すタイミングを示します。緑のあいだに押してください。画面が1つのときのみ。"},
+    {"grenade_alert", "Grenade nearby indicator", "Granatenwarnung", "Indicateur de grenade proche",
+     "Indicador de granada cercana", "Indicatore di granata vicina", "近くの手榴弾のインジケーター"},
+    {"hint_grenade_alert", "In a multiplayer match, an icon around the centre of the view points toward each grenade close "
+     "to your player. It turns red as the grenade gets closer and blinks faster as its fuse runs out.",
+     "In einem Mehrspieler-Match zeigt ein Symbol um die Bildmitte in Richtung jeder Granate nahe deiner Spielfigur. Es "
+     "wird rot, je näher die Granate kommt, und blinkt schneller, je weiter ihr Zünder abläuft.",
+     "Dans une partie multijoueur, une icône autour du centre de la vue pointe vers chaque grenade proche de votre "
+     "personnage. Elle rougit à mesure que la grenade approche et clignote plus vite à mesure que sa mèche se consume.",
+     "En una partida multijugador, un icono alrededor del centro de la vista apunta hacia cada granada cercana a tu "
+     "personaje. Se vuelve roja a medida que la granada se acerca y parpadea más rápido según se agota su espoleta.",
+     "In una partita multigiocatore, un'icona attorno al centro della visuale indica la direzione di ogni granata vicina "
+     "al tuo personaggio. Diventa rossa man mano che la granata si avvicina e lampeggia più in fretta man mano che la "
+     "spoletta si consuma.",
+     "マルチプレイヤーの対戦で、自分のキャラクターの近くにある手榴弾の方向を画面中央のまわりのアイコンが示します。近づくほど赤くなり、信管が尽きるほど速く点滅します。"},
 
     // audio
     {"volume", "Volume %", "Lautstärke %", "Volume %", "Volumen %", "Volume %", "音量 %"},
