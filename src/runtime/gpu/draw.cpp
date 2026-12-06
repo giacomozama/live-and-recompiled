@@ -256,6 +256,10 @@ bool SurfaceDepth(const State& s, uint32_t start, uint32_t count, const uint8_t*
     if (!ReadInputSpread(s, 0, start, indices, count, d.vertices, out)) return false;
     d.v[0] = out;
     d.tex_modes = s.ps ? s.rs[kRsPsTextureModes] : 0;
+    if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) {
+        EnsureProgramHash(s);
+        d.program = s.vs->hash;
+    }
     return h.takes(d);
 }
 
