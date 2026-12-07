@@ -866,7 +866,7 @@ namespace {
 // (from Pace to Pace, its wait left out) and the render thread's (gpu::g_render_busy_ns); both threads are in the
 // session. libandroid's calls come by name, as the app runs from API 28
 bool Eco() {
-    static const bool on = diag::Env("XBE_ECO") != nullptr;
+    static const bool on = std::getenv("XBE_ECO") != nullptr;  // in every build, as the app sets it
     return on;
 }
 

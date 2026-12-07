@@ -11074,7 +11074,7 @@ void VulkanBackend::GpuFrameDone() {
     gpu_ms_ = double(ticks) * gpu_ns_per_tick_ / 1e6;
     gpu_ms_smooth_ = gpu_ms_smooth_ > 0 ? gpu_ms_smooth_ + (gpu_ms_ - gpu_ms_smooth_) * 0.2 : gpu_ms_;
     // XBE_PERF: the GPU's time a frame (its command buffers', the pictures' included) against the frame's, once a second
-    if (diag::Perf()) {
+    if (diag::Perf() || diag::Bench()) {
         static double sum_gpu = 0, sum_frame = 0, most = 0, most_frame = 0;
         static uint32_t frames = 0;
         static auto since = now;
