@@ -3758,13 +3758,15 @@ void VulkanBackend::ResolveSamples(Target& t) {
 
 // the samples' depth and stencil into res by the pass's own resolve (sample zero, which Vulkan 1.2's depth stencil
 // resolve always has for both): one empty pass in place of CopyDepthStencil's clear and nine full-screen draws.
-// XBE_DS_RESOLVE=0 draws them again, for an A/B
+// XBE_DS_RESOLVE=0 draws them again, for an A/B. Not on Qualcomm's Adreno, whose tiler may skip a pass that draws
+// nothing: with MSAA on, a Retroid Pocket Nova (Adreno 740) showed shadows and depth of field flickering in
+// cutscenes, as if what reads the resolved depth found it stale; the draws are taken there instead
 bool VulkanBackend::ResolveDepthPass(Target& t) {
     static const bool off = [] {
         const char* e = diag::Env("XBE_DS_RESOLVE");
         return e && e[0] == '0';
     }();
-    if (off) return false;
+    if (off || props_.vendorID == 0x5143) return false;
     constexpr VkImageLayout kAttach = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     Transition(*t.ms, kAttach);
     Transition(*t.res, kAttach);
