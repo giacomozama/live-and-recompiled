@@ -7,7 +7,7 @@
 // eyes' first two frames (New_Conker_Eye.1: the blue iris on white, then on a bloodshot white) and his lids
 // (New_Conker_Lid.*: the fur's orange, all lid); in the war chapter his grimy atlas of the same layout (his uniform
 // and helmet left as they are), in the heist his suited atlas of a layout of its own (its fur only) and that level's
-// lids. Helsing and the multiplayer models are left as they are.
+// lids, and Helsing's atlas (its fur only). The multiplayer models are left as they are.
 //
 // A part is the texels within a band of hue, of saturation and of value, each band's edges smooth, in its rectangles of
 // the atlas: the hoodie's blue and the trim's yellow in the hoodie's and shorts' rectangles (the shorts' yellow stripes
@@ -52,7 +52,7 @@ namespace {
 constexpr uint32_t kGame[kParts] = {0x0D4ACC, 0x9D99A0, 0xD2C91E, 0xB59C46, 0x47791C, 0x362391,
                                     0xDBD331, 0xB0A6B4, 0xE87525, 0xE5A36A, 0xDFD070, 0xF0EDE3, 0x3477D8};
 
-enum Kind { kAtlas, kEye, kLid, kHeist, kKinds };
+enum Kind { kAtlas, kEye, kLid, kHeist, kHelsing, kKinds };
 struct Texture {
     uint64_t key;
     Kind kind;
@@ -84,6 +84,13 @@ constexpr Texture kTextures[] = {
     {0x9BFE0C15BC29E719ull, kHeist},
     // the same picture in DXT5, which his gloved in-game hands (the weapon-holding model) are drawn from
     {0x1E06E60E941F2ECCull, kHeist},
+    // Helsing's (Level\HauntedHouse, Conker_HelsingFace.1's two frames): the heist's layout, the hat, collar and boots
+    // in brown and buff where the heist's suit is black
+    {0xE76062D2ACA5116Dull, kHelsing},
+    {0xCE8806A09DD04860ull, kHelsing},
+    // the face as Level\HauntedHouse draws it: the same two frames at 512x512, unnamed
+    {0xFA7140A513AF5C92ull, kHelsing},
+    {0xC3BD9DA11A71AC1Eull, kHelsing},
     {0x30A6678A093B4871ull, kLid},
     {0x5DC94D2E3332DEA8ull, kLid},
     {0x6B9B3740931AE04Full, kLid},
@@ -174,12 +181,26 @@ const Mask kLidMasks[] = {M(kFur, kAnywhere, {-2, 10, 54, 66}, From(0.35f, 0.55f
 // above the tail the fur's reds would take
 constexpr Rect kHeistNotFur[] = {{225, 40, 252, 75}};
 constexpr Rect kHeistTailEnd[] = {{148, 195, 256, 256}};
-const Mask kHeistMasks[] = {
-    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.10f, 0.20f)), kHeistNotFur),
-    Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.10f, 0.20f, 0.72f, 0.84f}), kHeistNotFur),
-    Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), kHeistNotFur),
-    Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), kHeistNotFur),
-    Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), kHeistNotFur),
+#define FUR_MASKS(not_fur)                                                                                         \
+    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.10f, 0.20f)), not_fur),                          \
+        Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.10f, 0.20f, 0.72f, 0.84f}), not_fur),                     \
+        Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), not_fur),                         \
+        Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), not_fur),                        \
+        Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), not_fur),       \
+        M(kFurWhite, kHeistTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f))
+const Mask kHeistMasks[] = {FUR_MASKS(kHeistNotFur)};
+#undef FUR_MASKS
+// Helsing's: the jewel, the column of hat brim, collar and boot sole between the head and the tail, and the buff boots
+// under the hands, whose browns and yellows the fur's bands would take. His head under the hat and beside the muzzle
+// is painted the hair's dark brown (the orange's hue and saturation at a value under 0.4), left as it is, and his
+// muzzle is a grimy olive yellow, its shade darker than the usual cream's
+constexpr Rect kHelsingNotFur[] = {{225, 40, 252, 75}, {126, 0, 183, 256}, {0, 186, 126, 256}};
+const Mask kHelsingMasks[] = {
+    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.40f, 0.52f)), kHelsingNotFur),
+    Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.40f, 0.52f, 0.72f, 0.84f}), kHelsingNotFur),
+    Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), kHelsingNotFur),
+    Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), kHelsingNotFur),
+    Except(M(kFurLight, kAnywhere, {40, 46, 76, 86}, From(0.12f, 0.25f), From(0.12f, 0.20f)), kHelsingNotFur),
     M(kFurWhite, kHeistTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f)),
 };
 
@@ -260,10 +281,15 @@ float Weight(const Mask& m, float x, float y, float h, float s, float v) {
 
 // gpu::RedrawFn: the texels (B, G, R, A) recoloured part by part, each part's weight and move of the texel as painted
 void Recolour(int kind, std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
-    const Mask* masks = kind == kAtlas ? kAtlasMasks : kind == kEye ? kEyeMasks : kind == kHeist ? kHeistMasks : kLidMasks;
+    const Mask* masks = kind == kAtlas     ? kAtlasMasks
+                        : kind == kEye     ? kEyeMasks
+                        : kind == kHeist   ? kHeistMasks
+                        : kind == kHelsing ? kHelsingMasks
+                                           : kLidMasks;
     const size_t count = kind == kAtlas   ? std::size(kAtlasMasks)
                          : kind == kEye   ? std::size(kEyeMasks)
                          : kind == kHeist ? std::size(kHeistMasks)
+                         : kind == kHelsing ? std::size(kHelsingMasks)
                                           : std::size(kLidMasks);
     Move moves[kParts];
     bool moved[kParts] = {};
@@ -361,9 +387,10 @@ void Apply() {
     if (!changed) return;
     for (int p = 0; p < kParts; p++) g_target[p].store(want[p], std::memory_order_relaxed);
     // a texture with nothing to change is drawn as the game's, untouched
-    bool needed[kKinds] = {false, want[kIris] != ~0u, want[kFur] != ~0u, false};
+    bool needed[kKinds] = {false, want[kIris] != ~0u, want[kFur] != ~0u, false, false};
     for (int p = kHoodie; p <= kFurWhite; p++) needed[kAtlas] |= want[p] != ~0u;
     for (int p = kFur; p <= kFurWhite; p++) needed[kHeist] |= want[p] != ~0u;
+    needed[kHelsing] = needed[kHeist];
     for (int k = 0; k < kKinds; k++) {
         if (needed[k] == g_registered[k]) continue;
         g_registered[k] = needed[k];
