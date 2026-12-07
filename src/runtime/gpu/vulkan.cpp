@@ -288,8 +288,9 @@ float4 ps(O i) : SV_Target {
 // XBE_MOTION_VIEW: a picture's motion vectors (t1, UV units) over it (t0), against the picture shown before it (t2).
 // size: picture width and height; opts: the view, then the jitter of the picture before less this one's, in UV units.
 // View 1 colours the motion by its direction, fully at 8 pixels or more, over the picture in grey; 2 takes the picture
-// before along the motion and shows in red where it differs from this one (right motion: red only where the picture
-// itself changed, light, particles, things uncovered); 3 does the same without the motion, to compare 2 with
+// before along the motion and shows in red where this one is outside the colours of its 3x3 there (a jittered
+// picture's edges land a sub-pixel apart, which that takes in; right motion: red only where the picture itself
+// changed, light, particles, things uncovered); 3 does the same without the motion, to compare 2 with
 const char* kMotionViewHlsl = R"(
 cbuffer B : register(b1) { float4 size; float4 opts; };
 Texture2D now : register(t0);
@@ -315,8 +316,17 @@ float4 view(O i) : SV_Target {
         return float4(lerp(grey.xxx, dir, saturate(len / 8)), 1);
     }
     float2 at = i.uv + opts.yz + (opts.x < 2.5 ? v : 0);
-    float3 b = before.SampleLevel(ls, at, 0).rgb;
-    return float4(lerp(grey.xxx, float3(1, 0, 0), saturate(length(c - b) * 4)), 1);
+    // against the box of the picture before's 3x3 there: a jittered picture's edges fall a sub-pixel apart each time,
+    // which the box takes in, so red is the picture before missed by more than a pixel, or changed
+    float3 lo = 1e9, hi = -1e9;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++) {
+            float3 b = before.SampleLevel(ps, at + float2(x, y) / size.xy, 0).rgb;
+            lo = min(lo, b);
+            hi = max(hi, b);
+        }
+    float3 off = max(lo - c, 0) + max(c - hi, 0);
+    return float4(lerp(grey.xxx, float3(1, 0, 0), saturate(length(off) * 4)), 1);
 }
 )";
 
