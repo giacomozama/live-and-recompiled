@@ -23,6 +23,8 @@
 #include <SDL3/SDL_vulkan.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
+#include <dlfcn.h>
+#include <unistd.h>
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <dlfcn.h>
@@ -910,12 +912,93 @@ void UiNewFrame() {
     ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_HasGamepad;
 }
 
+#ifdef __ANDROID__
+namespace {
+// XBE_ECO (the app sets it when its files folder holds a file named eco): Android's performance hints (ADPF, API 33),
+// so the CPU's clocks follow the work a frame needs against the frame's time instead of the load alone, and Pace
+// sleeping to the frame's time instead of spinning its last 2 ms. The work a frame is the longer of the game thread's
+// (from Pace to Pace, its wait left out) and the render thread's (gpu::g_render_busy_ns); both threads are in the
+// session. libandroid's calls come by name, as the app runs from API 28
+bool Eco() {
+    static const bool on = diag::Env("XBE_ECO") != nullptr;
+    return on;
+}
+
+struct Hint {
+    using GetManager = void* (*)();
+    using Create = void* (*)(void*, const int32_t*, size_t, int64_t);
+    using Report = int (*)(void*, int64_t);
+    using Target = int (*)(void*, int64_t);
+    Report report = nullptr;
+    Target target = nullptr;
+    void* session = nullptr;
+    int64_t target_ns = 0;
+    bool tried = false;
+
+    // the session, once the render thread has started; false while there is none
+    bool Open(int64_t want_ns) {
+        if (session) return true;
+        if (tried) return false;
+        const int render = gpu::g_render_tid.load(std::memory_order_relaxed);
+        if (!render) return false;
+        tried = true;
+        void* lib = dlopen("libandroid.so", RTLD_NOW);
+        auto get = lib ? reinterpret_cast<GetManager>(dlsym(lib, "APerformanceHint_getManager")) : nullptr;
+        auto create = lib ? reinterpret_cast<Create>(dlsym(lib, "APerformanceHint_createSession")) : nullptr;
+        report = lib ? reinterpret_cast<Report>(dlsym(lib, "APerformanceHint_reportActualWorkDuration")) : nullptr;
+        target = lib ? reinterpret_cast<Target>(dlsym(lib, "APerformanceHint_updateTargetWorkDuration")) : nullptr;
+        void* manager = get ? get() : nullptr;
+        const int32_t tids[] = {int32_t(gettid()), int32_t(render)};
+        session = manager && create && report && target ? create(manager, tids, 2, want_ns) : nullptr;
+        if (session) {
+            target_ns = want_ns;
+            LOGI("eco: performance hints on, %.2f ms a frame", want_ns / 1e6);
+        } else {
+            LOGW("eco: no performance hints on this device (Android 13 and up), pacing alone");
+        }
+        return session != nullptr;
+    }
+
+    void Frame(int64_t want_ns, int64_t work_ns) {
+        if (!Open(want_ns)) return;
+        if (want_ns != target_ns) {
+            target(session, want_ns);
+            target_ns = want_ns;
+        }
+        if (work_ns > 0) report(session, work_ns);
+    }
+};
+}  // namespace
+#endif
+
 void Pace(uint32_t vblanks) {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
     if (vblanks > 1) cap = cap ? std::min(cap, 60 / vblanks) : 60 / vblanks;
     auto now = clock::now();
+#ifdef __ANDROID__
+    if (Eco()) {
+        static Hint hint;
+        static clock::time_point work_from{};
+        const uint64_t render = gpu::g_render_busy_ns.exchange(0, std::memory_order_relaxed);
+        const int64_t game =
+            work_from == clock::time_point{} ? 0
+                                             : std::chrono::duration_cast<std::chrono::nanoseconds>(now - work_from).count();
+        const uint32_t rate = cap ? cap : MonitorRefresh();
+        hint.Frame(int64_t(1000000000ull / rate), std::max(game, int64_t(render)));
+        if (cap) {
+            auto period = std::chrono::nanoseconds(1000000000ull / cap);
+            next += period;
+            if (next < now - period) next = now;
+            std::this_thread::sleep_until(next);
+        } else {
+            next = now;
+        }
+        work_from = clock::now();
+        return;
+    }
+#endif
     if (!cap) {
         next = now;
         return;

@@ -12038,17 +12038,20 @@ void VulkanBackend::GpuFrameDone() {
     gpu_ms_smooth_ = gpu_ms_smooth_ > 0 ? gpu_ms_smooth_ + (gpu_ms_ - gpu_ms_smooth_) * 0.2 : gpu_ms_;
     // XBE_PERF: the GPU's time a frame (its command buffers', the pictures' included) against the frame's, once a second
     if (diag::Perf()) {
-        static double sum_gpu = 0, sum_frame = 0, most = 0;
+        static double sum_gpu = 0, sum_frame = 0, most = 0, most_frame = 0;
         static uint32_t frames = 0;
         static auto since = now;
         sum_gpu += gpu_ms_;
         sum_frame += frame_ms_;
         most = std::max(most, gpu_ms_);
+        most_frame = std::max(most_frame, frame_ms_);
         frames++;
         if (now - since >= std::chrono::seconds(1)) {
-            LOGR("perf: gpu %.2f ms a frame (most %.2f), the frame %.2f ms: busy %.0f%%", sum_gpu / frames, most,
-                 sum_frame / frames, sum_frame > 0 ? sum_gpu / sum_frame * 100 : 0.0);
-            sum_gpu = sum_frame = most = 0;
+            LOGR("perf: gpu %.2f ms a frame (most %.2f), the frame %.2f ms (most %.2f, %.1f fps): busy %.0f%%",
+                 sum_gpu / frames, most, sum_frame / frames, most_frame,
+                 frames / std::chrono::duration<double>(now - since).count(),
+                 sum_frame > 0 ? sum_gpu / sum_frame * 100 : 0.0);
+            sum_gpu = sum_frame = most = most_frame = 0;
             frames = 0;
             since = now;
         }
