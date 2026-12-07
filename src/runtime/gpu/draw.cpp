@@ -298,6 +298,7 @@ void FillShadingConstants(const State& s, uint32_t shading, DrawConstants& c) {
     c.xc[1] = g_shading_clock;
     c.xc[2] = s.ps && ((s.rs[kRsPsTextureModes] >> 15) & 0x1F) ? 1.0f : 0.0f;
     c.xc[3] = ps.level ? float(*ps.level) / 100.0f : 0.0f;
+    if (ps.flag) c.xc[0] = *ps.flag ? 1.0f : 0.0f;
     if (ps.fill) {
         const bool reg = ps.fill_register >= 0 && ps.fill_register < int(s.vsc.size());
         ps.fill(c.xs, reg ? s.vsc[size_t(ps.fill_register)].data() : nullptr);
@@ -623,7 +624,7 @@ uint64_t RecordLayout() {
     auto text = [&mix](const char* s) { mix(s ? s : "", s ? std::strlen(s) + 1 : 1); };
     for (const ProgramShading& e : g_program_shading) {
         for (const char* s : {e.match, e.vs, e.ps, e.tess, e.functions, e.pre, e.also[0], e.also[1], e.also[2], e.without}) text(s);
-        const int ints[] = {e.top, e.between, e.soft, e.fill != nullptr, e.field != nullptr, e.plain};
+        const int ints[] = {e.top, e.between, e.soft, e.fill != nullptr, e.field != nullptr, e.plain, e.variant != nullptr};
         mix(ints, sizeof(ints));
         mix(&e.depth_alpha, sizeof(e.depth_alpha));
         mix(&e.surface_alpha, sizeof(e.surface_alpha));

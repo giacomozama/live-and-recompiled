@@ -76,7 +76,8 @@ struct PixelKey {
 // the corners, and the draw's stages are there as Texture2D tex0..tex3 with smp0..smp3. ps sees each stage's
 // PS_TEXTUREMODES mode as STAGE0_MODE..STAGE3_MODE, for a program whose draws set their stages up more than one way. field,
 // when set, hands a grid of floats its shaders read as Texture2D<float> xfield (t4) with SamplerState xfield_smp (s4),
-// linear and clamped; it is uploaded again when its version moves on. functions is HLSL at the top of its shaders,
+// linear (between levels too) and clamped (x wrapping where the field says so); it is uploaded again when its version
+// moves on, and entries with the same field share its image. functions is HLSL at the top of its shaders,
 // after the constants, for vs, ps and tess to call.
 // depth_alpha, when above 0, splits each of its draws that blends and writes depth in two: the color without the
 // depth write, then a depth pass (no color, no stencil) where the output's alpha reaches depth_alpha, so what blends
@@ -93,9 +94,12 @@ struct PixelKey {
 // coords runs in the pixel shader before the textures are fetched and may change tc0..tc3, which every stage then
 // reads by, whatever its kind; what it declares outside braces the later hooks see.
 struct ShadingField {
-    const float* data = nullptr;  // w x h, rows of w
+    const float* data = nullptr;  // w x h, rows of w; past it each further level's, halving (at least 1)
     uint32_t w = 0, h = 0;
     uint64_t version = 0;
+    uint32_t levels = 1;
+    const uint8_t* unorm = nullptr;  // in data's place: bytes, read as 0..1 (Vulkan only)
+    bool wrap_x = false;             // x wraps round rather than clamping (Vulkan only)
 };
 struct ProgramShading {
     const char* match = "";
@@ -154,6 +158,12 @@ struct ProgramShading {
     bool world_fog = false;
     // when set, read on each draw: xc.w = *level / 100 (a setting's percent, for its shaders to scale by)
     const uint32_t* level = nullptr;
+    // when set, read on each draw of an entry without top: xc.x = 1 while *flag holds, 0 otherwise (a setting's
+    // switch for part of its shading, which the F1 menu applies live)
+    const bool* flag = nullptr;
+    // when set, its pixel shaders' hooks (coords, pre, ps, post) see PS_VARIANT as what this returns for the draw's
+    // pixel key, 0 without: for shading meant for one combiner shape among the program's draws (a character's eyes)
+    uint32_t (*variant)(const PixelKey& k) = nullptr;
 };
 inline std::vector<ProgramShading> g_program_shading;  // filled before the title boots, unchanged after
 

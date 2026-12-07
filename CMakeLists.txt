@@ -16,8 +16,9 @@ include(cmake/XbeRecomp.cmake)
 set(XBE_GAME_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/conker)
 file(GLOB XBE_HOST_SOURCES CONFIGURE_DEPENDS ${XBE_GAME_SRC}/*/*.cpp)
 list(FILTER XBE_HOST_SOURCES EXCLUDE REGEX "/src/conker/game/")
-# the prompts' key sprites and the redrawn HUD art decode with SDL's PNG loader
-set_source_files_properties(${XBE_GAME_SRC}/common/prompts.cpp ${XBE_GAME_SRC}/common/hud_art.cpp PROPERTIES
+# the prompts' key sprites, the redrawn HUD art and the eyes' iris map decode with SDL's PNG loader
+set_source_files_properties(${XBE_GAME_SRC}/common/prompts.cpp ${XBE_GAME_SRC}/common/hud_art.cpp
+    ${XBE_GAME_SRC}/common/lighting.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 
 # the redrawn HUD art's pictures: rasterized from the SVGs under src/conker/common/hud_art/svg by tools/hud_art.py

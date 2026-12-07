@@ -2738,6 +2738,28 @@ void Draw(double fps) {
                     if (lighting::g_per_pixel) {
                         SettingSlider("rim_light", &lighting::g_rim);
                         Hint("hint_lights_the_edges_of_characters");
+                        Check("eye_shading", &lighting::g_eyes);
+                        Hint("hint_eyes_react_to_light");
+                        // the eyes' sliders stay out of sight until asked for (not saved: closed on each start)
+                        static bool customize_eyes = false;
+                        if (lighting::g_eyes) Check("customize_eyes", &customize_eyes);
+                        if (lighting::g_eyes && customize_eyes) {
+                            SettingSlider("eye_pupil_width", &lighting::g_eye.pupil_width);
+                            SettingSlider("eye_pupil_height", &lighting::g_eye.pupil_height);
+                            SettingSlider("eye_iris_width", &lighting::g_eye.iris_width);
+                            SettingSlider("eye_iris_height", &lighting::g_eye.iris_height);
+                            SettingSlider("eye_pupil_reaction", &lighting::g_eye.pupil_reaction);
+                            SettingSlider("eye_iris_detail", &lighting::g_eye.iris_detail);
+                            SettingSlider("eye_inner_ring", &lighting::g_eye.inner_ring);
+                            SettingSlider("eye_ring_tuck", &lighting::g_eye.ring_tuck);
+                            SettingSlider("eye_iris_brightness", &lighting::g_eye.iris_brightness);
+                            SettingSlider("eye_depth", &lighting::g_eye.depth);
+                            SettingSlider("eye_crescent", &lighting::g_eye.caustic);
+                            SettingSlider("eye_sparkle", &lighting::g_eye.sparkle);
+                            SettingSlider("eye_reflection", &lighting::g_eye.reflection);
+                            SettingSlider("eye_roundness", &lighting::g_eye.roundness);
+                            SettingSlider("eye_catchlights", &lighting::g_eye.catchlights);
+                        }
                     }
                     const bool smoother = gpu::g_lightmap_smoothing.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(!smoother);

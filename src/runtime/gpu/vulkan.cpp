@@ -1792,12 +1792,14 @@ private:
     std::unordered_map<uint64_t, VkPipeline> blit_psos_;
     // stages with nothing bound read these, by kind
     ImageRef dummy_2d_, dummy_3d_, dummy_cube_, dummy_depth_;
-    // ProgramShading::field's image per g_program_shading entry, and the version of the field it holds
+    // ProgramShading::field's image by its field (entries handing the same share it), and the version it holds
     struct FieldImage {
         ImageRef im;
         uint64_t version = 0;
+        uint32_t levels = 0;
     };
-    std::vector<FieldImage> fields_;
+    std::unordered_map<ShadingField (*)(), FieldImage> fields_;
+    VkSampler field_wrap_ = VK_NULL_HANDLE;  // linear, anisotropic, x repeating, y clamped: a field's that wraps
     VkImageView FieldView(uint32_t shading);
     VkImageView FieldImageView(FieldImage& fi, const ShadingField& f);  // f into fi, uploaded when its version moved
     // one frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
@@ -2130,6 +2132,7 @@ private:
         GuestExtent size{};
         VkDescriptorBufferInfo dc{};
         VkImageView view4 = VK_NULL_HANDLE, view5 = VK_NULL_HANDLE;
+        VkSampler smp4 = VK_NULL_HANDLE;
     };
     MotionSame motion_same_;
     bool motion_changed_ = true;
@@ -2452,6 +2455,7 @@ VulkanBackend::~VulkanBackend() {
     for (VkSampler s : blit_) {
         if (s) vkDestroySampler(dev_, s, nullptr);
     }
+    if (field_wrap_) vkDestroySampler(dev_, field_wrap_, nullptr);
     for (VkSemaphore s : present_sem_) vkDestroySemaphore(dev_, s, nullptr);
     if (query_pool_) vkDestroyQueryPool(dev_, query_pool_, nullptr);
     for (VkQueryPool q : gpu_pool_)
@@ -3154,6 +3158,11 @@ void VulkanBackend::CreateBlitSamplers() {
         sd.mip = i == 0 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
         blit_[i] = MakeSampler(sd);
     }
+    sd.min = sd.mag = VK_FILTER_LINEAR;
+    sd.mip = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sd.u = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sd.aniso = 8;  // a polar field's texels are long and thin near its middle
+    field_wrap_ = MakeSampler(sd);
 }
 
 bool VulkanBackend::InitUi() {
@@ -6202,7 +6211,10 @@ void VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
         FillLightConstants(s, sh.fk, c);
     }
     if (sh.shading) FillShadingConstants(s, sh.shading, c);
-    if (sh.shading && g_program_shading[sh.shading - 1].field) b.view[4] = FieldView(sh.shading);
+    if (sh.shading && g_program_shading[sh.shading - 1].field) {
+        b.view[4] = FieldView(sh.shading);
+        if (b.view[4] && g_program_shading[sh.shading - 1].field().wrap_x) b.smp[4] = field_wrap_;
+    }
     if (sh.shading && g_program_shading[sh.shading - 1].screen) b.view[5] = stages.screen;
     if (!last_dc_ok_ || std::memcmp(&c, &last_c_, sizeof(c)) != 0) {
         last_dc_ = Upload(sizeof(DrawConstants));
@@ -7759,6 +7771,7 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         if (ms.dc_kept) {
             b.cb[1] = ms.dc;
             b.view[4] = ms.view4;
+            b.smp[4] = ms.smp4;
             b.view[5] = ms.view5;
         } else {
             UploadConstants(s, sh, k, stages, size, c, b, false);
@@ -7916,6 +7929,7 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         if (fr && FrameDrawSetup() && !sh.fixed_transform && fr->kept.plain == !sh.shading) {
             b.cb[1] = fr->kept.b.cb[1];
             b.view[4] = fr->kept.b.view[4];
+            b.smp[4] = fr->kept.b.smp[4];
             b.view[5] = fr->kept.b.view[5];
         } else {
             UploadConstants(s, sh, k, stages, size, c, b, false);
@@ -7985,6 +7999,7 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         next.dc_kept = !sh.fixed_transform && !sh.shading && DrawConstantsKept();
         next.dc = b.cb[1];
         next.view4 = b.view[4];
+        next.smp4 = b.smp[4];
         next.view5 = b.view[5];
     }
 
@@ -10511,30 +10526,43 @@ constexpr int kRampBlue = 512;
 
 // the entry's field, uploaded when its version moved on; null for the dummy when it has none yet
 VkImageView VulkanBackend::FieldView(uint32_t shading) {
-    ShadingField f = g_program_shading[shading - 1].field();
-    if (fields_.size() < g_program_shading.size()) fields_.resize(g_program_shading.size());
-    return FieldImageView(fields_[shading - 1], f);
+    ShadingField (*read)() = g_program_shading[shading - 1].field;
+    return FieldImageView(fields_[read], read());
 }
 
 VkImageView VulkanBackend::FieldImageView(FieldImage& fi, const ShadingField& f) {
-    if (!f.data || !f.w || !f.h) return VK_NULL_HANDLE;
-    if (!fi.im || fi.im->w != f.w || fi.im->h != f.h) {
+    if ((!f.data && !f.unorm) || !f.w || !f.h) return VK_NULL_HANDLE;
+    const VkFormat fmt = f.unorm ? VK_FORMAT_R8_UNORM : VK_FORMAT_R32_SFLOAT;
+    const uint32_t texel = f.unorm ? 1 : 4, levels = std::clamp(f.levels, 1u, 16u);
+    if (!fi.im || fi.im->w != f.w || fi.im->h != f.h || fi.im->format != fmt || fi.levels != levels) {
         if (fi.im) Retire(fi.im);
-        fi.im = NewImage({.fmt = VK_FORMAT_R32_SFLOAT, .w = f.w, .h = f.h});
+        fi.im = NewImage({.fmt = fmt, .w = f.w, .h = f.h, .levels = levels});
         fi.version = f.version - 1;
+        fi.levels = levels;
         if (!fi.im) return VK_NULL_HANDLE;
     }
     if (fi.version != f.version) {
         fi.version = f.version;
-        uint32_t bytes = f.w * f.h * 4;
+        // each level at a 16 byte offset of its own in one upload
+        uint64_t bytes = 0;
+        for (uint32_t l = 0; l < levels; l++)
+            bytes += (uint64_t(std::max(f.w >> l, 1u)) * std::max(f.h >> l, 1u) * texel + 15) & ~uint64_t(15);
         Alloc a = Upload(bytes, 16);
-        std::memcpy(a.cpu, f.data, bytes);
+        const uint8_t* src = f.unorm ? f.unorm : reinterpret_cast<const uint8_t*>(f.data);
+        VkBufferImageCopy r[16] = {};
+        uint64_t at = 0;
+        for (uint32_t l = 0; l < levels; l++) {
+            const uint32_t lw = std::max(f.w >> l, 1u), lh = std::max(f.h >> l, 1u);
+            const size_t size = size_t(lw) * lh * texel;
+            std::memcpy(a.cpu + at, src, size);
+            src += size;
+            r[l].bufferOffset = a.off + at;
+            r[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+            r[l].imageExtent = {lw, lh, 1};
+            at += (size + 15) & ~size_t(15);
+        }
         Transition(*fi.im, kDst);
-        VkBufferImageCopy r{};
-        r.bufferOffset = a.off;
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        r.imageExtent = {f.w, f.h, 1};
-        vkCmdCopyBufferToImage(cmd_, a.buf, fi.im->image, kDst, 1, &r);
+        vkCmdCopyBufferToImage(cmd_, a.buf, fi.im->image, kDst, levels, r);
         Transition(*fi.im, kRead);
     }
     return fi.im->view;

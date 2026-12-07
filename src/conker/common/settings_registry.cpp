@@ -97,6 +97,22 @@ std::span<const app::Setting> Registry() {
         // lighting
         {"per_pixel_lighting", &lighting::g_per_pixel, true, {false, false, true, true}},  // lit per pixel (lighting.cpp)
         Setting{"rim_light", &lighting::g_rim, 0, {0, 0, 50, 50}}.Range(0, 100),  // edges lit against the background, per pixel lighting
+        {"eye_shading", &lighting::g_eyes, true, {false, false, true, true}},  // procedural eyes, per pixel lighting (lighting.cpp)
+        Setting{"eye_pupil_width", &lighting::g_eye.pupil_width, 130, {130, 130, 130, 130}}.Range(0, 200),
+        Setting{"eye_pupil_height", &lighting::g_eye.pupil_height, 92, {92, 92, 92, 92}}.Range(0, 200),
+        Setting{"eye_iris_width", &lighting::g_eye.iris_width, 110, {110, 110, 110, 110}}.Range(20, 200),
+        Setting{"eye_iris_height", &lighting::g_eye.iris_height, 104, {104, 104, 104, 104}}.Range(20, 200),
+        Setting{"eye_pupil_reaction", &lighting::g_eye.pupil_reaction, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_iris_detail", &lighting::g_eye.iris_detail, 35, {35, 35, 35, 35}}.Range(0, 200),
+        Setting{"eye_inner_ring", &lighting::g_eye.inner_ring, 37, {37, 37, 37, 37}}.Range(20, 150),
+        Setting{"eye_ring_tuck", &lighting::g_eye.ring_tuck, 57, {57, 57, 57, 57}}.Range(0, 90),
+        Setting{"eye_iris_brightness", &lighting::g_eye.iris_brightness, 95, {95, 95, 95, 95}}.Range(30, 150),
+        Setting{"eye_depth", &lighting::g_eye.depth, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_crescent", &lighting::g_eye.caustic, 200, {200, 200, 200, 200}}.Range(0, 200),
+        Setting{"eye_sparkle", &lighting::g_eye.sparkle, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_reflection", &lighting::g_eye.reflection, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_roundness", &lighting::g_eye.roundness, 100, {100, 100, 100, 100}}.Range(0, 200),
+        Setting{"eye_catchlights", &lighting::g_eye.catchlights, 0, {0, 0, 0, 0}}.Range(0, 200),
         {"smooth_lightmaps", &s.smooth_lightmaps, true, {false, true, true, true}},
         Setting{"lightmap_smoothing", &s.lightmap_smoothing, 5, {5, 5, 5, 5}}.Range(1, 10),
         {"lightmap_size", &s.lightmap_size, 512, {512, 512, 512, 1024}},

@@ -1212,6 +1212,7 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
     if (k.fog_tint) s += k.fog_tint == 2 ? "    float fogt = 1 - fogin.a;\n    fogin.a = 1;\n" : "    float fogt = fogin.a;\n    fogin.a = 1;\n";
     // DEPTH_PASS is 1 in depth_alpha's (and a g_surface_depth surface's) depth pass, 0 otherwise, for all its hooks
     if (k.shading) s += F("#define DEPTH_PASS %d\n", k.depth_pass ? 1 : 0);
+    if (k.shading) s += F("#define PS_VARIANT %u\n", Shading(k.shading).variant ? Shading(k.shading).variant(k) : 0u);
     if (k.shading && *Shading(k.shading).coords) s += std::string(Shading(k.shading).coords) + "\n";
     std::string body;
     std::string pre;
