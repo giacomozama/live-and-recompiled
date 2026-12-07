@@ -128,6 +128,24 @@ int FindReplacement(const TextureDesc& d, const uint8_t* p);
 // the picture of FindReplacement's index: null while it is made (asked for on the first call) or where it can't be
 std::shared_ptr<const Replacement> ReplacementPicture(int index);
 
+// A texture drawn from its own texels changed (a game's recolouring of a character's clothes): the game registers a
+// function for the texture's pack key (pack::Key, the key tools/dump_textures.py lists), which changes level 0's BGRA
+// texels in place, and the picture, with its levels made as a Replacement's are, is drawn in the texture's place. A
+// picture is made on a worker; asked again with RedrawAgain (what the functions draw has changed), the last one made
+// stays drawn until the new one is ready. Vulkan only
+using RedrawFn = void (*)(int id, std::vector<uint8_t>& bgra, uint32_t w, uint32_t h);
+// the texture of this key drawn by fn from now on, null: as itself again; any thread
+void SetRedraw(uint64_t key, RedrawFn fn, int id);
+void RedrawAgain();  // every picture made again; any thread
+bool AnyRedraw();    // cheap
+uint64_t RedrawGeneration();  // moves at each SetRedraw and RedrawAgain
+enum class RedrawState : uint8_t { None, Pending, Ready };
+// the picture for the texture laid out as d, at guest (level 0's bytes), its key `key`: None without a function,
+// Pending while the first is made, else Ready with out set and made the generation it was made for (older than
+// RedrawGeneration while a newer one is made). Render thread
+RedrawState FindRedraw(uint64_t key, const TextureDesc& d, const uint8_t* guest, const uint32_t* palette,
+                       std::shared_ptr<const Replacement>& out, uint64_t& made);
+
 // vertex declarations and pixel shader constant routing, both follow the XDK's definitions
 void ParseDeclaration(VertexShader& vs);
 // SetPixelShaderConstant: the stages of the current shader mapped to these registers take the values

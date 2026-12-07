@@ -8,6 +8,7 @@
 #include "common/bat_combo.h"
 #include "common/grenade_alert.h"
 #include "common/characters.h"
+#include "common/conker_colors.h"
 #include "common/cutscenes.h"
 #include "common/display.h"
 #include "common/fur.h"
@@ -150,6 +151,21 @@ std::span<const app::Setting> Registry() {
         {"fade_loads", &loading::g_fade, true, kNo},  // a fade to black instead of loading screens (hooks.cpp)
         {"rope_physics", &rope::g_physics, true, {false, true, true, true}},  // ropes swing as a weighted chain (rope.cpp)
         {"hoodie_physics", &cords::g_on, true, {false, true, true, true}},  // Conker's hoodie cords and zipper pull swing (hoodie_cords.cpp)
+        // Conker's colours, "#rrggbb" or "" for the game's (conker_colors.cpp)
+        {"conker_colors", &conker_colors::g_on, false, kNo},
+        {"conker_hoodie", &conker_colors::g_color[conker_colors::kHoodie], "", kNo},
+        {"conker_hood", &conker_colors::g_color[conker_colors::kHood], "", kNo},
+        {"conker_hoodie_trim", &conker_colors::g_color[conker_colors::kTrim], "", kNo},
+        {"conker_cords", &conker_colors::g_color[conker_colors::kCords], "", kNo},
+        {"conker_shorts", &conker_colors::g_color[conker_colors::kShorts], "", kNo},
+        {"conker_shoes", &conker_colors::g_color[conker_colors::kShoes], "", kNo},
+        {"conker_shoe_tips", &conker_colors::g_color[conker_colors::kShoeTip], "", kNo},
+        {"conker_soles", &conker_colors::g_color[conker_colors::kSole], "", kNo},
+        {"conker_fur", &conker_colors::g_color[conker_colors::kFur], "", kNo},
+        {"conker_fur_peach", &conker_colors::g_color[conker_colors::kFurPeach], "", kNo},
+        {"conker_fur_light", &conker_colors::g_color[conker_colors::kFurLight], "", kNo},
+        {"conker_fur_white", &conker_colors::g_color[conker_colors::kFurWhite], "", kNo},
+        {"conker_irises", &conker_colors::g_color[conker_colors::kIris], "", kNo},
         Setting{"bat_combo", &bat_combo::g_mode, bat_combo::kOriginal, kNo}.Range(0, bat_combo::kModes - 1),  // the bat's three-hit combo: 0 the game's timing, 1 hold, 2 mash, 3 indicator (bat_combo.cpp)
         {"achievements", &achievements::g_enabled, true, kNo},  // achievements are earned, locally (achievements.cpp)
 

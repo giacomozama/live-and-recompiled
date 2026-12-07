@@ -6,6 +6,7 @@
 #include <cstring>
 #include <future>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "core/log.h"
@@ -561,11 +562,11 @@ Replacements& Reps() {
     return r;
 }
 
-// level 0 from the game, and each level after a box over the one before in premultiplied colour
-std::shared_ptr<const Replacement> MakeReplacement(ReplacementSource make, int id) {
+// level 0 as given (w by h BGRA texels), and each level after a box over the one before in premultiplied colour
+std::shared_ptr<const Replacement> BuildLevels(std::vector<uint8_t> px, uint32_t w0, uint32_t h0) {
     auto r = std::make_shared<Replacement>();
-    std::vector<uint8_t> px;
-    if (!make(id, px, r->w, r->h) || !r->w || !r->h || px.size() < size_t(r->w) * r->h * 4) return nullptr;
+    r->w = w0;
+    r->h = h0;
     px.resize(size_t(r->w) * r->h * 4);
     r->levels.push_back(std::move(px));
     uint32_t w = r->w, h = r->h;
@@ -593,6 +594,14 @@ std::shared_ptr<const Replacement> MakeReplacement(ReplacementSource make, int i
         h = nh;
     }
     return r;
+}
+
+// level 0 from the game
+std::shared_ptr<const Replacement> MakeReplacement(ReplacementSource make, int id) {
+    std::vector<uint8_t> px;
+    uint32_t w = 0, h = 0;
+    if (!make(id, px, w, h) || !w || !h || px.size() < size_t(w) * h * 4) return nullptr;
+    return BuildLevels(std::move(px), w, h);
 }
 }  // namespace
 
@@ -648,6 +657,127 @@ std::shared_ptr<const Replacement> ReplacementPicture(int index) {
     }
     if (f.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
     return f.get();
+}
+
+namespace {
+struct RedrawEntry {
+    RedrawFn fn = nullptr;
+    int id = 0;
+    // the texture's level 0 as BGRA texels, decoded at the first ask (bad: a format it can't be)
+    std::vector<uint8_t> src;
+    uint32_t w = 0, h = 0;
+    bool decoded = false, bad = false;
+    std::shared_ptr<const Replacement> picture;  // the last one made
+    uint64_t made = 0;                           // the generation it was made for
+    bool running = false;                        // a worker is making one
+};
+struct Redraws {
+    std::mutex lock;
+    std::unordered_map<uint64_t, std::shared_ptr<RedrawEntry>> entries;  // by the texture's key
+    std::atomic<bool> any{false};
+    std::atomic<uint64_t> generation{1};
+};
+Redraws& Rds() {
+    static Redraws r;
+    return r;
+}
+
+// on a worker: the picture of the entry's texels as its function draws them now, for generation gen
+void RunRedraw(std::shared_ptr<RedrawEntry> e, uint64_t gen) {
+    std::vector<uint8_t> px;
+    RedrawFn fn;
+    int id;
+    {
+        std::lock_guard<std::mutex> lock(Rds().lock);
+        px = e->src;
+        fn = e->fn;
+        id = e->id;
+    }
+    std::shared_ptr<const Replacement> r;
+    if (fn) {
+        fn(id, px, e->w, e->h);
+        r = BuildLevels(std::move(px), e->w, e->h);
+    }
+    std::lock_guard<std::mutex> lock(Rds().lock);
+    e->running = false;
+    if (r) {
+        e->picture = std::move(r);
+        e->made = gen;
+    }
+}
+}  // namespace
+
+void SetRedraw(uint64_t key, RedrawFn fn, int id) {
+    Redraws& r = Rds();
+    std::lock_guard<std::mutex> lock(r.lock);
+    if (!fn) {
+        r.entries.erase(key);
+    } else {
+        std::shared_ptr<RedrawEntry>& e = r.entries[key];
+        if (!e) e = std::make_shared<RedrawEntry>();
+        e->fn = fn;
+        e->id = id;
+    }
+    r.any.store(!r.entries.empty(), std::memory_order_release);
+    r.generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void RedrawAgain() { Rds().generation.fetch_add(1, std::memory_order_acq_rel); }
+
+bool AnyRedraw() { return Rds().any.load(std::memory_order_acquire); }
+
+uint64_t RedrawGeneration() { return Rds().generation.load(std::memory_order_acquire); }
+
+RedrawState FindRedraw(uint64_t key, const TextureDesc& d, const uint8_t* guest, const uint32_t* palette,
+                       std::shared_ptr<const Replacement>& out, uint64_t& made) {
+    Redraws& r = Rds();
+    if (!AnyRedraw() || !guest || d.cube || d.depth != 1) return RedrawState::None;
+    const uint64_t gen = RedrawGeneration();
+    std::shared_ptr<RedrawEntry> e;
+    {
+        std::lock_guard<std::mutex> lock(r.lock);
+        const auto it = r.entries.find(key);
+        if (it == r.entries.end()) return RedrawState::None;
+        e = it->second;
+        if (e->bad) return RedrawState::None;
+        if (e->decoded && (e->w != d.width || e->h != d.height)) return RedrawState::None;
+    }
+    if (!e->decoded) {
+        // level 0 decoded here, once: the texels are the guest's now, the worker may run after they change
+        const FormatInfo& fi = Format(d.format);
+        std::vector<uint8_t> raw, px;
+        uint32_t pitch = 0;
+        bool ok = !fi.depth;
+        if (ok) DecodeLevel(d, 0, 0, guest, palette, raw, pitch);
+        if (ok && (fi.host == Host::BC1 || fi.host == Host::BC2 || fi.host == Host::BC3)) {
+            DecodeBlocks(fi.host, raw.data(), d.width, d.height, px);
+        } else if (ok && fi.host == Host::BGRA8 && pitch >= d.width * 4 && raw.size() >= size_t(pitch) * d.height) {
+            px.resize(size_t(d.width) * d.height * 4);
+            for (uint32_t y = 0; y < d.height; y++)
+                std::memcpy(&px[size_t(y) * d.width * 4], &raw[size_t(y) * pitch], size_t(d.width) * 4);
+        } else {
+            ok = false;
+        }
+        std::lock_guard<std::mutex> lock(r.lock);
+        e->decoded = true;
+        e->bad = !ok;
+        e->src = std::move(px);
+        e->w = d.width;
+        e->h = d.height;
+        if (!ok) {
+            LOGI("textures: %016llX can't be redrawn (format %02X)", (unsigned long long)key, d.format);
+            return RedrawState::None;
+        }
+    }
+    std::lock_guard<std::mutex> lock(r.lock);
+    if (e->made != gen && !e->running) {
+        e->running = true;
+        std::thread(RunRedraw, e, gen).detach();
+    }
+    if (!e->picture) return RedrawState::Pending;
+    out = e->picture;
+    made = e->made;
+    return RedrawState::Ready;
 }
 
 bool CopySurfaceMemory(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) {

@@ -615,6 +615,11 @@ struct Tex {
     uint64_t repl_tags = 0;     // ReplacementTags when looked for
     ImageRef repl_img;
     uint32_t repl_levels = 1;
+    // a picture drawn from its own texels changed (RedrawFn), found by pack_key: its image once made, the generation
+    // looked up at (redraw_seen, with redraw_key) and the one its picture was made for
+    ImageRef redraw_img;
+    uint32_t redraw_levels = 1;
+    uint64_t redraw_seen = 0, redraw_key = 0, redraw_made = 0;
     // a texture pack's picture (gpu::pack), found by the texels' key at each upload: drawn in its place, shift levels
     // above the title's level 0
     ImageRef pack_img;
@@ -1752,6 +1757,8 @@ private:
     void FinishLightmap(Tex& tx);
     void MakeFontAtlas(Tex& tx, const TextureDesc& d, const FontAtlas& a, const uint8_t* p, const uint32_t* colors);
     void MakeReplacement(Tex& tx, const Replacement& r);
+    // the picture as an image of its own (img), with its levels; false where it can't be made
+    bool UploadPicture(Tex& tx, const Replacement& r, ImageRef& img, uint32_t& levels);
     void MakePackImage(Tex& tx, const pack::Picture& r);
     // the lightmap smoother: compute shaders on a queue of their own that make a lightmap's larger picture and its
     // levels in an image of its own, one lightmap at a time under its lock (the lightmap worker's). With bc7 the
@@ -4934,6 +4941,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
     if (tx.lm) Retire(tx.lm);
     if (tx.font) Retire(tx.font);
     if (tx.repl_img) Retire(tx.repl_img);
+    if (tx.redraw_img) Retire(tx.redraw_img);
     if (tx.pack_img) Retire(tx.pack_img);
     tx = Tex{};
     tx.d = d;
@@ -5115,6 +5123,41 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
             stages.levels[stage] = tx.repl_levels;
             stages.smooth[stage] = true;
             return tx.repl_img.get();
+        }
+    }
+    // a picture drawn from its own texels changed (a game's recolouring), once made; the title's texture until then,
+    // and the last one made while a newer is
+    if ((AnyRedraw() || tx.redraw_img) && !sign && !fi.depth) {
+        const uint64_t gen = RedrawGeneration();
+        const uint64_t key = tx.pack_dynamic ? 0 : tx.pack_key;
+        if (tx.redraw_seen != gen || tx.redraw_key != key) {
+            std::shared_ptr<const Replacement> r;
+            uint64_t made = 0;
+            const RedrawState st =
+                key ? FindRedraw(key, d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)),
+                                 palette.va ? palette.colors : nullptr, r, made)
+                    : RedrawState::None;
+            if (st == RedrawState::None || (st == RedrawState::Ready && (tx.redraw_key != key || made != tx.redraw_made))) {
+                if (tx.redraw_img) Retire(tx.redraw_img);
+                tx.redraw_img.reset();
+            }
+            if (st == RedrawState::Ready && !tx.redraw_img) {
+                if (!UploadPicture(tx, *r, tx.redraw_img, tx.redraw_levels)) made = gen;  // not asked again until a change
+                tx.redraw_made = made;
+            }
+            // Pending, or a picture older than gen: asked again at the next bind
+            if (st == RedrawState::None || (st == RedrawState::Ready && made == gen)) {
+                tx.redraw_seen = gen;
+                tx.redraw_key = key;
+            } else if (st == RedrawState::Ready) {
+                tx.redraw_key = key;
+            }
+        }
+        if (tx.redraw_img) {
+            stages.view[stage] = tx.redraw_img->view;
+            stages.levels[stage] = tx.redraw_levels;
+            stages.smooth[stage] = true;
+            return tx.redraw_img.get();
         }
     }
     // a texture pack's picture, once made; the title's texture until then
@@ -5302,24 +5345,29 @@ void VulkanBackend::MakeFontAtlas(Tex& tx, const TextureDesc& d, const FontAtlas
 
 // a replacement's picture (Replacement) as the image bound in the texture's place, with its levels
 void VulkanBackend::MakeReplacement(Tex& tx, const Replacement& r) {
+    if (!UploadPicture(tx, r, tx.repl_img, tx.repl_levels)) {
+        tx.repl = -1;  // the title's texture stays, until its bytes change
+        return;
+    }
+    LOGI("textures: %08X drawn as its replacement, %ux%u", tx.d.data, r.w, r.h);
+}
+
+bool VulkanBackend::UploadPicture(Tex& tx, const Replacement& r, ImageRef& img, uint32_t& levels) {
     PerfScope perf_up{g_perf.texup};
     ImageSpec sp;
     sp.w = r.w;
     sp.h = r.h;
     sp.levels = uint32_t(r.levels.size());
-    tx.repl_img = NewImage(sp);
-    if (!tx.repl_img) {
-        tx.repl = -1;  // the title's texture stays, until its bytes change
-        return;
-    }
-    tx.repl_levels = sp.levels;
-    Transition(*tx.repl_img, kDst);
+    img = NewImage(sp);
+    if (!img) return false;
+    levels = sp.levels;
+    Transition(*img, kDst);
     // UploadTextureLevel writes the texture's res: point it at the picture for the while
-    std::swap(tx.res, tx.repl_img);
+    std::swap(tx.res, img);
     for (uint32_t l = 0; l < sp.levels; l++) UploadTextureLevel(tx, 0, l, r.levels[l], std::max(r.w >> l, 1u) * 4);
-    std::swap(tx.res, tx.repl_img);
-    Transition(*tx.repl_img, kRead);
-    LOGI("textures: %08X drawn as its replacement, %ux%u", tx.d.data, r.w, r.h);
+    std::swap(tx.res, img);
+    Transition(*img, kRead);
+    return true;
 }
 
 // a texture pack's picture as the image bound in the texture's place: BC1 or BC3, its levels
@@ -11168,6 +11216,7 @@ void VulkanBackend::ReleaseOldTextures() {
             if (it->second.lm) Retire(it->second.lm);
             if (it->second.font) Retire(it->second.font);
             if (it->second.repl_img) Retire(it->second.repl_img);
+            if (it->second.redraw_img) Retire(it->second.redraw_img);
             if (it->second.pack_img) Retire(it->second.pack_img);
             it = textures_.erase(it);
         } else {

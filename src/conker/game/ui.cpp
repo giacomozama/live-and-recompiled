@@ -33,6 +33,7 @@
 #include "audio/audio.h"
 #include "common/achievements.h"
 #include "common/bat_combo.h"
+#include "common/conker_colors.h"
 #include "common/grenade_alert.h"
 #include "common/medbeam.h"
 #include "common/characters.h"
@@ -1079,6 +1080,80 @@ bool Check(const char* label, bool* v) {
     const float gap = ImGui::GetStyle().ItemSpacing.x * 2.0f;  // the least between a label's end and its box, besides the usual
     const float room = ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x * 2.0f;
     return ImGui::Checkbox(Beside(label, 0.0f, std::min(ImGui::CalcTextSize(T(label)).x + gap, room)), v);
+}
+
+// Conker's colours (conker_colors) by group, a row each with the group's label: a table of cells all as wide, as many a
+// line as fit beside the labels at their least (the same in every row, at most the longest row's), stretched to fill
+// the room, each cell a swatch (it opens a picker; its colour, and its
+// description if any, in its tooltip), the colour's name and a Reset taking it back to the game's colour (greyed out
+// while it is that)
+struct ConkerColorItem {
+    const char* label;
+    conker_colors::Part part;
+    const char* tip = nullptr;  // a hint's text, for the tooltip
+};
+struct ConkerColorRow {
+    const char* label;
+    std::initializer_list<ConkerColorItem> items;
+};
+void ConkerColorTable(std::initializer_list<ConkerColorRow> rows) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float swatch = ImGui::GetFrameHeight();
+    const float reset = ImGui::CalcTextSize(T("reset")).x + st.FramePadding.x * 2.0f;
+    float name = 0.0f;
+    for (const ConkerColorRow& row : rows)
+        for (const ConkerColorItem& item : row.items) name = std::max(name, ImGui::CalcTextSize(T(item.label)).x);
+    int most = 1;  // the longest row's colours: no more columns than that
+    for (const ConkerColorRow& row : rows) most = std::max(most, int(row.items.size()));
+    const float space = st.ItemSpacing.x * 1.5f;  // between a swatch and its name
+    const float least = swatch + space + name + st.ItemInnerSpacing.x + reset;
+    const float gap = st.ItemSpacing.x * 3.0f;
+    for (const ConkerColorRow& row : rows) {
+        ImGui::PushID(row.label);
+        Beside(row.label);
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float room = ImGui::GetContentRegionAvail().x;
+        const int columns = std::clamp(int((room + gap) / (least + gap)), 1, most);
+        const float cell = std::max(least, (room - gap * float(columns - 1)) / float(columns));
+        int i = 0;
+        float y = 0.0f;
+        for (const ConkerColorItem& item : row.items) {
+            if (i && i % columns == 0) y += swatch + st.ItemSpacing.y;
+            const float x = float(i % columns) * (cell + gap);
+            i++;
+            ImGui::PushID(item.label);
+            ImGui::SetCursorScreenPos(ImVec2(start.x + x, start.y + y));
+            const uint32_t rgb = conker_colors::Color(item.part);
+            float c[3] = {float(rgb >> 16 & 0xFF) / 255, float(rgb >> 8 & 0xFF) / 255, float(rgb & 0xFF) / 255};
+            if (ImGui::ColorEdit3("##color", c, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel |
+                                                   ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_DisplayHex |
+                                                   ImGuiColorEditFlags_NoOptions)) {
+                auto byte = [](float f) { return uint32_t(std::lround(std::clamp(f, 0.0f, 1.0f) * 255)); };
+                conker_colors::SetColor(item.part, byte(c[0]) << 16 | byte(c[1]) << 8 | byte(c[2]));
+            }
+            if (ImGui::IsItemHovered() && ImGui::BeginTooltip()) {
+                ImGui::Text("%s  #%06X", T(item.label), conker_colors::Color(item.part));
+                if (item.tip) {
+                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 20.0f);
+                    ImGui::TextDisabled("%s", T(item.tip));
+                    ImGui::PopTextWrapPos();
+                }
+                ImGui::EndTooltip();
+            }
+            ImGui::SetCursorScreenPos(ImVec2(start.x + x + swatch + space,
+                                             start.y + y + std::round((swatch - ImGui::GetTextLineHeight()) * 0.5f)));
+            ImGui::TextUnformatted(T(item.label));
+            ImGui::SetCursorScreenPos(ImVec2(start.x + x + cell - reset, start.y + y));
+            ImGui::BeginDisabled(conker_colors::g_color[item.part].empty());
+            if (ImGui::Button(T("reset"), ImVec2(reset, 0))) conker_colors::g_color[item.part].clear();
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        // on below the row's cells
+        ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + y + swatch));
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));
+        ImGui::PopID();
+    }
 }
 
 // the device in a player's keyboard, mouse or controller slot; picking one another player has moves it here
@@ -2987,6 +3062,32 @@ void Draw(double fps) {
                                                         : "hint_bat_original",
                          true);
                 }
+
+                if (Section("conker_colors")) {
+                    ImGui::BeginDisabled(D3d11());
+                    Check("custom_colors", &conker_colors::g_on);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_conker_colors", true);
+                    if (conker_colors::g_on && !D3d11()) {
+                        using conker_colors::Part;
+                        ConkerColorTable({
+                            {"conker_clothing", {{"conker_hoodie", Part::kHoodie},
+                                                 {"conker_hood", Part::kHood},
+                                                 {"conker_hoodie_trim", Part::kTrim, "hint_conker_hoodie_trim"},
+                                                 {"conker_cords", Part::kCords},
+                                                 {"conker_shorts", Part::kShorts}}},
+                            {"conker_shoes", {{"conker_shoe_main", Part::kShoes},
+                                              {"conker_shoe_tips", Part::kShoeTip},
+                                              {"conker_soles", Part::kSole}}},
+                            {"conker_fur", {{"conker_fur_main", Part::kFur},
+                                            {"conker_fur_peach", Part::kFurPeach, "hint_conker_fur_peach"},
+                                            {"conker_fur_light", Part::kFurLight, "hint_conker_fur_light"},
+                                            {"conker_fur_white", Part::kFurWhite, "hint_conker_fur_white"}}},
+                            {"conker_eyes", {{"conker_irises", Part::kIris}}},
+                        });
+                    }
+                }
+                conker_colors::Apply();  // the colours as just changed (cheap when they weren't)
                 end_tab();
             }
 

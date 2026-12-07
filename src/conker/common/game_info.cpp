@@ -18,6 +18,7 @@
 #include "common/rope.h"
 #include "common/settings_registry.h"
 #include "common/hud_art.h"
+#include "common/conker_colors.h"
 #include "common/ui.h"
 #include "common/vignette.h"
 #include "common/water.h"
@@ -45,6 +46,7 @@ void Init() {
     lighting::Init();
     reflection::Init();
     hud_art::Init();
+    conker_colors::Apply();  // Conker's colours as the settings have them
 }
 
 // the settings file's tables: each player's ([playerN]) and the models' fur looks ([fur_models])
