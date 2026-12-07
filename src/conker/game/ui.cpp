@@ -3080,7 +3080,6 @@ void Draw(double fps) {
                                               {"conker_shoe_tips", Part::kShoeTip},
                                               {"conker_soles", Part::kSole}}},
                             {"conker_fur", {{"conker_fur_main", Part::kFur},
-                                            {"conker_fur_peach", Part::kFurPeach, "hint_conker_fur_peach"},
                                             {"conker_fur_light", Part::kFurLight, "hint_conker_fur_light"},
                                             {"conker_fur_white", Part::kFurWhite, "hint_conker_fur_white"}}},
                             {"conker_eyes", {{"conker_irises", Part::kIris}}},

@@ -162,7 +162,6 @@ std::span<const app::Setting> Registry() {
         {"conker_shoe_tips", &conker_colors::g_color[conker_colors::kShoeTip], "", kNo},
         {"conker_soles", &conker_colors::g_color[conker_colors::kSole], "", kNo},
         {"conker_fur", &conker_colors::g_color[conker_colors::kFur], "", kNo},
-        {"conker_fur_peach", &conker_colors::g_color[conker_colors::kFurPeach], "", kNo},
         {"conker_fur_light", &conker_colors::g_color[conker_colors::kFurLight], "", kNo},
         {"conker_fur_white", &conker_colors::g_color[conker_colors::kFurWhite], "", kNo},
         {"conker_irises", &conker_colors::g_color[conker_colors::kIris], "", kNo},

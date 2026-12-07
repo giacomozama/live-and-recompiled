@@ -14,19 +14,17 @@
 // go with the hoodie's trim), the hood's greys (no hue: unsaturated) in its rectangle, the cords' tan stripes and
 // yellow toggle, the shorts' green, the shoe's
 // violet in its corner, its tip's yellow (the oval beside the sole), the greys of the sole, the sock's ribbed cuff and
-// the row of tiles under them. The fur is four, apart from the shoe's corner and the red pad above the tail
+// the row of tiles under them. The fur is three, apart from the shoe's corner and the red pad above the tail
 // (its texels each split between them, so with every one changed none of the game's orange shows through; the cream
-// kept off the clothes, whose trim is as yellow): its orange
-// and its peach (the pale strip above the nose, the paw pads, a few of the tail's strands: as orange but less
-// saturated and bright, to a hue of 32; paler and darker it is orange, as along the edges against the background, and
-// past 32, where the tail's orange turns yellow) up to a hue of 41, its cream and yellow (the muzzle, the ears' insides, the fingertips, the tail's band; the war chapter's grimy
-// cream greener, to 81) past it, its white (no
-// hue: pale and bright, less saturated than the cream) in the tail's lower end.
+// kept off the clothes, whose trim is as yellow): its orange (with the paler strip above the nose and the paw pads)
+// up to a hue of 41, its cream and yellow (the muzzle, the ears' insides, the fingertips, the tail's band; the war
+// chapter's grimy cream greener, to 81) past it, its white (no hue: pale and bright, less saturated than the cream) in
+// the tail's lower end.
 //
 // A part's texels are moved in Oklab from the part's game colour (its texels' average) to the chosen colour: lightness
 // by the difference (each end softly kept in range, so a black or white keeps its folds), chroma by the ratio, hue by
 // the turn (from the white, all but grey, the target's tint added), so the cloth's weave, the fur's strands and the
-// shading stay as painted. A texel shared by parts takes each one's move of its own colour by that part's weight.
+// shading stay as painted; the fur's hue goes to the chosen one with a quarter of its strands' own variation kept. A texel shared by parts takes each one's move of its own colour by that part's weight.
 #include "common/conker_colors.h"
 
 #include <algorithm>
@@ -50,7 +48,7 @@ namespace {
 
 // measured off New_Conker_Main1 (the masked texels' average in Oklab) and New_Conker_Eye.1
 constexpr uint32_t kGame[kParts] = {0x0D4ACC, 0x9D99A0, 0xD2C91E, 0xB59C46, 0x47791C, 0x362391,
-                                    0xDBD331, 0xB0A6B4, 0xE87525, 0xE5A36A, 0xDFD070, 0xF0EDE3, 0x3477D8};
+                                    0xDBD331, 0xB0A6B4, 0xE87525, 0xDFD070, 0xF0EDE3, 0x3477D8};
 
 enum Kind { kAtlas, kEye, kLid, kHeist, kHelsing, kKinds };
 struct Texture {
@@ -117,7 +115,7 @@ constexpr Rect kSoleRects[] = {{16, 208, 60, 242}, {40, 188, 108, 213}, {0, 238,
 constexpr Rect kAnywhere[] = {{0, 0, 256, 256}};
 // the hoodie's cords: the striped rope and the yellow toggle between its two lengths, beside the zipper's bar
 constexpr Rect kCordRects[] = {{36, 180, 82, 192}, {48, 175, 58, 180}};
-// apart from the orange and the peach: the cords, the shoe's yellow tip and the red pad (the hues part them from the
+// apart from the orange: the cords, the shoe's yellow tip and the red pad (the hues part them from the
 // clothes)
 constexpr Rect kNotFur[] = {{36, 180, 82, 192}, {48, 175, 58, 180}, {0, 192, 112, 245}, {228, 40, 256, 76}};
 // apart from the cream and yellow: those and the clothes, whose trim is yellow
@@ -151,11 +149,7 @@ constexpr Mask Except(Mask m, const Rect (&r)[N]) {
     m.out_count = N;
     return m;
 }
-constexpr Band kFurHue = {-12, -4, 36, 46};  // orange and peach; cream and yellow past it
-// peach only to a hue of 32: past it, as the tail's orange turns to yellow, its less saturated texels are orange
-constexpr Band kPeachHue = {-12, -4, 28, 36};
-constexpr Band kPastPeachHue = {28, 36, 36, 46};
-constexpr Band kPeachSat = {0.30f, 0.38f, 0.56f, 0.64f};
+constexpr Band kFurHue = {-12, -4, 36, 46};  // the orange; cream and yellow past it
 const Mask kAtlasMasks[] = {
     M(kHoodie, kClothes, {188, 204, 240, 256}, From(0.35f, 0.55f), From(0.04f, 0.08f)),
     M(kHood, kHoodRect, kAny, Upto(0.30f, 0.45f), From(0.10f, 0.20f)),
@@ -165,11 +159,7 @@ const Mask kAtlasMasks[] = {
     M(kShoes, kShoe, {200, 220, 270, 290}, From(0.30f, 0.50f), From(0.015f, 0.03f)),
     M(kShoeTip, kShoeTipRect, {36, 46, 70, 80}, From(0.30f, 0.50f), From(0.15f, 0.30f)),
     M(kSole, kSoleRects, kAny, Upto(0.17f, 0.24f), From(0.175f, 0.35f)),  // the background around is more violet
-    // the orange: saturated, or less so and paler or darker than the peach
-    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.10f, 0.20f)), kNotFur),
-    Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.10f, 0.20f, 0.72f, 0.84f}), kNotFur),
-    Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), kNotFur),
-    Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), kNotFur),
+    Except(M(kFur, kAnywhere, kFurHue, From(0.30f, 0.38f), From(0.10f, 0.20f)), kNotFur),
     Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), kNotCream),
     M(kFurWhite, kTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f)),
 };
@@ -181,31 +171,24 @@ const Mask kLidMasks[] = {M(kFur, kAnywhere, {-2, 10, 54, 66}, From(0.35f, 0.55f
 // above the tail the fur's reds would take
 constexpr Rect kHeistNotFur[] = {{225, 40, 252, 75}};
 constexpr Rect kHeistTailEnd[] = {{148, 195, 256, 256}};
-#define FUR_MASKS(not_fur)                                                                                         \
-    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.10f, 0.20f)), not_fur),                          \
-        Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.10f, 0.20f, 0.72f, 0.84f}), not_fur),                     \
-        Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), not_fur),                         \
-        Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), not_fur),                        \
-        Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), not_fur),       \
-        M(kFurWhite, kHeistTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f))
-const Mask kHeistMasks[] = {FUR_MASKS(kHeistNotFur)};
-#undef FUR_MASKS
+const Mask kHeistMasks[] = {
+    Except(M(kFur, kAnywhere, kFurHue, From(0.30f, 0.38f), From(0.10f, 0.20f)), kHeistNotFur),
+    Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), kHeistNotFur),
+    M(kFurWhite, kHeistTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f)),
+};
 // Helsing's: the jewel, the column of hat brim, collar and boot sole between the head and the tail, and the buff boots
 // under the hands, whose browns and yellows the fur's bands would take. His head under the hat and beside the muzzle
 // is painted the hair's dark brown (the orange's hue and saturation at a value under 0.4), left as it is, and his
 // muzzle is a grimy olive yellow, its shade darker than the usual cream's
 constexpr Rect kHelsingNotFur[] = {{225, 40, 252, 75}, {126, 0, 183, 256}, {0, 186, 126, 256}};
 const Mask kHelsingMasks[] = {
-    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.40f, 0.52f)), kHelsingNotFur),
-    Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.40f, 0.52f, 0.72f, 0.84f}), kHelsingNotFur),
-    Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), kHelsingNotFur),
-    Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), kHelsingNotFur),
+    Except(M(kFur, kAnywhere, kFurHue, From(0.30f, 0.38f), From(0.40f, 0.52f)), kHelsingNotFur),
     Except(M(kFurLight, kAnywhere, {40, 46, 76, 86}, From(0.12f, 0.25f), From(0.12f, 0.20f)), kHelsingNotFur),
     M(kFurWhite, kHeistTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f)),
 };
 
 // what the textures are drawn with: each part's colour, or ~0 for the game's (the worker reads them)
-std::atomic<uint32_t> g_target[kParts] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
+std::atomic<uint32_t> g_target[kParts] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
 std::mutex g_apply_lock;
 bool g_registered[kKinds];
 
@@ -258,14 +241,20 @@ float SoftRange(float x) {
 struct Move {
     float dL, scale, cos_turn, sin_turn;
     float da = 0, db = 0;  // added after: from a near grey (the white) the target's tint
+    // the fur's: a texel's hue off the part's own kept only by this much (1 keeps it all, as the cloth's weave). The
+    // tail's strands go from orange to yellow, 16 degrees yellower where they meet the cream: carried whole they turned
+    // a pink salmon, odd strands in it, and a dark brown under a warm light
+    float keep = 1, from_hue = 0, to_hue = 0;
 };
-Move MoveOf(uint32_t from, uint32_t to) {
+Move MoveOf(uint32_t from, uint32_t to, float keep) {
     const Lab f = LabOf(from), t = LabOf(to);
     const float cf = std::hypot(f.a, f.b), ct = std::hypot(t.a, t.b);
     if (cf < 0.03f) return {t.L - f.L, 1, 1, 0, t.a - f.a, t.b - f.b};  // no hue to turn from
-    const float turn = std::atan2(t.b, t.a) - std::atan2(f.b, f.a);
-    return {t.L - f.L, ct / cf, std::cos(turn), std::sin(turn)};
+    const float hf = std::atan2(f.b, f.a), ht = std::atan2(t.b, t.a);
+    if (ct < 0.02f) keep = 1;  // to a grey: no hue to keep the texels to
+    return {t.L - f.L, ct / cf, std::cos(ht - hf), std::sin(ht - hf), 0, 0, keep, hf, ht};
 }
+constexpr float kFurHueKept = 0.25f;
 
 float InBand(const Band& b, float x) { return Smooth(b.a, b.b, x) * (1 - Smooth(b.c, b.d, x)); }
 
@@ -297,7 +286,7 @@ void Recolour(int kind, std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
     for (int p = 0; p < kParts; p++) {
         const uint32_t t = g_target[p].load(std::memory_order_relaxed);
         if (t == ~0u) continue;
-        moves[p] = MoveOf(kGame[p], t);
+        moves[p] = MoveOf(kGame[p], t, p >= kFur && p <= kFurWhite ? kFurHueKept : 1);
         moved[p] = true;
     }
     for (size_t i = 0; i < count; i++) any_part |= moved[masks[i].part];
@@ -331,8 +320,17 @@ void Recolour(int kind, std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
                 if (wt <= 0 || !moved[p]) continue;
                 any = true;
                 const Move& mv = moves[p];
-                const float na = (c.a * mv.cos_turn - c.b * mv.sin_turn) * mv.scale + mv.da;
-                const float nb = (c.a * mv.sin_turn + c.b * mv.cos_turn) * mv.scale + mv.db;
+                float na, nb;
+                if (mv.keep < 1) {
+                    float off = std::atan2(c.b, c.a) - mv.from_hue;
+                    off = std::remainder(off, 6.2831853f);
+                    const float hue_to = mv.to_hue + off * mv.keep, chroma = std::hypot(c.a, c.b) * mv.scale;
+                    na = chroma * std::cos(hue_to);
+                    nb = chroma * std::sin(hue_to);
+                } else {
+                    na = (c.a * mv.cos_turn - c.b * mv.sin_turn) * mv.scale + mv.da;
+                    nb = (c.a * mv.sin_turn + c.b * mv.cos_turn) * mv.scale + mv.db;
+                }
                 const std::array<float, 3> m = ToRgb({SoftRange(c.L + mv.dL), na, nb});
                 const float src[3] = {r, g, b};
                 for (int k = 0; k < 3; k++) out[k] += (m[size_t(k)] - src[k]) * wt;
