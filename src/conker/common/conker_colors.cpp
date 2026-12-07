@@ -5,8 +5,9 @@
 // The textures: his two body atlases (shared_character\New_Conker_Main1 and F_Conker_Main.1, 256x256 DXT1, one
 // layout: the head, hands and tail's fur, the hoodie and the shorts in the middle, the shoe at the bottom left), his
 // eyes' first two frames (New_Conker_Eye.1: the blue iris on white, then on a bloodshot white) and his lids
-// (New_Conker_Lid.*: the fur's orange, all lid). The other outfits (war, Helsing, the heist suit) and the multiplayer
-// models are left as they are.
+// (New_Conker_Lid.*: the fur's orange, all lid); in the war chapter his grimy atlas of the same layout (his uniform
+// and helmet left as they are), in the heist his suited atlas of a layout of its own (its fur only) and that level's
+// lids. Helsing and the multiplayer models are left as they are.
 //
 // A part is the texels within a band of hue, of saturation and of value, each band's edges smooth, in its rectangles of
 // the atlas: the hoodie's blue and the trim's yellow in the hoodie's and shorts' rectangles (the shorts' yellow stripes
@@ -16,9 +17,10 @@
 // the row of tiles under them. The fur is four, apart from the shoe's corner and the red pad above the tail
 // (its texels each split between them, so with every one changed none of the game's orange shows through; the cream
 // kept off the clothes, whose trim is as yellow): its orange
-// and its peach (the pale strip above the nose, a few of the tail's strands: as orange but less saturated and bright;
-// paler and darker it is orange, as along the edges against the background; the paw pads keep theirs) up to a hue
-// of 41, its cream and yellow (the muzzle, the ears' insides, the fingertips, the tail's band) past it, its white (no
+// and its peach (the pale strip above the nose, the paw pads, a few of the tail's strands: as orange but less
+// saturated and bright, to a hue of 32; paler and darker it is orange, as along the edges against the background, and
+// past 32, where the tail's orange turns yellow) up to a hue of 41, its cream and yellow (the muzzle, the ears' insides, the fingertips, the tail's band; the war chapter's grimy
+// cream greener, to 81) past it, its white (no
 // hue: pale and bright, less saturated than the cream) in the tail's lower end.
 //
 // A part's texels are moved in Oklab from the part's game colour (its texels' average) to the chosen colour: lightness
@@ -50,7 +52,7 @@ namespace {
 constexpr uint32_t kGame[kParts] = {0x0D4ACC, 0x9D99A0, 0xD2C91E, 0xB59C46, 0x47791C, 0x362391,
                                     0xDBD331, 0xB0A6B4, 0xE87525, 0xE5A36A, 0xDFD070, 0xF0EDE3, 0x3477D8};
 
-enum Kind { kAtlas, kEye, kLid };
+enum Kind { kAtlas, kEye, kLid, kHeist, kKinds };
 struct Texture {
     uint64_t key;
     Kind kind;
@@ -74,6 +76,26 @@ constexpr Texture kTextures[] = {
     {0x2AF4C883A0F46ADCull, kLid},
     {0xFD07E9B6F411AFDFull, kLid},  // New_Conker_Lid.11
     {0xFDA81D05875027FBull, kLid},  // New_Conker_Lid.4
+    // the war chapter's atlas (F_Conker_Main_War.1's two frames, the second F_Conker_Main_War.2 too): the usual layout,
+    // the head and hands grimy; its tail, as clean, is the usual atlas's
+    {0x41FB1245964B7679ull, kAtlas},
+    {0x45950C11A5C48D29ull, kAtlas},
+    // the heist's suited Conker (Level\Bank, unnamed): his atlas, 512x512, a layout of its own, and his lids' twelve frames
+    {0x9BFE0C15BC29E719ull, kHeist},
+    // the same picture in DXT5, which his gloved in-game hands (the weapon-holding model) are drawn from
+    {0x1E06E60E941F2ECCull, kHeist},
+    {0x30A6678A093B4871ull, kLid},
+    {0x5DC94D2E3332DEA8ull, kLid},
+    {0x6B9B3740931AE04Full, kLid},
+    {0x031401F326BA2A9Full, kLid},
+    {0x44BF35D4B43C6176ull, kLid},
+    {0xA7590A896CD296E6ull, kLid},
+    {0x8E4820777FBEB339ull, kLid},
+    {0x09B768EF9DD45C75ull, kLid},
+    {0x9CC678A91A14D425ull, kLid},
+    {0xE1C97A73053E6096ull, kLid},
+    {0xFE8C759CBAAEF0EDull, kLid},
+    {0xE82E59597C42616Full, kLid},
 };
 
 struct Rect {
@@ -89,10 +111,8 @@ constexpr Rect kAnywhere[] = {{0, 0, 256, 256}};
 // the hoodie's cords: the striped rope and the yellow toggle between its two lengths, beside the zipper's bar
 constexpr Rect kCordRects[] = {{36, 180, 82, 192}, {48, 175, 58, 180}};
 // apart from the orange and the peach: the cords, the shoe's yellow tip and the red pad (the hues part them from the
-// clothes); the palm, whose pads are peach too, apart from the peach
+// clothes)
 constexpr Rect kNotFur[] = {{36, 180, 82, 192}, {48, 175, 58, 180}, {0, 192, 112, 245}, {228, 40, 256, 76}};
-constexpr Rect kNotPeach[] = {{36, 180, 82, 192}, {48, 175, 58, 180}, {0, 192, 112, 245}, {228, 40, 256, 76},
-                              {62, 126, 112, 184}};
 // apart from the cream and yellow: those and the clothes, whose trim is yellow
 constexpr Rect kNotCream[] = {{36, 180, 82, 192}, {48, 175, 58, 180}, {0, 192, 112, 245}, {228, 40, 256, 76},
                               {124, 0, 204, 129}, {108, 129, 152, 234}, {152, 129, 183, 226}};
@@ -125,6 +145,10 @@ constexpr Mask Except(Mask m, const Rect (&r)[N]) {
     return m;
 }
 constexpr Band kFurHue = {-12, -4, 36, 46};  // orange and peach; cream and yellow past it
+// peach only to a hue of 32: past it, as the tail's orange turns to yellow, its less saturated texels are orange
+constexpr Band kPeachHue = {-12, -4, 28, 36};
+constexpr Band kPastPeachHue = {28, 36, 36, 46};
+constexpr Band kPeachSat = {0.30f, 0.38f, 0.56f, 0.64f};
 const Mask kAtlasMasks[] = {
     M(kHoodie, kClothes, {188, 204, 240, 256}, From(0.35f, 0.55f), From(0.04f, 0.08f)),
     M(kHood, kHoodRect, kAny, Upto(0.30f, 0.45f), From(0.10f, 0.20f)),
@@ -136,19 +160,33 @@ const Mask kAtlasMasks[] = {
     M(kSole, kSoleRects, kAny, Upto(0.17f, 0.24f), From(0.175f, 0.35f)),  // the background around is more violet
     // the orange: saturated, or less so and paler or darker than the peach
     Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.10f, 0.20f)), kNotFur),
-    Except(M(kFur, kAnywhere, kFurHue, {0.30f, 0.38f, 0.56f, 0.64f}, {0.10f, 0.20f, 0.72f, 0.84f}), kNotPeach),
-    Except(M(kFurPeach, kAnywhere, kFurHue, {0.30f, 0.38f, 0.56f, 0.64f}, From(0.72f, 0.84f)), kNotPeach),
-    Except(M(kFurLight, kAnywhere, {36, 46, 61, 69}, From(0.12f, 0.25f), From(0.225f, 0.45f)), kNotCream),
+    Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.10f, 0.20f, 0.72f, 0.84f}), kNotFur),
+    Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), kNotFur),
+    Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), kNotFur),
+    Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), kNotCream),
     M(kFurWhite, kTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f)),
 };
 const Mask kEyeMasks[] = {M(kIris, kAnywhere, {181, 197, 233, 249}, From(0.30f, 0.50f), From(0.025f, 0.05f))};
 // a lid is all fur, its lit middle yellower than the atlas's fur goes
 const Mask kLidMasks[] = {M(kFur, kAnywhere, {-2, 10, 54, 66}, From(0.35f, 0.55f), From(0.05f, 0.10f))};
+// the heist atlas (in 256ths): the head at the top left, the gloved hands under it (black, their fingertips fur), the
+// shades, suit and belt black and grey, the tail at the right with its white tip, a tuft beside it, and a red jewel
+// above the tail the fur's reds would take
+constexpr Rect kHeistNotFur[] = {{225, 40, 252, 75}};
+constexpr Rect kHeistTailEnd[] = {{148, 195, 256, 256}};
+const Mask kHeistMasks[] = {
+    Except(M(kFur, kAnywhere, kFurHue, From(0.56f, 0.64f), From(0.10f, 0.20f)), kHeistNotFur),
+    Except(M(kFur, kAnywhere, kFurHue, kPeachSat, {0.10f, 0.20f, 0.72f, 0.84f}), kHeistNotFur),
+    Except(M(kFur, kAnywhere, kPastPeachHue, kPeachSat, From(0.72f, 0.84f)), kHeistNotFur),
+    Except(M(kFurPeach, kAnywhere, kPeachHue, kPeachSat, From(0.72f, 0.84f)), kHeistNotFur),
+    Except(M(kFurLight, kAnywhere, {36, 46, 76, 86}, From(0.12f, 0.25f), From(0.225f, 0.45f)), kHeistNotFur),
+    M(kFurWhite, kHeistTailEnd, kAny, Upto(0.12f, 0.25f), From(0.60f, 0.75f)),
+};
 
 // what the textures are drawn with: each part's colour, or ~0 for the game's (the worker reads them)
 std::atomic<uint32_t> g_target[kParts] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
 std::mutex g_apply_lock;
-bool g_registered[3];
+bool g_registered[kKinds];
 
 float Smooth(float e0, float e1, float x) {
     const float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
@@ -222,8 +260,11 @@ float Weight(const Mask& m, float x, float y, float h, float s, float v) {
 
 // gpu::RedrawFn: the texels (B, G, R, A) recoloured part by part, each part's weight and move of the texel as painted
 void Recolour(int kind, std::vector<uint8_t>& px, uint32_t w, uint32_t h) {
-    const Mask* masks = kind == kAtlas ? kAtlasMasks : kind == kEye ? kEyeMasks : kLidMasks;
-    const size_t count = kind == kAtlas ? std::size(kAtlasMasks) : kind == kEye ? std::size(kEyeMasks) : std::size(kLidMasks);
+    const Mask* masks = kind == kAtlas ? kAtlasMasks : kind == kEye ? kEyeMasks : kind == kHeist ? kHeistMasks : kLidMasks;
+    const size_t count = kind == kAtlas   ? std::size(kAtlasMasks)
+                         : kind == kEye   ? std::size(kEyeMasks)
+                         : kind == kHeist ? std::size(kHeistMasks)
+                                          : std::size(kLidMasks);
     Move moves[kParts];
     bool moved[kParts] = {};
     bool any_part = false;
@@ -320,9 +361,10 @@ void Apply() {
     if (!changed) return;
     for (int p = 0; p < kParts; p++) g_target[p].store(want[p], std::memory_order_relaxed);
     // a texture with nothing to change is drawn as the game's, untouched
-    bool needed[3] = {false, want[kIris] != ~0u, want[kFur] != ~0u};
+    bool needed[kKinds] = {false, want[kIris] != ~0u, want[kFur] != ~0u, false};
     for (int p = kHoodie; p <= kFurWhite; p++) needed[kAtlas] |= want[p] != ~0u;
-    for (int k = 0; k < 3; k++) {
+    for (int p = kFur; p <= kFurWhite; p++) needed[kHeist] |= want[p] != ~0u;
+    for (int k = 0; k < kKinds; k++) {
         if (needed[k] == g_registered[k]) continue;
         g_registered[k] = needed[k];
         for (const Texture& t : kTextures)
