@@ -114,7 +114,7 @@ constexpr uint64_t kUploadSize = 64ull << 20;
 // a draw starting with less than this left in the frame's ring waits for the GPU and starts the ring over
 constexpr uint64_t kUploadReserve = 8ull << 20;
 constexpr uint64_t kCbAlign = 256;     // constants in the ring: past every device's minUniformBufferOffsetAlignment
-constexpr uint64_t kPassCbBytes = 256;  // a full screen pass's constants
+constexpr uint64_t kPassCbBytes = 4096;  // a full screen pass's constants (g_world_effect's the most)
 constexpr VkFormat kBgra = VK_FORMAT_B8G8R8A8_UNORM;
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
@@ -1132,11 +1132,13 @@ private:
     void WaitTimeline(uint64_t value);
     uint64_t Completed() const;
     void Blit(VkImageView src, const float uvrect[4], const BlitOptions& o);
-    void DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views);
+    // smp3: stage 3's sampler in place of blit_[3] (a repeating one for a tiling texture)
+    void DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3 = VK_NULL_HANDLE);
     Image* Feedback(Target& t);
     Image* DepthBytes(Target& z, uint32_t format, Target* furred);
     void Pass(const char* hlsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
-              const VkImageView src[3], const float* p, float blend, uint32_t floats = 8);
+              const VkImageView src[3], const float* p, float blend, uint32_t floats = 8,
+              VkImageView src3 = VK_NULL_HANDLE, VkSampler smp3 = VK_NULL_HANDLE);
     VkPipeline EnsurePassPipeline(const char* hlsl, const char* entry, VkFormat rtv, float blend);
     // the effects over the 3D picture (kPostHlsl): once a frame, at the first screen space draw onto the frame-sized
     // target after a 3D one, else at Present
@@ -1205,6 +1207,8 @@ private:
     bool FurOcclusion(const State& s, uint32_t shading);
     uint32_t grab_any_tex_ = 0, grab_any_data_ = 0;
     void ApplyOcclusion();
+    // g_world_effect's pass over the frame, once a picture, with the occlusion's view and depth buffer
+    void ApplyWorldEffect();
     // app::Settings::smooth_depth_of_field: the title's depth of field composite, its table this draw's
     // (NoteDepthOfField), drawn as a lens blur over the frame in its place; false when it can't be, the title's drawn
     bool SmoothDepthOfField(const State& s);
@@ -1806,6 +1810,7 @@ private:
         uint32_t levels = 0;
     };
     std::unordered_map<ShadingField (*)(), FieldImage> fields_;
+    VkSampler wrap_3d_ = VK_NULL_HANDLE;  // linear, repeating on every axis: g_world_effect's noise
     VkSampler field_wrap_ = VK_NULL_HANDLE;  // linear, anisotropic, x repeating, y clamped: a field's that wraps
     VkImageView FieldView(uint32_t shading);
     VkImageView FieldImageView(FieldImage& fi, const ShadingField& f);  // f into fi, uploaded when its version moved
@@ -1919,6 +1924,7 @@ private:
     // the occlusion: drawn this frame, the frame's surfaces and its last 3D draw's view (vp: g_view_constants'
     // viewport scale and offset, pr: the projection's rows), its copy of the picture and its occlusion and blur
     bool occlusion_done_ = false, view_ok_ = false;
+    bool world_done_ = false;  // g_world_effect drawn over this picture (ApplyWorldEffect)
     Surface post_surf_{}, post_zs_{};
     float post_zscale_ = 0;
     std::array<float, 4> view_vp_[2]{}, view_pr_[4]{};
@@ -1938,6 +1944,9 @@ private:
     uint32_t fsr_copies_ = 0;
     bool fsr_solid_since_ = false, fsr_gave_up_ = false;
     ImageRef occlusion_tmp_[3];
+    ImageRef world_tmp_;  // g_world_effect's copy of the frame
+    ImageRef world_vol_;  // its volume pass's result, half the frame's size
+    ImageRef world_noise_;  // its noise (WorldEffect::noise), made once
     ImageRef dof_tmp_[5];  // SmoothDepthOfField's: the frame's copy, the half size picture, near h and v, the gather
     FieldImage dof_table_;  // and FocusField's table
     // XBE_POST_TRACE: what the picture's draws did to the effects, logged in FinishFront when it changes
@@ -3167,6 +3176,9 @@ void VulkanBackend::CreateBlitSamplers() {
     }
     sd.min = sd.mag = VK_FILTER_LINEAR;
     sd.mip = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sd.u = sd.v = sd.w = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    wrap_3d_ = MakeSampler(sd);
+    sd.v = sd.w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sd.u = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sd.aniso = 8;  // a polar field's texels are long and thin near its middle
     field_wrap_ = MakeSampler(sd);
@@ -4092,7 +4104,7 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 }
 
 // the full screen triangle: cb at b0 and b1, views at t0 to t3 (a 2D dummy for none), the blit samplers
-void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views) {
+void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3) {
     if (!pso) return;
     EnsureRendering();
     ForgetDrawCmd();
@@ -4103,6 +4115,7 @@ void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<V
         b.view[i] = views[size_t(i)] ? views[size_t(i)] : dummy_2d_->view;
         b.smp[i] = blit_[i];
     }
+    if (smp3) b.smp[3] = smp3;
     Push(b);
     vkCmdDraw(cmd_, 3, 1, 0, 0);
 }
@@ -4286,7 +4299,8 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const char* hlsl, const char* entry
 
 // a full screen pass into target: src are t0 to t2, p's floats (8 unless said) are b1, blend >= 0 blends by that factor
 void VulkanBackend::Pass(const char* hlsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
-                         const VkImageView src[3], const float* p, float blend, uint32_t floats) {
+                         const VkImageView src[3], const float* p, float blend, uint32_t floats, VkImageView src3,
+                         VkSampler smp3) {
     writes_++;
     VkPipeline pso = EnsurePassPipeline(hlsl, entry, rtv, blend);
     if (!pso) return;
@@ -4299,7 +4313,7 @@ void VulkanBackend::Pass(const char* hlsl, const char* entry, VkFormat rtv, Imag
         ForgetDrawCmd();
         vkCmdSetBlendConstants(cmd_, f);
     }
-    DrawFullScreen(pso, cb, {src[0], src[1], src[2], VK_NULL_HANDLE});
+    DrawFullScreen(pso, cb, {src[0], src[1], src[2], src3}, smp3);
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -7115,7 +7129,8 @@ bool VulkanBackend::PostWanted() const {
     return set.smaa || set.film_grain || set.chromatic_aberration ||
            (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
            (set.motion_blur && g_view_constants.camera >= 0) || Keep3d() ||
-           g_outlines.load(std::memory_order_relaxed) || MotionOn() || pause_keep_;
+           g_outlines.load(std::memory_order_relaxed) || MotionOn() || pause_keep_ ||
+           (g_world_effect.on && *g_world_effect.on && g_view_constants.camera >= 0);
 }
 
 // the draw's program's PositionWSource, kPosWUnknown without one
@@ -7178,6 +7193,8 @@ void VulkanBackend::TrackPost(const State& s, bool flat, bool can_copy) {
     Target* rt = FindTarget(s.rt, false);
     if (flat && !occlusion_done_ && post_rt_ && ((rt && rt->data == post_rt_) || (ReadsFrame(s) && !IntoGrab(s.rt.data))))
         ApplyOcclusion();
+    if (flat && !world_done_ && post_rt_ && ((rt && rt->data == post_rt_) || (ReadsFrame(s) && !IntoGrab(s.rt.data))))
+        ApplyWorldEffect();
     if (!rt) {
         pt.no_target++;
         return;
@@ -7445,6 +7462,98 @@ void VulkanBackend::ApplyOcclusion() {
     run("blurx", kBgra, blur, hw, hh, &occ, z->res.get());
     run("blury", kBgra, occ, hw, hh, &blur, z->res.get());
     run("apply", t->fmt, *t->res, t->w, t->h, &frame, &occ);
+}
+
+void VulkanBackend::ApplyWorldEffect() {
+    world_done_ = true;
+    const WorldEffect& e = g_world_effect;
+    if (!e.on || !*e.on || !e.fill) return;
+    // XBE_WORLD_TRACE=1: why the pass is left out, each time that changes
+    static const bool trace = [] {
+        const char* v = diag::Env("XBE_WORLD_TRACE");
+        return v && *v && *v != '0';
+    }();
+    static const char* told = nullptr;
+    auto skip = [&](const char* why) {
+        if (trace && why != told) LOGR("world effect: %s", why);
+        told = why;
+    };
+    if (!view_ok_) return skip("no view this picture");
+    if (many_views_) return skip("more than one view this picture");
+    if (!cam_seen_) return skip("no camera (ViewConstants::camera) seen");
+    if (post_zscale_ == 0) return skip("no depth scale");
+    Target* t = FindTarget(post_surf_, false);
+    Target* z = FindTarget(post_zs_, true);
+    if (!t || t->data != post_rt_ || !t->res) return skip("the frame's target not found");
+    if (!z || !z->res || !z->res->depth_view || z->w != t->w || z->h != t->h)
+        return skip("no depth buffer of the frame's size");
+    constexpr uint32_t kHead = 36;
+    float p[kHead + kWorldEffectFloats] = {};
+    static_assert((kHead + kWorldEffectFloats) * 4 <= kPassCbBytes);
+    // the view as the occlusion takes it (kOcclusionHlsl's px, frame, vp, pr, pr2), the camera, the clock
+    const auto &s = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1], &zr = view_pr_[2];
+    const uint32_t hw = (t->w + 1) / 2, hh = (t->h + 1) / 2;
+    const float head[20] = {1.0f / t->w, 1.0f / t->h, float(hw), float(hh), float(t->gw), float(t->gh),
+                            (o[2] - s[2] * zr[2]) / post_zscale_, s[2] * zr[3] / post_zscale_,
+                            s[0], s[1], o[0], o[1], x[0], x[2], x[3], 0, y[1], y[2], y[3], 0};
+    std::copy(std::begin(head), std::end(head), p);
+    for (int i = 0; i < 3; i++) std::copy(cam_[i].begin(), cam_[i].end(), p + 20 + i * 4);
+    p[32] = ShadingClock();
+    const uint32_t n = std::min(e.fill(p + kHead, reinterpret_cast<const float (*)[4]>(cam_[0].data()), p),
+                                kWorldEffectFloats);
+    if (!n) return skip("nothing to draw");
+    skip("drawn");
+    if (!world_tmp_ || world_tmp_->w != t->w || world_tmp_->h != t->h || world_tmp_->format != t->fmt) {
+        if (world_tmp_) Retire(world_tmp_);
+        world_tmp_ = NewImage({.fmt = t->fmt, .w = t->w, .h = t->h,
+                               .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!world_tmp_) return;
+    }
+    if (cap_) fprintf(cap_, "     note world effect over %08X by %08X, %u floats\n", t->data, z->data, n);
+    ResolveSamples(*t);
+    ResolveSamples(*z);
+    Transition(*t->res, kSrc);
+    Transition(*world_tmp_, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {t->w, t->h, 1};
+    vkCmdCopyImage(cmd_, t->res->image, kSrc, world_tmp_->image, kDst, 1, &r);
+    WriteRes(*t, true);
+    t->drawn = true;
+    // the volume at half the size (float, for the light past 1), then the frame drawn with it
+    constexpr VkFormat kVolume = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (!world_vol_ || world_vol_->w != hw || world_vol_->h != hh) {
+        if (world_vol_) Retire(world_vol_);
+        world_vol_ = NewImage({.fmt = kVolume, .w = hw, .h = hh,
+                               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!world_vol_) return;
+    }
+    // the effect's noise as a 3D texture, once
+    if (!world_noise_ && e.noise && e.noise_size) {
+        const uint32_t ns = e.noise_size, bytes = ns * ns * ns;
+        world_noise_ = NewImage({.fmt = VK_FORMAT_R8_UNORM, .w = ns, .h = ns, .d = ns, .type = VK_IMAGE_VIEW_TYPE_3D});
+        if (!world_noise_) return;
+        Alloc up = Upload(bytes, 16);
+        std::memcpy(up.cpu, e.noise, bytes);
+        Transition(*world_noise_, kDst);
+        VkBufferImageCopy r3{};
+        r3.bufferOffset = up.off;
+        r3.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r3.imageExtent = {ns, ns, ns};
+        vkCmdCopyBufferToImage(cmd_, up.buf, world_noise_->image, kDst, 1, &r3);
+        Transition(*world_noise_, kRead);
+    }
+    const VkImageView noise = world_noise_ ? world_noise_->view : dummy_3d_->view;
+    Transition(*world_tmp_, kRead);
+    Transition(*z->res, kRead);
+    const VkImageView depth_only[3] = {world_tmp_->Sampled(), z->res->Sampled(), VK_NULL_HANDLE};
+    Pass(e.hlsl, "volume", kVolume, *world_vol_, hw, hh, depth_only, p, -1, kHead + n, noise, wrap_3d_);
+    Transition(*world_vol_, kRead);
+    Transition(*z->res, kRead);
+    const VkImageView views[3] = {world_tmp_->Sampled(), z->res->Sampled(), world_vol_->Sampled()};
+    Pass(e.hlsl, "effect", t->fmt, *t->res, t->w, t->h, views, p, -1, kHead + n, noise, wrap_3d_);
 }
 
 namespace {
@@ -9292,6 +9401,7 @@ bool VulkanBackend::MotionBlurWay(float d[12]) const {
 // last writing the target
 void VulkanBackend::ApplyPost(Target& t) {
     if (!occlusion_done_) ApplyOcclusion();
+    if (!world_done_) ApplyWorldEffect();
     post_done_ = true;
     const app::Settings& set = app::Get();
     bool grade = set.film_grain || set.chromatic_aberration;
@@ -9544,7 +9654,7 @@ void VulkanBackend::PausePicture(bool keep, const Surface& target, bool shown) {
     bound_rt_ = bound_ds_ = nullptr;
     if (cap_) fprintf(cap_, "%04u pause picture written back to %08X\n", cap_i_++, t->data);
     if (shown) {  // the picture is the frame's finished 3D: copied for HDR and the upscaler, no effects over it again
-        occlusion_done_ = post_done_ = true;
+        occlusion_done_ = world_done_ = post_done_ = true;
         const bool first = !hud_copies_;
         KeepHdr3d(*t);
         if (first && hud_copies_) hud_pic_.from = pass_serial_;  // taken between draws: the next on is the HUD's
@@ -9812,6 +9922,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // pipeline
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
+    KeyShadingBlend(sh.shading, k);
     // ProgramShading::depth_alpha: the depth goes in a pass of its own after the color, where it isn't faint; and so
     // does a g_surface_depth surface's, which the title draws without
     VkPipeline zpso = VK_NULL_HANDLE;
@@ -10379,7 +10490,7 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         if (whole) {
             motion_[pic_slot_ % kMaxGen].taken = 0;
             motion_late_ = motion_blocked_ = false;
-            occlusion_done_ = false;
+            occlusion_done_ = world_done_ = false;
             if (cap_) fprintf(cap_, "     note the frame cleared whole: motion depth taken again\n");
         } else {
             motion_blocked_ = true;
@@ -10908,7 +11019,7 @@ void VulkanBackend::EndPicture() {
     fsr_solid_since_ = fsr_gave_up_ = false;
     post_rt_ = 0;
     post_done_ = false;
-    occlusion_done_ = view_ok_ = many_views_ = false;
+    occlusion_done_ = world_done_ = view_ok_ = many_views_ = false;
     motion_z_ = false;
     motion_late_ = motion_blocked_ = false;
     hdr_3d_rt_ = 0;
@@ -11805,7 +11916,7 @@ void VulkanBackend::Present(const Surface& front) {
     hdr_3d_rt_ = 0;
     hdr_part_n_ = -1;
     hdr_stale_ = false;
-    occlusion_done_ = view_ok_ = many_views_ = false;
+    occlusion_done_ = world_done_ = view_ok_ = many_views_ = false;
     fsr_copies_ = 0;
     fsr_solid_since_ = fsr_gave_up_ = false;
     // what each picture showed: the upscaler's result with the HUD drawn again over it, else its source

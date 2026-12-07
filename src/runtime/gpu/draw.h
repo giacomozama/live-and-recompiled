@@ -407,6 +407,9 @@ shader_record::VertexEntry MakeVertexEntry(const State& s, const Assembled& a, c
 const std::vector<uint32_t>& DrawProgram(const State& s, const ShaderChoice& sh);
 // the g_program_shading entry the draw's vertex program takes, 1 based, 0 none or off; after EnsureProgramHash
 uint32_t DrawShading(const State& s, const ShaderChoice& sh);
+// xc.y's clock: seconds the renderer has run as of the frame's start, a picture's own while frame interpolation
+// replays one (ShadingReplay)
+float ShadingClock();
 
 // the stages the pixel shader reads: a combiner's by their texture modes (as MakePixelKey takes them), the fixed
 // function's up to the first disabled one
@@ -418,6 +421,8 @@ uint32_t ShadingStages(uint32_t shading);
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
 void KeyBlend(const State& s, PsoKey& k);
+// g_program_shading's entry (1 based, 0 none) on k's blend: ProgramShading::premultiplied, after KeyBlend
+void KeyShadingBlend(uint32_t shading, PsoKey& k);
 constexpr float kDepth24Max = 16777215.0f;  // 2^24 minus 1: a 24 bit depth buffer's units per 1.0
 void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
 void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);

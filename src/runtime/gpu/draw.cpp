@@ -31,6 +31,7 @@
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/texture_pack.h"
 #include "kernel/memory.h"
 
 namespace gpu {
@@ -195,8 +196,72 @@ const std::vector<uint32_t>& DrawProgram(const State& s, const ShaderChoice& sh)
     return sh.prog ? s.vs->program : none;
 }
 
+namespace {
+
+// the pack key of the draw's stage 0 texture, 0 without one: worked out once per texture's bytes, kept by address and
+// checked again by its dirty epoch and a sample of its bytes (the title loads another texture in a freed one's place)
+uint64_t StageKey(const State& s) {
+    TextureDesc d;
+    if (!s.textures[0] || !Describe(s.textures[0], d) || d.linear || d.cube || d.depth != 1) return 0;
+    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+    if (!p) return 0;
+    const uint32_t size = LevelSize(d, 0);
+    if (size < 32) return 0;
+    struct Kept {
+        uint64_t epoch, sample, key;
+        uint32_t format, w, h;
+    };
+    static std::unordered_map<uint32_t, Kept> kept;
+    static std::mutex lock;
+    const uint64_t epoch = DirtyEpoch(d.data);
+    uint8_t probe[96];
+    for (int i = 0; i < 3; i++) std::memcpy(probe + i * 32, p + (size_t(size - 32) * i) / 2, 32);
+    const uint64_t sample = Hash(probe, sizeof(probe));
+    std::lock_guard<std::mutex> g(lock);
+    Kept& k = kept[d.data];
+    if (k.key && k.epoch == epoch && k.sample == sample && k.format == d.format && k.w == d.width && k.h == d.height)
+        return k.key;
+    StagePalette palette;
+    ReadStagePalette(s, 0, d, palette);
+    k = {epoch, sample, pack::Key(d, p, palette.hash), d.format, d.width, d.height};
+    // XBE_TEXKEY_TRACE=1: each texture's key as it is worked out, for a texture_key entry that catches nothing
+    static const bool trace = [] {
+        const char* e = std::getenv("XBE_TEXKEY_TRACE");
+        return e && *e && *e != '0';
+    }();
+    if (trace)
+        LOGR("texkey: stage 0 texture at %08X, format %X, %ux%u: key %016llx", d.data, d.format, d.width, d.height,
+             (unsigned long long)k.key);
+    return k.key;
+}
+
+}  // namespace
+
 uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
-    if (!sh.prog || g_program_shading.empty()) return 0;
+    if (g_program_shading.empty()) return 0;
+    // entries by texture first, the more particular: a vertex program's draws or the fixed function's on untransformed
+    // vertices, no screen quad
+    static const bool any = std::any_of(g_program_shading.begin(), g_program_shading.end(),
+                                        [](const ProgramShading& e) { return e.texture_key != 0; });
+    static const bool trace = [] {
+        const char* e = std::getenv("XBE_TEXKEY_TRACE");
+        return e && *e && *e != '0';
+    }();
+    static int told = 0;
+    if (trace && told < 1 && ++told) LOGR("texkey: %s entries by texture", any ? "there are" : "no");
+    if (any && (sh.prog || sh.fixed_transform) && !sh.quad) {
+        bool on = false;
+        for (const ProgramShading& e : g_program_shading) on |= e.texture_key && e.on && *e.on;
+        static bool was_on = false;
+        if (trace && on != was_on) LOGR("texkey: entries by texture %s", on ? "on" : "off");
+        was_on = on;
+        if (const uint64_t key = on ? StageKey(s) : 0)
+            for (size_t i = 0; i < g_program_shading.size(); i++) {
+                const ProgramShading& e = g_program_shading[i];
+                if (e.texture_key == key && e.on && *e.on) return uint32_t(i) + 1;
+            }
+    }
+    if (!sh.prog) return 0;
     // translating a program to match it is slow: once per program
     static std::unordered_map<uint64_t, uint64_t> matched;
     auto [it, fresh] = matched.try_emplace(s.vs->hash, 0);
@@ -210,7 +275,40 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
     return 0;
 }
 
+namespace {
+
+// g_texture_watch's: each watch whose key the draw's stage 0 texture has
+void WatchTextures(const State& s, uint32_t start, uint32_t count, const uint8_t* indices) {
+    bool on = false;
+    for (const TextureWatch& w : g_texture_watch) on |= !w.on || *w.on;
+    if (!on) return;
+    const uint64_t key = StageKey(s);
+    if (!key) return;
+    static std::vector<float> in[16];
+    for (const TextureWatch& w : g_texture_watch) {
+        if (w.key != key || (w.on && !*w.on)) continue;
+        WatchedDraw d;
+        d.vertices = std::min(count, w.vertices);
+        for (int r = 0; r < 16; r++) {
+            if (!((w.regs >> r) & 1)) continue;
+            in[r].resize(size_t(d.vertices) * 4);
+            auto out = reinterpret_cast<float (*)[4]>(in[r].data());
+            if (ReadInput(s, r, start, indices, d.vertices, out)) d.v[r] = out;
+        }
+        d.tex_modes = s.ps ? s.rs[kRsPsTextureModes] : 0;
+        d.c = s.vsc.data();
+        if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) {
+            EnsureProgramHash(s);
+            d.program = s.vs->hash;
+        }
+        w.seen(d);
+    }
+}
+
+}  // namespace
+
 void WatchDraw(const State& s, uint32_t start, uint32_t count, const uint8_t* indices) {
+    if (!g_texture_watch.empty()) WatchTextures(s, start, count, indices);
     if (g_program_watch.empty() || !((s.vs_handle & 1) && s.vs && !s.vs->program.empty())) return;
     EnsureProgramHash(s);
     struct Match {
@@ -347,11 +445,15 @@ uint64_t g_haze_version = 1, g_haze_of = 0;
 bool g_haze_smooth = false;
 }  // namespace
 
+float ShadingClock() { return g_shading_clock; }
+
 void EndShadingFrame() {
     static const auto start = std::chrono::steady_clock::now();
     g_shading_clock_before = g_shading_clock;
     g_shading_clock = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
     for (const ProgramWatch& w : g_program_watch)
+        if (w.frame && (!w.on || *w.on)) w.frame();
+    for (const TextureWatch& w : g_texture_watch)
         if (w.frame && (!w.on || *w.on)) w.frame();
     if (g_dof_idle < 2) g_dof_idle++;
     if (g_smooth_idle < 2) g_smooth_idle++;
@@ -623,7 +725,11 @@ uint64_t RecordLayout() {
     };
     auto text = [&mix](const char* s) { mix(s ? s : "", s ? std::strlen(s) + 1 : 1); };
     for (const ProgramShading& e : g_program_shading) {
-        for (const char* s : {e.match, e.vs, e.ps, e.tess, e.functions, e.pre, e.also[0], e.also[1], e.also[2], e.without}) text(s);
+        for (const char* s : {e.match, e.vs, e.ps, e.tess, e.functions, e.pre, e.also[0], e.also[1], e.also[2], e.without,
+                              e.fixed_vs})
+            text(s);
+        mix(&e.texture_key, sizeof(e.texture_key));
+        mix(&e.premultiplied, sizeof(e.premultiplied));
         const int ints[] = {e.top, e.between, e.soft, e.fill != nullptr, e.field != nullptr, e.plain, e.variant != nullptr};
         mix(ints, sizeof(ints));
         mix(&e.depth_alpha, sizeof(e.depth_alpha));
@@ -634,13 +740,13 @@ uint64_t RecordLayout() {
 
 std::string VertexHlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program) {
     std::string src = v.program ? VertexProgramHlsl(program, v.regs, v.decode, v.shading)
-                                : FixedVertexHlsl(v.regs, v.pretransformed, v.decode, v.fixed);
+                                : FixedVertexHlsl(v.regs, v.pretransformed, v.decode, v.fixed, false, v.shading);
     return v.quad ? QuadHlsl(std::move(src)) : src;
 }
 
 std::string MotionVertexHlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program) {
     return v.program ? VertexProgramHlsl(program, v.regs, v.decode, v.shading, true)
-                     : FixedVertexHlsl(v.regs, v.pretransformed, v.decode, v.fixed, true);
+                     : FixedVertexHlsl(v.regs, v.pretransformed, v.decode, v.fixed, true, v.shading);
 }
 
 uint32_t SampledStages(const State& s) {
@@ -685,6 +791,15 @@ uint32_t ShadingStages(uint32_t shading) {
         scan(text);
     m = int(mask);
     return mask;
+}
+
+void KeyShadingBlend(uint32_t shading, PsoKey& k) {
+    constexpr uint32_t kOne = 1, kInvSrcAlpha = 0x303, kAdd = 0x8006;  // D3DBLEND_ONE, INVSRCALPHA, D3DBLENDOP_ADD
+    if (!shading || shading > g_program_shading.size() || !k.blend || !g_program_shading[shading - 1].premultiplied)
+        return;
+    k.src = kOne;
+    k.dst = kInvSrcAlpha;
+    k.op = kAdd;
 }
 
 void KeyBlend(const State& s, PsoKey& k) {

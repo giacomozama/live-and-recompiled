@@ -104,6 +104,7 @@ public:
         k.rtfmt = ctx_.rtfmt;
         k.samples = ctx_.samples;
         KeyBlend(s, k);
+        KeyShadingBlend(sh.shading, k);
         KeyDepthStencil(s, a, k);
         KeyRasterizer(s, a, k);
 

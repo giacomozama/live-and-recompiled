@@ -164,6 +164,17 @@ struct ProgramShading {
     // when set, its pixel shaders' hooks (coords, pre, ps, post) see PS_VARIANT as what this returns for the draw's
     // pixel key, 0 without: for shading meant for one combiner shape among the program's draws (a character's eyes)
     uint32_t (*variant)(const PixelKey& k) = nullptr;
+    // when set, the entry takes the draws whose stage 0 texture has this pack key (pack::Key, tools/dump_textures.py's
+    // key column), before any entry by program, whatever vertex program they run or the fixed function on
+    // untransformed vertices (no screen quad): match is not read. A program's draws set o.x0 = o.pos (clip space)
+    // and o.x1 = 0, then run vs as usual; the fixed function's hand on o.x0 = the view space position (w 1) and
+    // o.x1 = the vertex's own position (w 1), then run fixed_vs (ip the input position, vp view space, cp clip
+    // space), which may change them, without vs. tess is not read. The pixel shader's hooks run as for any entry
+    uint64_t texture_key = 0;
+    const char* fixed_vs = "";
+    // when set, its draws that blend do so as premultiplied alpha (ONE, INV_SRC_ALPHA, add) whatever the title set,
+    // for a post that writes outc so: light added where alpha is 0, what lies behind covered by alpha (Vulkan only)
+    bool premultiplied = false;
 };
 inline std::vector<ProgramShading> g_program_shading;  // filled before the title boots, unchanged after
 
@@ -205,6 +216,44 @@ struct ProgramWatch {
     const bool* on = nullptr;  // when set, the watch looks (seen and frame) only while it holds (render thread)
 };
 inline std::vector<ProgramWatch> g_program_watch;  // filled before the title boots, unchanged after
+
+// A game's look at the draws whose stage 0 texture has a pack key (ProgramShading::texture_key's), whatever vertex
+// program or fixed function draws them, on the render thread, as ProgramWatch's: seen gets each before it is drawn
+// (program 0 and hlsl null for the fixed function), with the input registers regs names of its first vertices; frame
+// runs at each present.
+struct TextureWatch {
+    uint64_t key = 0;
+    void (*seen)(const WatchedDraw&) = nullptr;
+    void (*frame)() = nullptr;
+    uint16_t regs = 1;
+    uint32_t vertices = 16;
+    const bool* on = nullptr;  // when set, the watch looks (seen and frame) only while it holds (render thread)
+};
+inline std::vector<TextureWatch> g_texture_watch;  // filled before the title boots, unchanged after
+
+// A game's effect over the 3D picture once its 3D is drawn (where the ambient occlusion goes: before the first 2D draw
+// onto the frame, or the frame's end), while *on holds and fill has something for it (Vulkan only, render thread,
+// each picture shown, frame interpolation's too). Two full screen passes of hlsl, its vertex shader "vs" (as
+// kOcclusionHlsl's) for both (no function of it may be called main, the name the compiler gives the entry): pixel
+// shader "volume" at half the frame's size into a float target (RGBA16F), then "effect" at its size, writing the
+// frame in full (its alpha kept as the copy's), which reads the volume's result as t2. Both read the frame as it was
+// (t0, linear and clamped s0) and the depth buffer (t1, point s1). b1 holds the view's 20 floats as kOcclusionHlsl's
+// (px, frame, vp, pr, pr2; px.zw the volume's size), the camera's three rows (the level's space to view space,
+// ViewConstants::camera), then (the clock: ShadingClock's, a picture's own under frame interpolation; 0, 0, 0), then
+// fill's floats: fill writes up
+// to kWorldEffectFloats into p, given the camera rows and the 36 floats of b1 before its own (the view, to place
+// things on screen as the passes do), and returns how many, 0 for nothing this picture.
+constexpr uint32_t kWorldEffectFloats = 988;
+struct WorldEffect {
+    const bool* on = nullptr;
+    const char* hlsl = "";
+    uint32_t (*fill)(float* p, const float (*camera)[4], const float* view) = nullptr;
+    // when set, both passes read it as Texture3D t3 with a linear sampler repeating on every axis (s3): noise_size
+    // texels a side, one byte each (0..1), x fastest
+    const uint8_t* noise = nullptr;
+    uint32_t noise_size = 0;
+};
+inline WorldEffect g_world_effect;  // set before the title boots, unchanged after
 
 // A game's surfaces that blend over what lies under them without writing depth, while *on holds: a floor with the
 // reflection under it, whose depth is the reflection's to a depth of field that reads the depth buffer. takes gets
@@ -312,8 +361,9 @@ struct FixedKey {
 FixedKey MakeFixedKey(const State& s);
 // motion: as VertexProgramHlsl's, the transform the picture before had in mwvp (after cp in b0); none for vertices
 // already on the screen
+// shading: a g_program_shading entry by texture_key (o.x0, o.x1 and its fixed_vs), 0 none
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {},
-                            bool motion = false);
+                            bool motion = false, uint32_t shading = 0);
 // motion: the motion pass's (not for a screen quad), which discards as the draw does and writes the pixel's motion
 // as two floats: where it was in the picture before less where it is, in UV units
 // discards false (motion only): the draw's shading left out, where the depth test alone says which pixels are its own

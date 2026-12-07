@@ -38,6 +38,7 @@
 // pause menu, the class and spawn choice: the mouse picks their items where the game drew them), nor in a three or
 // four player split screen, whose quarters each have a HUD of their own (the present interval byte 0x6C0268, 3 there).
 // The setting hud_split (display::g_hud_split) turns it off, as does XBE_HUD_SPLIT=0.
+#include "common/explosions.h"
 #include "common/display.h"
 #include "common/photo.h"
 #include "core/diag.h"
@@ -223,7 +224,7 @@ void Init() { SetFrameRate(g_frame_rate); }
 // rows 0..2 the level's x y z and row 3 the offset
 void SendCamera() {
     constexpr uint32_t kCamera = 0x84B868, kCameraView = 0x10;
-    if (!app::Get().motion_blur) return;
+    if (!app::Get().motion_blur && !explosions::g_on) return;  // the motion blur's and the explosions' (explosions.cpp)
     const uint32_t camera = kernel::R32(kCamera);
     if (!camera) return;
     std::array<std::array<float, 4>, 3> rows;
