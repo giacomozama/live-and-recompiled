@@ -595,4 +595,114 @@ inline bool CameraMotion(const std::array<float, 4> (&n)[3], const std::array<fl
     return turn_cos > 0.866f && moved < 400.0f;
 }
 
+// Smooth depth of field (app::Settings::smooth_depth_of_field, Vulkan): the title's composite (NoteDepthOfField's
+// table, its blur at each host depth) drawn as a lens blur at the picture's size, in place of its 128x128 copy of the
+// frame cross-faded in. A pixel's blur is the table's at its depth, signed: negative nearer than the focus (the least
+// blur), a disc of up to dof.x half size pixels across at 1. A blurred foreground spreads over what's behind it and an
+// in focus one doesn't smear into the blurred background round it (the copy's halo).
+// down (t0 the depth, t1 the frame, t2 the table): half size, the colour of the four pixels and their blur in alpha,
+// the nearest's when one is nearer than the focus. A pixel fur's mark covers (fur.x, the frame's alpha, as
+// kDepthBytesHlsl) takes the depth of the nearest covered pixel round it that wrote one.
+// nearh and nearv (t0 the half size picture, then nearh's): the most near blur reaching each half size pixel, along a
+// row then a column. gather (t0 the half size picture, t1 nearv's): the disc, alpha how much of it to lay over the
+// pixel. apply (t0 the frame, t1 gather's, t2 the depth, t3 the table): onto the frame, its alpha as the title's
+// composite left it. b1: px 1 / size and size, hp the same at half size, dof the most blur in half size pixels, the
+// focus depth, fur.x and fur.z of kDepthBytesHlsl
+inline const char* kSmoothDofHlsl = R"(
+cbuffer B : register(b1) { float4 px; float4 hp; float4 dof; };
+Texture2D a : register(t0);
+Texture2D b : register(t1);
+Texture2D c : register(t2);
+Texture2D d : register(t3);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+// the blur at a host depth from the table (its 256 bins over 0..1, t2 in down), signed by the side of the focus.
+// No texture passed to a function: not valid SPIR-V without a legalizing pass (SpreadTap)
+float Blur(float z) {
+    float k = c.SampleLevel(ls, float2(z, 0.5), 0).r;
+    return z < dof.y ? -k : k;
+}
+bool Furred(int2 p) { return b.Load(int3(p, 0)).a >= 0.5; }
+float DepthOf(int2 p) {
+    float own = saturate(a.Load(int3(p, 0)).r);
+    if (dof.z == 0 || !Furred(p)) return own;
+    int2 size = int2(px.zw);
+    [loop] for (int ring = 1; ring <= 8; ring++) {
+        float best = own;
+        [unroll] for (int t = 0; t < 8; t++) {
+            float ang = (t + (ring & 1) * 0.5) * 0.7853982;
+            int2 q = clamp(p + int2(round(float2(cos(ang), sin(ang)) * ring * dof.w)), 0, size - 1);
+            float z = saturate(a.Load(int3(q, 0)).r);
+            if (z < best && Furred(q)) best = z;
+        }
+        if (best < own) return best;
+    }
+    return own;
+}
+float4 down(O i) : SV_Target {
+    int2 base = int2(i.p.xy) * 2, last = int2(px.zw) - 1;
+    float3 col = 0;
+    float nearest = 0, far = 0;
+    [unroll] for (int k = 0; k < 4; k++) {
+        int2 q = min(base + int2(k & 1, k >> 1), last);
+        col += b.Load(int3(q, 0)).rgb;
+        float f = Blur(DepthOf(q));
+        nearest = min(nearest, f);
+        far += max(f, 0);
+    }
+    return float4(col / 4, nearest < 0 ? nearest : far / 4);
+}
+// the most near blur along an axis whose disc reaches the pixel
+float4 NearAlong(float2 uv, float2 step, bool first) {
+    float r = dof.x, most = 0;
+    [loop] for (int k = -16; k <= 16; k++) {
+        if (abs(k) > r + 1) continue;
+        float4 t = a.SampleLevel(ps, uv + step * k, 0);
+        float n = first ? max(-t.a, 0) : t.r;
+        if (n * r >= abs(k) - 0.5) most = max(most, n);
+    }
+    return float4(most, 0, 0, 1);
+}
+float4 nearh(O i) : SV_Target { return NearAlong(i.uv, float2(hp.x, 0), true); }
+float4 nearv(O i) : SV_Target { return NearAlong(i.uv, float2(0, hp.y), false); }
+float4 gather(O i) : SV_Target {
+    float4 own = a.SampleLevel(ps, i.uv, 0);
+    float R = dof.x, rown = abs(own.a) * R;
+    float r = max(rown, b.SampleLevel(ps, i.uv, 0).r * R);
+    if (r < 0.5) return float4(own.rgb, 0);
+    // taps spread evenly over the disc, a golden angle apart, about one per two half size pixels
+    int n = clamp(int(ceil(1.5708 * r * r)), 12, 96);
+    float3 sum = own.rgb;
+    float total = 1, front = 0;
+    [loop] for (int k = 0; k < n; k++) {
+        float f = sqrt((k + 0.5) / n), ang = k * 2.3999632;
+        float2 o = f * r * float2(cos(ang), sin(ang));
+        float4 t = a.SampleLevel(ls, i.uv + o * hp.xy, 0);
+        float reach = abs(t.a) * R, dist = f * r;
+        // nearer: its own disc spreads over this pixel; else no farther than this pixel's own blur, so what is in
+        // focus round a blurred pixel stays out of it
+        bool nearer = t.a < own.a - 0.02;
+        float w = saturate((nearer ? reach : min(reach, rown)) - dist + 1);
+        sum += t.rgb * w;
+        total += w;
+        if (nearer) front += w;
+    }
+    float cover = max(saturate(rown - 0.5), saturate(2 * front / total));
+    return float4(sum / total, cover);
+}
+float4 apply(O i) : SV_Target {
+    float4 sharp = a.Load(int3(int2(i.p.xy), 0));
+    float4 soft = b.SampleLevel(ls, i.uv, 0);
+    float k = d.SampleLevel(ls, float2(saturate(c.Load(int3(int2(i.p.xy), 0)).r), 0.5), 0).r;
+    return float4(lerp(sharp.rgb, soft.rgb, soft.a), k + sharp.a * (1 - k));
+}
+)";
+
 }  // namespace gpu

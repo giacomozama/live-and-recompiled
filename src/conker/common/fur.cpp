@@ -481,8 +481,9 @@ constexpr const char* kStrandPre = R"(
         FurPick(FUR_HAIRY);
         float2 fuv = three ? tc3.xy : tc2.xy;
         float fdu = max(length(ddx(fuv)), length(ddy(fuv)));  // outside the branch: derivatives need the whole quad
-        // blurred away by the depth of field (last frame's, gpu::FocusField, at the pixel's own depth: over 90% the
-        // blurred copy; the game's far blur stops near 0.91 on some depths, its near one goes to 1) where the skin lies
+        // blurred away by the depth of field (last frame's, gpu::HazeField, at the pixel's own depth: over 90% the
+        // blurred copy, or a quarter of the most blur under the smooth depth of field; the game's far blur stops near
+        // 0.91 on some depths, its near one goes to 1) where the skin lies
         // behind, facing the eye (a silhouette's fringe shows over what is beyond it, which may be sharp): the strands
         // are lost in the blur, so the coat's distant look takes their place, worked out without them, and the shells
         // between the game's (their tag's y -1) add nothing to it
@@ -870,7 +871,7 @@ void fur::Init() {
         gpu::g_program_shading.push_back({.match = match, .on = &g_strands, .vs = vs.c_str(), .ps = kStrandPs, .top = top,
                                           .between = int(kExtraShells), .soft = true,
                                           .fill = crown ? FillCrownStrands : weasel ? FillWeaselStrands : FillStrands,
-                                          .fill_register = int(kTagRegister), .field = gpu::FocusField,
+                                          .fill_register = int(kTagRegister), .field = gpu::HazeField,
                                           .functions = kStrandFunctions, .depth_alpha = depth_alpha,
                                           .without = without, .pre = pre,
                                           .between_of = crown ? CrownStrandsBetween : hairy ? HairyStrandsBetween : StrandsBetween,

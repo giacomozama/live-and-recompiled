@@ -418,6 +418,14 @@ constexpr Line kLines[] = {
     {"hint_blurs_the_picture_as_the", "Blurs the picture as the camera turns and moves.", "Verwischt das Bild, wenn sich die Kamera dreht und bewegt.",
      "Floute l'image quand la caméra tourne et se déplace.", "Desenfoca la imagen cuando la cámara gira y se mueve.",
      "Sfoca l'immagine quando la telecamera ruota e si muove.", "カメラが回転・移動するときに画面をぼかします。"},
+    {"smooth_depth_of_field", "Smooth depth of field", "Weiche Tiefenschärfe", "Profondeur de champ douce",
+     "Profundidad de campo suave", "Profondità di campo morbida", "滑らかな被写界深度"},
+    {"hint_draws_the_game_s_depth_of", "Draws the game's out-of-focus blur at full resolution, like a camera lens, instead of a blocky low-resolution copy.",
+     "Zeichnet die Unschärfe des Spiels in voller Auflösung wie ein Kameraobjektiv statt als grobe Kopie in niedriger Auflösung.",
+     "Dessine le flou du jeu en pleine résolution, comme un objectif, au lieu d'une copie pixelisée en basse résolution.",
+     "Dibuja el desenfoque del juego a resolución completa, como un objetivo de cámara, en lugar de una copia pixelada de baja resolución.",
+     "Disegna la sfocatura del gioco a piena risoluzione, come un obiettivo, invece di una copia sgranata a bassa risoluzione.",
+     "ゲームのぼかしを、低解像度のコピーではなく、カメラのレンズのようにフル解像度で描きます。"},
     {"reset", "Reset", "Zurücksetzen", "Réinitialiser", "Restablecer", "Ripristina", "リセット"},
 
     // enhancements

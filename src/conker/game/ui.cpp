@@ -2726,6 +2726,10 @@ void Draw(double fps) {
                     Hint("hint_how_strong_the_game_s_glow");
                     SettingSlider("motion_blur", &s.motion_blur);
                     Hint("hint_blurs_the_picture_as_the");
+                    ImGui::BeginDisabled(D3d11());
+                    Check("smooth_depth_of_field", &s.smooth_depth_of_field);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_game_s_depth_of", true);
                 }
 
                 if (Section("lighting")) {

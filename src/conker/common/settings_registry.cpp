@@ -92,6 +92,7 @@ std::span<const app::Setting> Registry() {
         Setting{"ambient_occlusion_radius", &s.ambient_occlusion_radius, 30, {50, 50, 50, 50}}.Range(5, 200),
         Setting{"glow", &glow::g_percent, 100, {100, 100, 100, 100}}.Range(0, 200),  // the game's glow, % of its strength (glow.cpp)
         Setting{"motion_blur", &s.motion_blur, 0, {0, 0, 0, 0}}.Range(0, 100),
+        {"smooth_depth_of_field", &s.smooth_depth_of_field, true, {false, true, true, true}},
 
         // lighting
         {"per_pixel_lighting", &lighting::g_per_pixel, true, {false, false, true, true}},  // lit per pixel (lighting.cpp)

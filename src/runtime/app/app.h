@@ -92,6 +92,9 @@ struct Settings {
     // motion blur from the camera's turning and moving (the picture's depth through the camera's view now and a frame
     // before, gpu::ViewConstants::camera): the blur's length as a % of the camera's motion between two pictures, 0 off
     uint32_t motion_blur{};
+    // the title's depth of field drawn as a lens blur at the picture's size, in place of its 128x128 copy of the frame
+    // cross-faded in (the Vulkan renderer's SmoothDepthOfField)
+    bool smooth_depth_of_field{};
     Fog fog{};
     // the levels' baked lightmaps made larger, their aliased light and shadow edges smoothed along themselves
     // (the Vulkan renderer's lightmap smoother, gpu::PrepareLightmap)

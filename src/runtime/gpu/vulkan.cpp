@@ -1200,6 +1200,9 @@ private:
     bool FurOcclusion(const State& s, uint32_t shading);
     uint32_t grab_any_tex_ = 0, grab_any_data_ = 0;
     void ApplyOcclusion();
+    // app::Settings::smooth_depth_of_field: the title's depth of field composite, its table this draw's
+    // (NoteDepthOfField), drawn as a lens blur over the frame in its place; false when it can't be, the title's drawn
+    bool SmoothDepthOfField(const State& s);
     // motion vectors (Motion): the frame's depth kept for the motion pass of the picture being drawn, as the 3D left
     // it; the sub-pixel offset of a picture slot's 3D draws (Jittering), in host pixels; the debug views
     // (XBE_MOTION_VIEW) over the pictures Present shows, their slots beside them
@@ -1796,6 +1799,7 @@ private:
     };
     std::vector<FieldImage> fields_;
     VkImageView FieldView(uint32_t shading);
+    VkImageView FieldImageView(FieldImage& fi, const ShadingField& f);  // f into fi, uploaded when its version moved
     // one frame capture: every draw in a text file, each target as the frame leaves it, the textures it read
     FILE* cap_ = nullptr;
     std::filesystem::path cap_dir_;
@@ -1925,6 +1929,8 @@ private:
     uint32_t fsr_copies_ = 0;
     bool fsr_solid_since_ = false, fsr_gave_up_ = false;
     ImageRef occlusion_tmp_[3];
+    ImageRef dof_tmp_[5];  // SmoothDepthOfField's: the frame's copy, the half size picture, near h and v, the gather
+    FieldImage dof_table_;  // and FocusField's table
     // XBE_POST_TRACE: what the picture's draws did to the effects, logged in FinishFront when it changes
     struct PostTrace {
         uint32_t solid = 0, other = 0, other_rt = 0, ow = 0, oh = 0;  // 3D draws on the frame's size, on others
@@ -7381,6 +7387,105 @@ void VulkanBackend::ApplyOcclusion() {
     run("apply", t->fmt, *t->res, t->w, t->h, &frame, &occ);
 }
 
+namespace {
+// XBE_DOF_RADIUS: the smooth depth of field's widest blur, the disc's radius in console pixels (6.5 unless set): as
+// soft as the title's 128x128 copy of its 640x480 frame stretched back, side by side over capture 153413_0's depth
+// (the passes rerun in numpy)
+float DofRadius() {
+    static const float r = [] {
+        const char* e = diag::Env("XBE_DOF_RADIUS");
+        const float v = e && *e ? float(std::atof(e)) : 0.0f;
+        return v > 0 ? v : 6.5f;
+    }();
+    return r;
+}
+}  // namespace
+
+bool VulkanBackend::SmoothDepthOfField(const State& s) {
+    Target* t = bound_rt_;
+    TextureDesc d;
+    if (!t || !t->res || t->depth || !t->gh || !s.textures[0] || !Describe(s.textures[0], d)) return false;
+    auto zit = targets_.find(SizedTargetKey(d.data, true, d.width, d.height));
+    if (zit == targets_.end() || !zit->second.res || !zit->second.res->depth_view) return false;
+    Target& z = zit->second;
+    if (z.w != t->w || z.h != t->h) return false;
+    const ShadingField table = FocusField();
+    if (!table.data || table.w < 2) return false;
+    // a frame drawn light isn't shown: neither blur drawn
+    if (light_ && !replay_) return true;
+    const uint32_t hw = (t->w + 1) / 2, hh = (t->h + 1) / 2;
+    constexpr VkFormat kHalf = VK_FORMAT_R16G16B16A16_SFLOAT;
+    for (size_t i = 0; i < std::size(dof_tmp_); i++) {
+        ImageRef& im = dof_tmp_[i];
+        const uint32_t w = i ? hw : t->w, h = i ? hh : t->h;
+        const VkFormat fmt = i ? kHalf : t->fmt;
+        if (im && im->w == w && im->h == h && im->format == fmt) continue;
+        if (im) Retire(im);
+        im = NewImage({.fmt = fmt, .w = w, .h = h,
+                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!im) return false;
+    }
+    const VkImageView table_view = FieldImageView(dof_table_, table);
+    if (!table_view) return false;
+    // the focus: the least blur's depth, the middle of its run of bins (nearer is the near side's)
+    uint32_t lo = 0;
+    for (uint32_t i = 1; i < table.w; i++)
+        if (table.data[i] < table.data[lo]) lo = i;
+    uint32_t hi = lo;
+    while (hi + 1 < table.w && table.data[hi + 1] <= table.data[lo]) hi++;
+    const float focus = (float(lo + hi) * 0.5f + 0.5f) / float(table.w);
+    NoteSmoothDepthOfField();  // super fur's haze by the lens blur's (HazeField)
+    if (cap_) fprintf(cap_, "     note smooth depth of field over %08X by %08X, focus %.4f\n", t->data, z.data, focus);
+    ResolveSamples(*t);
+    ResolveSamples(z);
+    Image& frame = *dof_tmp_[0];
+    Transition(*t->res, kSrc);
+    Transition(frame, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {t->w, t->h, 1};
+    vkCmdCopyImage(cmd_, t->res->image, kSrc, frame.image, kDst, 1, &r);
+    WriteRes(*t, true);
+    t->drawn = true;
+    // fur marked the frame's alpha this frame (ProgramShading::unsharpened): it lends its depth to its edge, as
+    // DepthBytes has it for the title's composite
+    const bool furred = fur_marked_ == frame_;
+    const float k = float(t->h) / float(t->gh);  // host pixels per console pixel
+    const float most = std::min(DofRadius() * k * 0.5f, 16.0f);  // half size pixels
+    const float p[12] = {1.0f / t->w, 1.0f / t->h, float(t->w), float(t->h),
+                         1.0f / hw,   1.0f / hh,   float(hw),   float(hh),
+                         most,        focus,       furred ? 1.0f : 0.0f, std::max(k, 1.0f)};
+    Image& half = *dof_tmp_[1];
+    Image& near_h = *dof_tmp_[2];
+    Image& near_v = *dof_tmp_[3];
+    Image& soft = *dof_tmp_[4];
+    auto run = [&](const char* entry, VkFormat fmt, Image& dst, uint32_t w, uint32_t h,
+                   std::array<VkImageView, 4> views) {
+        writes_++;
+        VkPipeline pso = EnsurePassPipeline(kSmoothDofHlsl, entry, fmt, -1);
+        if (!pso) return;
+        Alloc cb = Upload(kPassCbBytes);
+        std::memcpy(cb.cpu, p, sizeof(p));
+        SetTargets(&dst, nullptr);
+        SetFullViewport(w, h);
+        DrawFullScreen(pso, cb, views);
+        bound_rt_ = bound_ds_ = nullptr;
+    };
+    auto in = [&](Image& im) {
+        Transition(im, kRead);
+        return im.Sampled();
+    };
+    run("down", kHalf, half, hw, hh, {in(*z.res), in(frame), table_view, VK_NULL_HANDLE});
+    run("nearh", kHalf, near_h, hw, hh, {in(half), VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE});
+    run("nearv", kHalf, near_v, hw, hh, {in(near_h), VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE});
+    run("gather", kHalf, soft, hw, hh, {in(half), in(near_v), VK_NULL_HANDLE, VK_NULL_HANDLE});
+    run("apply", t->fmt, *t->res, t->w, t->h, {in(frame), in(soft), in(*z.res), table_view});
+    return true;
+}
+
 bool VulkanBackend::Motion() { return MotionOn(); }
 
 // for an upscaler; XBE_JITTER=1 with XBE_MOTION_VIEW too, to see it without one
@@ -9719,7 +9824,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Bindings b;
     UploadConstants(s, sh, k, stages, size, c, b);
     g_perf.d_consts += PerfLap(lap);
-    if (!sh.shading && k.blend && (pk.tex[0].flags & kTexDepthBytes)) NoteDepthOfField(pk, c.pc, k.dst);
+    const bool dof = !sh.shading && k.blend && (pk.tex[0].flags & kTexDepthBytes) && NoteDepthOfField(pk, c.pc, k.dst);
 
     if (cap_) {
         // XBE_CAPTURE_VERTS=N: each draw's inputs for its first N vertices (2 unless set), to read a whole mesh
@@ -9781,6 +9886,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         CaptureShaders(s, a, sh, pk);
         lap = PerfClock::now();
     }
+
+    // the title's depth of field composite, drawn as a lens blur in its place
+    if (dof && app::Get().smooth_depth_of_field && !hud_replay_ && SmoothDepthOfField(s)) return;
 
     // the render pass, the pipeline, texture views and samplers, viewport and scissor, blend factor and stencil
     // reference; nothing after this ends the pass before the draw
@@ -10404,9 +10512,12 @@ constexpr int kRampBlue = 512;
 // the entry's field, uploaded when its version moved on; null for the dummy when it has none yet
 VkImageView VulkanBackend::FieldView(uint32_t shading) {
     ShadingField f = g_program_shading[shading - 1].field();
-    if (!f.data || !f.w || !f.h) return VK_NULL_HANDLE;
     if (fields_.size() < g_program_shading.size()) fields_.resize(g_program_shading.size());
-    FieldImage& fi = fields_[shading - 1];
+    return FieldImageView(fields_[shading - 1], f);
+}
+
+VkImageView VulkanBackend::FieldImageView(FieldImage& fi, const ShadingField& f) {
+    if (!f.data || !f.w || !f.h) return VK_NULL_HANDLE;
     if (!fi.im || fi.im->w != f.w || fi.im->h != f.h) {
         if (fi.im) Retire(fi.im);
         fi.im = NewImage({.fmt = VK_FORMAT_R32_SFLOAT, .w = f.w, .h = f.h});

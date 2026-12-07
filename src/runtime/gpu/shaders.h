@@ -162,9 +162,14 @@ inline std::vector<ProgramShading> g_program_shading;  // filled before the titl
 // works that alpha out on the CPU from the draw's combiners for each top byte of the depth, the least over the byte's
 // span and its neighbours', so no depth reads blurrier than it is; nothing when the alpha hangs on anything but the
 // depth and constants. FocusField hands the table to a g_program_shading entry's field: 256 x 1, read at u = the
-// host depth (0..1, as the depth buffer holds it), last frame's composite's, 0 throughout once two frames had none
-void NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend);
+// host depth (0..1, as the depth buffer holds it), last frame's composite's, 0 throughout once two frames had none.
+// NoteDepthOfField returns true when the table is this composite's
+bool NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend);
 ShadingField FocusField();
+// FocusField as super fur reads it (over 0.9 blurred away): scaled up while the renderer draws the composite as a lens
+// blur (NoteSmoothDepthOfField, each frame it does), whose disc loses the strands at a quarter of the table's blur
+ShadingField HazeField();
+void NoteSmoothDepthOfField();
 // a depth of field composite in one of the last two frames
 bool DepthOfFieldLately();
 

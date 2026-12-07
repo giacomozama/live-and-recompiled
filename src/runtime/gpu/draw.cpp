@@ -339,6 +339,11 @@ float g_focus[kFocusBins];
 uint64_t g_focus_version = 1;
 int g_focus_idle = 2;  // frames ended since a composite last filled g_focus
 int g_dof_idle = 2;    // frames ended since a composite was drawn, table or none
+// HazeField's: the table as super fur reads it, and what it was made from
+int g_smooth_idle = 2;  // frames ended since the renderer drew a composite as a lens blur (NoteSmoothDepthOfField)
+float g_haze[kFocusBins];
+uint64_t g_haze_version = 1, g_haze_of = 0;
+bool g_haze_smooth = false;
 }  // namespace
 
 void EndShadingFrame() {
@@ -348,6 +353,7 @@ void EndShadingFrame() {
     for (const ProgramWatch& w : g_program_watch)
         if (w.frame && (!w.on || *w.on)) w.frame();
     if (g_dof_idle < 2) g_dof_idle++;
+    if (g_smooth_idle < 2) g_smooth_idle++;
     if (g_focus_idle < 2 && ++g_focus_idle == 2) {  // no depth of field lately: nothing blurs
         std::fill(std::begin(g_focus), std::end(g_focus), 0.0f);
         g_focus_version++;
@@ -476,9 +482,9 @@ struct Combiners {
 
 }  // namespace
 
-void NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend) {
+bool NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend) {
     if (!k.programmable || dst_blend != 0x303 || !(k.tex[0].flags & kTexDepthBytes) || (k.tex_modes & 0x1F) != 1)
-        return;
+        return false;
     g_dof_idle = 0;
     // the table worked out again only for a composite of other combiners or constants than the last: each is 4608
     // runs of the combiners on the CPU, 2.2 ms a frame in the bloodbath's intro, whose composite stays the same.
@@ -494,7 +500,7 @@ void NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blen
     if (memo && last_set && last_version == g_focus_version && k == last_k &&
         std::memcmp(last_pc, pc, sizeof(last_pc)) == 0) {
         if (last_table) g_focus_idle = 0;
-        return;
+        return last_table;
     }
     last_k = k;
     std::memcpy(last_pc, pc, sizeof(last_pc));
@@ -535,7 +541,7 @@ void NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blen
         static int told = 0;
         if (trace && told++ < 4) LOGR("focus: a depth of field composite whose alpha hangs on more than the depth, no table");
         last_version = g_focus_version;
-        return;
+        return false;
     }
     g_focus_idle = 0;
     last_table = true;
@@ -563,9 +569,33 @@ void NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blen
         LOGR("focus: table %llu, blurred away at depths%s, least blur %.2f", (unsigned long long)g_focus_version,
              spans.empty() ? " none" : spans.c_str(), least);
     }
+    return true;
 }
 
 ShadingField FocusField() { return {g_focus, kFocusBins, 1, g_focus_version}; }
+
+void NoteSmoothDepthOfField() { g_smooth_idle = 0; }
+
+// Super fur takes a pixel over 0.9 of its field as blurred away. The title's cross-fade keeps the sharp frame showing
+// under all but its last tenth, strands and all; a lens blur's disc at a quarter of the table's blur is already some
+// 1.6 console pixels round (SmoothDepthOfField, 6.5 at 1), wider than a strand, so while it is drawn the table is
+// scaled for a quarter to read as 0.9. XBE_FUR_HAZE: that share (0.25 unless set; 0.9 as the title's)
+ShadingField HazeField() {
+    static const float share = [] {
+        const char* e = diag::Env("XBE_FUR_HAZE");
+        const float v = e && *e ? float(std::atof(e)) : 0.0f;
+        return v > 0 && v <= 1 ? v : 0.25f;
+    }();
+    const bool smooth = g_smooth_idle < 2;
+    if (g_haze_of != g_focus_version || g_haze_smooth != smooth) {
+        const float k = smooth ? 0.9f / share : 1.0f;
+        for (uint32_t i = 0; i < kFocusBins; i++) g_haze[i] = std::min(g_focus[i] * k, 1.0f);
+        g_haze_of = g_focus_version;
+        g_haze_smooth = smooth;
+        g_haze_version++;
+    }
+    return {g_haze, kFocusBins, 1, g_haze_version};
+}
 bool DepthOfFieldLately() { return g_dof_idle < 2; }
 
 void ShadingReplay(bool begin, float t) {
