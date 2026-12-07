@@ -33,6 +33,14 @@ inline bool Perf() {
     return on;
 }
 
+// XBE_BENCH set: the GPU's and the frame's times logged once a second (VulkanBackend::GpuFrameDone) and nothing else
+// of XBE_PERF's, whose stamps around each pass end and begin the passes again: the Android app's bench switch, so
+// read in every build, the debug features left out or not
+inline bool Bench() {
+    static const bool on = std::getenv("XBE_BENCH") != nullptr;
+    return on;
+}
+
 // XBE_SKIP_FMV set: the file layer reports every .xmv as missing, so the title skips its cutscenes instead of
 // playing them out in real time while porting
 inline bool SkipFmv() {

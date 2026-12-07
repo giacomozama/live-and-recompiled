@@ -18,7 +18,7 @@ import java.io.File
 // SDL's activity, running the game in libmain.so (SDL_main, src/runtime/app/main_sdl.cpp), over the whole screen.
 //
 // Two switches, files in the app's external files folder (/sdcard/Android/data/<package>/files), made with adb:
-//   bench  the game logs its frame and GPU times once a second (XBE_PERF), and this activity the battery's draw,
+//   bench  the game logs its frame and GPU times once a second (XBE_BENCH), and this activity the battery's draw,
 //          temperature and the device's thermal state (tag LRBench), for adb logcat
 //   eco    Android's performance hints and sleeping pacing (XBE_ECO, app::Pace)
 class GameActivity : SDLActivity() {
@@ -32,7 +32,7 @@ class GameActivity : SDLActivity() {
         val dir = getExternalFilesDir(null)
         val bench = dir != null && File(dir, "bench").exists()
         val eco = dir != null && File(dir, "eco").exists()
-        if (bench) Os.setenv("XBE_PERF", "1", true)
+        if (bench) Os.setenv("XBE_BENCH", "1", true)
         if (eco) Os.setenv("XBE_ECO", "1", true)
         Log.i(TAG, "bench ${if (bench) "on" else "off"}, eco ${if (eco) "on" else "off"}")
         super.onCreate(savedInstanceState)
