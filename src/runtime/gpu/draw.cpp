@@ -198,11 +198,13 @@ const std::vector<uint32_t>& DrawProgram(const State& s, const ShaderChoice& sh)
 
 namespace {
 
-// the pack key of the draw's stage 0 texture, 0 without one: worked out once per texture's bytes, kept by address and
-// checked again by its dirty epoch and a sample of its bytes (the title loads another texture in a freed one's place)
-uint64_t StageKey(const State& s) {
+// the pack key of the draw's texture on a stage, 0 without one: worked out once per texture's bytes, kept by address
+// and checked again by its dirty epoch and a sample of its bytes (the title loads another texture in a freed one's
+// place)
+uint64_t StageKey(const State& s, uint32_t stage) {
     TextureDesc d;
-    if (!s.textures[0] || !Describe(s.textures[0], d) || d.linear || d.cube || d.depth != 1) return 0;
+    if (stage >= 4 || !s.textures[stage] || !Describe(s.textures[stage], d) || d.linear || d.cube || d.depth != 1)
+        return 0;
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
     if (!p) return 0;
     const uint32_t size = LevelSize(d, 0);
@@ -222,7 +224,7 @@ uint64_t StageKey(const State& s) {
     if (k.key && k.epoch == epoch && k.sample == sample && k.format == d.format && k.w == d.width && k.h == d.height)
         return k.key;
     StagePalette palette;
-    ReadStagePalette(s, 0, d, palette);
+    ReadStagePalette(s, stage, d, palette);
     k = {epoch, sample, pack::Key(d, p, palette.hash), d.format, d.width, d.height};
     // XBE_TEXKEY_TRACE=1: each texture's key as it is worked out, for a texture_key entry that catches nothing
     static const bool trace = [] {
@@ -230,8 +232,8 @@ uint64_t StageKey(const State& s) {
         return e && *e && *e != '0';
     }();
     if (trace)
-        LOGR("texkey: stage 0 texture at %08X, format %X, %ux%u: key %016llx", d.data, d.format, d.width, d.height,
-             (unsigned long long)k.key);
+        LOGR("texkey: stage %u texture at %08X, format %X, %ux%u: key %016llx", stage, d.data, d.format, d.width,
+             d.height, (unsigned long long)k.key);
     return k.key;
 }
 
@@ -255,10 +257,15 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
         static bool was_on = false;
         if (trace && on != was_on) LOGR("texkey: entries by texture %s", on ? "on" : "off");
         was_on = on;
-        if (const uint64_t key = on ? StageKey(s) : 0)
+        uint64_t keys[4] = {};
+        bool known[4] = {};
+        if (on)
             for (size_t i = 0; i < g_program_shading.size(); i++) {
                 const ProgramShading& e = g_program_shading[i];
-                if (e.texture_key == key && e.on && *e.on) return uint32_t(i) + 1;
+                if (!e.texture_key || !e.on || !*e.on || e.texture_stage >= 4) continue;
+                const uint32_t st = e.texture_stage;
+                if (!known[st]) keys[st] = StageKey(s, st), known[st] = true;
+                if (keys[st] == e.texture_key) return uint32_t(i) + 1;
             }
     }
     if (!sh.prog) return 0;
@@ -277,16 +284,18 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
 
 namespace {
 
-// g_texture_watch's: each watch whose key the draw's stage 0 texture has
+// g_texture_watch's: each watch whose key the draw's texture on its stage has
 void WatchTextures(const State& s, uint32_t start, uint32_t count, const uint8_t* indices) {
     bool on = false;
     for (const TextureWatch& w : g_texture_watch) on |= !w.on || *w.on;
     if (!on) return;
-    const uint64_t key = StageKey(s);
-    if (!key) return;
+    uint64_t keys[4] = {};
+    bool known[4] = {};
     static std::vector<float> in[16];
     for (const TextureWatch& w : g_texture_watch) {
-        if (w.key != key || (w.on && !*w.on)) continue;
+        if ((w.on && !*w.on) || w.stage >= 4) continue;
+        if (!known[w.stage]) keys[w.stage] = StageKey(s, w.stage), known[w.stage] = true;
+        if (!keys[w.stage] || w.key != keys[w.stage]) continue;
         WatchedDraw d;
         d.vertices = std::min(count, w.vertices);
         for (int r = 0; r < 16; r++) {
@@ -729,6 +738,7 @@ uint64_t RecordLayout() {
                               e.fixed_vs})
             text(s);
         mix(&e.texture_key, sizeof(e.texture_key));
+        if (e.texture_stage) mix(&e.texture_stage, sizeof(e.texture_stage));
         mix(&e.premultiplied, sizeof(e.premultiplied));
         const int ints[] = {e.top, e.between, e.soft, e.fill != nullptr, e.field != nullptr, e.plain, e.variant != nullptr};
         mix(ints, sizeof(ints));

@@ -30,13 +30,34 @@
 //   normals from the depth's slopes), fading over a few tenths of a second.
 // - Over it all: a soft glare round the hot ball, and sparks thrown out on their own paths (slowed by the air, pulled
 //   down), drawn as streaks that cool from white to red, hidden behind surfaces.
+//
+// The grenades with effects of their own are told by the game itself (grenade_alert.cpp's hook on the thrown record's
+// tick reports the tick one goes off, its model and where), each kind drawn for a time of its own (kKinds):
+// - the stun (MPStun): three shells of sound racing out, bending what lies behind their outlines and sweeping pale
+//   violet rings over the surfaces they pass, after a violet white flash;
+// - the EMP (MPMag): a shell of charge swelling and holding, a flickering blue rim and light, a crackle where it meets
+//   the surfaces, and jagged arcs struck again 15 times a second (streaks, as the sparks);
+// - the gas (MPgas): a wide low churning cloud of sickly yellow green, lit by the sun through its own shadow;
+// - the napalm (MPNapalm): a shallow boil of molten fire on the floors and a low sheet of flame over the ground the
+//   game's own flames cover (85-odd
+//   billboards of Level\Multiplayer\flames on stage 1, watched for their middles: the ellipse of their spread),
+//   dark smoke above, embers rising, heat shimmer and a flickering light round it, for as long as the game's flames
+//   burn (its first blast is the fire's, found by its quads);
+// - the smoke (MPSmoke): a tall thick grey cloud swelling over two seconds and lingering (the game's own puffs, the
+//   explosionSmoke quads, are left undrawn with the rest).
+// While ours stand in, the game's napalm flames and its gas and smoke puffs (dusty_inta) are left undrawn; its other
+// particles for these (the purple stars, the bolts) are still drawn.
 #include "common/explosions.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
+#include "core/diag.h"
+#include "core/log.h"
 #include "gpu/draw.h"
 #include "gpu/shaders.h"
 
@@ -46,10 +67,12 @@ namespace {
 
 constexpr uint64_t kFireKey = 0x5308e09bc79eed36ull;   // Level\Multiplayer\Explosion2
 constexpr uint64_t kSmokeKey = 0x3ad62b8a6af96536ull;  // Level\Multiplayer\explosionSmoke
+constexpr uint64_t kFlamesKey = 0xb347ea7d32eeff62ull; // Level\Multiplayer\flames, on stage 1 of the napalm's flames
+constexpr uint64_t kPuffKey = 0x222ae2770b26e443ull;   // globaleffects/dusty_inta, the gas's and smoke's puffs
 constexpr float kGridX = 4, kGridY = 8;
 constexpr float kLife = 3.4f;       // seconds a blast is drawn
 constexpr float kGameFire = 1.07f;  // seconds the game's 32 frames take (at 30 frames a second)
-constexpr size_t kMaxBlasts = 8;
+constexpr uint32_t kMaxBlasts = 12;
 // the pass's noise: a volume of kNoiseSize texels a side tiling kNoiseCells cells of smooth value noise, each texel
 // the noise at its centre (the sampler's linear blend between texels follows the smooth curve closely), so a lookup
 // costs one texture read where hashing the cell's eight corners cost some hundred instructions
@@ -90,15 +113,59 @@ struct Quad {
     float half;
     float age;  // 0 at the flipbook's first frame, 1 at its last
 };
+// what a blast is drawn as (the pass's kind, bl[k * 3 + 1].z)
+enum Kind : int { kFire = 0, kSonic = 1, kEmp = 2, kGas = 3, kNapalm = 4, kSmoke = 5 };
 struct Blast {
     float c[3];
     float radius;
     float start;  // ShadingClock's
     float seed;
-    float last;   // the last frame a quad of it was seen
+    float last;   // the last frame a quad of it was seen (the fire's)
+    int kind = kFire;
+    float life = kLife;
+    // a napalm fire's area, from the game's flames once seen: an ellipse on the ground, its first axis's direction
+    // (level x, z) and its half lengths along it and across
+    float axis[2] = {1, 0};
+    float ex = 0, ez = 0;
 };
+// the game's napalm flames seen this frame, their middles in the level's space
+std::vector<std::array<float, 3>> g_flames;
+// the game's own draws left out while ours stand in for them: its napalm flames while a napalm fire burns, its gas
+// and smoke puffs (dusty_inta) while a gas or smoke cloud hangs; read by their entries on each draw
+bool g_hide_flames = false, g_hide_puffs = false;
 std::vector<Quad> g_quads;  // this frame's, render thread
 std::vector<Blast> g_blasts;
+
+// the grenades gone off since the last present, from the game thread
+struct WentOff {
+    int kind;
+    float c[3];
+};
+std::mutex g_went_lock;
+std::vector<WentOff> g_went;
+
+// a grenade model's effect: its kind, its size and how long it lasts (the stun, the EMP, the gas, the napalm, the
+// smoke; the others' blasts are found by their fire quads)
+struct KindOf {
+    uint32_t model;
+    int kind;
+    float radius, life;
+};
+constexpr KindOf kKinds[] = {
+    {0xC7, kSonic, 320, 1.6f},    // MPStun
+    {0xE3, kEmp, 300, 2.4f},      // MPMag
+    {0xE5, kGas, 650, 12.0f},     // MPgas
+    {0xC9, kNapalm, 200, 4.0f},   // MPNapalm: kept up while its flames are drawn
+    {0xC8, kSmoke, 420, 18.0f},   // MPSmoke
+};
+
+bool Tracing() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_WORLD_TRACE");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
 
 void SeenFire(const gpu::WatchedDraw& d) {
     if (!d.v[0] || !d.v[2] || d.vertices < 3) return;
@@ -121,17 +188,97 @@ void SeenFire(const gpu::WatchedDraw& d) {
     if (q.half > 1 && g_quads.size() < 64) g_quads.push_back(q);
 }
 
+// the game's napalm flames: billboards of Level\Multiplayer\flames (on stage 1), four corners each, v1 the middle
+void SeenFlames(const gpu::WatchedDraw& d) {
+    if (!d.v[1]) return;
+    for (uint32_t i = 0; i + 3 < d.vertices && g_flames.size() < 512; i += 4)
+        g_flames.push_back({d.v[1][i][0], d.v[1][i][1], d.v[1][i][2]});
+}
+
+// a napalm fire's area from the flames round it: their middle and the ellipse that holds them (their spread's main
+// axes), eased in so it doesn't jump from frame to frame; its life held 1.5 s past the last frame they were seen
+void ShapeNapalm(Blast& b, float now) {
+    float m[3] = {}, lo = 1e9f;
+    int n = 0;
+    for (const auto& f : g_flames) {
+        const float dx = f[0] - b.c[0], dz = f[2] - b.c[2];
+        if (dx * dx + dz * dz > 25 * b.radius * b.radius || std::fabs(f[1] - b.c[1]) > 400) continue;
+        m[0] += f[0], m[2] += f[2], lo = std::min(lo, f[1]);
+        n++;
+    }
+    if (!n) return;
+    m[0] /= float(n), m[2] /= float(n);
+    float sxx = 0, szz = 0, sxz = 0;
+    for (const auto& f : g_flames) {
+        const float dx = f[0] - b.c[0], dz = f[2] - b.c[2];
+        if (dx * dx + dz * dz > 25 * b.radius * b.radius || std::fabs(f[1] - b.c[1]) > 400) continue;
+        const float x = f[0] - m[0], z = f[2] - m[2];
+        sxx += x * x, szz += z * z, sxz += x * z;
+    }
+    const float th = 0.5f * std::atan2(2 * sxz, sxx - szz);
+    const float u[2] = {std::cos(th), std::sin(th)};
+    float ex = 0, ez = 0;
+    for (const auto& f : g_flames) {
+        const float dx = f[0] - b.c[0], dz = f[2] - b.c[2];
+        if (dx * dx + dz * dz > 25 * b.radius * b.radius || std::fabs(f[1] - b.c[1]) > 400) continue;
+        const float x = f[0] - m[0], z = f[2] - m[2];
+        ex = std::max(ex, std::fabs(x * u[0] + z * u[1]));
+        ez = std::max(ez, std::fabs(-x * u[1] + z * u[0]));
+    }
+    // the ellipse through the farthest flames along each axis leaves out the corners of a spread more square than
+    // round: grown by sqrt 2 it holds them; then a flame's own half width and some
+    ex = ex * 1.35f + 70, ez = ez * 1.35f + 70;
+    const float target[3] = {m[0], lo - 20, m[2]};
+    if (b.ex <= 0) {
+        std::copy(target, target + 3, b.c);
+        b.ex = ex, b.ez = ez, b.axis[0] = u[0], b.axis[1] = u[1];
+    } else {
+        // the axis's sign is free: keep the one nearer the last
+        float v[2] = {u[0], u[1]};
+        if (v[0] * b.axis[0] + v[1] * b.axis[1] < 0) v[0] = -v[0], v[1] = -v[1];
+        constexpr float k = 0.15f;
+        for (int i = 0; i < 3; i++) b.c[i] += (target[i] - b.c[i]) * k;
+        b.ex += (ex - b.ex) * k, b.ez += (ez - b.ez) * k;
+        b.axis[0] += (v[0] - b.axis[0]) * k, b.axis[1] += (v[1] - b.axis[1]) * k;
+        const float l = std::hypot(b.axis[0], b.axis[1]);
+        if (l > 1e-4f) b.axis[0] /= l, b.axis[1] /= l;
+    }
+    b.life = std::max(b.life, now - b.start + 1.5f);
+}
+
 float Dist(const float* a, const float* b) {
     return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 }
 
-// at each present: this frame's quads to the blasts they belong to, new blasts for the rest
+// at each present: the grenades gone off, this frame's quads to the blasts they belong to, new blasts for the rest
 void Frame() {
     const float now = gpu::ShadingClock();
+    auto add = [&](const Blast& b) {
+        if (g_blasts.size() >= kMaxBlasts) g_blasts.erase(g_blasts.begin());
+        g_blasts.push_back(b);
+    };
+    {
+        std::lock_guard lock(g_went_lock);
+        for (const WentOff& w : g_went) {
+            for (const KindOf& k : kKinds)
+                if (k.kind == w.kind) {
+                    Blast b{};
+                    std::copy(w.c, w.c + 3, b.c);
+                    b.radius = k.radius;
+                    b.start = b.last = now;
+                    b.seed = std::fmod(std::fabs(b.c[0] * 0.0137f + b.c[2] * 0.0071f + b.c[1] * 0.0031f), 97.0f);
+                    b.kind = k.kind;
+                    b.life = k.life;
+                    add(b);
+                }
+        }
+        g_went.clear();
+    }
     std::vector<bool> taken(g_quads.size(), false);
     for (size_t i = 0; i < g_quads.size(); i++)
         for (Blast& b : g_blasts)
-            if (now - b.last < 0.5f && Dist(g_quads[i].c, b.c) < 2.5f * std::max(b.radius, g_quads[i].half)) {
+            if (b.kind == kFire && now - b.last < 0.5f &&
+                Dist(g_quads[i].c, b.c) < 2.5f * std::max(b.radius, g_quads[i].half)) {
                 b.last = now;
                 taken[i] = true;
                 break;
@@ -156,46 +303,85 @@ void Frame() {
         b.start = now - std::max(age - 0.04f, 0.0f) * kGameFire;
         b.seed = std::fmod(std::fabs(b.c[0] * 0.0137f + b.c[2] * 0.0071f + b.c[1] * 0.0031f), 97.0f);
         b.last = now;
-        if (g_blasts.size() >= kMaxBlasts) g_blasts.erase(g_blasts.begin());
-        g_blasts.push_back(b);
+        add(b);
     }
     g_quads.clear();
-    std::erase_if(g_blasts, [now](const Blast& b) { return now - b.start > kLife; });
+    for (Blast& b : g_blasts)
+        if (b.kind == kNapalm) ShapeNapalm(b, now);
+    g_flames.clear();
+    std::erase_if(g_blasts, [now](const Blast& b) { return now - b.start > b.life; });
+    g_hide_flames = g_hide_puffs = false;
+    for (const Blast& b : g_blasts) {
+        g_hide_flames |= explosions::g_on && b.kind == kNapalm;
+        g_hide_puffs |= explosions::g_on && (b.kind == kGas || b.kind == kSmoke);
+    }
 }
 
-// the sparks' paths, by blast seed and spark: a fixed hash
+// the streaks' paths, by blast seed and streak: a fixed hash
 float Hash(float n) {
     uint32_t h = uint32_t(int32_t(n * 1013.0f)) * 0x9E3779B1u;
     h ^= h >> 15, h *= 0x85EBCA77u, h ^= h >> 13, h *= 0xC2B2AE3Du, h ^= h >> 16;
     return float(h >> 8) / float(1u << 24);
 }
 
-constexpr int kSparks = 24;         // a blast's
-constexpr int kMaxSparks = 112;     // the pass's: two float4 each
-constexpr uint32_t kSparkAt = 68;   // the first spark's float, past the count and the blasts (bl[16])
+constexpr int kSparks = 24;         // a fire blast's
+constexpr int kEmbers = 18;         // a napalm fire's at any time
+constexpr int kArcs = 7;            // an EMP's
+constexpr int kArcSteps = 6;        // the segments of an arc
+constexpr int kMaxStreaks = 96;     // the pass's: two float4 each
+constexpr uint32_t kStreakAt = 4 + kMaxBlasts * 12;  // the first streak's float, past the count and the blasts
 
-// a blast's sparks, each a hot fleck thrown out on a path of its own, slowed by the air and pulled down, as the
-// streak it made over the last 0.05 s: placed on screen here (target pixels, as the pass's ScreenOf), the pass only
-// drawing each over the pixels it crosses. view: b1's head (px, frame, vp, pr, pr2)
-int AddSparks(float* out, int room, const float c[3], float R, float t, float seed, const float (*cam)[4],
-              const float* view) {
-    if (t > 1.4f || -c[2] < R * 0.3f) return 0;
-    const float *px = view, *frame = view + 4, *vp = view + 8, *pr = view + 12, *pr2 = view + 16;
-    float up[3] = {cam[0][1], cam[1][1], cam[2][1]};
-    const float ul = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
-    const float scale = std::sqrt(cam[0][0] * cam[0][0] + cam[0][1] * cam[0][1] + cam[0][2] * cam[0][2]);
-    if (ul <= 0 || scale <= 0) return 0;
-    for (float& u : up) u /= ul;
-    auto screen = [&](const float v[3], float& sx, float& sy) {
+// streaks placed on screen (target pixels, as the pass's ScreenOf), the pass only drawing each over the pixels it
+// crosses: a fire blast's sparks, a napalm fire's embers, an EMP's arcs
+struct Streaks {
+    float* out;
+    int n = 0;
+    const float (*cam)[4];
+    const float *px, *frame, *vp, *pr, *pr2;
+    float up[3], scale;
+
+    Streaks(float* o, const float (*c)[4], const float* view) : out(o), cam(c) {
+        px = view, frame = view + 4, vp = view + 8, pr = view + 12, pr2 = view + 16;
+        up[0] = cam[0][1], up[1] = cam[1][1], up[2] = cam[2][1];
+        const float ul = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+        scale = std::sqrt(cam[0][0] * cam[0][0] + cam[0][1] * cam[0][1] + cam[0][2] * cam[0][2]);
+        for (float& u : up) u /= ul > 0 ? ul : 1;
+    }
+    bool Full() const { return n >= kMaxStreaks; }
+    // a level space direction in view space, its length kept
+    void ToView(const float l[3], float v[3]) const {
+        for (int r = 0; r < 3; r++) v[r] = (cam[r][0] * l[0] + cam[r][1] * l[1] + cam[r][2] * l[2]) / scale;
+    }
+    void Screen(const float v[3], float& sx, float& sy) const {
         const float w = -v[2];
         sx = ((pr[0] * v[0] + pr[1] * v[2] + pr[2]) / w * vp[0] + vp[2]) / frame[0] / px[0];
         sy = ((pr2[0] * v[1] + pr2[1] * v[2] + pr2[2]) / w * vp[1] + vp[3]) / frame[1] / px[1];
-    };
-    const float per_unit = std::fabs(pr[0] * vp[0]) / (frame[0] * px[0]);  // pixels a unit covers at distance 1
-    const float width = 1.0f / px[0], height = 1.0f / px[1];
+    }
+    // from a to b in view space, width in level units, heat (0..1, or 2 + brightness for an electric arc)
+    void Add(const float a[3], const float b[3], float width, float margin, float heat) {
+        if (Full() || -a[2] < 1 || -b[2] < 1) return;
+        float sx[2], sy[2];
+        Screen(a, sx[0], sy[0]);
+        Screen(b, sx[1], sy[1]);
+        const float zm = -0.5f * (a[2] + b[2]);
+        const float per_unit = std::fabs(pr[0] * vp[0]) / (frame[0] * px[0]);
+        const float size = std::max(width * per_unit / zm, 0.8f), pad = size * 3;
+        if (std::max(sx[0], sx[1]) < -pad || std::min(sx[0], sx[1]) > 1 / px[0] + pad ||
+            std::max(sy[0], sy[1]) < -pad || std::min(sy[0], sy[1]) > 1 / px[1] + pad)
+            return;
+        float* q = out + n * 8;
+        q[0] = sx[0], q[1] = sy[0], q[2] = sx[1], q[3] = sy[1];
+        q[4] = -a[2] - margin, q[5] = -b[2] - margin, q[6] = size, q[7] = heat;
+        n++;
+    }
+};
+
+// a fire blast's sparks: hot flecks thrown out on paths of their own, slowed by the air and pulled down, each the
+// streak it made over the last 0.05 s
+void AddSparks(Streaks& st, const float c[3], float R, float t, float seed) {
+    if (t > 1.4f || -c[2] < R * 0.3f) return;
     constexpr float kDrag = 2.2f;
-    int n = 0;
-    for (int k = 0; k < kSparks && n < room; k++) {
+    for (int k = 0; k < kSparks; k++) {
         const float h = seed * 17.0f + float(k) * 7.13f;
         const float life = 0.3f + 1.0f * Hash(h + 1.1f);
         if (t > life) continue;
@@ -203,40 +389,88 @@ int AddSparks(float* out, int room, const float c[3], float R, float t, float se
         const float rr = std::sqrt(std::max(1 - z * z, 0.0f));
         const float dl[3] = {rr * std::cos(ang), z, rr * std::sin(ang)};
         float dv[3];
-        for (int r = 0; r < 3; r++) dv[r] = (cam[r][0] * dl[0] + cam[r][1] * dl[1] + cam[r][2] * dl[2]) / scale;
+        st.ToView(dl, dv);
         const float speed = R * (2.5f + 4.5f * Hash(h + 4.4f));
-        float p[2][3], sx[2], sy[2];
+        float p[2][3];
         const float ts[2] = {std::max(t - 0.05f, 0.0f), t};
-        bool ok = true;
         for (int e = 0; e < 2; e++) {
             const float go = speed * (1 - std::exp(-kDrag * ts[e])) / kDrag, fall = -0.5f * R * 2.4f * ts[e] * ts[e];
-            for (int r = 0; r < 3; r++) p[e][r] = c[r] + dv[r] * go + up[r] * fall;
-            ok = ok && -p[e][2] > 1;
-            if (ok) screen(p[e], sx[e], sy[e]);
+            for (int r = 0; r < 3; r++) p[e][r] = c[r] + dv[r] * go + st.up[r] * fall;
         }
-        if (!ok) continue;
-        const float zm = -0.5f * (p[0][2] + p[1][2]);
-        const float size = std::max(R * 0.01f * per_unit / zm, 0.8f);
-        const float pad = size * 3;
-        if (std::max(sx[0], sx[1]) < -pad || std::min(sx[0], sx[1]) > width + pad ||
-            std::max(sy[0], sy[1]) < -pad || std::min(sy[0], sy[1]) > height + pad)
-            continue;
-        float* q = out + n * 8;
-        q[0] = sx[0], q[1] = sy[0], q[2] = sx[1], q[3] = sy[1];
-        q[4] = -p[0][2] - R * 0.05f, q[5] = -p[1][2] - R * 0.05f, q[6] = size, q[7] = 1 - t / life;
-        n++;
+        st.Add(p[0], p[1], R * 0.01f, R * 0.05f, 1 - t / life);
     }
-    return n;
 }
 
-// the pass's floats: (blasts, sparks, 0, 0), then per blast (its middle in view space, radius), (age, seed, 0, 0),
-// nearest first, then from kSparkAt per spark (its streak's ends on screen), (their distances, less a margin, its
+// a napalm fire's embers: each rises from somewhere in the pool, drifting, and cools; one ends as another starts
+void AddEmbers(Streaks& st, const float c[3], float R, float t, float seed, float life, const float axis[2], float ex,
+               float ez) {
+    if (ex <= 0) ex = ez = R * 0.5f;
+    if (t > life - 1.0f) return;
+    for (int k = 0; k < kEmbers; k++) {
+        const float h = seed * 13.0f + float(k) * 5.31f;
+        const float period = 1.0f + 1.2f * Hash(h + 0.7f);
+        const float phase = std::fmod(t / period + Hash(h + 1.9f), 1.0f);
+        const float a = phase * period;
+        if (t < a) continue;  // started before the fire
+        const float lap = std::floor(t / period + Hash(h + 1.9f));
+        const float r = 0.8f * std::sqrt(Hash(h + lap * 3.7f + 2.6f)), ang = Hash(h + lap * 2.3f + 3.1f) * 6.2832f;
+        const float ea = r * ex * std::cos(ang), eb = r * ez * std::sin(ang);
+        const float gx = ea * axis[0] - eb * axis[1], gz = ea * axis[1] + eb * axis[0];
+        const float drift = Hash(h + lap * 1.3f + 4.2f) * 6.2832f;
+        float p[2][3];
+        const float as[2] = {std::max(a - 0.06f, 0.0f), a};
+        for (int e = 0; e < 2; e++) {
+            const float rise = 110.0f * (0.9f + 0.8f * Hash(h + 5.5f)) * as[e];
+            const float sway = 40.0f * as[e];
+            const float l[3] = {gx + sway * std::cos(drift), rise, gz + sway * std::sin(drift)};
+            float v[3];
+            st.ToView(l, v);
+            for (int q = 0; q < 3; q++) p[e][q] = c[q] + v[q];
+        }
+        st.Add(p[0], p[1], 1.6f, 8.0f, (1 - phase) * 0.85f);
+    }
+}
+
+// an EMP's arcs: jagged bolts from its middle out to where its shell has reached, struck again 15 times a second,
+// each flickering out now and then
+void AddArcs(Streaks& st, const float c[3], float R, float t, float seed, float life) {
+    const float fade = 1 - std::clamp((t - (life - 0.6f)) / 0.6f, 0.0f, 1.0f);
+    if (fade <= 0) return;
+    const float grow = 1 - std::exp(-t * 6.0f);
+    const float strike = std::floor(t * 15.0f);
+    for (int k = 0; k < kArcs; k++) {
+        const float h = seed * 11.0f + float(k) * 3.77f + strike * 1.618f;
+        if (Hash(h + 0.3f) < 0.3f) continue;
+        const float z = Hash(h + 1.4f) * 1.2f - 0.25f, ang = Hash(h + 2.5f) * 6.2832f;
+        const float rr = std::sqrt(std::max(1 - z * z, 0.0f));
+        const float dl[3] = {rr * std::cos(ang), z, rr * std::sin(ang)};
+        const float len = R * grow * (0.55f + 0.5f * Hash(h + 3.6f));
+        float prev[3] = {c[0], c[1], c[2]};
+        for (int s = 1; s <= kArcSteps; s++) {
+            const float f = float(s) / kArcSteps, jag = s < kArcSteps ? len * 0.14f : 0.0f;
+            const float l[3] = {dl[0] * len * f + (Hash(h + s * 4.1f) - 0.5f) * 2 * jag,
+                                dl[1] * len * f + (Hash(h + s * 5.3f) - 0.5f) * 2 * jag,
+                                dl[2] * len * f + (Hash(h + s * 6.7f) - 0.5f) * 2 * jag};
+            float v[3], next[3];
+            st.ToView(l, v);
+            for (int q = 0; q < 3; q++) next[q] = c[q] + v[q];
+            st.Add(prev, next, R * 0.006f, R * 0.05f, 2.0f + fade * (0.6f + 0.4f * Hash(h + 7.9f)));
+            std::copy(next, next + 3, prev);
+        }
+    }
+}
+
+// the pass's floats: (blasts, streaks, 0, 0), then per blast (its middle in view space, radius), (age, seed, kind,
+// life), (a napalm fire's ellipse: its axis's level x and z, its half lengths, 0 before its flames are seen), nearest
+// first, then from kStreakAt per streak (its ends on screen), (their distances, less a margin, its
 // width in pixels, its heat)
 uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
     if (g_blasts.empty()) return 0;
     const float now = gpu::ShadingClock();
     struct Seen {
-        float v[3], radius, age, seed, dist;
+        float v[3], radius, age, seed, dist, life;
+        int kind;
+        float axis[2], ex, ez;
     };
     std::vector<Seen> seen;
     for (const Blast& b : g_blasts) {
@@ -246,21 +480,28 @@ uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
         s.age = std::max(now - b.start, 0.0f);
         s.seed = b.seed;
         s.dist = std::sqrt(s.v[0] * s.v[0] + s.v[1] * s.v[1] + s.v[2] * s.v[2]);
-        if (s.age < kLife) seen.push_back(s);
+        s.kind = b.kind;
+        s.life = b.life;
+        s.axis[0] = b.axis[0], s.axis[1] = b.axis[1], s.ex = b.ex, s.ez = b.ez;
+        if (s.age < b.life) seen.push_back(s);
     }
     if (seen.empty()) return 0;
     std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) { return a.dist < b.dist; });
     p[0] = float(seen.size());
     for (size_t i = 0; i < seen.size(); i++) {
-        float* q = p + 4 + i * 8;
+        float* q = p + 4 + i * 12;
         q[0] = seen[i].v[0], q[1] = seen[i].v[1], q[2] = seen[i].v[2], q[3] = seen[i].radius;
-        q[4] = seen[i].age, q[5] = seen[i].seed;
+        q[4] = seen[i].age, q[5] = seen[i].seed, q[6] = float(seen[i].kind), q[7] = seen[i].life;
+        q[8] = seen[i].axis[0], q[9] = seen[i].axis[1], q[10] = seen[i].ex, q[11] = seen[i].ez;
     }
-    int sparks = 0;
-    for (const Seen& b : seen)
-        sparks += AddSparks(p + kSparkAt + sparks * 8, kMaxSparks - sparks, b.v, b.radius, b.age, b.seed, cam, view);
-    p[1] = float(sparks);
-    return kSparkAt + uint32_t(sparks) * 8;
+    Streaks st(p + kStreakAt, cam, view);
+    for (const Seen& b : seen) {
+        if (b.kind == kFire) AddSparks(st, b.v, b.radius, b.age, b.seed);
+        if (b.kind == kNapalm) AddEmbers(st, b.v, b.radius, b.age, b.seed, b.life, b.axis, b.ex, b.ez);
+        if (b.kind == kEmp) AddArcs(st, b.v, b.radius, b.age, b.seed, b.life);
+    }
+    p[1] = float(st.n);
+    return kStreakAt + uint32_t(st.n) * 8;
 }
 
 constexpr const char* kPass = R"(
@@ -269,8 +510,8 @@ cbuffer B : register(b1) {
     float4 cam[3];
     float4 clk;
     float4 head;
-    float4 bl[16];
-    float4 sp[224];
+    float4 bl[36];
+    float4 sp[192];
 };
 Texture2D a : register(t0);
 Texture2D b : register(t1);
@@ -283,9 +524,11 @@ O vs(uint id : SV_VertexID) {
     o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 }
-#define LIFE 3.4
 #define NOISE_CELLS 16.0
 #define STEPS 34
+#define CLOUD_STEPS 16
+#define FLAME_STEPS 20  // the napalm's, through the slab its fire and smoke lie in
+#define MAGMA_STEPS 10  // the molten pool's march through its slab (then five halvings)
 // value noise, one lattice cell a unit: read from the tiling noise volume (kNoiseCells cells across it)
 Texture3D nz : register(t3);
 SamplerState ws : register(s3);
@@ -316,13 +559,13 @@ float2 ScreenOf(float3 v) {
 
 // a blast's density at a point, in units of its ball's radius, in the level's frame; heat its temperature
 struct Shape { float rb, rise, heat, fade; };
-Shape ShapeOf(float R, float t) {
+Shape ShapeOf(float R, float t, float life) {
     Shape s;
     float grow = 1 - exp(-t * 7.0);
     s.rb = R * (0.4 + 0.6 * grow) + R * 0.12 * t;
     s.rise = R * 0.5 * t * t / (0.7 + t);
     s.heat = 1.1 * exp(-t * 1.25);
-    s.fade = (1 - smoothstep(LIFE - 1.5, LIFE, t)) * smoothstep(0.0, 0.02, t);
+    s.fade = (1 - smoothstep(life - 1.5, life, t)) * smoothstep(0.0, 0.02, t);
     return s;
 }
 float Density(float3 q, float t, float seed, out float n) {
@@ -349,6 +592,83 @@ void RayOf(float2 uv, out float3 o, out float3 dir, out float tmax, out float3 s
     }
 }
 
+// a point of a volume: its extinction (per unit), the light it gives out (per unit) and the colour it scatters
+struct Med { float sigma; float3 emit; float3 scatter; };
+
+// the fire blast's, q in its ball's radii from its middle
+Med FireAt(float3 q, Shape sh, float t, float seed, float ext, float3 ql) {
+    Med m = (Med)0;
+    if (dot(q, q) > 2.9) return m;  // past where any billow reaches
+    float nz;
+    float dens = Density(q, t, seed, nz) * sh.fade;
+    if (dens < 0.002) return m;
+    float r = length(q);
+    float temp = sh.heat * saturate(1.3 - r * 1.05 + (nz - 0.5) * 1.4);
+    // the volume's own shadow toward the sun, by two taps of its outline
+    float s1 = saturate((1 - length(q + ql * 0.3) + (nz - 0.5) * 0.6) * 3.5);
+    float s2 = saturate((1 - length(q + ql * 0.75) + (nz - 0.5) * 0.6) * 3.5);
+    float shadow = exp(-(s1 * 0.35 + s2 * 0.5) * 12.0 * sh.fade);
+    float3 soot = float3(0.42, 0.39, 0.36);
+    m.sigma = dens * ext;
+    m.scatter = (soot * (float3(0.12, 0.13, 0.16) + float3(1.1, 1.0, 0.88) * shadow)
+                 + glow(sh.heat * 0.8) * 0.45 * saturate(1.1 - r)) * (1 - saturate(temp * 1.5));
+    m.emit = glow(temp) * m.sigma * 1.1;
+    return m;
+}
+
+// a gas or smoke cloud's, q in its radii from its middle (squashed upright, the gas lying low): slow billows that
+// churn and drift, lit by the sun through their own shadow and the sky; the gas a sickly yellow green, faintly aglow
+Med CloudAt(float3 q, float t, float seed, bool smoke, float fade, float ext, float3 ql) {
+    Med m = (Med)0;
+    if (dot(q, q) > 3.2) return m;
+    float3 roll = float3(t * 0.06, -t * 0.1, t * 0.04) + seed;
+    float3 w = float3(vnoise(q * 1.1 + roll + 1.7), vnoise(q * 1.1 + roll + 9.2), vnoise(q * 1.1 + roll + 4.4)) - 0.5;
+    float3 q2 = q + w * 0.9;
+    float n = fbm(q2 * 2.0 + roll * 1.3, 3);
+    float dens = saturate((1 - length(q2) + (n - 0.5) * 1.2) * 2.5) * fade;
+    if (dens < 0.002) return m;
+    float s1 = saturate((1 - length(q + ql * 0.35) + (n - 0.5) * 0.6) * 2.5);
+    float s2 = saturate((1 - length(q + ql * 0.8) + (n - 0.5) * 0.6) * 2.5);
+    float shadow = exp(-(s1 * 0.35 + s2 * 0.5) * (smoke ? 6.0 : 3.0) * fade);
+    float3 albedo = smoke ? float3(0.62, 0.62, 0.64) : float3(0.5, 0.62, 0.16);
+    m.sigma = dens * ext;
+    m.scatter = albedo * (float3(0.32, 0.34, 0.38) + float3(1.0, 0.96, 0.88) * shadow * 0.85);
+    m.emit = smoke ? 0 : float3(0.05, 0.09, 0.0) * m.sigma;
+    return m;
+}
+
+// a napalm fire's, q in units of its flames' height (unit level units) from where it burns, lw the point in the level:
+// a low sheet of flame over the ellipse its flames cover (u its first axis in the level's x, z, en its half lengths in
+// the same units), its height wandering slowly over the ground, broken by noise stretched upright so it rises in
+// streaks and licks rather than lumps, hottest low in its body; and the dark smoke it gives off above
+Med NapalmAt(float3 q, float3 lw, float t, float seed, float fade, float unit, float2 u, float2 en) {
+    Med m = (Med)0;
+    float h = q.y + 0.15;  // above the ground, the middle measured a little above it
+    float2 e = float2(dot(q.xz, u), dot(q.xz, float2(-u.y, u.x))) / en;
+    float rim = 1 - length(e);  // 0 on the ellipse, 1 in its middle
+    if (h < -0.05 || h > 3.2 || rim < -0.3) return m;
+    float y = h * unit;  // level units above the ground
+    float flame = 0, temp = 0;
+    float hf = unit * (0.25 + 0.75 * vnoise(float3(lw.xz * 0.008, t * 0.6) + seed)) * saturate(rim * 3 + 0.15);
+    if (y < hf * 1.3) {
+        float n = fbm(float3(lw.x * 0.022, y * 0.008 - t * 1.8, lw.z * 0.022) + seed, 3);
+        float body = saturate(1 - y / max(hf, 1));
+        flame = saturate((n - 0.58 + body * 0.55) * 3) * sqrt(body) * fade;
+        temp = saturate(body * 0.85 + (n - 0.5) * 0.4);
+    }
+    float soot = 0;
+    if (h > 0.7) {  // the smoke's noise only where there can be smoke
+        float3 fp = float3(q.x * 1.7, h * 1.3 - t * 2.6, q.z * 1.7) + seed;
+        float sn = fbm(fp * 0.5 + float3(3.1, 1.2, 1.7), 3);
+        soot = saturate((h - 0.7) * 1.5) * saturate(3.0 - h) * saturate(rim * 2 + 0.5) * saturate(sn * 1.8 - 0.7)
+               * fade * 0.5;
+    }
+    m.sigma = flame * 0.003 + soot * 4.0 / unit;
+    m.emit = glow(0.25 + 0.6 * temp) * flame * 0.016;
+    m.scatter = float3(0.13, 0.12, 0.11) * (float3(0.5, 0.5, 0.55) + glow(0.6) * 0.3);
+    return m;
+}
+
 // the volumes along the pixel's ray, nearest blast first, front to back: (light, what shows through)
 float4 volume(O i) : SV_Target {
     float3 o, dir, scene;
@@ -358,50 +678,86 @@ float4 volume(O i) : SV_Target {
     dir = normalize(dir);
     float3 up = normalize(float3(cam[0].y, cam[1].y, cam[2].y));
     float3 sun = normalize(ToView(float3(0.35, 1.0, 0.25)));
+    float3 ql = ToLevel(sun);
     float dither = frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))));
     int n = (int)head.x;
     float trans = 1;
     float3 light = 0;
     for (int k = 0; k < n; k++) {
-        float3 c = bl[k * 2].xyz;
-        float R = bl[k * 2].w, t = bl[k * 2 + 1].x, seed = bl[k * 2 + 1].y;
-        Shape sh = ShapeOf(R, t);
-        float3 cb = c + up * sh.rise;
-        float rbound = sh.rb * 1.7;
+        float3 c = bl[k * 3].xyz;
+        float R = bl[k * 3].w, t = bl[k * 3 + 1].x, seed = bl[k * 3 + 1].y;
+        int kind = (int)bl[k * 3 + 1].z;
+        float life = bl[k * 3 + 1].w;
+        if (kind == 1 || kind == 2) continue;  // the stun's and the EMP's are drawn over the picture alone
+        Shape sh = ShapeOf(R, t, life);
+        // the volume's bounding ball, the point q is measured from, its unit, its extinction
+        float3 cb, qc;
+        float rbound, unit, ext, fade = 1;
+        float3 squash = 1;
+        if (kind == 0) {
+            cb = qc = c + up * sh.rise;
+            unit = sh.rb;
+            rbound = unit * 1.7;
+            ext = 9.0 / unit * lerp(0.8, 1.3, saturate(t * 0.8));
+        } else if (kind == 4) {
+            float4 ax = bl[k * 3 + 2];
+            float er = ax.z > 0 ? max(ax.z, ax.w) : R * (0.5 + 0.5 * (1 - exp(-t * 4.0)));
+            unit = 90.0 * (0.6 + 0.4 * (1 - exp(-t * 3.0)));  // the flames' height
+            qc = c;
+            cb = c + up * unit * 1.4;
+            rbound = sqrt(er * er + unit * unit * 3.2) * 1.05;
+            ext = 4.0 / unit;
+            fade = smoothstep(0.0, 0.15, t) * (1 - smoothstep(life - 1.5, life, t));
+        } else {
+            bool smoke = kind == 5;
+            unit = R * (0.35 + 0.65 * (1 - exp(-t * (smoke ? 0.9 : 0.7))));
+            cb = qc = c + up * unit * (smoke ? 0.45 : 0.15);
+            rbound = unit * 1.8;
+            ext = (smoke ? 6.5 : 2.4) / unit;
+            fade = smoothstep(0.0, 0.3, t) * (1 - smoothstep(life - 3.0, life, t));
+            squash = float3(1, smoke ? 1.2 : 2.2, 1);
+        }
         float3 oc = o - cb;
         float bq = dot(oc, dir), cq = dot(oc, oc) - rbound * rbound, disc = bq * bq - cq;
         if (disc <= 0) continue;
         float sq = sqrt(disc);
         float t0 = max(-bq - sq, 0), t1 = min(-bq + sq, tmax);
-        if (t1 <= t0) continue;
-        float dz = (t1 - t0) / STEPS;
-        float ext = 9.0 / sh.rb * lerp(0.8, 1.3, saturate(t * 0.8));
-        float3 ql = ToLevel(sun);
-        for (int st = 0; st < STEPS; st++) {
-            float tt = t0 + (st + dither) * dz;
-            float3 x = o + dir * tt;
-            float3 q = ToLevel(x - cb) / sh.rb;
-            if (dot(q, q) > 2.9) continue;  // past where any billow reaches
-            float nz;
-            float dens = Density(q, t, seed, nz) * sh.fade;
-            if (dens < 0.002) continue;
-            float r = length(q);
-            float temp = sh.heat * saturate(1.3 - r * 1.05 + (nz - 0.5) * 1.4);
-            float3 e = glow(temp);
-            // the volume's own shadow toward the sun, by two taps of its outline
-            float s1 = saturate((1 - length(q + ql * 0.3) + (nz - 0.5) * 0.6) * 3.5);
-            float s2 = saturate((1 - length(q + ql * 0.75) + (nz - 0.5) * 0.6) * 3.5);
-            float shadow = exp(-(s1 * 0.35 + s2 * 0.5) * 12.0 * sh.fade);
-            float3 soot = float3(0.42, 0.39, 0.36);
-            float3 scatter = soot * (float3(0.12, 0.13, 0.16) + float3(1.1, 1.0, 0.88) * shadow)
-                             + glow(sh.heat * 0.8) * 0.45 * saturate(1.1 - r);
-            float sigma = dens * ext;
-            float al = 1 - exp(-sigma * dz);
-            light += trans * (scatter * al * (1 - saturate(temp * 1.5)) + e * sigma * dz * 1.1);
-            trans *= 1 - al;
-            if (trans < 0.005) break;
+        if (kind == 4) {
+            // the napalm's fire and smoke lie in a slab over the floor: the ray's part within it
+            float y0 = dot(o - c, up), dy = dot(dir, up);
+            float lo = -0.15 * unit, hi = 3.2 * unit;
+            if (abs(dy) < 1e-5) {
+                if (y0 < lo || y0 > hi) continue;
+            } else {
+                float ta = (lo - y0) / dy, tb = (hi - y0) / dy;
+                t0 = max(t0, min(ta, tb));
+                t1 = min(t1, max(ta, tb));
+            }
         }
-        if (trans < 0.005) break;
+        if (t1 <= t0) continue;
+        // a cloud's steps fewer, as it fills the view from inside (the dither hides the coarser steps)
+        int steps = kind == 3 || kind == 5 ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : STEPS;
+        float dz = (t1 - t0) / steps;
+        for (int st = 0; st < steps; st++) {
+            float3 x = o + dir * (t0 + (st + dither) * dz);
+            float3 q = ToLevel(x - qc) / unit;
+            Med m;
+            if (kind == 0) m = FireAt(q, sh, t, seed, ext, ql);
+            else if (kind == 4) {
+                float4 ax = bl[k * 3 + 2];
+                float2 u = ax.z > 0 ? ax.xy : float2(1, 0);
+                float2 en = (ax.z > 0 ? ax.zw : R * (0.5 + 0.5 * (1 - exp(-t * 4.0)))) / unit;
+                float3 lw = ToLevel(x - float3(cam[0].w, cam[1].w, cam[2].w));
+                m = NapalmAt(q, lw, t, seed, fade, unit, u, en);
+            }
+            else m = CloudAt(q * squash, t, seed, kind == 5, fade, ext, ql);
+            if (m.sigma <= 0 && !any(m.emit > 0)) continue;
+            float al = 1 - exp(-m.sigma * dz);
+            light += trans * (m.scatter * al + m.emit * dz);
+            trans *= 1 - al;
+            if (trans < 0.01) break;
+        }
+        if (trans < 0.01) break;
     }
     return float4(light, trans);
 }
@@ -445,9 +801,95 @@ float3 Sparks(float2 pix, float w) {
         float f = saturate(dot(pix - e.xy, ab) / max(dot(ab, ab), 1e-4));
         float d = length(pix - e.xy - ab * f);
         if (lerp(m.x, m.y, f) > w) continue;
-        light += glow(0.45 + 0.6 * m.w) * exp(-d * d / (m.z * m.z)) * m.w * (0.6 + f * 0.8);
+        if (m.w >= 2) {  // an electric arc: a white core in a blue glow
+            float e2 = m.w - 2;
+            light += (float3(0.45, 0.65, 1.0) * exp(-d * d / (m.z * m.z * 6)) * 0.7
+                      + float3(0.9, 0.95, 1.0) * exp(-d * d / (m.z * m.z * 0.6)) * 1.5) * e2;
+        } else {
+            light += glow(0.45 + 0.6 * m.w) * exp(-d * d / (m.z * m.z)) * m.w * (0.6 + f * 0.8);
+        }
     }
     return light;
+}
+
+float hash2(float2 c) { return frac(sin(dot(c, float2(127.1, 311.7))) * 43758.5453); }
+
+// three hash values of a cell, cheap (no sines): Dave Hoskins' hash32
+float3 hash32(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return frac((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+// a layer of the napalm's bubbles, one to a cell of size S: each swells as a dome (its height in level units, about
+// as tall as it is wide) over its period and bursts, leaving a ring that spreads and fades and a little crater, then again
+void Bubbles(float2 p, float t, float seed, float S, float pmin, float pspan, float rmin, float rspan,
+             inout float dome, inout float burst) {
+    float2 c0 = floor(p / S - 0.5);
+    for (int k = 0; k < 4; k++) {
+        float2 cell = c0 + float2(k & 1, k >> 1);
+        float3 a = hash32(cell + seed), j = hash32(cell + seed + 17.3);
+        float period = pmin + pspan * a.x;
+        float ph = frac(t / period + a.y);
+        float2 ctr = (cell + 0.5 + (j.xy - 0.5) * 0.4) * S;
+        float rmax = rmin + rspan * a.z;
+        float d = length(p - ctr);
+        if (ph < 0.8) {
+            float r = rmax * sqrt(ph / 0.8);
+            float x = d / max(r, 0.5);
+            if (x < 1) dome = max(dome, pow(1 - x * x, 1.2) * r * 0.95);  // a blister, its foot easing into the rest
+        } else {
+            float pb = (ph - 0.8) / 0.2;
+            burst = max(burst, exp(-pow((d - rmax * (1 + pb * 0.5)) / 0.9, 2)) * (1 - pb) * (1 - pb));
+        }
+    }
+}
+
+// the napalm's molten ground at p (level x, z): its height over the floor in level units and how hot it glows:
+// molten rock heaving in slow swells (the boil's noise, through time), thin darker skins cooling on it here and there,
+// and bubbles everywhere, two layers of them (small and quick, large and slower) doming up and bursting
+// (shade: work out hot too, which the march leaves for the point it hits)
+// (coarse: the swells and the large bubbles alone, for the march to find where the ray nears the surface)
+float MagmaH(float2 p, float t, float seed, bool shade, bool coarse, out float hot) {
+    float b1 = vnoise(float3(p * 0.03, t * 0.7) + seed);
+    float b2 = vnoise(float3(p * 0.07, t * 1.4) + seed + 5.0);
+    float dome = 0, burst = 0;
+    if (!coarse) Bubbles(p, t, seed, 13.0, 0.5, 0.8, 2.0, 2.5, dome, burst);
+    Bubbles(p, t, seed + 21.0, 31.0, 1.0, 1.4, 4.0, 5.5, dome, burst);
+    hot = 0;
+    if (shade) {
+        float skin = smoothstep(0.58, 0.78, vnoise(float3(p * 0.04, t * 0.25) + seed + 9.0)) * 0.55;
+        hot = saturate(0.55 + (b1 - 0.5) * 0.5 + (b2 - 0.5) * 0.3 - skin * saturate(1 - dome * 0.3) + dome * 0.03
+                       + burst * 0.3);
+    }
+    return max(9.0 + (b1 - 0.5) * 10.0 + (b2 - 0.5) * 4.0 + dome - burst * 1.5, 0);
+}
+
+// the pool's surface height (level y) at p: the molten ground over the floor within its ellipse, sinking to the floor
+// toward the rim (w, 1 inside, 0 past the rim) and as the fire dies
+float MagmaSurf(float2 p, float2 mid, float2 u, float2 en, float base, float fade, float t, float seed, bool shade,
+                bool coarse, out float hot, out float w) {
+    float2 d2 = p - mid;
+    float rim = 1 - length(float2(dot(d2, u), dot(d2, float2(-u.y, u.x))) / en);
+    w = saturate(rim * 9) * fade;
+    hot = 0;
+    if (w <= 0) return base - 3;
+    return base - 3 * (1 - w) + MagmaH(p, t, seed, shade, coarse, hot) * w;
+}
+
+// molten rock's colour by heat: a dull red skin, deep orange, orange, gold
+float3 MagmaColor(float hot) {
+    float3 c = lerp(float3(0.38, 0.08, 0.02), float3(0.95, 0.28, 0.03), smoothstep(0.0, 0.45, hot));
+    c = lerp(c, float3(1.0, 0.52, 0.08), smoothstep(0.4, 0.7, hot));
+    return lerp(c, float3(1.0, 0.8, 0.35), smoothstep(0.7, 1.0, hot));
+}
+
+// how much a light at c of size R reaches a surface at scene facing nrm
+float Lit(float3 scene, float3 nrm, float3 c, float R) {
+    float3 to = c - scene;
+    float dd = length(to);
+    float att = saturate(1 - dd / (7 * R)) / (1 + (dd / (1.3 * R)) * (dd / (1.3 * R)));
+    return att * (saturate(dot(nrm, to / max(dd, 1e-3))) * 0.8 + 0.2);
 }
 
 float4 effect(O i) : SV_Target {
@@ -463,46 +905,171 @@ float4 effect(O i) : SV_Target {
 
     // what lies behind, bent by the shockwaves and the heat, lit by the flashes
     float2 off = 0;
-    float3 flash = 0, add = 0;
+    float3 flash = 0, add = 0, lava = 0, lava_crust = 0;
+    float lava_cover = 0, cover_best = 0;
     float2 pix = uv / px.xy;
     float3 nrm = normalize(cross(ddy(scene), ddx(scene)) + float3(0, 0, 1e-6));
     if (dot(nrm, scene) > 0) nrm = -nrm;
     for (int k = 0; k < n; k++) {
-        float3 c = bl[k * 2].xyz;
-        float R = bl[k * 2].w, t = bl[k * 2 + 1].x;
+        float3 c = bl[k * 3].xyz;
+        float R = bl[k * 3].w, t = bl[k * 3 + 1].x, seed = bl[k * 3 + 1].y;
+        int kind = (int)bl[k * 3 + 1].z;
+        float life = bl[k * 3 + 1].w;
         float tc = dot(c - o, dir);
         float dclose = length(c - o - dir * tc);
         float2 cuv = ScreenOf(c);
         float2 away = uv - cuv;
         float al = max(length(away), 1e-5);
-        if (tmax > tc - R) {
-            float rs = R * (0.4 + t * 10.0);
-            float band = (dclose - rs) / (0.45 * R);
-            float shock = exp(-band * band) * exp(-t * 4.0) * step(t, 0.7) * saturate(R * 3 / max(tc, 1));
-            off += away / al * band * shock * 0.02;  // a lens round the ring: in ahead of it, out behind
-            Shape sh = ShapeOf(R, t);
-            float3 hc = c + up * (sh.rise + sh.rb * 0.6);
-            float hd = length(hc - o - dir * dot(hc - o, dir)) / (sh.rb * 1.4);
-            float haze = saturate(1 - hd) * smoothstep(0.0, 0.1, t) * exp(-t * 0.6) * sh.fade;
-            float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
-            off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * haze * 0.008;
-            // the fire's glare: a soft halo round the hot ball, as a lens blooms it
-            float3 bc = c + up * sh.rise;
-            float bd = length(bc - o - dir * dot(bc - o, dir)) / (sh.rb * 1.9);
-            add += glow(sh.heat * 0.75) * 0.16 * exp(-bd * bd * 2.0) * sh.fade;
-        }
-        if (!far) {
-            float3 to = c - scene;
-            float dd = length(to);
-            float att = saturate(1 - dd / (7 * R)) / (1 + (dd / (1.3 * R)) * (dd / (1.3 * R)));
-            float lit = saturate(dot(nrm, to / max(dd, 1e-3))) * 0.8 + 0.2;
-            float strength = exp(-t * 3.0) * smoothstep(0.0, 0.03, t) * 3.0;
-            flash += float3(1.0, 0.55, 0.22) * strength * att * lit;
+        float nearby = saturate(R * 3 / max(tc, 1));
+        if (kind == 0) {
+            Shape sh = ShapeOf(R, t, life);
+            if (tmax > tc - R) {
+                float rs = R * (0.4 + t * 10.0);
+                float band = (dclose - rs) / (0.45 * R);
+                float shock = exp(-band * band) * exp(-t * 4.0) * step(t, 0.7) * nearby;
+                off += away / al * band * shock * 0.02;  // a lens round the ring: in ahead of it, out behind
+                float3 hc = c + up * (sh.rise + sh.rb * 0.6);
+                float hd = length(hc - o - dir * dot(hc - o, dir)) / (sh.rb * 1.4);
+                float haze = saturate(1 - hd) * smoothstep(0.0, 0.1, t) * exp(-t * 0.6) * sh.fade;
+                float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
+                off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * haze * 0.008;
+                // the fire's glare: a soft halo round the hot ball, as a lens blooms it
+                float3 bc = c + up * sh.rise;
+                float bd = length(bc - o - dir * dot(bc - o, dir)) / (sh.rb * 1.9);
+                add += glow(sh.heat * 0.75) * 0.16 * exp(-bd * bd * 2.0) * sh.fade;
+            }
+            if (!far) {
+                float strength = exp(-t * 3.0) * smoothstep(0.0, 0.03, t) * 3.0;
+                flash += float3(1.0, 0.55, 0.22) * strength * Lit(scene, nrm, c, R);
+            }
+        } else if (kind == 1) {
+            // the stun: three shells of sound racing out, each bending what lies behind its outline and sweeping a
+            // pale violet ring over the surfaces it passes through; a violet white flash and glare at its start
+            for (int s = 0; s < 3; s++) {
+                float ts = t - 0.11 * s;
+                if (ts <= 0) continue;
+                float rs = R * 2.4 * (1 - exp(-ts * 2.6));
+                float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
+                float b1 = (dclose - rs) / (0.1 * R + 0.08 * rs);
+                off += away / al * b1 * exp(-b1 * b1) * amp * 0.025 * nearby;
+                if (!far) {
+                    float ds = (length(scene - c) - rs) / (0.06 * R + 0.04 * rs);
+                    float ring = exp(-ds * ds) * amp;
+                    add += float3(0.55, 0.45, 1.0) * ring * 0.35;
+                    off += away / al * ring * 0.003;
+                }
+            }
+            if (!far) flash += float3(0.75, 0.65, 1.0) * exp(-t * 7.0) * smoothstep(0.0, 0.02, t) * 4.0 * Lit(scene, nrm, c, R);
+            if (tmax > tc - R) {
+                float bd = dclose / (R * 0.6);
+                add += float3(0.8, 0.75, 1.0) * exp(-bd * bd * 2.0) * exp(-t * 6.0) * 0.8;
+            }
+        } else if (kind == 2) {
+            // the EMP: a bubble of charge swelling out and holding, brightest at its outline as a thin shell seen edge
+            // on, thin filaments of charge crawling over it and over the surfaces where it meets them, a flickering
+            // blue light on what is round it (its arcs are streaks)
+            float rs = R * (1 - exp(-t * 5.0));
+            float fade = 1 - smoothstep(life - 0.6, life, t);
+            float flick = 0.6 + 0.4 * vnoise(float3(t * 28.0, k * 5.0, seed));
+            float shell = exp(-t * 1.5) * 0.7 + 0.3;
+            if (rs > 1 && dclose < rs && tmax > tc - rs) {
+                float x = dclose / rs;
+                float zf = sqrt(1 - x * x);
+                float edge = x * x * x * x / max(zf, 0.08);  // the shell's thickness along the ray
+                float3 pf = (o + dir * (tc - zf * rs) - c) / rs;  // the front of the bubble, in its radii
+                float fil = pow(1 - abs(vnoise(ToLevel(pf) * 3.0 + float3(0, t * 4.0, seed)) * 2 - 1), 10);
+                add += float3(0.4, 0.65, 1.0) * (edge * 0.1 + fil * 0.45 * x) * shell * fade * flick;
+                off += away / al * edge * 0.0015 * fade;
+            }
+            if (!far) {
+                float ds = (length(scene - c) - rs) / (0.15 * R);
+                float3 sl = ToLevel(scene - c) / R * 4.0;
+                float fil = pow(1 - abs(vnoise(sl + float3(t * 6.0, 0, seed)) * 2 - 1), 12);
+                add += float3(0.6, 0.8, 1.0) * exp(-ds * ds) * fil * 1.5 * fade * flick;
+                flash += float3(0.35, 0.55, 1.0) * fade * flick * 1.0 * Lit(scene, nrm, c, R);
+            }
+        } else if (kind == 4) {
+            // the napalm: heat shimmering over the pool and its flicker lighting what is round it
+            float fade = smoothstep(0.0, 0.15, t) * (1 - smoothstep(life - 1.5, life, t));
+            float4 ax = bl[k * 3 + 2];
+            float rp = ax.z > 0 ? max(ax.z, ax.w) : R * (0.5 + 0.5 * (1 - exp(-t * 4.0)));
+            float3 hc = c + up * 120.0;
+            if (tmax > dot(hc - o, dir) - rp) {
+                float hd = length(hc - o - dir * dot(hc - o, dir)) / (rp * 1.3);
+                float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
+                off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * saturate(1 - hd) * fade * 0.006;
+            }
+            float flick = 0.75 + 0.25 * vnoise(float3(t * 11.0, k * 3.0, seed));
+            if (!far) flash += float3(1.0, 0.5, 0.18) * fade * flick * 0.8 * Lit(scene, nrm, c + up * 60.0, max(rp, R) * 0.8);
+            // the ground it burns on: a pool of molten fire within its ellipse, a height field over the floor
+            // (MagmaH) that each ray is marched through: where it meets the surface before the scene the lava is
+            // drawn there, standing up in swells and domes, hiding what lies behind and swallowing the feet of
+            // whatever stands in it, shaded by its own slopes, a molten sheen where it mirrors the glow above
+            {
+                float3 T = float3(cam[0].w, cam[1].w, cam[2].w);
+                float3 lc = ToLevel(c - T);
+                float base = lc.y - 5;  // the floor: the flames' lowest middles stand some 25 units over it
+                float2 u = ax.z > 0 ? ax.xy : float2(1, 0);
+                float2 en = ax.z > 0 ? ax.zw : rp;
+                float3 Ol = ToLevel(o - T), dl = normalize(ToLevel(dir));
+                if (abs(dl.y) < 1e-4) dl.y = -1e-4;
+                float tsc = far ? 1e9 : dot(ToLevel(scene - T) - Ol, dl);
+                const float A = 25.0;  // the slab the surface lies in, over the floor (MagmaH tops out near 25)
+                float ta = (base + A - Ol.y) / dl.y, tb = (base - 3 - Ol.y) / dl.y;
+                float t0 = max(min(ta, tb), 0), t1 = min(max(ta, tb), tsc);
+                // the ray's nearest pass by the pool's middle, to leave out the rays that miss it
+                float tm = clamp(dot(lc.xz - Ol.xz, dl.xz) / max(dot(dl.xz, dl.xz), 1e-6), t0, t1);
+                float2 dm = Ol.xz + dl.xz * tm - lc.xz;
+                float reach = max(en.x, en.y) + length(dl.xz) * (t1 - t0);
+                if (t1 > t0 && dot(dm, dm) < reach * reach) {
+                    float dt = (t1 - t0) / MAGMA_STEPS;
+                    float dith = frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))));
+                    float lo = t0, hi = t1, hot = 0, wr = 0;
+                    bool hit = false;
+                    for (int st = 0; st <= MAGMA_STEPS; st++) {
+                        float tt = min(t0 + (st + (st < MAGMA_STEPS ? dith : 0)) * dt, t1);
+                        float3 P = Ol + dl * tt;
+                        if (P.y < MagmaSurf(P.xz, lc.xz, u, en, base, fade, t, seed, false, true, hot, wr)) {
+                            hi = tt;
+                            hit = true;
+                            break;
+                        }
+                        lo = tt;
+                    }
+                    if (hit) {
+                        // the coarse surface crossed between lo and hi; the small bubbles may stand above it a step
+                        // earlier: refine over the step before too
+                        lo = max(lo - dt, t0);
+                        for (int r = 0; r < 5; r++) {
+                            float tt = (lo + hi) * 0.5;
+                            float3 P = Ol + dl * tt;
+                            if (P.y < MagmaSurf(P.xz, lc.xz, u, en, base, fade, t, seed, false, false, hot, wr)) hi = tt;
+                            else lo = tt;
+                        }
+                        float3 P = Ol + dl * hi;
+                        float h0 = MagmaSurf(P.xz, lc.xz, u, en, base, fade, t, seed, true, false, hot, wr), hx, wx;
+                        float sx = MagmaSurf(P.xz + float2(1.5, 0), lc.xz, u, en, base, fade, t, seed, false, false, hx, wx);
+                        float sz = MagmaSurf(P.xz + float2(0, 1.5), lc.xz, u, en, base, fade, t, seed, false, false, hx, wx);
+                        float3 nm = normalize(float3(-(sx - h0) / 1.5, 1, -(sz - h0) / 1.5));
+                        float diff = saturate(dot(nm, normalize(float3(0.3, 1.0, 0.2))));
+                        float sheen = pow(saturate(dot(reflect(dl, nm), float3(0, 1, 0))), 24);
+                        float hollow = saturate(0.55 + (h0 - base) / A * 0.9);  // darker down in the hollows
+                        hot *= 0.9 + 0.1 * flick;
+                        float cover = saturate(wr * 1.5);
+                        if (cover > lava_cover) {
+                            lava_cover = cover;
+                            lava_crust = MagmaColor(hot) * (0.55 + 0.3 * hot) * (0.6 + 0.5 * diff) * lerp(1.0, hollow, 0.5)
+                                         + float3(1.0, 0.75, 0.4) * sheen * 0.3;
+                        }
+                    }
+                }
+            }
         }
     }
     add += Sparks(pix, w);
     float4 bg = a.SampleLevel(ls, uv + off, 0);
     bg.rgb += bg.rgb * flash;
+    bg.rgb = lerp(bg.rgb, lava_crust, lava_cover) + lava;
     float4 v = Upsample(uv, w);
     return float4(bg.rgb * v.a + v.rgb + add * (0.4 + 0.6 * v.a), bg.a);
 }
@@ -510,11 +1077,27 @@ float4 effect(O i) : SV_Target {
 
 }  // namespace
 
+void explosions::GrenadeWentOff(uint32_t model, const float pos[3]) {
+    for (const KindOf& k : kKinds)
+        if (k.model == model) {
+            if (Tracing())
+                LOGR("world effect: grenade %#x went off at (%.0f %.0f %.0f), kind %d for %.1f s", model, pos[0], pos[1],
+                     pos[2], k.kind, k.life);
+            std::lock_guard lock(g_went_lock);
+            if (g_went.size() < 16) g_went.push_back({k.kind, {pos[0], pos[1], pos[2]}});
+        }
+}
+
 void explosions::Init() {
     gpu::g_program_shading.push_back({.on = &g_on, .post = kHidePost, .texture_key = kFireKey});
     gpu::g_program_shading.push_back({.on = &g_on, .post = kHidePost, .texture_key = kSmokeKey});
+    gpu::g_program_shading.push_back({.on = &g_hide_flames, .post = kHidePost, .texture_key = kFlamesKey,
+                                      .texture_stage = 1});
+    gpu::g_program_shading.push_back({.on = &g_hide_puffs, .post = kHidePost, .texture_key = kPuffKey});
     gpu::g_texture_watch.push_back({.key = kFireKey, .seen = SeenFire, .frame = Frame, .regs = 0x5, .vertices = 4,
                                     .on = &g_on});
+    gpu::g_texture_watch.push_back({.key = kFlamesKey, .seen = SeenFlames, .regs = 0x2, .vertices = 512, .on = &g_on,
+                                    .stage = 1});
     MakeNoise();
     gpu::g_world_effect = {.on = &g_on, .hlsl = kPass, .fill = Fill, .noise = g_noise, .noise_size = kNoiseSize};
 }

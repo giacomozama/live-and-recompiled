@@ -164,7 +164,7 @@ struct ProgramShading {
     // when set, its pixel shaders' hooks (coords, pre, ps, post) see PS_VARIANT as what this returns for the draw's
     // pixel key, 0 without: for shading meant for one combiner shape among the program's draws (a character's eyes)
     uint32_t (*variant)(const PixelKey& k) = nullptr;
-    // when set, the entry takes the draws whose stage 0 texture has this pack key (pack::Key, tools/dump_textures.py's
+    // when set, the entry takes the draws whose texture on stage texture_stage (0 unless set) has this pack key (pack::Key, tools/dump_textures.py's
     // key column), before any entry by program, whatever vertex program they run or the fixed function on
     // untransformed vertices (no screen quad): match is not read. A program's draws set o.x0 = o.pos (clip space)
     // and o.x1 = 0, then run vs as usual; the fixed function's hand on o.x0 = the view space position (w 1) and
@@ -175,6 +175,7 @@ struct ProgramShading {
     // when set, its draws that blend do so as premultiplied alpha (ONE, INV_SRC_ALPHA, add) whatever the title set,
     // for a post that writes outc so: light added where alpha is 0, what lies behind covered by alpha (Vulkan only)
     bool premultiplied = false;
+    uint8_t texture_stage = 0;
 };
 inline std::vector<ProgramShading> g_program_shading;  // filled before the title boots, unchanged after
 
@@ -217,7 +218,7 @@ struct ProgramWatch {
 };
 inline std::vector<ProgramWatch> g_program_watch;  // filled before the title boots, unchanged after
 
-// A game's look at the draws whose stage 0 texture has a pack key (ProgramShading::texture_key's), whatever vertex
+// A game's look at the draws whose texture on a stage (0 unless set) has a pack key (ProgramShading::texture_key's), whatever vertex
 // program or fixed function draws them, on the render thread, as ProgramWatch's: seen gets each before it is drawn
 // (program 0 and hlsl null for the fixed function), with the input registers regs names of its first vertices; frame
 // runs at each present.
@@ -228,6 +229,7 @@ struct TextureWatch {
     uint16_t regs = 1;
     uint32_t vertices = 16;
     const bool* on = nullptr;  // when set, the watch looks (seen and frame) only while it holds (render thread)
+    uint8_t stage = 0;
 };
 inline std::vector<TextureWatch> g_texture_watch;  // filled before the title boots, unchanged after
 

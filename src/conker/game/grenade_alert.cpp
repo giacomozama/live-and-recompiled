@@ -32,6 +32,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "common/explosions.h"
 #include "common/grenade_alert.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -140,7 +141,7 @@ X86_EXTERN_FUNC(__imp__sub_002DDB60);
 X86_FUNC(sub_002DDB60) {
     const uint32_t rec = ctx.esi;
     __imp__sub_002DDB60(ctx, base);
-    if (!(grenade_alert::g_enabled || Tracing()) || !G<uint8_t>(kMatchFlag) || !rec) return;
+    if (!(grenade_alert::g_enabled || explosions::g_on || Tracing()) || !G<uint8_t>(kMatchFlag) || !rec) return;
     const uint32_t table = kernel::R32(kRecords);
     if (rec < table || rec >= table + kRecordCount * kRecordSize || (rec - table) % kRecordSize) return;
     const uint32_t model = kernel::R32(rec + kModel);
@@ -150,7 +151,12 @@ X86_FUNC(sub_002DDB60) {
 
     std::lock_guard lock(g_shown.lock);
     if (gone) {
-        g_shown.grenades.erase(rec);
+        // the tick it went off on, for the explosions' effect of its kind (explosions.cpp)
+        if (g_shown.grenades.erase(rec) && explosions::g_on) {
+            float pos[3];
+            for (int i = 0; i < 3; i++) pos[i] = GetF(rec + kPos + 4 * i);
+            explosions::GrenadeWentOff(model, pos);
+        }
         return;
     }
     const uint32_t views = std::min<uint32_t>(kernel::R32(kViewsLess1) + 1, kMaxViews);
