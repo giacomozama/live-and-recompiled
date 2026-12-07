@@ -11358,7 +11358,8 @@ void VulkanBackend::AutoInterp() {
 // Adaptive fur shading (app::Settings::dlss_fur_auto). With a target (vsync, the display's rate a frame's pictures
 // take, or the fps cap, whichever is lower) it goes by whether the screen gets the pictures it should a second (the
 // target's frames times a frame's pictures, or the refresh in step with it), as CountShown counts them (with vsync the
-// display's own count): a late game frame and frame generation's pictures missing the screen alike. Short of them a
+// display's own count): a late game frame and frame generation's pictures missing the screen alike
+// (while AutoInterp runs, the game's frames alone: the in-between pictures are its to drop first). Short of them a
 // few frames running with the GPU busy most of them (a CPU missing it gains nothing from coarser fur), a step coarser;
 // held a second running, a try finer, which a step back soon after makes wait twice as long the next time. Not the GPU's milliseconds against the
 // target: a GPU with time to spare clocks down, and its frame stretches toward the target (a 3060 Ti at 165 Hz stayed
@@ -11373,14 +11374,17 @@ void VulkanBackend::AutoFurRate() {
         return;
     }
     if (frame_ms_ <= 0 || frame_ms_smooth_ <= 0) return;
-    // the in-between pictures go first (AutoInterp): fur goes by the game's own frames alone (60, or 30 where that's
-    // the target), coarser only once interpolation is down to the frame's own picture (or off, or held from stepping
+    // while AutoInterp runs the in-between pictures go first: fur goes by the game's own frames alone (60, or 30 where
+    // that's the target), coarser only once interpolation is down to the frame's own picture (or off, or held from stepping
     // down, one fewer having not helped); finer whenever the game's frames are on time, before interpolation goes up
-    const bool may_coarser = !InterpAdapting() || Pictures() <= 1 || interp_down_hold_;
+    // With adaptive frame interpolation not running (off, kAdaptiveInterp), nothing else answers for in-between
+    // pictures missing the screen: fur goes by the pictures shown as well as the game's frames (pace_.behind/ahead)
+    const bool interp = InterpAdapting();
+    const bool may_coarser = !interp || Pictures() <= 1 || interp_down_hold_;
     bool over, under;
     if (pace_.game_target > 0) {
-        over = may_coarser && pace_.game_behind && pace_.gpu_share > kFurGpuBound;
-        under = pace_.game_ahead;
+        over = may_coarser && (interp ? pace_.game_behind : pace_.behind) && pace_.gpu_share > kFurGpuBound;
+        under = interp ? pace_.game_ahead : pace_.ahead;
     } else {
         // no target: late pictures (ShowHeld's) short of those queued are frames missed too
         const bool missing = fur_drawn_ > 0 && fur_seen_ < fur_drawn_ * kFurSeenMissed;
