@@ -1231,13 +1231,14 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
         if (t.kind == kTex2D && !t.shadow && (t.flags & kTexWide)) s += SpreadTap(i);
     }
     s += motion ? "float4 shade(VOut i, bool front) {\n" : "float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n";
-    // a point sprite's corners from the point coordinate, where no geometry shader set them (PointHlsl); ptsk.w is set
-    // for points alone
-    s += "#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_PS)\n"
-         "    if (ptsk.w == 1) i.tc3 = float4(i.ptco, 0, 1);\n"
-         "    if (ptsk.w == 2) i.tc0 = float4(i.ptco, 0, 1);\n"
-         "#endif\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
+    // a point sprite's corners from the point coordinate, where no geometry shader set them (PointHlsl); ptsk.w is set
+    // for points alone. On the locals: a variant's edits of the coordinates (QuadHlsl's unstretch) find the
+    // line above alone
+    s += "#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_PS)\n"
+         "    if (ptsk.w == 1) tc3 = float4(i.ptco, 0, 1);\n"
+         "    if (ptsk.w == 2) tc0 = float4(i.ptco, 0, 1);\n"
+         "#endif\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
