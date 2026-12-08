@@ -145,9 +145,33 @@ void MakeNoise() {
 // the game's quads: drawn as nothing
 constexpr const char* kHidePost = "discard;\n";
 // the game's particle sprites of a strong colour (SeenSprites's kFlareSat): the smoke flares'
+// A plume's young sprites, where it burns, are near white (pale pink or green), under kFlareSat: so besides the strongly
+// coloured, every sprite in a burning flare's reach goes too, by its place in the level (the vertex hook's x0: v0 by the
+// view rows c96..c98, then back through the camera's rows c8..c10). xs[k] is a flare's base and radius, w 0 past the
+// last (FlareZones); the reach is a ball at the base and one round the cloud's middle, a little inside its bound
+constexpr const char* kFlareHideVs = R"(
+    {
+        float3 fv = float3(dot(float4(i.v0.xyz, 1), c[96]), dot(float4(i.v0.xyz, 1), c[97]),
+                           dot(float4(i.v0.xyz, 1), c[98])) - float3(c[8].w, c[9].w, c[10].w);
+        float3 r0 = c[8].xyz, r1 = c[9].xyz, r2 = c[10].xyz;
+        float3 k0 = cross(r1, r2), k1 = cross(r2, r0), k2 = cross(r0, r1);
+        float det = dot(r0, k0);
+        o.x0 = float4(abs(det) > 1e-6 ? (k0 * fv.x + k1 * fv.y + k2 * fv.z) / det : 1e9, 1);
+        o.x1 = 0;
+    }
+)";
 constexpr const char* kFlareHidePost = R"(
-    float3 fsv = saturate(v0.rgb);
-    if (max(fsv.r, max(fsv.g, fsv.b)) - min(fsv.r, min(fsv.g, fsv.b)) > 0.2) discard;
+    {
+        float3 fsv = saturate(v0.rgb);
+        bool gone = max(fsv.r, max(fsv.g, fsv.b)) - min(fsv.r, min(fsv.g, fsv.b)) > 0.2;
+        for (int k = 0; k < 20 && !gone; k++) {
+            if (xs[k].w <= 0) break;
+            float3 d = i.x0.xyz - xs[k].xyz;
+            float3 dc = d - float3(0, xs[k].w * 1.38, 0);  // kFlareRise
+            gone = dot(d, d) < xs[k].w * xs[k].w * 0.64 || dot(dc, dc) < xs[k].w * xs[k].w * 2.25;
+        }
+        if (gone) discard;
+    }
 )";
 
 struct Quad {
@@ -190,6 +214,9 @@ struct FlarePuff {
 };
 std::vector<FlarePuff> g_flare_puffs;
 bool g_hide_flares = false;
+// the burning smoke flares' bases and radii (fires' plumes left out: their flames are the game's), for the sprites'
+// hiding, render thread; w 0 past the last
+float g_flare_zones[20][4] = {};
 // the particle simulator's systems made (particle_emitters.cpp, game thread): where each is placed, the latest
 // kMaxEmitters; a flare's plume stands on the one nearest its sprites
 struct Emitter {
@@ -402,7 +429,7 @@ bool EmitterNear(const float est[3], float at[3], const char** name, float* scal
 }
 constexpr int kFlareSprites = 5;  // the fewest sprites a flare's plume is told by
 constexpr float kFlareCloud = 220.0f;  // its cloud's radius, level units (the smoke grenade's full 420)
-constexpr float kFlareRise = 1.1f;     // its cloud's middle over where it burns, in its radii
+constexpr float kFlareRise = 1.38f;    // its cloud's middle over where it burns, in its radii (FLARE_RISE)
 void TrackFlares(float now, const std::function<void(const Blast&)>& add) {
     // the sprites in a gas or smoke cloud are its own
     std::erase_if(g_flare_puffs, [](const FlarePuff& f) {
@@ -572,7 +599,15 @@ void Frame() {
         g_hide_flares |= explosions::g_on && b.kind == kFlare;
         g_hide_puffs |= explosions::g_on && (b.kind == kGas || b.kind == kSmoke);
     }
+    size_t zones = 0;
+    for (const Blast& b : g_blasts)
+        if (b.kind == kFlare && !b.fire && zones < std::size(g_flare_zones)) {
+            std::copy(b.c, b.c + 3, g_flare_zones[zones]);
+            g_flare_zones[zones++][3] = b.radius;
+        }
+    for (size_t k = zones; k < std::size(g_flare_zones); k++) g_flare_zones[k][3] = 0;
 }
+void FlareZones(float (*xs)[4], const float*) { std::copy(&g_flare_zones[0][0], &g_flare_zones[0][0] + 80, &xs[0][0]); }
 
 // at each present whatever the setting (the watches above look only while it is on, Frame among them): with it off,
 // nothing of ours is drawn and nothing of the game's left undrawn. The flags that hide the game's flames, puffs and
@@ -585,6 +620,7 @@ void Settle() {
     g_quads.clear();
     g_flames.clear();
     g_flare_puffs.clear();
+    for (auto& z : g_flare_zones) z[3] = 0;
 }
 // a program watch's match no translation holds: it takes no draws, its frame runs at each present
 constexpr const char* kNoProgram = "\x01";
@@ -854,7 +890,7 @@ float ReachOf(int kind, float R, float t, float shock, float ex, float ez, bool&
 }
 
 // how far round where it burns a smoke flare's passes reach: its cloud's ball over it, its glow's light
-float FlareReach(float R) { return R * 1.8f + R * kFlareRise + 60.0f; }
+float FlareReach(float R) { return R * 2.0f + R * kFlareRise + 60.0f; }
 // its colour for the pass, a byte a channel in one float (exact below 2^24)
 float FlareColour(const float col[3]) {
     uint32_t u = 0;
@@ -990,7 +1026,9 @@ static const float BAYER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 1
 #define STEPS 34
 #define CLOUD_STEPS 16
 #define FLAME_STEPS 20  // the napalm's, through the slab its fire and smoke lie in
-#define FLARE_RISE 1.1  // a smoke flare's cloud's middle over it, in its radii (kFlareRise)
+#define FLARE_RISE 1.38  // a smoke flare's cloud's middle over it, in its radii (kFlareRise)
+// its cloud's upright squash: under 1 stands it taller than wide (its foot kept just over the flare by FLARE_RISE)
+#define FLARE_SQUASH 0.9
 #define PLUME_STEPS 14  // a gas or smoke canister's jet, over the part of the ray near it
 #define MAGMA_STEPS 6  // the molten pool's march through its slab, on its coarse surface (then four halvings)
 // value noise, one lattice cell a unit: read from the tiling noise volume (kNoiseCells cells across it)
@@ -1260,11 +1298,30 @@ float3 FlareColor(float p) {
 }
 // a smoke flare's cloud, q in its radii from its middle: the smoke grenade's (CloudAt) in the flare's colour, its
 // billows churning and rising four times as fast (fed all the while), lit from below by the flare (fl, in its radii
-// from the middle), a glow of its colour round it
+// from the middle), a glow of its colour round it. A flare's (not a fire's) smoke is thickest where it pours out: a
+// squat knot of dense smoke just over the flare, churning fast, its top billowing up into the cloud
 Med FlareCloudAt(float3 q, float3 fl, float t, float seed, float3 col, float fade, float ext, float3 ql) {
     Med m = CloudAt(q, t * 4.0, seed, true, false, fade, ext, ql);
-    if (m.sigma <= 0) return m;
     bool dark = max(col.r, max(col.g, col.b)) < 0.5;  // a fire's smoke: grey and black, a faint warm glow under it
+    if (!dark) {
+        float3 qb = q - fl - float3(0, 0.38, 0);
+        qb.y /= FLARE_SQUASH;  // q comes squashed upright; the knot's own shape is in radii
+        float rise = saturate(qb.y / 0.45 + 0.5);  // 0 at its foot, 1 at its top
+        float3 roll = float3(t * 0.3, -t * 0.9, t * 0.2) + seed * 1.7;
+        float3 qw = qb + (float3(vnoise(qb * 3.0 + roll), vnoise(qb * 3.0 + roll + 5.3), vnoise(qb * 3.0 + roll + 2.1)) - 0.5) * 0.3;
+        float n = fbm(qw * 5.0 + roll * 2.0, 3);
+        // narrow at the foot, swelling as it rises
+        float d = length(qw * float3(1, 0.8, 1) / lerp(0.7, 1.15, rise)) / 0.42;
+        float dens = saturate((1 - d + (n - 0.5) * 0.9) * 2.0) * fade * 2.2;
+        if (dens > 0.002) {
+            float sh = saturate(1 - length(qb + ql * 0.25) / 0.42);
+            float3 sc = float3(0.62, 0.62, 0.64) * (float3(0.32, 0.34, 0.38) + float3(1.0, 0.96, 0.88) * exp(-sh * 3.0) * 0.85);
+            float sk = dens * ext;
+            m.scatter = (m.scatter * m.sigma + sc * sk) / max(m.sigma + sk, 1e-6);
+            m.sigma += sk;
+        }
+    }
+    if (m.sigma <= 0) return m;
     float3 albedo = dark ? col : col * 0.8 + 0.06;
     m.scatter *= albedo / float3(0.62, 0.62, 0.64);
     float fd = length(q - fl) / 0.3;
@@ -1307,10 +1364,10 @@ float4 volume(O i) : SV_Target {
             // it burns
             unit = R;
             cb = qc = c + up * unit * FLARE_RISE;
-            rbound = unit * 1.8;
+            rbound = unit * 2.0;
             ext = 6.5 / unit;
             fade = smoothstep(0.0, 0.6, t) * (1 - smoothstep(life - 1.5, life, t));
-            squash = float3(1, 1.2, 1);
+            squash = float3(1, FLARE_SQUASH, 1);
         } else if (kind == 0) {
             cb = qc = c + up * sh.rise;
             unit = sh.rb;
@@ -1392,7 +1449,7 @@ float4 volume(O i) : SV_Target {
         }
         if (t1 <= t0) continue;
         // a cloud's steps fewer, as it fills the view from inside (the dither hides the coarser steps)
-        int steps = kind == 1 || can ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : kind == 6 ? CLOUD_STEPS : STEPS;
+        int steps = kind == 1 || can ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : kind == 6 ? CLOUD_STEPS + 8 : STEPS;
         if (segs == 1) sn[0] = steps;
         else sn[0] = sn[2] = steps / 2;
         for (int sg = 0; sg < segs; sg++) {
@@ -1410,7 +1467,7 @@ float4 volume(O i) : SV_Target {
                 float3 lw = ToLevel(x - float3(cam[0].w, cam[1].w, cam[2].w));
                 m = NapalmAt(q, lw, t, seed, fade, unit, u, en);
             } else if (kind == 6) {
-                m = FlareCloudAt(q * squash, float3(0, -FLARE_RISE * 1.2, 0), t, seed, FlareColor(bl[k * 3 + 2].w), fade, ext, ql);
+                m = FlareCloudAt(q * squash, float3(0, -FLARE_RISE * FLARE_SQUASH, 0), t, seed, FlareColor(bl[k * 3 + 2].w), fade, ext, ql);
             } else {
                 m = CloudAt(q * squash, t, seed, kind == 5, kind == 1, fade, ext, ql);
                 if (can) {
@@ -1460,7 +1517,7 @@ void VolumeSpan(float3 o, float3 dir, out float tin, out float tout) {
         if (kind == 2) continue;  // the EMP: no volume
         float3 cb = c;
         float rr = 2.3 * R;
-        if (kind == 6) cb = c + up * R * FLARE_RISE, rr = 1.9 * R;
+        if (kind == 6) cb = c + up * R * FLARE_RISE, rr = 2.1 * R;
         else if (kind == 0) cb = c + up * R * 0.7, rr = 2.6 * R;
         else if (kind == 1) rr = 1.6 * R;
         else if (kind == 4) rr = max(R, max(bl[k * 3 + 2].z, bl[k * 3 + 2].w)) * 1.3 + 200;
@@ -2031,7 +2088,8 @@ void explosions::Init() {
     gpu::g_program_shading.push_back({.on = &g_hide_puffs, .post = kHidePost, .texture_key = kPuffKey});
     gpu::g_program_shading.push_back({.on = &g_on, .surface_alpha = 0.5f, .texture_key = kWireKey, .texture_stage = 1});
     // the smoke flares' sprites, told from the program's others by their strong colour
-    gpu::g_program_shading.push_back({.match = kSpriteMatch, .on = &g_hide_flares, .post = kFlareHidePost});
+    gpu::g_program_shading.push_back({.match = kSpriteMatch, .on = &g_hide_flares, .vs = kFlareHideVs,
+                                     .fill = FlareZones, .post = kFlareHidePost});
     gpu::g_texture_watch.push_back({.key = kFireKey, .seen = SeenFire, .frame = Frame, .regs = 0x5, .vertices = 4,
                                     .on = &g_on});
     gpu::g_texture_watch.push_back({.key = kFlamesKey, .seen = SeenFlames, .regs = 0x2, .vertices = 512, .on = &g_on,
