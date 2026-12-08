@@ -35,8 +35,10 @@
 // tick reports the tick one goes off, its model and where), each kind drawn for a time of its own (kKinds):
 // - the frag (MPGrenade): its fire quads' blast grown half as big again, and a blast wave racing out as far as the
 //   grenade warning's range: a lens round its outline, faintly pale edge on, a band of lit dust where it sweeps the surfaces;
-// - the stun (MPStun): three shells of sound racing out, bending what lies behind their outlines and sweeping pale
-//   violet rings over the surfaces they pass, after a violet white flash;
+// - the stun (MPStun): a blinding violet white pop (a core, a long flat lens streak and rays, a white veil over the
+//   view when it is near and in sight), three shells of sound racing out, bending what lies behind their outlines,
+//   splitting its colours and sweeping pale violet rings over the surfaces they pass, a burst of glitter flung out
+//   and fluttering down twinkling (streaks), and a thin lavender haze lit from within at first, lingering;
 // - the EMP (MPMag): a shell of charge swelling and holding, a flickering blue rim and light, a crackle where it meets
 //   the surfaces, and jagged arcs struck again 15 times a second (streaks, as the sparks);
 // - the gas (MPgas): a wide low churning cloud of sickly yellow green, lit by the sun through its own shadow;
@@ -160,7 +162,7 @@ struct KindOf {
 };
 constexpr KindOf kKinds[] = {
     {0x1B, kFire, 200, kLife},    // MPGrenade: its fire quads' blast made bigger, with a blast wave
-    {0xC7, kSonic, 320, 1.6f},    // MPStun
+    {0xC7, kSonic, 320, 4.0f},    // MPStun: its haze and glitter linger
     {0xE3, kEmp, 300, 2.4f},      // MPMag
     {0xE5, kGas, 650, 12.0f},     // MPgas
     {0xC9, kNapalm, 200, 4.0f},   // MPNapalm: kept up while its flames are drawn
@@ -347,6 +349,7 @@ constexpr int kSparks = 24;         // a fire blast's
 constexpr int kEmbers = 18;         // a napalm fire's at any time
 constexpr int kArcs = 7;            // an EMP's
 constexpr int kArcSteps = 6;        // the segments of an arc
+constexpr int kGlitter = 36;        // a stun's
 constexpr int kMaxStreaks = 96;     // the pass's: two float4 each
 constexpr uint32_t kStreakAt = 4 + kMaxBlasts * 12;  // the first streak's float, past the count and the blasts
 
@@ -479,6 +482,36 @@ void AddArcs(Streaks& st, const float c[3], float R, float t, float seed, float 
     }
 }
 
+// a stun's glitter: bright flecks flung out fast, stopped short by the air, then fluttering down and swaying, each
+// twinkling at a rate of its own (heat 4 + brightness: the pass draws a glint cross on it)
+void AddGlitter(Streaks& st, const float c[3], float R, float t, float seed) {
+    if (t > 2.8f || -c[2] < R * 0.2f) return;
+    constexpr float kDrag = 4.5f;
+    for (int k = 0; k < kGlitter; k++) {
+        const float h = seed * 19.0f + float(k) * 6.37f;
+        const float life = 1.0f + 1.8f * Hash(h + 1.3f);
+        if (t > life) continue;
+        const float z = Hash(h + 2.1f) * 1.3f - 0.3f, ang = Hash(h + 3.7f) * 6.2832f;
+        const float rr = std::sqrt(std::max(1 - z * z, 0.0f));
+        const float speed = R * (1.5f + 3.0f * Hash(h + 4.9f));
+        const float sway = Hash(h + 5.3f) * 6.2832f, rate = 3.0f + 3.0f * Hash(h + 6.1f);
+        float p[2][3];
+        const float ts[2] = {std::max(t - 0.04f, 0.0f), t};
+        for (int e = 0; e < 2; e++) {
+            const float go = speed * (1 - std::exp(-kDrag * ts[e])) / kDrag;
+            const float sw = R * 0.05f * std::sin(ts[e] * rate + sway) * std::min(ts[e] * 3, 1.0f);
+            const float l[3] = {rr * std::cos(ang) * go + sw * std::cos(sway), z * go - R * 0.18f * ts[e],
+                                rr * std::sin(ang) * go + sw * std::sin(sway)};
+            float v[3];
+            st.ToView(l, v);
+            for (int q = 0; q < 3; q++) p[e][q] = c[q] + v[q];
+        }
+        const float tw = std::pow(0.5f + 0.5f * std::sin(t * (12.0f + 14.0f * Hash(h + 7.7f)) + Hash(h + 8.3f) * 6.2832f), 3.0f);
+        const float bright = (1 - t / life) * (0.25f + 0.75f * tw) * std::min(t * 20, 1.0f);
+        st.Add(p[0], p[1], R * 0.006f, R * 0.05f, 4.0f + bright * 0.99f);
+    }
+}
+
 // the pass's floats: (blasts, streaks, 0, 0), then per blast (its middle in view space, radius), (age, seed, kind,
 // life), (a napalm fire's ellipse: its axis's level x and z, its half lengths, 0 before its flames are seen; a fire's:
 // its blast wave's reach in ball radii, 0 for the plain ring), nearest
@@ -520,6 +553,7 @@ uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
         if (b.kind == kFire) AddSparks(st, b.v, b.radius, b.age, b.seed);
         if (b.kind == kNapalm) AddEmbers(st, b.v, b.radius, b.age, b.seed, b.life, b.axis, b.ex, b.ez);
         if (b.kind == kEmp) AddArcs(st, b.v, b.radius, b.age, b.seed, b.life);
+        if (b.kind == kSonic) AddGlitter(st, b.v, b.radius, b.age, b.seed);
     }
     p[1] = float(st.n);
     return kStreakAt + uint32_t(st.n) * 8;
@@ -638,8 +672,9 @@ Med FireAt(float3 q, Shape sh, float t, float seed, float ext, float3 ql) {
 }
 
 // a gas or smoke cloud's, q in its radii from its middle (squashed upright, the gas lying low): slow billows that
-// churn and drift, lit by the sun through their own shadow and the sky; the gas a sickly yellow green, faintly aglow
-Med CloudAt(float3 q, float t, float seed, bool smoke, float fade, float ext, float3 ql) {
+// churn and drift, lit by the sun through their own shadow and the sky; the gas a sickly yellow green, faintly aglow;
+// the stun's haze (haze) thin and lavender, lit violet from within as its flash dies
+Med CloudAt(float3 q, float t, float seed, bool smoke, bool haze, float fade, float ext, float3 ql) {
     Med m = (Med)0;
     if (dot(q, q) > 3.2) return m;
     float3 roll = float3(t * 0.06, -t * 0.1, t * 0.04) + seed;
@@ -650,11 +685,12 @@ Med CloudAt(float3 q, float t, float seed, bool smoke, float fade, float ext, fl
     if (dens < 0.002) return m;
     float s1 = saturate((1 - length(q + ql * 0.35) + (n - 0.5) * 0.6) * 2.5);
     float s2 = saturate((1 - length(q + ql * 0.8) + (n - 0.5) * 0.6) * 2.5);
-    float shadow = exp(-(s1 * 0.35 + s2 * 0.5) * (smoke ? 6.0 : 3.0) * fade);
-    float3 albedo = smoke ? float3(0.62, 0.62, 0.64) : float3(0.5, 0.62, 0.16);
+    float shadow = exp(-(s1 * 0.35 + s2 * 0.5) * (smoke ? 6.0 : haze ? 2.0 : 3.0) * fade);
+    float3 albedo = haze ? float3(0.78, 0.74, 0.88) : smoke ? float3(0.62, 0.62, 0.64) : float3(0.5, 0.62, 0.16);
     m.sigma = dens * ext;
     m.scatter = albedo * (float3(0.32, 0.34, 0.38) + float3(1.0, 0.96, 0.88) * shadow * 0.85);
-    m.emit = smoke ? 0 : float3(0.05, 0.09, 0.0) * m.sigma;
+    m.emit = haze ? float3(0.6, 0.45, 1.0) * (exp(-t * 3.0) * 0.7 + 0.03) * m.sigma
+           : smoke ? 0 : float3(0.05, 0.09, 0.0) * m.sigma;
     return m;
 }
 
@@ -709,7 +745,7 @@ float4 volume(O i) : SV_Target {
         float R = bl[k * 3].w, t = bl[k * 3 + 1].x, seed = bl[k * 3 + 1].y;
         int kind = (int)bl[k * 3 + 1].z;
         float life = bl[k * 3 + 1].w;
-        if (kind == 1 || kind == 2) continue;  // the stun's and the EMP's are drawn over the picture alone
+        if (kind == 2) continue;  // the EMP's is drawn over the picture alone
         Shape sh = ShapeOf(R, t, life);
         // the volume's bounding ball, the point q is measured from, its unit, its extinction
         float3 cb, qc;
@@ -729,6 +765,14 @@ float4 volume(O i) : SV_Target {
             rbound = sqrt(er * er + unit * unit * 3.2) * 1.05;
             ext = 4.0 / unit;
             fade = smoothstep(0.0, 0.15, t) * (1 - smoothstep(life - 1.5, life, t));
+        } else if (kind == 1) {
+            // the stun's haze: a thin puff swelling fast from the flash, drifting apart over the next seconds
+            unit = R * (0.3 + 0.45 * (1 - exp(-t * 2.5)));
+            cb = qc = c + up * unit * 0.3;
+            rbound = unit * 1.8;
+            ext = 1.6 / unit;
+            fade = smoothstep(0.0, 0.08, t) * (1 - smoothstep(life - 2.4, life, t));
+            squash = float3(1, 1.3, 1);
         } else {
             bool smoke = kind == 5;
             unit = R * (0.35 + 0.65 * (1 - exp(-t * (smoke ? 0.9 : 0.7))));
@@ -757,7 +801,7 @@ float4 volume(O i) : SV_Target {
         }
         if (t1 <= t0) continue;
         // a cloud's steps fewer, as it fills the view from inside (the dither hides the coarser steps)
-        int steps = kind == 3 || kind == 5 ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : STEPS;
+        int steps = kind == 1 || kind == 3 || kind == 5 ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : STEPS;
         float dz = (t1 - t0) / steps;
         for (int st = 0; st < steps; st++) {
             float3 x = o + dir * (t0 + (st + dither) * dz);
@@ -771,7 +815,7 @@ float4 volume(O i) : SV_Target {
                 float3 lw = ToLevel(x - float3(cam[0].w, cam[1].w, cam[2].w));
                 m = NapalmAt(q, lw, t, seed, fade, unit, u, en);
             }
-            else m = CloudAt(q * squash, t, seed, kind == 5, fade, ext, ql);
+            else m = CloudAt(q * squash, t, seed, kind == 5, kind == 1, fade, ext, ql);
             if (m.sigma <= 0 && !any(m.emit > 0)) continue;
             float al = 1 - exp(-m.sigma * dz);
             light += trans * (m.scatter * al + m.emit * dz);
@@ -816,13 +860,19 @@ float3 Sparks(float2 pix, float w) {
     int n = (int)head.y;
     for (int s = 0; s < n; s++) {
         float4 e = sp[s * 2], m = sp[s * 2 + 1];
-        float pad = m.z * 3;
+        float pad = m.z * (m.w >= 4 ? 14 : 3);
         if (any(pix < min(e.xy, e.zw) - pad) || any(pix > max(e.xy, e.zw) + pad)) continue;
         float2 ab = e.zw - e.xy;
         float f = saturate(dot(pix - e.xy, ab) / max(dot(ab, ab), 1e-4));
         float d = length(pix - e.xy - ab * f);
         if (lerp(m.x, m.y, f) > w) continue;
-        if (m.w >= 2) {  // an electric arc: a white core in a blue glow
+        if (m.w >= 4) {  // a stun's glitter: a violet white fleck, a glint cross on its head as it twinkles
+            float g = m.w - 4;
+            float2 dp = abs(pix - e.zw);
+            float cr = exp(-dp.y / (m.z * 0.35) - dp.x / (m.z * 4.5)) + exp(-dp.x / (m.z * 0.35) - dp.y / (m.z * 4.5));
+            float3 col = lerp(float3(0.65, 0.5, 1.0), float3(1.0, 0.97, 1.0), g);
+            light += col * (exp(-d * d / (m.z * m.z * 0.8)) * 1.4 + cr * g * g * 0.9) * g;
+        } else if (m.w >= 2) {  // an electric arc: a white core in a blue glow
             float e2 = m.w - 2;
             light += (float3(0.45, 0.65, 1.0) * exp(-d * d / (m.z * m.z * 6)) * 0.7
                       + float3(0.9, 0.95, 1.0) * exp(-d * d / (m.z * m.z * 0.6)) * 1.5) * e2;
@@ -933,7 +983,7 @@ float4 effect(O i) : SV_Target {
     int n = (int)head.x;
 
     // what lies behind, bent by the shockwaves and the heat, lit by the flashes
-    float2 off = 0;
+    float2 off = 0, ca = 0;  // ca: a split of the colours, red one way and blue the other
     float3 flash = 0, add = 0, lava = 0, lava_crust = 0;
     float lava_cover = 0, cover_best = 0;
     float2 pix = uv / px.xy;
@@ -1019,7 +1069,10 @@ float4 effect(O i) : SV_Target {
                 float rs = R * 2.4 * (1 - exp(-ts * 2.6));
                 float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
                 float b1 = (dclose - rs) / (0.12 * R + 0.1 * rs);
-                if (tmax > tc - 0.15 * rs) off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
+                if (tmax > tc - 0.15 * rs) {
+                    off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
+                    ca += away / al * exp(-b1 * b1) * amp * 0.006 * nearby;
+                }
                 if (!far) {
                     float ds = (length(scene - c) - rs) / (0.06 * R + 0.04 * rs);
                     float ring = exp(-ds * ds) * amp;
@@ -1029,10 +1082,28 @@ float4 effect(O i) : SV_Target {
                     off += away / al * dg * exp(-dg * dg) * amp * 0.02 * vis;
                 }
             }
+            float pop = exp(-t * 9.0) * smoothstep(0.0, 0.015, t);
             if (!far) flash += float3(0.75, 0.65, 1.0) * exp(-t * 7.0) * smoothstep(0.0, 0.02, t) * 4.0 * Lit(scene, nrm, c, R);
             if (tmax > tc - R) {
                 float bd = dclose / (R * 0.6);
                 add += float3(0.8, 0.75, 1.0) * exp(-bd * bd * 2.0) * exp(-t * 6.0) * 0.8;
+            }
+            if (c.z < -1 && pop > 0.002) {
+                // the pop, as a lens takes it: a blinding core, a long flat streak and six rays, where its middle is
+                // in sight; near, a white veil over the whole view
+                float vis = Seen(c, cuv, R * 0.3);
+                float2 dp = (uv - cuv) / px.xy;
+                float rpx = R * abs(pr.x * vp.x) / frame.x / px.x / -c.z;
+                float sz = max(rpx * (0.2 + 0.5 * (1 - exp(-t * 30.0))), 2.0);
+                float r = length(dp);
+                float core = exp(-r * r / (sz * sz) * 2.0) * 2.5;
+                float streak = exp(-abs(dp.y) / (sz * 0.05) - abs(dp.x) / (sz * 6.0)) * 1.2;
+                float rays = pow(abs(cos(atan2(dp.y, dp.x) * 3.0 + seed)), 60.0) * exp(-r / (sz * 2.2)) * 0.8;
+                add += (float3(1.0, 0.97, 1.0) * core + float3(0.6, 0.55, 1.0) * streak + float3(0.85, 0.8, 1.0) * rays)
+                       * pop * vis;
+                float near = saturate(R * 2.0 / length(c));
+                float facing = saturate(1.2 - length(cuv - 0.5) * 1.4);
+                add += float3(0.95, 0.93, 1.0) * near * near * facing * vis * exp(-t * 4.0) * smoothstep(0.0, 0.02, t) * 1.5;
             }
         } else if (kind == 2) {
             // the EMP: a bubble of charge swelling out and holding, brightest at its outline as a thin shell seen edge
@@ -1140,6 +1211,10 @@ float4 effect(O i) : SV_Target {
     }
     add += Sparks(pix, w);
     float4 bg = a.SampleLevel(ls, uv + off, 0);
+    if (any(abs(ca) > 1e-5)) {
+        bg.r = a.SampleLevel(ls, uv + off + ca, 0).r;
+        bg.b = a.SampleLevel(ls, uv + off - ca, 0).b;
+    }
     bg.rgb += bg.rgb * flash;
     bg.rgb = lerp(bg.rgb, lava_crust, lava_cover) + lava;
     float4 v = Upsample(uv, w);
