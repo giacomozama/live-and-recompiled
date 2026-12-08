@@ -6447,6 +6447,16 @@ void VulkanBackend::FillViewsAndSamplers(const State& s, const DrawTextures& sta
     }
 }
 
+// A draw that writes depth and tests ALWAYS (the health chocolate, drawn over the finished picture) takes the pieces'
+// own order: the console let each later triangle land on the earlier ones, hidden faces over visible ones, a few
+// stray pixels at 480p and hairlines at the host's resolution. Here it tests less-or-equal against its own depth in
+// a slice of the range just past the near plane, which every pixel of the picture lies behind (nothing is drawn
+// that near), so it is still over the whole picture and the pieces hide each other as they should
+constexpr float kAlwaysDepthSlice = 1e-3f;
+bool AlwaysWritesDepth(const State& s) {
+    return s.rs[kRsZEnable] != 0 && SimpleState(s, kMZWriteEnable) != 0 && SimpleState(s, kMZFunc) == 0x207;
+}
+
 // viewport covers the target, the guest viewport is in the shader; scissor clips to it
 void VulkanBackend::ViewportScissorFor(const State& s, GuestExtent size, VkViewport& vp, VkRect2D& r) const {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
@@ -6473,7 +6483,7 @@ void VulkanBackend::ViewportScissorFor(const State& s, GuestExtent size, VkViewp
     x1 = std::clamp<int32_t>(x1, 0, int32_t(W));
     y1 = std::clamp<int32_t>(y1, 0, int32_t(H));
     // as SetViewport and SetScissor make them, moved by the draw's jitter
-    vp = {vx + jitter_[0], H + jitter_[1], vw, -H, 0, 1};
+    vp = {vx + jitter_[0], H + jitter_[1], vw, -H, 0, AlwaysWritesDepth(s) ? kAlwaysDepthSlice : 1.0f};
     r = {{x0, y0}, {uint32_t(std::max(x1 - x0, 0)), uint32_t(std::max(y1 - y0, 0))}};
 }
 
@@ -6498,7 +6508,7 @@ void VulkanBackend::SetDynamic(const PsoKey& k) {
     d.front = k.ccw && !points ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     d.zen = k.zen;
     d.zwrite = k.zwrite;
-    d.zfunc = Cmp(k.zfunc);
+    d.zfunc = Cmp(k.zen && k.zwrite && CmpIndex(k.zfunc) == 7 ? 0x203u : k.zfunc);  // ALWAYS: see AlwaysWritesDepth
     d.sten = k.sten;
     d.fail = StencilOp(k.sfail);
     d.pass = StencilOp(k.spass);
