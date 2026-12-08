@@ -99,6 +99,10 @@ constexpr uint64_t kFireKey = 0x5308e09bc79eed36ull;   // Level\Multiplayer\Expl
 constexpr uint64_t kSmokeKey = 0x3ad62b8a6af96536ull;  // Level\Multiplayer\explosionSmoke
 constexpr uint64_t kFlamesKey = 0xb347ea7d32eeff62ull; // Level\Multiplayer\flames, on stage 1 of the napalm's flames
 constexpr uint64_t kPuffKey = 0x222ae2770b26e443ull;   // globaleffects/dusty_inta, the gas's and smoke's puffs
+// shared_background/MPBeach_barbedwire, on stage 1 of the beaches' barbed wire (stage 0 its lightmap): the level's
+// blended pass draws it without writing depth (capture 154226_0, draws 0289-0294), so the volumes, marched to the
+// depth's surfaces, went on through it and covered it; while they are on it writes its depth where it is solid
+constexpr uint64_t kWireKey = 0x615a8d44a1aee30eull;
 constexpr float kGridX = 4, kGridY = 8;
 constexpr float kLife = 3.4f;       // seconds a blast is drawn
 // a frag grenade's blast wave's reach, in level units: grenade_alert.cpp's kNear, the range its warning shows at (the
@@ -982,6 +986,7 @@ O vs(uint id : SV_VertexID) {
     return o;
 }
 #define NOISE_CELLS 16.0
+static const float BAYER[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
 #define STEPS 34
 #define CLOUD_STEPS 16
 #define FLAME_STEPS 20  // the napalm's, through the slab its fire and smoke lie in
@@ -1279,7 +1284,10 @@ float4 volume(O i) : SV_Target {
     float3 up = normalize(float3(cam[0].y, cam[1].y, cam[2].y));
     float3 sun = normalize(ToView(float3(0.35, 1.0, 0.25)));
     float3 ql = ToLevel(sun);
-    float dither = frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))));
+    // where along its first step each ray starts: a 4x4 ordered pattern, which the upsample's four texel box averages out
+    // (the interleaved gradient noise before it showed as diagonal stripes, nothing over the frames evening it out)
+    uint2 bp = uint2(i.p.xy) & 3;
+    float dither = (BAYER[bp.y * 4 + bp.x] + 0.5) / 16.0;
     int n = (int)head.x;
     float trans = 1;
     float3 light = 0;
@@ -1432,24 +1440,78 @@ float DistAt(float2 uv) {
     float d = b.SampleLevel(ps, uv, 0).r;
     return d >= 0.9999999 ? 1e7 : ViewW(d);
 }
-// the volume's half size result at the pixel: its four nearest texels, each counted by how near the surface it was
-// marched to lies to this pixel's, so a body in front of a blast keeps a clean edge
-float4 Upsample(float2 uv, float w) {
+// the volume's half size result at the pixel: a box exactly four texels wide round it (5x5 texels, the outer ones
+// in part), which gives each of the march's 4x4 ordered starts the same share, so where the volume is smooth its
+// steps' error cancels out and leaves no grain. Where the box spans a surface's edge (its corners' or its middle's
+// surfaces not at this pixel's distance), each texel is counted by how near the surface it was marched to lies to this
+// pixel's, so a body in front of a blast keeps a clean edge
+float Box4(int k, float f) { return (k == 0 ? 1 - f : k == 4 ? f : 1) * 0.25; }
+// where along the ray (o + dir w, dir normalized) the blasts' volumes may begin and end: their bounding balls, a
+// little wider than the volume pass's own
+void VolumeSpan(float3 o, float3 dir, out float tin, out float tout) {
+    float3 up = normalize(float3(cam[0].y, cam[1].y, cam[2].y));
+    tin = 1e9;
+    tout = 0;
+    int n = (int)head.x;
+    for (int k = 0; k < n; k++) {
+        float3 c = bl[k * 3].xyz;
+        float R = bl[k * 3].w;
+        int kind = (int)bl[k * 3 + 1].z;
+        if (kind == 2) continue;  // the EMP: no volume
+        float3 cb = c;
+        float rr = 2.3 * R;
+        if (kind == 6) cb = c + up * R * FLARE_RISE, rr = 1.9 * R;
+        else if (kind == 0) cb = c + up * R * 0.7, rr = 2.6 * R;
+        else if (kind == 1) rr = 1.6 * R;
+        else if (kind == 4) rr = max(R, max(bl[k * 3 + 2].z, bl[k * 3 + 2].w)) * 1.3 + 200;
+        float3 oc = o - cb;
+        float bq = dot(oc, dir), disc = bq * bq - (dot(oc, oc) - rr * rr);
+        if (disc <= 0) continue;
+        float sq = sqrt(disc);
+        if (-bq + sq <= 0) continue;
+        tin = min(tin, max(-bq - sq, 0));
+        tout = max(tout, -bq + sq);
+    }
+}
+float4 Upsample(float2 uv, float w, float3 o, float3 dir, float tmax) {
     float2 g = uv * px.zw - 0.5;
     float2 b0 = floor(g), f = g - b0;
-    float4 sum = 0;
-    float wsum = 0;
-    for (int k = 0; k < 4; k++) {
-        float2 off = float2(k & 1, k >> 1);
+    float tol = max(w * 0.02, 1);
+    bool flat = true;
+    float zmin = 1e9;  // the nearest of the texels' surfaces looked at
+    for (int c = 0; c < 8; c++) {
+        float2 off = c < 4 ? float2(c & 1, c >> 1) : float2(c & 1 ? 2 : -2, c & 2 ? 2 : -2);
         float2 q = clamp(b0 + off, 0, px.zw - 1);
         float zq = DistAt((q + 0.5) / px.zw);
-        float wb = (off.x > 0 ? f.x : 1 - f.x) * (off.y > 0 ? f.y : 1 - f.y);
-        float wd = 1 / (1e-3 + abs(zq - w) / max(w * 0.04, 1));
-        float wt = wb * wd + 1e-6;
-        sum += vol.Load(int3(q, 0)) * wt;
-        wsum += wt;
+        zmin = min(zmin, zq);
+        flat = flat && abs(zq - w) <= tol;
     }
-    return sum / wsum;
+    float4 sum = 0;
+    float wsum = 0;
+    for (int y = 0; y < 5; y++)
+        for (int x = 0; x < 5; x++) {
+            float2 q = clamp(b0 + float2(x - 2, y - 2), 0, px.zw - 1);
+            float wt = Box4(x, f.x) * Box4(y, f.y);
+            if (wt <= 0) continue;
+            if (!flat) wt *= 1 / (1e-3 + abs(DistAt((q + 0.5) / px.zw) - w) / max(w * 0.04, 1));
+            sum += vol.Load(int3(q, 0)) * (wt + 1e-6);
+            wsum += wt + 1e-6;
+        }
+    float4 v = sum / wsum;
+    if (!flat && w < zmin - tol) {
+        // a body too thin for the half size march (barbed wire, a twig) in front of every texel's surface: they hold
+        // the volume past it too. Only the share of it between the eye and the body is kept, the volume taken as
+        // spread evenly along the ray from where the blasts' balls begin to where the texels' march ended
+        float tin, tout;
+        VolumeSpan(o, dir, tin, tout);
+        float k = tmax / max(w, 1e-3);  // view depth to distance along this ray
+        float tend = min(zmin * k, tout);
+        float a = tin < 1e8 ? saturate((tmax - tin) / max(tend - tin, 1)) : 0;
+        float T = saturate(v.a);
+        float Ta = pow(max(T, 1e-4), a);
+        v = float4(v.rgb * (T > 0.999 ? a : (1 - Ta) / (1 - T)), Ta);
+    }
+    return v;
 }
 
 
@@ -1932,7 +1994,7 @@ float4 effect(O i) : SV_Target {
     bg.rgb += bg.rgb * flash;
     bg.rgb = lerp(bg.rgb, lava_crust, lava_cover) + lava;
     bg.rgb = lerp(bg.rgb, can_col, can_cover);
-    float4 v = Upsample(uv, w);
+    float4 v = Upsample(uv, w, o, dir, tmax);
     return float4(bg.rgb * v.a + v.rgb + add * (0.4 + 0.6 * v.a), bg.a);
 }
 )";
@@ -1967,6 +2029,7 @@ void explosions::Init() {
     gpu::g_program_shading.push_back({.on = &g_hide_flames, .post = kHidePost, .texture_key = kFlamesKey,
                                       .texture_stage = 1});
     gpu::g_program_shading.push_back({.on = &g_hide_puffs, .post = kHidePost, .texture_key = kPuffKey});
+    gpu::g_program_shading.push_back({.on = &g_on, .surface_alpha = 0.5f, .texture_key = kWireKey, .texture_stage = 1});
     // the smoke flares' sprites, told from the program's others by their strong colour
     gpu::g_program_shading.push_back({.match = kSpriteMatch, .on = &g_hide_flares, .post = kFlareHidePost});
     gpu::g_texture_watch.push_back({.key = kFireKey, .seen = SeenFire, .frame = Frame, .regs = 0x5, .vertices = 4,
