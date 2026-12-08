@@ -1154,6 +1154,7 @@ void Wave(float3 c, float R, float rmax, float rate, float decay, float dur, flo
           float2 away, float al, inout float2 off, inout float3 add) {
     float rs = lerp(R * 0.3, rmax, 1 - exp(-t * rate));
     float amp = exp(-t * decay) * smoothstep(0.0, 0.02, t) * (1 - smoothstep(dur, dur * 1.4, t));
+    if (amp <= 0) return;  // gone: the rest of the blast's life costs nothing here
     float wd = 0.025 * R + 0.01 * rs;
     float reach = saturate(rmax * 1.5 / max(tc, 1));
     // a sharp front: the air piled up in a thin skin ahead, thinned out in a longer wake behind
@@ -1173,13 +1174,13 @@ void Wave(float3 c, float R, float rmax, float rate, float decay, float dur, flo
         add += rim * 0.9 * min(edge, 8.0) * 0.02 * amp;
         off += away / al * min(edge, 8.0) * 0.012 * amp * reach;
     }
-    if (!far) {
-        float ds = (length(scene - c) - rs) / (wd * 1.6);
+    float sd = length(scene - c) - rs;
+    float ds = sd / (wd * 1.6), dg = sd / wl;
+    if (!far && ds < 2.0 && (ds > -8.0 || dg > -3.0)) {  // only near its band: the depth and noise reads left out elsewhere
         float vis = amp * Seen(c, cuv, rs);
         float band = (ds > 0 ? exp(-ds * ds * 3.0) : exp(-ds * ds * 0.15)) * vis;  // sharp ahead, a trail
         float grit = 0.6 + 0.8 * vnoise(ToLevel(scene - c) / R * 3.0 + seed);
         add += dust * band * grit * 0.3;
-        float dg = (length(scene - c) - rs) / wl;
         off += away / al * dg * exp(-dg * dg) * vis * 0.03;
     }
 }
@@ -1228,7 +1229,7 @@ float4 effect(O i) : SV_Target {
                      scene, far, tmax, tc, dclose, cuv, away, al, off, add);
             }
             if (tc > 0 && tmax > tc - R) {  // round its middle, which is in front of the eye
-                if (big <= 0) {
+                if (big <= 0 && t < 0.7) {
                     float rs = R * (0.4 + t * 10.0);
                     float band = (dclose - rs) / (0.45 * R);
                     float shock = exp(-band * band) * exp(-t * 4.0) * step(t, 0.7) * nearby;
@@ -1237,8 +1238,10 @@ float4 effect(O i) : SV_Target {
                 float3 hc = c + up * (sh.rise + sh.rb * 0.6);
                 float hd = length(hc - o - dir * dot(hc - o, dir)) / (sh.rb * 1.4);
                 float haze = saturate(1 - hd) * smoothstep(0.0, 0.1, t) * exp(-t * 0.6) * sh.fade;
-                float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
-                off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * haze * 0.008;
+                if (haze > 0) {  // its noise read only where it shimmers
+                    float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
+                    off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * haze * 0.008;
+                }
                 // the fire's glare: a soft halo round the hot ball, as a lens blooms it
                 float3 bc = c + up * sh.rise;
                 float bd = length(bc - o - dir * dot(bc - o, dir)) / (sh.rb * 1.9);
@@ -1260,6 +1263,7 @@ float4 effect(O i) : SV_Target {
                 if (ts <= 0) continue;
                 float rs = R * 2.4 * (1 - exp(-ts * 2.6));
                 float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
+                if (amp < 0.01) continue;  // faded past seeing (some 2.3 s on)
                 float b1 = (dclose - rs) / (0.12 * R + 0.1 * rs);
                 if (tc > 0 && tmax > tc - 0.15 * rs) {
                     if (s > 0) off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
@@ -1384,8 +1388,10 @@ float4 effect(O i) : SV_Target {
             float3 hc = c + up * 120.0;
             if (tmax > dot(hc - o, dir) - rp) {
                 float hd = length(hc - o - dir * dot(hc - o, dir)) / (rp * 1.3);
-                float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
-                off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * saturate(1 - hd) * fade * 0.006;
+                if (hd < 1) {  // its noise read only where it shimmers
+                    float3 hn = float3(uv * frame.xy * 0.06, clk.x * 3.0 + k * 7.0);
+                    off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * (1 - hd) * fade * 0.006;
+                }
             }
             float flick = 0.75 + 0.25 * vnoise(float3(t * 11.0, k * 3.0, seed));
             if (!far) {
