@@ -19,6 +19,11 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <climits>
+#include <cstdlib>
+#include <mach-o/dyld.h>
+#endif
 #include "xbe/xbe.h"
 
 namespace dispatch {
@@ -199,8 +204,14 @@ void Relaunch(const char* exe) {
     std::_Exit(0);
 #else
     char self[4096] = {};
+#ifdef __APPLE__
+    uint32_t size = sizeof(self);
+    char real[PATH_MAX] = {};
+    std::string path = _NSGetExecutablePath(self, &size) == 0 ? std::string(realpath(self, real) ? real : self) : "";
+#else
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
     std::string path = std::string(self, n > 0 ? size_t(n) : 0);
+#endif
     path = path.substr(0, path.find_last_of('/') + 1) + exe;
     // as on Windows: the instance, system link port and join address kept, the ports given back for the new
     // process to bind

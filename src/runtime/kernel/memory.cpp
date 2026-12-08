@@ -14,8 +14,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <cstdio>
+#endif
 #endif
 
 namespace mem {
@@ -62,6 +66,26 @@ bool Init() {
     if (g_base) VirtualAlloc(g_base + kGpuRegisterBase, kGpuRegisterSize, MEM_COMMIT, PAGE_READWRITE);
     // the XACT audio engine polls MCPX APU registers the same way
     if (g_base) VirtualAlloc(g_base + kApuRegisterBase, kApuRegisterSize, MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__APPLE__)
+    // macOS: no memfd, and Apple Silicon's pages are 16 KB, larger than the guest's 4 KB, so protections can't follow
+    // the guest's commits. The whole space is mapped readable and writable up front (anonymous memory is only backed
+    // when touched) and Commit/Decommit keep the bookkeeping alone. Physical memory is a POSIX shared memory object,
+    // unlinked at once, mapped at both of its windows
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+    int fd = -1;
+    if (g_base) {
+        char name[64];
+        std::snprintf(name, sizeof name, "/lar-ram-%d", int(getpid()));
+        shm_unlink(name);
+        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) shm_unlink(name);
+    }
+    if (fd < 0 || ftruncate(fd, kPhysicalSize) ||
+        mmap(g_base + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(g_base + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+        g_base = nullptr;
+    if (fd >= 0) close(fd);
 #else
     void* p = mmap(reinterpret_cast<void*>(0x100000000ull), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
@@ -99,6 +123,8 @@ bool Commit(uint32_t va, uint32_t size) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
     }
+#elif defined(__APPLE__)
+    // already mapped readable and writable (Init); decommitted pages were zeroed
 #else
     if (mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE)) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
@@ -116,6 +142,15 @@ void Decommit(uint32_t va, uint32_t size) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
 #ifdef _WIN32
     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
+#elif defined(__APPLE__)
+    // zeroed as a fresh commit would be, page by page where it was committed; whole host pages inside are handed back
+    for (uint64_t p = first; p < end; p += kPage)
+        if (g_committed[size_t(p >> 12)]) std::memset(g_base + p, 0, kPage);
+    {
+        const uint64_t host = uint64_t(getpagesize());
+        const uint64_t lo = (uint64_t(first) + host - 1) & ~(host - 1), hi = end & ~(host - 1);
+        if (hi > lo) madvise(g_base + lo, size_t(hi - lo), MADV_FREE);
+    }
 #else
     madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
     mprotect(g_base + first, size_t(end - first), PROT_NONE);

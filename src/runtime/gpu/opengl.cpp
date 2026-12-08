@@ -64,7 +64,8 @@ namespace {
     X(LinkProgram) X(GetProgramiv) X(GetProgramInfoLog) X(DeleteProgram) X(UseProgram) X(DrawArrays)                  \
     X(DrawElementsBaseVertex) X(PatchParameteri) X(GenQueries) X(DeleteQueries) X(BeginQuery) X(EndQuery)             \
     X(GetQueryObjectuiv) X(Flush) X(FenceSync) X(ClientWaitSync) X(DeleteSync) X(ClipControl) X(DebugMessageCallback) \
-    X(BufferStorage)
+    X(BufferStorage) X(GetActiveUniform) X(GetUniformLocation) X(Uniform1i) X(GetActiveUniformBlockName)            \
+    X(UniformBlockBinding)
 namespace gl {
 #define XBE_GL_DECLARE(name) decltype(&::gl##name) name = nullptr;
 XBE_GL_FUNCTIONS(XBE_GL_DECLARE)
@@ -368,6 +369,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     std::thread::id owner_{};
     uint32_t glsl_version_ = 420;
     bool clip_control_ = true;
+    bool pack420_ = true;  // GLSL binding layouts (4.20 or ARB_shading_language_420pack); else set after linking
     bool stencil_texturing_ = false, s3tc_ = false, anisotropic_ = false;
     int ubo_align_ = 256;
     int vsync_ = -1;
@@ -544,7 +546,8 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         Stage out;
         out.hash = SourceHash(source, entry, profile) ^ (flip ? kFlipKey : 0);
         if (profile[0] == 'v') out.source = source;
-        const uint64_t key = out.hash ^ (uint64_t(glsl_version_) << 48) ^ (kGlslRevision << 40);
+        const uint64_t key = out.hash ^ (uint64_t(glsl_version_) << 48) ^ (kGlslRevision << 40) ^
+                             (pack420_ ? 0 : uint64_t(1) << 39);
         std::string glsl;
         if (auto it = shader_cache_.find(key); it != shader_cache_.end() && !it->second.empty()) {
             const auto& b = it->second;
@@ -560,7 +563,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             g_perf.shaders++;
             const auto start = std::chrono::steady_clock::now();
             std::string err;
-            if (!HlslToGlsl(source, entry, profile, glsl_version_, glsl, out.binds, err, flip)) {
+            if (!HlslToGlsl(source, entry, profile, glsl_version_, glsl, out.binds, err, flip, pack420_)) {
                 LOGE("opengl: shader %s/%s: %s", entry, profile, err.c_str());
                 return out;
             }
@@ -627,8 +630,34 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             p.binds.clear();
             return nullptr;
         }
+        if (!pack420_) BindByName(id);
         p.id = id;
         return &p;
+    }
+    // a program's samplers and uniform blocks bound as their names say (opengl_glsl.h: pack420 false)
+    void BindByName(GLuint id) {
+        gl::UseProgram(id);
+        bound_.program = id;
+        GLint count = 0;
+        gl::GetProgramiv(id, GL_ACTIVE_UNIFORMS, &count);
+        for (GLint i = 0; i < count; i++) {
+            char name[128] = {};
+            GLint size = 0;
+            GLenum type = 0;
+            gl::GetActiveUniform(id, GLuint(i), sizeof(name), nullptr, &size, &type, name);
+            const int unit = GlslBindingOf(name, 'u');
+            if (unit < 0) continue;
+            const GLint at = gl::GetUniformLocation(id, name);
+            if (at >= 0) gl::Uniform1i(at, unit);
+        }
+        count = 0;
+        gl::GetProgramiv(id, GL_ACTIVE_UNIFORM_BLOCKS, &count);
+        for (GLint i = 0; i < count; i++) {
+            char name[128] = {};
+            gl::GetActiveUniformBlockName(id, GLuint(i), sizeof(name), nullptr, name);
+            const int binding = GlslBindingOf(name, 'B');
+            if (binding >= 0) gl::UniformBlockBinding(id, GLuint(i), GLuint(binding));
+        }
     }
     Stage* PassStage(const char* source, const char* entry) {
         std::string name = std::string(entry) + '\n' + source;
@@ -1747,8 +1776,10 @@ public:
         const auto has = [&](const char* e) { return extensions.count(e) != 0; };
         const auto since = [&](GLint v) { return major > 4 || (major == 4 && minor >= v); };
         // GLSL 4.00 gets its binding and location layouts from these
-        if ((!since(2) && !has("GL_ARB_shading_language_420pack")) ||
-            (!since(1) && !has("GL_ARB_separate_shader_objects"))) {
+        // GLSL 4.00 gets its location layouts from ARB_separate_shader_objects; without 4.20's binding layouts
+        // (macOS: 4.1, no ARB_shading_language_420pack) the program binds its samplers and blocks by name
+        pack420_ = since(2) || has("GL_ARB_shading_language_420pack");
+        if (!since(1) && (!has("GL_ARB_separate_shader_objects") || !pack420_)) {
             LOGE("opengl: the driver lacks ARB_shading_language_420pack or ARB_separate_shader_objects");
             return false;
         }
@@ -1761,8 +1792,8 @@ public:
         s3tc_ = has("GL_EXT_texture_compression_s3tc");
         anisotropic_ = has("GL_EXT_texture_filter_anisotropic") || has("GL_ARB_texture_filter_anisotropic");
         glsl_version_ = since(2) ? 420 : since(1) ? 410 : 400;
-        LOGR("opengl: GLSL %u, clip control %s, stencil textures %s, S3TC %s", glsl_version_,
-             clip_control_ ? "yes" : "no", stencil_texturing_ ? "yes" : "no", s3tc_ ? "yes" : "no");
+        LOGR("opengl: GLSL %u%s, clip control %s, stencil textures %s, S3TC %s", glsl_version_,
+             pack420_ ? "" : " (bindings by name)", clip_control_ ? "yes" : "no", stencil_texturing_ ? "yes" : "no", s3tc_ ? "yes" : "no");
         {
             const char* e = diag::Env("XBE_GL_PERSISTENT");
             persistent_ = gl::BufferStorage && (major > 4 || (major == 4 && minor >= 4) || has("GL_ARB_buffer_storage")) &&

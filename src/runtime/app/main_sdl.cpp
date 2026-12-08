@@ -15,6 +15,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -643,6 +646,12 @@ const std::filesystem::path& ExePath() {
         wchar_t p[MAX_PATH];
         DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
         return n ? std::filesystem::path(p) : std::filesystem::path();
+#elif defined(__APPLE__)
+        char p[PATH_MAX] = {};
+        uint32_t size = sizeof(p);
+        if (_NSGetExecutablePath(p, &size) != 0) return std::filesystem::path();
+        char real[PATH_MAX] = {};
+        return std::filesystem::path(realpath(p, real) ? real : p);
 #else
         char p[PATH_MAX] = {};
         ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);

@@ -33,7 +33,7 @@ void GlslInit() {
 }
 
 bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
-                std::vector<Bind>& binds, std::string& err, bool flip) {
+                std::vector<Bind>& binds, std::string& err, bool flip, bool pack420) {
     const EShLanguage stage = LanguageOf(profile[0]);
     glslang::TShader sh(stage);
     const char* text = src.c_str();
@@ -72,7 +72,7 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         o.version = version;
         o.es = false;
         o.vulkan_semantics = false;
-        o.enable_420pack_extension = true;
+        o.enable_420pack_extension = pack420;
         // GLSL before 4.10 names stage inputs and outputs by location only with the extension
         o.separate_shader_objects = version < 410;
         // depth 0 to 1 and the rows are glClipControl's, without it the last vertex stage's (a geometry shader's
@@ -82,8 +82,11 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         c.set_common_options(o);
         const std::string suffix = std::string("_") + profile[0];
         const auto resources = c.get_shader_resources();
-        for (const auto& ub : resources.uniform_buffers)
-            c.set_name(ub.base_type_id, c.get_name(ub.base_type_id) + suffix);
+        for (const auto& ub : resources.uniform_buffers) {
+            std::string name = c.get_name(ub.base_type_id) + suffix;
+            if (!pack420) name = "B" + std::to_string(c.get_decoration(ub.id, spv::DecorationBinding)) + "_" + name;
+            c.set_name(ub.base_type_id, name);
+        }
         const uint32_t dummy = c.build_dummy_sampler_for_combined_images();
         c.build_combined_image_samplers();
         binds.clear();
@@ -118,6 +121,13 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         return false;
     }
     return true;
+}
+
+int GlslBindingOf(const char* name, char kind) {
+    if (!name || name[0] != kind || name[1] < '0' || name[1] > '9') return -1;
+    int n = 0, i = 1;
+    for (; name[i] >= '0' && name[i] <= '9'; i++) n = n * 10 + (name[i] - '0');
+    return name[i] == '_' ? n : -1;
 }
 
 const std::string& GlDepthBytesMultisampled() {

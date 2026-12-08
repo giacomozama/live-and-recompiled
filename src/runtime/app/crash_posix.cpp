@@ -1,8 +1,13 @@
 // The crash report everywhere but Windows (app/crash.cpp): the signal and where it hit, the host stack and every guest
-// thread, to the log. `addr2line -fiC -e Game <address>` names a host frame's line.
+// thread, to the log. `addr2line -fiC -e Game <address>` names a host frame's line
+// (`atos -o Game <address>` on macOS).
 #include <execinfo.h>
 #include <signal.h>
+#ifdef __APPLE__
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #include <unistd.h>
 
 #include <atomic>
@@ -60,6 +65,10 @@ void OnSignal(int sig, siginfo_t* info, void* uc) {
     unsigned long long ip = 0;
 #if defined(__x86_64__) && defined(__GLIBC__)
     ip = static_cast<ucontext_t*>(uc)->uc_mcontext.gregs[REG_RIP];
+#elif defined(__APPLE__) && defined(__aarch64__)
+    ip = uc ? static_cast<ucontext_t*>(uc)->uc_mcontext->__ss.__pc : 0;
+#elif defined(__APPLE__) && defined(__x86_64__)
+    ip = uc ? static_cast<ucontext_t*>(uc)->uc_mcontext->__ss.__rip : 0;
 #else
     (void)uc;
 #endif

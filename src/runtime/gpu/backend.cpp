@@ -21,7 +21,14 @@ void SetHdrAvailable(bool on) { g_hdr_available.store(on, std::memory_order_rela
 
 std::string RendererName() {
     const char* override_name = diag::Env("XBE_RENDERER");
+#ifdef __APPLE__
+    // macOS: OpenGL 4.1. Vulkan there is MoltenVK, which has no geometry shaders (the Vulkan renderer needs them);
+    // XBE_RENDERER=vulkan still asks for it
+    if (override_name && *override_name) return override_name;
+    return "opengl";
+#else
     return override_name && *override_name ? override_name : app::Get().renderer;
+#endif
 }
 
 // An unknown renderer name selects Vulkan. OpenGL everywhere, Windows can also select D3D11.

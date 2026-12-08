@@ -88,6 +88,12 @@ fs::path TextFontPath() {
 #ifdef _WIN32
     const wchar_t* windir = _wgetenv(L"WINDIR");
     return fs::path(windir && *windir ? windir : L"C:\\Windows") / L"Fonts" / L"trebucbd.ttf";
+#elif defined(__APPLE__)
+    // macOS ships Trebuchet MS; a copy beside the game (as Setup puts it on Linux) comes first
+    fs::path beside = app::ExeDir() / "fonts" / "Trebucbd.ttf";
+    std::error_code ec;
+    if (fs::exists(beside, ec)) return beside;
+    return "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf";
 #else
     return app::ExeDir() / "fonts" / "Trebucbd.ttf";
 #endif
