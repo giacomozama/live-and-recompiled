@@ -36,8 +36,9 @@
 // - the frag (MPGrenade): its fire quads' blast grown half as big again, and a blast wave racing out as far as the
 //   grenade warning's range: a lens round its outline, faintly pale edge on, a band of lit dust where it sweeps the surfaces;
 // - the stun (MPStun): a blinding violet white pop (a core, a long flat lens streak and rays, a white veil over the
-//   view when it is near and in sight), three shells of sound racing out, bending what lies behind their outlines,
-//   splitting its colours and sweeping pale violet rings over the surfaces they pass, a burst of glitter flung out
+//   view when it is near and in sight), a blast wave of sound (the frag's, violet) and two fainter shells after it
+//   racing out, bending what lies behind their outlines, splitting its colours and sweeping pale violet rings over
+//   the surfaces they pass, a burst of glitter flung out
 //   and fluttering down twinkling (streaks), and a thin lavender haze lit from within at first, lingering;
 // - the EMP (MPMag): a shell of charge swelling and holding, a flickering blue rim and light, a crackle where it meets
 //   the surfaces, and jagged arcs struck again 15 times a second (streaks, as the sparks);
@@ -1143,6 +1144,44 @@ float Lit(float3 scene, float3 nrm, float3 c, float R) {
     return att * (saturate(dot(nrm, to / max(dd, 1e-3))) * 0.8 + 0.2);
 }
 
+// a blast wave: a shell of shocked air racing out from c to rmax, slowing as it goes (rate), fading (decay, gone by
+// dur): a sharp front ahead and a longer wake behind, a strong lens round its outline, a faint rim where it is seen
+// edge on, and a band of dust kicked up and lit where it sweeps over the surfaces
+void Wave(float3 c, float R, float rmax, float rate, float decay, float dur, float3 rim, float3 dust, float t,
+          float seed, float3 o, float3 dir, float3 scene, bool far, float tmax, float tc, float dclose, float2 cuv,
+          float2 away, float al, inout float2 off, inout float3 add) {
+    float rs = lerp(R * 0.3, rmax, 1 - exp(-t * rate));
+    float amp = exp(-t * decay) * smoothstep(0.0, 0.02, t) * (1 - smoothstep(dur, dur * 1.4, t));
+    float wd = 0.025 * R + 0.01 * rs;
+    float reach = saturate(rmax * 1.5 / max(tc, 1));
+    // a sharp front: the air piled up in a thin skin ahead, thinned out in a longer wake behind
+    // the lens is wider than the skin, so it bends a band of what lies behind, not a line of it
+    float b1 = (dclose - rs) / wd;
+    float wl = 0.05 * R + 0.06 * rs;
+    float bw = (dclose - rs) / wl;
+    float lens = bw > 0 ? bw * exp(-bw * bw * 2.0) * 1.6 : bw * exp(-bw * bw * 0.3) * 0.6;
+    if (tc > 0 && tmax > tc - 0.15 * rs) {  // its outline lies at its middle's depth: none behind the eye
+        off += away / al * lens * amp * 0.035 * reach;
+        add += rim * exp(-b1 * b1 * 3.0) * amp * 0.05 * reach;  // its rim catching light
+    }
+    float xr = dclose / max(rs, 1);
+    float zr = sqrt(saturate(1 - xr * xr));
+    if (xr < 1 && tc > 0 && length(c - o) > rs && tmax > tc - zr * rs) {  // its front in front of the scene
+        float edge = xr * xr * xr * xr / max(zr, 0.08);
+        add += rim * 0.9 * min(edge, 8.0) * 0.02 * amp;
+        off += away / al * min(edge, 8.0) * 0.012 * amp * reach;
+    }
+    if (!far) {
+        float ds = (length(scene - c) - rs) / (wd * 1.6);
+        float vis = amp * Seen(c, cuv, rs);
+        float band = (ds > 0 ? exp(-ds * ds * 3.0) : exp(-ds * ds * 0.15)) * vis;  // sharp ahead, a trail
+        float grit = 0.6 + 0.8 * vnoise(ToLevel(scene - c) / R * 3.0 + seed);
+        add += dust * band * grit * 0.3;
+        float dg = (length(scene - c) - rs) / wl;
+        off += away / al * dg * exp(-dg * dg) * vis * 0.03;
+    }
+}
+
 float4 effect(O i) : SV_Target {
     float2 uv = i.uv;
     float3 o, dir, scene;
@@ -1183,37 +1222,8 @@ float4 effect(O i) : SV_Target {
                 // a frag's blast wave: a shell of shocked air racing out far past the fire, slowing as it goes, a
                 // strong lens round its outline, faintly pale where it is seen edge on, and a band of dust kicked up
                 // and lit where it sweeps over the surfaces
-                float rmax = R * big;
-                float rs = lerp(R * 0.3, rmax, 1 - exp(-t * 3.5));
-                float amp = exp(-t * 1.2) * smoothstep(0.0, 0.02, t) * (1 - smoothstep(1.0, 1.4, t));
-                float wd = 0.025 * R + 0.01 * rs;
-                float reach = saturate(rmax * 1.5 / max(tc, 1));
-                // a sharp front: the air piled up in a thin skin ahead, thinned out in a longer wake behind
-                // the lens is wider than the skin, so it bends a band of what lies behind, not a line of it
-                float b1 = (dclose - rs) / wd;
-                float wl = 0.05 * R + 0.06 * rs;
-                float bl = (dclose - rs) / wl;
-                float lens = bl > 0 ? bl * exp(-bl * bl * 2.0) * 1.6 : bl * exp(-bl * bl * 0.3) * 0.6;
-                if (tc > 0 && tmax > tc - 0.15 * rs) {  // its outline lies at its middle's depth: none behind the eye
-                    off += away / al * lens * amp * 0.035 * reach;
-                    add += float3(0.95, 0.95, 0.92) * exp(-b1 * b1 * 3.0) * amp * 0.05 * reach;  // its rim catching light
-                }
-                float xr = dclose / max(rs, 1);
-                float zr = sqrt(saturate(1 - xr * xr));
-                if (xr < 1 && tc > 0 && length(c - o) > rs && tmax > tc - zr * rs) {  // its front in front of the scene
-                    float edge = xr * xr * xr * xr / max(zr, 0.08);
-                    add += float3(0.85, 0.84, 0.82) * min(edge, 8.0) * 0.02 * amp;
-                    off += away / al * min(edge, 8.0) * 0.012 * amp * reach;
-                }
-                if (!far) {
-                    float ds = (length(scene - c) - rs) / (wd * 1.6);
-                    float vis = amp * Seen(c, cuv, rs);
-                    float band = (ds > 0 ? exp(-ds * ds * 3.0) : exp(-ds * ds * 0.15)) * vis;  // sharp ahead, a trail
-                    float grit = 0.6 + 0.8 * vnoise(ToLevel(scene - c) / R * 3.0 + seed);
-                    add += float3(1.0, 0.82, 0.6) * band * grit * 0.3;
-                    float dg = (length(scene - c) - rs) / wl;
-                    off += away / al * dg * exp(-dg * dg) * vis * 0.03;
-                }
+                Wave(c, R, R * big, 3.5, 1.2, 1.0, float3(0.95, 0.95, 0.92), float3(1.0, 0.82, 0.6), t, seed, o, dir,
+                     scene, far, tmax, tc, dclose, cuv, away, al, off, add);
             }
             if (tc > 0 && tmax > tc - R) {  // round its middle, which is in front of the eye
                 if (big <= 0) {
@@ -1237,8 +1247,12 @@ float4 effect(O i) : SV_Target {
                 flash += float3(1.0, 0.55, 0.22) * strength * Lit(scene, nrm, c, R);
             }
         } else if (kind == 1) {
-            // the stun: three shells of sound racing out, each bending what lies behind its outline and sweeping a
-            // pale violet ring over the surfaces it passes through; a violet white flash and glare at its start
+            // the stun: a blast wave of sound racing out, the frag's with a pale violet rim and a violet band where it
+            // sweeps the surfaces, and two fainter shells after it, each bending what lies behind its outline and
+            // sweeping a pale violet ring over the surfaces it passes through; all three split the colours round
+            // their outlines; a violet white flash and glare at its start
+            Wave(c, R, R * 2.4, 2.6, 1.6, 1.2, float3(0.85, 0.8, 1.0), float3(0.7, 0.6, 1.0), t, seed, o, dir, scene,
+                 far, tmax, tc, dclose, cuv, away, al, off, add);
             for (int s = 0; s < 3; s++) {
                 float ts = t - 0.11 * s;
                 if (ts <= 0) continue;
@@ -1246,10 +1260,10 @@ float4 effect(O i) : SV_Target {
                 float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
                 float b1 = (dclose - rs) / (0.12 * R + 0.1 * rs);
                 if (tc > 0 && tmax > tc - 0.15 * rs) {
-                    off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
+                    if (s > 0) off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
                     ca += away / al * exp(-b1 * b1) * amp * 0.006 * nearby;
                 }
-                if (!far) {
+                if (!far && s > 0) {  // the first's is the wave's
                     float ds = (length(scene - c) - rs) / (0.06 * R + 0.04 * rs);
                     float ring = exp(-ds * ds) * amp;
                     float vis = Seen(c, cuv, rs);
