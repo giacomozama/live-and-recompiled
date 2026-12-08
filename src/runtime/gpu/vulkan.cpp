@@ -1197,6 +1197,9 @@ private:
     void Fsr3Reactive();
     void ApplyPost(Target& t);
     void OutlinesAgain();
+    void SmaaAgain(Target& t);
+    bool choc_drawn_ = false;  // a depth-writing ALWAYS draw (the health chocolate) after the effects: SmaaAgain
+    Surface choc_zs_{};
     ImageRef outline_tmp_;  // OutlinesAgain's copy of the frame
     // the ambient occlusion, first of the effects: the view and depth of the frame's 3D draws (g_view_constants), a
     // draw that reads the frame (the title's bloom and depth of field take their copies so), and the passes
@@ -7235,6 +7238,13 @@ void VulkanBackend::TrackPost(const State& s, bool flat, bool can_copy) {
         if (post_done_ && !flat) post_trace_.solid_after++;
     }
     if (post_done_ && hdr_3d_rt_) HdrTrack(s, flat);
+    if (post_done_ && !flat && s.zs.header && AlwaysWritesDepth(s)) {
+        Target* ct = FindTarget(s.rt, false);  // post_rt_ is a target's own data, not the draw's raw surface
+        if (ct && ct->data == post_rt_) {
+            choc_drawn_ = true;
+            choc_zs_ = s.zs;
+        }
+    }
     // the motion pass's depth, kept this picture already: 3D onto the frame after it takes it again at the next 2D
     // draw onto the frame (KeepMotionDepth)
     if (motion_z_ && MotionOn() && motion_[pic_slot_ % kMaxGen].taken == presents_ + 1 && s.rt.data == motion_rs_.data) {
@@ -9691,6 +9701,60 @@ void VulkanBackend::OutlinesAgain() {
     same_state_ = false;
 }
 
+// the health chocolate is drawn over the finished picture, after the SMAA: its edges again, only round the pixels it
+// wrote to depth (its slice, AlwaysWritesDepth), so the 2D's text keeps its own edges
+void VulkanBackend::SmaaAgain(Target& t) {
+    const app::Settings& set = app::Get();
+    Target* z = FindTarget(choc_zs_, true);
+    if (!set.smaa || upscale_ || !z || !z->res || !z->res->depth_view || z->w != t.w || z->h != t.h || !t.res ||
+        !EnsureSmaaTextures())
+        return;
+    for (size_t i : {size_t(0), size_t(2), size_t(3)}) {
+        ImageRef& im = post_tmp_[i];
+        if (im && im->w == t.w && im->h == t.h && im->format == t.fmt) continue;
+        if (im) Retire(im);
+        im = NewImage({.fmt = t.fmt, .w = t.w, .h = t.h,
+                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!im) return;
+    }
+    FlushRun();
+    EndRendering();
+    if (cap_) fprintf(cap_, "     note SMAA again over %08X round the chocolate's depth of %08X\n", t.data, z->data);
+    ResolveSamples(t);
+    ResolveSamples(*z);
+    Transition(*t.res, kSrc);
+    Transition(*post_tmp_[0], kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {t.w, t.h, 1};
+    vkCmdCopyImage(cmd_, t.res->image, kSrc, post_tmp_[0]->image, kDst, 1, &r);
+    WriteRes(t, true);
+    t.drawn = true;
+    const float p[8] = {1.0f / t.w, 1.0f / t.h, float(t.w), float(t.h), 0, 0, 0, 0};
+    Image& src = *post_tmp_[0];
+    Image& edges = *post_tmp_[2];
+    Image& weights = *post_tmp_[3];
+    Transition(src, kRead);
+    Transition(*z->res, kRead);
+    ClearWhole(edges);  // the edge pass discards where it finds none
+    VkImageView v0[3] = {src.view, z->res->depth_view, VK_NULL_HANDLE};
+    Pass(SmaaHlsl(3), "edges", t.fmt, edges, t.w, t.h, v0, p, -1);
+    Transition(edges, kRead);
+    VkImageView v1[3] = {edges.view, smaa_area_->view, smaa_search_->view};
+    Pass(SmaaHlsl(1), "weights", t.fmt, weights, t.w, t.h, v1, p, -1);
+    Transition(*smaa_area_, kRead);
+    Transition(*smaa_search_, kRead);
+    Transition(weights, kRead);
+    VkImageView v2[3] = {src.view, weights.view, VK_NULL_HANDLE};
+    Pass(SmaaHlsl(2), "blend", t.fmt, *t.res, t.w, t.h, v2, p, -1);
+    bound_rt_ = bound_ds_ = nullptr;
+    kept_.ok = false;
+    same_state_ = false;
+}
+
 // PausePicture(true): the frame target's picture as the 2D comes to draw over it, once, into pause_pic_
 void VulkanBackend::KeepPause(Target& t) {
     if (!pause_keep_ || !t.res) return;
@@ -11073,6 +11137,7 @@ void VulkanBackend::FinishFront(Target& t, ImageRef* mask, ImageRef* copy, int s
         ApplyPost(t);
         KeepPause(t);
     }
+    if (choc_drawn_ && post_rt_ == t.data) SmaaAgain(t);
     if (pause_keep_) {  // no 3D on the frame target this picture: nothing kept, the pause writes nothing back
         pause_keep_ = false;
         if (cap_) fprintf(cap_, "     note pause picture not kept: no 3D on the frame\n");
@@ -11110,6 +11175,7 @@ void VulkanBackend::EndPicture() {
     fsr_solid_since_ = fsr_gave_up_ = false;
     post_rt_ = 0;
     post_done_ = false;
+    choc_drawn_ = false;
     occlusion_done_ = world_done_ = view_ok_ = many_views_ = false;
     motion_z_ = false;
     motion_late_ = motion_blocked_ = false;

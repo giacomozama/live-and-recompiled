@@ -519,6 +519,15 @@ O vs(uint id : SV_VertexID) {
 }
 #ifdef SMAA_EDGES
 float4 edges(O i) : SV_Target {
+#ifdef SMAA_MASKED
+    // only round what the depth marks (within 2 pixels of a pixel written in the slice just past the near plane)
+    bool near = false;
+    int2 at = int2(i.p.xy), last = int2(px.zw) - 1;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
+            near = near || depthTex.Load(int3(clamp(at + int2(x, y), 0, last), 0)) < 1.5e-3;
+    if (!near) discard;
+#endif
     float4 off[3];
     SMAAEdgeDetectionVS(i.uv, off);
     return float4(SMAALumaEdgeDetectionPS(i.uv, off, 0u), 0, 0);
@@ -543,17 +552,21 @@ float4 blend(O i) : SV_Target {
 
 // SMAA's pass 0 edges (colorTex at t0), 1 blending weights (edgesTex, areaTex, searchTex at t0 to t2), 2 neighbourhood
 // blending (colorTex, blendTex at t0 and t1); the names a pass doesn't read, its functions' all the same, sit at t3
+// pass 3: pass 0 only where the depth (t1) holds a pixel in the slice the health chocolate draws in (SmaaAgain)
 inline const char* SmaaHlsl(int pass) {
-    static const std::array<std::string, 3> src = [] {
+    static const std::array<std::string, 4> src = [] {
         const char* names[] = {"colorTex", "edgesTex", "areaTex", "searchTex", "blendTex", "tex", "predicationTex",
                                "depthTex", "velocityTex", "currentColorTex", "previousColorTex"};
-        const std::vector<std::string> used[3] = {{"colorTex"}, {"edgesTex", "areaTex", "searchTex"},
-                                                  {"colorTex", "blendTex"}};
-        const char* defines[3] = {"#define SMAA_EDGES\n", "#define SMAA_WEIGHTS\n", "#define SMAA_BLEND\n"};
-        std::array<std::string, 3> out;
-        for (size_t p = 0; p < 3; p++) {
+        const std::vector<std::string> used[4] = {{"colorTex"}, {"edgesTex", "areaTex", "searchTex"},
+                                                  {"colorTex", "blendTex"}, {"colorTex"}};
+        const char* defines[4] = {"#define SMAA_EDGES\n", "#define SMAA_WEIGHTS\n", "#define SMAA_BLEND\n",
+                                  "#define SMAA_EDGES\n#define SMAA_MASKED\n"};
+        std::array<std::string, 4> out;
+        for (size_t p = 0; p < 4; p++) {
             std::string g = defines[p];
+            if (p == 3) g += "Texture2D<float> depthTex : register(t1);\n";
             for (const char* n : names) {
+                if (p == 3 && std::string(n) == "depthTex") continue;
                 auto at = std::find(used[p].begin(), used[p].end(), n);
                 size_t reg = at == used[p].end() ? 3 : size_t(at - used[p].begin());
                 g += "Texture2D " + std::string(n) + " : register(t" + std::to_string(reg) + ");\n";
