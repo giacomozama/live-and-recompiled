@@ -11,8 +11,9 @@
 // the pixel is from the quad's middle in quad widths and, by how fast v changes, in host pixels; a core whiter than the
 // colour of the picture's width but never under about a host pixel and a half across, and a glow round it of the
 // picture's falloff, never narrower than a pixel or two, fading out before the quad's edges. Solid along the beam. The
-// quad, its depth test and its ends are the game's. Its green and red follow team_colors (display::g_team_colors):
-// with Blue / orange, blue and orange, as the solid ones player_tags.cpp gives the markers.
+// quad, its depth test and its ends are the game's. Single player's beams (white
+// vertices, a red picture: F3 capture 162919_0) are always red; multiplayer's carry the team's colour in the vertices
+// (red / green) and follow team_colors (display::g_team_colors): with Blue / orange, orange and blue.
 #include "common/lasers.h"
 
 #include <cstdint>
@@ -39,14 +40,20 @@ constexpr const char* kPost = R"(
     float lglow = 0.45 * exp(-ld / max(1.5, 0.2 / lg)) * saturate((0.5 - lx) * 10);
     float la = 1 - (1 - lcore) * (1 - lglow);
     float3 lc = saturate(v0.rgb);
+    // multiplayer beams carry their team's colour in the vertices; single player's are white (the red is the picture's)
+    if (min(lc.r, min(lc.g, lc.b)) > 0.7) lc = float3(1, 0.04, 0);
     // team_colors Blue / orange (xc.w its value / 100): the game's green and red as the other team colours' solid ones
-    if (xc.w > 0.005) {
+    else if (xc.w > 0.005) {
         if (lc.g > 0.6 && lc.r < 0.5) lc = float3(0x28, 0x8C, 0xFF) / 255.0;
         else if (lc.r > 0.6 && lc.g < 0.5) lc = float3(0xFF, 0x94, 0x00) / 255.0;
     }
     float3 lrgb = (lerp(lc, 1, 0.55) * lcore + lc * lglow * (1 - lcore)) / max(la, 1e-4);
     la *= saturate(v0.a);
-    if (la < 1.0 / 255) discard;
+    // dither the alpha: the glow's tail spans a few dozen of the 8 bit levels, which shows as bands
+    float ln = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
+    float ln2 = frac(52.9829189 * frac(dot(i.pos.xy + 17.0, float2(0.06711056, 0.00583715))));
+    la = saturate(la + (ln + ln2 - 1.0) / 255.0);
+    if (la < 0.5 / 255) discard;
     outc = float4(saturate(lrgb), la);
 )";
 
