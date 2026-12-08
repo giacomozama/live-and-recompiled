@@ -65,7 +65,7 @@
 
         FfxFloat32x2    minMaxLuminance;
         FfxFloat32      fTanHalfFOV;
-        FfxInt32        _pad1;
+        FfxFloat32      fInterpolationFactor;  // xbe: where between the two pictures this one is, 0.5 the SDK's
 
         FfxFloat32x2    fJitter;
         FfxFloat32x2    fMotionVectorScale;
@@ -161,6 +161,11 @@
     FfxFloat32x3 GetDebugBarColor()
     {
         return cbFI.debugBarColor;
+    }
+
+    FfxFloat32 InterpolationFactor()
+    {
+        return cbFI.fInterpolationFactor;
     }
 
     FfxFloat32 TanHalfFoV()

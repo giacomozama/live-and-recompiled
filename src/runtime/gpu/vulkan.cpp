@@ -2253,9 +2253,9 @@ private:
     // whether it is the upscaler of the frame's pictures rather than DLSS, and when the last pictures were upscaled
     std::unique_ptr<fsr3::Upscaler> fsr3_;
     bool fsr3_on_ = false;
-    // FSR 3's frame generation (app::Settings::frame_generator "fsr3", frame_generation 2): on for the frames to come
+    // FSR 3's frame generation (app::Settings::frame_generator "fsr3", frame_generation 2 to 4): on for the frames to come
     // (UpdateFrameGen), its pictures the frame's own and the one before (fg_prev_, a copy of what the frame before
-    // showed), the picture between in fg_out_; fg_made_ the sizes it was made for (render, display) and fg_reset_ no
+    // showed), the pictures between in fg_outs_; fg_made_ the sizes it was made for (render, display) and fg_reset_ no
     // picture before this one
     std::unique_ptr<fsr3::FrameGenerator> fg_;
     bool fg_on_ = false, fg_ready_ = false, fg_reset_ = true, fg_failed_ = false;
@@ -2263,7 +2263,9 @@ private:
     // (fg_made_ngx_, in fg_made_fmt_), and NGX's refusal (dg_failed_)
     bool fg_ngx_ = false, fg_made_ngx_ = false, dg_failed_ = false;
     VkFormat fg_made_fmt_ = VK_FORMAT_UNDEFINED;
-    ImageRef fg_prev_, fg_out_, fg_mix_;
+    ImageRef fg_prev_;
+    std::array<ImageRef, fsr3::kMaxBetween> fg_outs_, fg_mixs_;  // the pictures between, and with the HUD over them
+    uint32_t fg_between_ = 1;  // how many it makes: frame_generation less one
     Image* fg_raw_ = nullptr;  // this Present's upscaled 3D without the HUD (Upscale), when it made one
     std::chrono::steady_clock::time_point fg_last_{};
     std::array<uint32_t, 4> fg_made_{};
@@ -9128,7 +9130,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
 // started and asked whether it has frame generation here
 void VulkanBackend::UpdateFrameGen() {
     const app::Settings& set = app::Get();
-    const bool usable = set.frame_generation == 2 && swap_ && !minimised_ && !cap_;
+    const bool usable = set.frame_generation >= 2 && set.frame_generation <= 1 + fsr3::kMaxBetween && swap_ && !minimised_ && !cap_;
     bool want = usable && set.frame_generator == "fsr3" && fg_ && !fg_failed_;
     if (want && !fg_ready_) {
         fg_ready_ = fg_->Prepare();
@@ -9141,13 +9143,21 @@ void VulkanBackend::UpdateFrameGen() {
     bool ngx = false;
     if (usable && set.frame_generator == "dlss" && dlss_ && dlss_device_ && !dg_failed_) {
         ngx = EnsureNgx() && dlss_->fg_available();
+        if (ngx) g_dlssg_between = dlss_->fg_max_between();
         if (!ngx) {
             dg_failed_ = true;
             g_dlssg_state = 2;
             LOGR("frame generation: DLSS isn't available here (the dlss lines above say why)");
         }
     }
+    // (NGX makes as many between as its GPU allows: more asked for and the game's own drawing takes over)
+    if (ngx && set.frame_generation - 1 > uint32_t(dlss_->fg_max_between())) ngx = false;
     want = want || ngx;
+    const uint32_t between = want ? set.frame_generation - 1 : 1;
+    if (between != fg_between_) {
+        fg_between_ = between;
+        fg_reset_ = true;
+    }
     if (want != fg_on_ || (want && ngx != fg_ngx_)) {
         fg_on_ = want;
         fg_ngx_ = want && ngx;
@@ -9218,13 +9228,16 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
     }
     // (NGX's picture between is in the picture's own format)
     const VkFormat out_fmt = fg_ngx_ ? base->format : VK_FORMAT_R8G8B8A8_UNORM;
-    if (!fg_out_ || fg_out_->w != cur.w || fg_out_->h != cur.h || fg_out_->format != out_fmt) {
-        if (fg_out_) Retire(fg_out_);
-        fg_out_ = NewImage({.fmt = out_fmt, .w = cur.w, .h = cur.h,
-                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT});
-        if (!fg_out_) return false;
+    const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
+    for (uint32_t k = 0; k < between; k++) {
+        ImageRef& out = fg_outs_[k];
+        if (out && out->w == cur.w && out->h == cur.h && out->format == out_fmt) continue;
+        if (out) Retire(out);
+        out = NewImage({.fmt = out_fmt, .w = cur.w, .h = cur.h,
+                        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!out) return false;
     }
     bool made = false;
     if (moved && EnsureFrameGen(m.depth->w, m.depth->h, cur.w, cur.h, base->format)) {
@@ -9235,7 +9248,7 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
         Image& depth = *m.depth;
         Image& motion = *m.velocity;
         for (Image* im : {base, fg_prev_.get(), &depth, &motion}) Transition(*im, kRead);
-        Transition(*fg_out_, VK_IMAGE_LAYOUT_GENERAL);
+        for (uint32_t k = 0; k < between; k++) Transition(*fg_outs_[k], VK_IMAGE_LAYOUT_GENERAL);
         Barrier();
         auto image = [](Image& im, VkImageAspectFlags aspect, VkImageView view) {
             return XbeDlssImage{im.image, view, im.format, aspect, im.w, im.h};
@@ -9245,7 +9258,8 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
         g.current = image(*base, VK_IMAGE_ASPECT_COLOR_BIT, base->view);
         g.depth = image(depth, VK_IMAGE_ASPECT_DEPTH_BIT, depth.Sampled());
         g.motion = image(motion, VK_IMAGE_ASPECT_COLOR_BIT, motion.view);
-        g.output = image(*fg_out_, VK_IMAGE_ASPECT_COLOR_BIT, fg_out_->view);
+        g.count = between;
+        for (uint32_t k = 0; k < between; k++) g.output[k] = image(*fg_outs_[k], VK_IMAGE_ASPECT_COLOR_BIT, fg_outs_[k]->view);
         const std::array<float, 2> jitter = Jitter(slots[0]);
         g.jitter[0] = jitter[0];
         g.jitter[1] = jitter[1];
@@ -9265,7 +9279,7 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
             x.color = g.current;
             x.depth = g.depth;
             x.motion = g.motion;
-            x.output = g.output;
+            x.count = between;
             const float A = cam.depth_to_view[0], B = cam.depth_to_view[1], vx = cam.depth_to_view[2], vy = cam.depth_to_view[3];
             float n = 1.0f, f = 10000.0f;
             if (std::fabs(A) > 1e-9f && A < 1.0f && B != 0) {
@@ -9284,7 +9298,12 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
             x.fov_y = 2.0f * std::atan(vy);
             x.aspect = vx / std::max(vy, 1e-6f);
             x.reset = g.reset;
-            made = dlss_->fg_evaluate(cmd_, &x) != 0;
+            made = true;
+            for (uint32_t k = 0; k < between && made; k++) {
+                x.output = g.output[k];
+                x.index = k + 1;
+                made = dlss_->fg_evaluate(cmd_, &x) != 0;
+            }
         } else {
             made = fg_->Run(cmd_, g);
         }
@@ -9319,46 +9338,56 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
             LOGR("frame generation: %s", b);
         }
     }
+    std::vector<Image*> between_shows;
     if (made && color && (mix || native)) {
         const bool split = mix && !hud.whole;
-        if (!fg_mix_ || fg_mix_->w != cur.w || fg_mix_->h != cur.h || fg_mix_->format != mix_fmt) {
-            if (fg_mix_) Retire(fg_mix_);
-            fg_mix_ = NewImage({.fmt = mix_fmt, .w = cur.w, .h = cur.h,
-                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
-        }
-        if (fg_mix_) {
-            for (Image* im : {fg_out_.get(), color}) Transition(*im, kRead);
+        for (uint32_t k = 0; k < between && made; k++) {
+            ImageRef& fg_mix = fg_mixs_[k];
+            Image& fg_out = *fg_outs_[k];
+            if (!fg_mix || fg_mix->w != cur.w || fg_mix->h != cur.h || fg_mix->format != mix_fmt) {
+                if (fg_mix) Retire(fg_mix);
+                fg_mix = NewImage({.fmt = mix_fmt, .w = cur.w, .h = cur.h,
+                                   .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
+            }
+            if (!fg_mix) {
+                made = false;
+                break;
+            }
+            for (Image* im : {&fg_out, color}) Transition(*im, kRead);
             if (split) Transition(*mask, kRead);
-            const VkImageView views[3] = {fg_out_->view, color->Sampled(), split ? mask->view : fg_out_->view};
+            const VkImageView views[3] = {fg_out.view, color->Sampled(), split ? mask->view : fg_out.view};
             float p[8] = {1.0f / float(cur.w), 1.0f / float(cur.h), float(color->w), float(color->h), 0,
                           native ? 1.0f : 0.0f};
-            Pass(kHudApartHlsl, "hudmix", fg_mix_->format, *fg_mix_, fg_mix_->w, fg_mix_->h, views, p, -1);
+            Pass(kHudApartHlsl, "hudmix", fg_mix->format, *fg_mix, fg_mix->w, fg_mix->h, views, p, -1);
             if (native) {
                 bool drawn = false;
-                if (BeginHud(hud, slots[0], fg_mix_)) {
+                if (BeginHud(hud, slots[0], fg_mix)) {
                     drawn = hud_draw_(hud_self_, slots[0], hud.from, hud.total, hud.whole);
                     EndHud();
                 }
                 if (!drawn) {
                     p[5] = 0;
                     p[6] = split && !hud.first ? 0.0f : 1.0f;
-                    Transition(*fg_out_, kRead);
-                    Pass(kHudApartHlsl, "hudmix", fg_mix_->format, *fg_mix_, fg_mix_->w, fg_mix_->h, views, p, -1);
+                    Transition(fg_out, kRead);
+                    Pass(kHudApartHlsl, "hudmix", fg_mix->format, *fg_mix, fg_mix->w, fg_mix->h, views, p, -1);
                 }
             }
-            Transition(*fg_mix_, kRead);
-            shows.insert(shows.begin(), fg_mix_.get());
-        } else {
-            made = false;
+            Transition(*fg_mix, kRead);
+            between_shows.push_back(fg_mix.get());
         }
     } else if (made) {
-        Transition(*fg_out_, kRead);
-        shows.insert(shows.begin(), fg_out_.get());
+        for (uint32_t k = 0; k < between; k++) {
+            Transition(*fg_outs_[k], kRead);
+            between_shows.push_back(fg_outs_[k].get());
+        }
+    }
+    if (made) {
+        shows.insert(shows.begin(), between_shows.begin(), between_shows.end());
     }
     if (!made) {
         shows.insert(shows.begin(), &cur);  // its own again
     }
-    masks.insert(masks.begin(), masks.empty() ? nullptr : masks[0]);
+    masks.insert(masks.begin(), made ? between : 1, masks.empty() ? nullptr : masks[0]);
     return true;
 }
 
@@ -12354,10 +12383,11 @@ void VulkanBackend::Present(const Surface& front) {
     bool fg_made = false;
     if (fg_on_ && !MotionView() && sources.size() == 1) fg_made = FrameGenerate(shows, masks, copies, sources, slots);
     if (fg_made) {
-        pictures.insert(pictures.begin(), VK_NULL_HANDLE);
-        notes.insert(notes.begin(), "FSR 3's picture between");
-        spacing = 0.5;
-        gen_step_ = 0.5;
+        const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
+        pictures.insert(pictures.begin(), between, VK_NULL_HANDLE);
+        notes.insert(notes.begin(), between, fg_ngx_ ? "DLSS's picture between" : "FSR 3's picture between");
+        spacing = 1.0 / double(between + 1);
+        gen_step_ = spacing;
     }
     g_perf.p_dlss += PerfLap(perf_t);
     // kept past a remade target or frame generation's pictures going, for Redisplay; the one before goes with this

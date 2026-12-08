@@ -27,7 +27,8 @@ void setupFrameinterpolationResources(FfxInt32x2 iPxPos)
 {
     // Update reset counters
     StoreCounter(COUNTER_SPD, 0);
-    if (all(FFX_EQUAL(iPxPos, FfxInt32x2(0, 0))))
+    // (xbe: not for the second picture made from the same two: bit 31 of the dispatch flags)
+    if (all(FFX_EQUAL(iPxPos, FfxInt32x2(0, 0))) && (GetDispatchFlags() & 0x80000000u) == 0)
     {
         if(Reset() || HasSceneChanged()) {
             StoreCounter(COUNTER_FRAME_INDEX_SINCE_LAST_RESET, 0);

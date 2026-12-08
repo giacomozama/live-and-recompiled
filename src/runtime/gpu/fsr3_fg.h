@@ -13,12 +13,18 @@ struct VmaAllocator_T;
 
 namespace gpu::fsr3 {
 
-// a picture to make: previous and current, the pictures shown (display size, read only: SHADER_READ_ONLY_OPTIMAL),
-// the current one's depth and motion at the render size (read only, as the upscaler's Evaluate), and an output at the
-// display size (GENERAL, a storage image, RGBA8) for the one between. jitter, motion_scale, depth_to_view,
-// meters_per_unit, as Evaluate's. reset: no picture before this one (the output is the current picture's)
+// the most pictures made between two frames (FSR 3 and DLSS at 4 pictures a frame)
+constexpr uint32_t kMaxBetween = 3;
+
+// the pictures to make: previous and current, the pictures shown (display size, read only: SHADER_READ_ONLY_OPTIMAL),
+// the current one's depth and motion at the render size (read only, as the upscaler's Evaluate), and count outputs at
+// the display size (GENERAL, storage images, RGBA8), the first of them the picture nearest the previous, at 1/(count+1)
+// of the way from it to the current, the next at 2/(count+1)... jitter, motion_scale, depth_to_view,
+// meters_per_unit, as Evaluate's. reset: no picture before this one (the outputs are the current picture's)
 struct Generate {
-    XbeDlssImage previous, current, depth, motion, output;
+    XbeDlssImage previous, current, depth, motion;
+    XbeDlssImage output[kMaxBetween];
+    uint32_t count = 1;
     float jitter[2] = {};
     float motion_scale[2] = {};
     float depth_to_view[4] = {};
@@ -38,7 +44,7 @@ public:
     // its images for these sizes (any made before released first: the device must be idle), cleared in cmd. False: it
     // can't run (the log says why)
     bool Create(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t display_w, uint32_t display_h);
-    // the picture between made, recorded into cmd outside a render pass; cmd's compute bindings are its own after
+    // the pictures between made, recorded into cmd outside a render pass; cmd's compute bindings are its own after
     bool Run(VkCommandBuffer cmd, const Generate& g);
     // its images released: the device idle
     void Release();

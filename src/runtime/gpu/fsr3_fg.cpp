@@ -268,7 +268,7 @@ struct FiConstants {
     uint32_t back_buffer_transfer_function;
     float min_max_luminance[2];
     float tan_half_fov;
-    float pad;
+    float interpolation_factor;  // the picture's place between the two, 0.5 the SDK's (patched into its shaders)
     float jitter[2];
     float motion_vector_scale[2];
 };
@@ -746,8 +746,10 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
     State& s = *s_;
     if (!s.compiled || !s.rw || g.depth.width != s.rw || g.depth.height != s.rh || g.current.width != s.dw ||
         g.current.height != s.dh || g.previous.width != s.dw || g.previous.height != s.dh ||
-        g.output.width != s.dw || g.output.height != s.dh)
+        g.count < 1 || g.count > kMaxBetween)
         return false;
+    for (uint32_t k = 0; k < g.count; k++)
+        if (g.output[k].width != s.dw || g.output[k].height != s.dh) return false;
     const uint32_t rw = s.rw, rh = s.rh, dw = s.dw, dh = s.dh;
     const bool reset = g.reset || s.dispatch_count == 0;
     s.dispatch_count++;
@@ -795,6 +797,7 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
     fi.optical_flow_scale[1] = 1.0f / float(dh);
     fi.optical_flow_block_size = 8;
     fi.dispatch_flags = 0;
+    fi.interpolation_factor = 0.5f;
     fi.camera_near = g.near_plane;
     fi.camera_far = g.far_plane;
     fi.interpolation_rect_base[0] = fi.interpolation_rect_base[1] = 0;
@@ -833,7 +836,6 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
         Image(s.flow_y.view);
     fi_slots["S:OPTICAL_FLOW"] = Image(s.flow_vector.view);
     fi_slots["S:OPTICAL_FLOW_SCENE_CHANGE_DETECTION"] = Image(s.scd_output.view);
-    fi_slots["S:OUTPUT"] = fi_slots["U:OUTPUT"] = Image(g.output.view);
     fi_slots["S:INPAINTING_PYRAMID"] = Image(s.pyramid.view);
     for (uint32_t m = 0; m < kPyramidMips; m++)
         fi_slots["U:INPAINTING_PYRAMID_MIPMAP_" + std::to_string(m)] = Image(s.pyramid.mips[m]);
@@ -941,31 +943,39 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
     }
     s.frame_index = (s.frame_index + 1) % 16;
 
-    // ffxFrameInterpolationDispatch
-    if (!reset) {
-        clear(s.recon_interp, far_depth);
-        after_clears();
-    }
-    ok = ok && s.Dispatch(cmd, kFiSetup, fi_slots, render_x, render_y);
-    auto pyramid = [&](uint32_t w, uint32_t h, Pass pass) {
+    // ffxFrameInterpolationDispatch, once for each picture between: the same two pictures, their flow and the
+    // dilated depth and motion, the interpolation at k/(count+1) of the way from the previous to the current
+    auto pyramid = [&](const Slots& base, uint32_t w, uint32_t h, Pass pass) {
         const SpdSetup spd = Spd(w, h);
         PyramidConstants pc{};
         pc.mips = spd.mips;
         pc.num_work_groups = spd.groups;
-        Slots slots = fi_slots;
+        Slots slots = base;
         slots["C:INPAINTING_PYRAMID"] = s.Stage(&pc, sizeof pc);
         return s.Dispatch(cmd, pass, slots, spd.groups_x, spd.groups_y);
     };
-    if (!reset) {
-        ok = ok && s.Dispatch(cmd, kFiReconstructPreviousDepth, fi_slots, render_x, render_y);
-        ok = ok && s.Dispatch(cmd, kFiGameMotionVectorField, fi_slots, render_x, render_y);
-        ok = ok && pyramid(rw, rh, kFiGameVectorFieldPyramid);
-        ok = ok && s.Dispatch(cmd, kFiOpticalFlowVectorField, fi_slots, flow_x, flow_y);
-        ok = ok && s.Dispatch(cmd, kFiDisocclusionMask, fi_slots, render_x, render_y);
+    for (uint32_t k = 0; k < g.count; k++) {
+        fi.interpolation_factor = float(k + 1) / float(g.count + 1);
+        fi.dispatch_flags = k ? 0x80000000u : 0;
+        Slots pic_slots = fi_slots;
+        pic_slots["C:FRAMEINTERPOLATION"] = s.Stage(&fi, sizeof fi);
+        pic_slots["S:OUTPUT"] = pic_slots["U:OUTPUT"] = Image(g.output[k].view);
+        if (!reset) {
+            clear(s.recon_interp, far_depth);
+            after_clears();
+        }
+        ok = ok && s.Dispatch(cmd, kFiSetup, pic_slots, render_x, render_y);
+        if (!reset) {
+            ok = ok && s.Dispatch(cmd, kFiReconstructPreviousDepth, pic_slots, render_x, render_y);
+            ok = ok && s.Dispatch(cmd, kFiGameMotionVectorField, pic_slots, render_x, render_y);
+            ok = ok && pyramid(pic_slots, rw, rh, kFiGameVectorFieldPyramid);
+            ok = ok && s.Dispatch(cmd, kFiOpticalFlowVectorField, pic_slots, flow_x, flow_y);
+            ok = ok && s.Dispatch(cmd, kFiDisocclusionMask, pic_slots, render_x, render_y);
+        }
+        ok = ok && s.Dispatch(cmd, kFiInterpolate, pic_slots, display_x, display_y);
+        ok = ok && pyramid(pic_slots, dw, dh, kFiInpaintingPyramid);
+        ok = ok && s.Dispatch(cmd, kFiInpainting, pic_slots, display_x, display_y);
     }
-    ok = ok && s.Dispatch(cmd, kFiInterpolate, fi_slots, display_x, display_y);
-    ok = ok && pyramid(dw, dh, kFiInpaintingPyramid);
-    ok = ok && s.Dispatch(cmd, kFiInpainting, fi_slots, display_x, display_y);
 
     // the output for whatever reads it next (the renderer's own barrier moves its layout)
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

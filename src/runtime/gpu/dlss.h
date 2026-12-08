@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define XBE_DLSS_API_VERSION 4
+#define XBE_DLSS_API_VERSION 5
 #define XBE_DLSS_API_EXPORT "xbe_dlss_api"
 
 // DLSS's quality modes, the render size's share of the output's from all to least
@@ -53,7 +53,8 @@ typedef struct XbeDlssEvaluate {
 // a picture to make between the one before and this one (DLSS frame generation): the current picture (display size,
 // read only), its depth and motion at the render size (read only, motion in units of the picture: where a pixel was
 // less where it is), and an output the size and format of the picture (GENERAL, a storage image) for the one between.
-// NGX keeps the picture before itself, so it is evaluated for every frame that has one made. The matrices are row major,
+// NGX keeps the picture before itself, so it is evaluated for every frame that has one made, once for each picture
+// between: index 1..count, the first nearest the picture before. The matrices are row major,
 // the projection's without the jitter; reset: no picture before this one
 typedef struct XbeDlssGenerate {
     XbeDlssImage color, depth, motion, output;
@@ -61,6 +62,7 @@ typedef struct XbeDlssGenerate {
     float near_plane, far_plane, fov_y, aspect;
     float jitter[2];
     int reset;
+    uint32_t count, index;
 } XbeDlssGenerate;
 
 // a line for the game's log
@@ -96,6 +98,8 @@ typedef struct XbeDlssApi {
     // the picture between made, recorded into cmd outside a render pass; NGX leaves cmd's bindings its own
     int (*fg_evaluate)(VkCommandBuffer cmd, const XbeDlssGenerate* g);
     void (*fg_release)(void);
+    // the most pictures NGX makes between two (1 on a GPU without multi frame generation; after init)
+    int (*fg_max_between)(void);
 } XbeDlssApi;
 
 typedef const XbeDlssApi* (*PFN_xbe_dlss_api)(uint32_t version);

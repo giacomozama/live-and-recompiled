@@ -35,6 +35,7 @@ NVSDK_NGX_Parameter* g_caps = nullptr;    // what NGX can do on this GPU
 NVSDK_NGX_Parameter* g_params = nullptr;  // the upscaler's, made and evaluated with
 NVSDK_NGX_Handle* g_feature = nullptr;
 bool g_fg_available = false;
+unsigned g_fg_multi = 1;  // DLSSG.MultiFrameCountMax
 NVSDK_NGX_Parameter* g_fg_params = nullptr;  // frame generation's
 NVSDK_NGX_Handle* g_fg_feature = nullptr;
 
@@ -198,6 +199,13 @@ int Init(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, PFN_vkGetIn
         Log("dlss: frame generation isn't available on this GPU (%08X)", unsigned(result));
     }
     g_fg_available = fg != 0;
+    g_fg_multi = 1;
+    if (g_fg_available) {
+        unsigned multi = 1;
+        if (NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetUI(g_caps, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &multi)) && multi > 1)
+            g_fg_multi = multi;
+        Log("dlss: frame generation makes up to %u pictures between two", g_fg_multi);
+    }
     if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&g_params))) {
         Log("dlss: NGX has no parameters to give");
         Shutdown();
@@ -317,6 +325,7 @@ int Evaluate(VkCommandBuffer cmd, const XbeDlssEvaluate* e) {
 }
 
 int FgAvailable() { return g_fg_available; }
+int FgMaxBetween() { return int(g_fg_multi); }
 
 void FgRelease() {
     if (g_fg_feature) NVSDK_NGX_VULKAN_ReleaseFeature(g_fg_feature);
@@ -365,8 +374,8 @@ int FgEvaluate(VkCommandBuffer cmd, const XbeDlssGenerate* g) {
     p.pMVecs = &motion;
     p.pOutputInterpFrame = &output;
     NVSDK_NGX_DLSSG_Opt_Eval_Params o{};
-    o.multiFrameCount = 1;
-    o.multiFrameIndex = 1;
+    o.multiFrameCount = g->count ? g->count : 1;
+    o.multiFrameIndex = g->index ? g->index : 1;
     static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     Matrix(o.cameraViewToClip, g->view_to_clip);
     Matrix(o.clipToCameraView, g->clip_to_view);
@@ -418,7 +427,7 @@ void Shutdown() {
 }
 
 const XbeDlssApi kApi = {XBE_DLSS_API_VERSION, Setup, InstanceExtensions, DeviceExtensions, Init, RenderSize,
-                         Create, Evaluate, Release, Shutdown, FgAvailable, FgCreate, FgEvaluate, FgRelease};
+                         Create, Evaluate, Release, Shutdown, FgAvailable, FgCreate, FgEvaluate, FgRelease, FgMaxBetween};
 
 }  // namespace
 
