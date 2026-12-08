@@ -2942,7 +2942,8 @@ bool VulkanBackend::CreateDevice() {
             vkGetPhysicalDeviceFeatures2(phys_, &h2);
             // XBE_PRESENT_WAIT=0 leaves them off (the FPS counter and pacing count the pictures queued on time)
             const char* e = diag::Env("XBE_PRESENT_WAIT");
-            present_wait_ = id_have.presentId && wait_have.presentWait && !(e && *e == '0');
+            // and on a portability implementation (MoltenVK), whose waits stand on Metal's own presented handlers
+            present_wait_ = id_have.presentId && wait_have.presentWait && !(e && *e == '0') && !portability_;
         }
     }
     if (present_wait_) {
@@ -10430,6 +10431,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     pk.shading = sh.shading;
+    // without a geometry shader a point sprite's pixel shader reads the point coordinate, which only points may
+    if (g_point_size && a.topology == Topology::Points && s.rs[kRsPointSpriteEnable]) pk.proj |= kProjPointSprite;
     sh.pkey = Hash(&pk, sizeof(pk));
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return CountedSkip(s, "shaders");
@@ -11277,6 +11280,7 @@ bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
     } else if (r != VK_SUCCESS) {
         swap_stale_ = true;
         swap_why_ = r == VK_ERROR_OUT_OF_DATE_KHR ? "out of date at acquire" : "acquire failed";
+        if (r != VK_ERROR_OUT_OF_DATE_KHR) LOG_FIRST(8, "vulkan: acquiring a swap chain image failed (%d)", int(r));
         return false;
     }
     bb_[bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;  // its last picture is not read
@@ -11809,6 +11813,15 @@ void VulkanBackend::QueuePresent(uint32_t bi) {
         pi.pNext = &id;
     }
     VkResult r = vkQueuePresentKHR(queue_, &pi);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
+        LOG_FIRST(8, "vulkan: present failed (%d)", int(r));
+    {
+        // a few milestones, so a log tells a renderer that draws nothing from one whose pictures never reach the screen
+        static uint64_t presented = 0;
+        if (++presented == 1 || presented == 60 || presented == 600)
+            LOGR("vulkan: %llu pictures presented (%s)", (unsigned long long)presented,
+                 r == VK_SUCCESS ? "ok" : r == VK_SUBOPTIMAL_KHR ? "suboptimal" : "failed");
+    }
     if (next) {
         {
             std::lock_guard<std::mutex> g(pw_.lock);
