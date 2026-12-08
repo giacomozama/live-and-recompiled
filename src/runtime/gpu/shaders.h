@@ -39,6 +39,10 @@ constexpr int kTexDepthLayoutShift = 5;
 // threshold of its own: a fur shell's motion pass, which takes the draw's alpha test (-0.0f's bits)
 constexpr uint32_t kDepthPassAlphaOnly = 0x80000000u;
 
+// PixelKey::proj's top bit: a point sprite drawn without a geometry shader (Vulkan's g_point_size), whose pixel shader
+// takes the corners from the point coordinate; none other reads it, as Metal has it for points alone
+constexpr uint32_t kProjPointSprite = 1u << 31;
+
 struct PixelKey {
     uint32_t programmable = 0;
     // combiners, straight from D3DPIXELSHADERDEF
@@ -49,7 +53,7 @@ struct PixelKey {
     TexInfo tex[4];
     uint32_t alphakill = 0;  // bit per stage
     uint32_t flat = 0, two_sided = 0;
-    uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
+    uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w; kProjPointSprite
     uint32_t quad = 0;       // a screen quad: QuadHlsl
     uint32_t shading = 0;    // g_program_shading's entry for the draw's vertex program, 1 based, 0 none
     uint32_t depth_pass = 0; // a depth pass: discards what blends in fainter than the float these are the bits of

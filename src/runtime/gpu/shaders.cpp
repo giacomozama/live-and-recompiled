@@ -43,7 +43,7 @@ struct VOut {
 #if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_VS)
     float ptsz : XBE_POINTSIZE;   // no geometry shader (Vulkan's g_point_size): the point's size in host pixels
 #endif
-#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_PS)
+#if defined(XBE_POINT_SPRITE) && defined(XBE_STAGE_PS)
     float2 ptco : XBE_POINTCOORD;  // ... and where in the point a pixel is, 0, 0 at the top left
 #endif
 )";
@@ -1214,7 +1214,8 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 
 std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
     motion = motion && !k.quad;
-    std::string s = Common(k.shading, motion);
+    std::string s = (k.proj & kProjPointSprite) ? "#define XBE_POINT_SPRITE\n" : "";
+    s += Common(k.shading, motion);
     s += PsHelpers();
     bool soft = k.shading && Shading(k.shading).soft;
     if (soft) s += kPsSoftAlphaTest;
@@ -1229,10 +1230,11 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
     // a point sprite's corners from the point coordinate, where no geometry shader set them (PointHlsl); ptsk.w is set
     // for points alone. On the locals: a variant's edits of the coordinates (QuadHlsl's unstretch) find the
     // line above alone
-    s += "#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_PS)\n"
-         "    if (ptsk.w == 1) tc3 = float4(i.ptco, 0, 1);\n"
-         "    if (ptsk.w == 2) tc0 = float4(i.ptco, 0, 1);\n"
-         "#endif\n";
+    if (k.proj & kProjPointSprite)
+        s += "#if defined(XBE_POINT_SPRITE) && defined(XBE_STAGE_PS)\n"
+             "    if (ptsk.w == 1) tc3 = float4(i.ptco, 0, 1);\n"
+             "    if (ptsk.w == 2) tc0 = float4(i.ptco, 0, 1);\n"
+             "#endif\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";
     s += "    float4 fogin = float4(fogcolor.rgb, saturate(i.fogamt));\n";
