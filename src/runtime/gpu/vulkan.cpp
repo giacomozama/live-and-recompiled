@@ -569,6 +569,7 @@ struct Target {
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
     bool drawn = false;           // the GPU wrote it since the last readback
     bool grab = false;            // made at the frame's size as the frame grab (FrameGrab)
+    float boost = 1;              // its size past the render scale as made (TargetBoost)
     std::vector<uint8_t> read;    // what Sync left in guest memory
     ImageRef fb;                  // copy read by draws that sample the target they render to
     uint64_t fb_draw = 0;         // the draw fb was copied for, which its other stages reading the target share
@@ -1837,10 +1838,25 @@ private:
         }();
         return n;
     }
-    // the silhouettes' size past the render scale: smooth_character_shadows, the factor XBE_SHADOW_SS (2 unset)
+    // The targets the title shrinks its whole frame into, a draw reading it through spreadtap's box (the glow's and
+    // the depth of field's 256x256, four taps of the frame each over 3 console texels): what they hold is blurred
+    // over a dozen of the frame's pixels, nothing the render scale's density shows, so they are made at
+    // ShrinkScale() of it. At 2560x1440 the 1024x768 shrinks took 2 ms of each picture's GPU time, 36 reads a tap
+    std::unordered_set<uint32_t> shrinks_;
+    std::unordered_set<uint32_t> not_shrinks_;  // drawn otherwise too: at the render scale for good, never made again
+    static float ShrinkScale() {
+        static const float n = [] {
+            const char* v = diag::Env("XBE_SHRINK_SCALE");  // 1 leaves them at the render scale, for an A/B
+            return v ? std::clamp(float(std::atof(v)), 0.25f, 1.0f) : 0.5f;
+        }();
+        return n;
+    }
+    // the silhouettes' size past the render scale: smooth_character_shadows, the factor XBE_SHADOW_SS (2 unset); the
+    // frame's shrinks' under it
     float TargetBoost(const Target& t) const {
-        return !t.depth && app::Get().smooth_character_shadows && silhouettes_.count(t.data) ? SilhouetteSupersample()
-                                                                                             : 1.0f;
+        if (t.depth) return 1.0f;
+        if (app::Get().smooth_character_shadows && silhouettes_.count(t.data)) return SilhouetteSupersample();
+        return shrinks_.count(t.data) ? ShrinkScale() : 1.0f;
     }
     std::unordered_set<uint64_t> cap_sh_;
     std::array<std::array<float, 4>, 192> cap_vsc_{};  // the vertex constants at the last captured draw
@@ -3728,6 +3744,7 @@ VkExtent2D VulkanBackend::FrameGrabExtent() {
 bool VulkanBackend::CreateTargetResource(Target& t) {
     const app::Scale& sc = t.gw == guest_w_ && t.gh == guest_h_ ? scale_ : aside_;
     const float boost = TargetBoost(t);
+    t.boost = boost;
     t.w = std::max(1u, uint32_t(std::lround(t.gw * sc.x * boost)));
     t.h = std::max(1u, uint32_t(std::lround(t.gh * sc.y * boost)));
     t.grab = false;
@@ -3905,9 +3922,9 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
         // image goes back after; made again, hud_saved_ held the freed target (a segfault launching the drone)
         if (depth || HudGrabbed(have)) return &have;
         if (!FrameGrab(slot.data)) {
-            // a silhouette found since it was made, or smooth_character_shadows switched: made again at its size
-            // (the title clears it before drawing it)
-            const bool resize_due = silhouettes_.count(have.data) &&
+            // a silhouette or a shrink of the frame found since it was made, smooth_character_shadows switched, or no
+            // longer a shrink: made again at its size (the title clears it before drawing it, or draws it whole)
+            const bool resize_due = TargetBoost(have) != have.boost &&
                                     have.w != std::max(1u, uint32_t(std::lround(have.gw * aside_.x * TargetBoost(have))));
             if (!have.grab && !resize_due) return &have;
         } else {
@@ -4884,6 +4901,12 @@ Image* VulkanBackend::BindTargetTexture(const State& s, int stage, const Texture
     if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh) && !into_grab) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
+        // the frame shrunk into a target of its own smaller every way: made at ShrinkScale() from the next frame
+        if (t.gw == guest_w_ && t.gh == guest_h_ && !rt->depth && !rt->grab && rt->gw < guest_w_ &&
+            rt->gh < guest_h_ && ShrinkScale() < 1.0f && !silhouettes_.count(rt->data) &&
+            !not_shrinks_.count(rt->data) && shrinks_.insert(rt->data).second)
+            LOG_FIRST(16, "vulkan: %08X (%ux%u) a shrink of the frame, made at %g of the render scale from the next "
+                      "frame", rt->data, rt->gw, rt->gh, ShrinkScale());
     }
     // a shadow silhouette (silhouettes_): multiplied onto the frame (DST_COLOR * src + ZERO, or ZERO + SRC_COLOR *
     // dst) from a small target of its own
@@ -6276,6 +6299,18 @@ void VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     }
     FillCombinerConstants(s, c);
     FillTextureConstants(s, stages.rt, stages.exact, stages.k, stages.wide, stages.box, c);
+    // a shrink of the frame drawn otherwise (no stage read through the glow's box): back at the render scale, it may
+    // hold what is finer
+    if (!shrinks_.empty() && bound_rt_ && shrinks_.count(bound_rt_->data)) {
+        bool shrink = false;
+        for (int i = 0; i < 4; i++) shrink |= stages.wide[i] > 0 && stages.box[i] <= 0;
+        if (!shrink) {
+            shrinks_.erase(bound_rt_->data);
+            not_shrinks_.insert(bound_rt_->data);
+            LOG_FIRST(16, "vulkan: %08X drawn otherwise than as a shrink of the frame: at the render scale again",
+                      bound_rt_->data);
+        }
+    }
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
