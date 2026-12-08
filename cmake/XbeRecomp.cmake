@@ -77,6 +77,7 @@ FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_
     SOURCE_SUBDIR none)
 FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz vulkan_headers volk vma glslang spirv_cross fltk stb)
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
+execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_glslang.cmake ${glslang_SOURCE_DIR})
 # the DLSS module, a library of its own beside the game (Zig builds)
 if(XBE_ZIG_TARGET)
     include(${CMAKE_CURRENT_LIST_DIR}/Dlss.cmake)

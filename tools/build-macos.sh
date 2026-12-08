@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build-macos.sh - the native macOS port (Apple Silicon or Intel), from a checkout: the game into assets/, the
-# recompile, out/build/macos/Game and a "Live & Recompiled.app" beside it. It draws with OpenGL 4.1.
+# recompile, out/build/macos/Game and a "Live & Recompiled.app" beside it. It draws with OpenGL 4.1, or with Vulkan
+# through MoltenVK (Metal) when Homebrew's molten-vk is installed: picked under Graphics, Display.
 #
 #   tools/build-macos.sh                 build from the game in assets/
 #   tools/build-macos.sh --iso FILE      first extract the disc image into assets/
@@ -12,6 +13,7 @@
 #
 # Needs Xcode's command line tools (a clang with #embed: Xcode 26, or Homebrew's llvm) and, from Homebrew:
 #   brew install cmake ninja resvg python  &&  python3 -m pip install numpy Pillow
+#   brew install molten-vk     (optional: the Vulkan renderer, libMoltenVK.dylib is copied beside the game)
 # Homebrew's llvm is used when it is installed (brew install llvm): its clang is newer than Apple's.
 set -euo pipefail
 
@@ -138,6 +140,19 @@ APP="$BUILD/Live & Recompiled.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/Game" "$APP/Contents/MacOS/Game"
+# MoltenVK beside the game, for the Vulkan renderer (app/main_sdl.cpp loads it from there)
+MOLTEN=""
+for m in "$(brew --prefix molten-vk 2>/dev/null || true)/lib/libMoltenVK.dylib" /opt/homebrew/lib/libMoltenVK.dylib \
+         /usr/local/lib/libMoltenVK.dylib; do
+    if [ -f "$m" ]; then MOLTEN="$m"; break; fi
+done
+if [ -n "$MOLTEN" ]; then
+    cp -L "$MOLTEN" "$BUILD/libMoltenVK.dylib"
+    cp -L "$MOLTEN" "$APP/Contents/MacOS/libMoltenVK.dylib"
+    echo "      MoltenVK: $MOLTEN (Vulkan available under Graphics, Display)"
+else
+    echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): OpenGL alone"
+fi
 # the game's files: assets/ beside the executable, as the game looks for it (app/game_files.cpp)
 ln -s "$ASSETS" "$APP/Contents/MacOS/assets"
 # the icon from the Windows one, the largest picture it holds

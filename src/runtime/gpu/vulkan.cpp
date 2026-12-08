@@ -785,6 +785,9 @@ EShLanguage StageOf(const char* profile) {
 // vertex input at its register's location (VK_LOC), what the stages hand on in declaration order
 // SPIR-V 1.6 for a Vulkan 1.3 device, 1.3 for one on 1.1 or 1.2 (PickDevice sets it before any shader compiles)
 bool g_spirv_1_6 = true;
+// a GPU without geometry shaders (MoltenVK on macOS): points drawn as the API's own, sized by the vertex shader
+// (XBE_POINTSIZE) and their sprites' corners read from the point coordinate (XBE_POINTCOORD); PickDevice sets it
+bool g_point_size = false;
 // spirv.bin's stamp past the compiler's version and the target: bump it when CompileSpirv makes other SPIR-V of the
 // same source (its preamble, bindings, options)
 constexpr uint32_t kSpirvRevision = 1;
@@ -797,7 +800,14 @@ bool CompileSpirv(const std::string& src, const char* entry, const char* profile
     sh.setStringsWithLengths(&text, &len, 1);
     sh.setEntryPoint("main");  // the SPIR-V's, which every pipeline names; entry is the HLSL function
     sh.setSourceEntryPoint(entry);
-    sh.setPreamble("#define VK_LOC(n) [[vk::location(n)]]\n");
+    // the stage's name for the shared HLSL (shaders.cpp's VOut), and XBE_POINT_SIZE without geometry shaders
+    std::string preamble = "#define VK_LOC(n) [[vk::location(n)]]\n";
+    if (g_point_size) {
+        preamble += "#define XBE_POINT_SIZE\n";
+        if (stage == EShLangVertex) preamble += "#define XBE_STAGE_VS\n";
+        if (stage == EShLangFragment) preamble += "#define XBE_STAGE_PS\n";
+    }
+    sh.setPreamble(preamble.c_str());
     sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
     sh.setEnvClient(glslang::EShClientVulkan, g_spirv_1_6 ? glslang::EShTargetVulkan_1_3 : glslang::EShTargetVulkan_1_1);
     sh.setEnvTarget(glslang::EShTargetSpv, g_spirv_1_6 ? glslang::EShTargetSpv_1_6 : glslang::EShTargetSpv_1_3);
@@ -1515,6 +1525,9 @@ private:
     bool non_solid_ = false;
     bool tess_ = false;  // ProgramShading::tess
     bool precise_ = false;
+    bool geometry_ = true;       // geometry shaders; without them g_point_size
+    bool large_points_ = false;  // points past a pixel, for g_point_size
+    bool portability_ = false;   // VK_KHR_portability_subset (MoltenVK), which must be enabled where listed
     bool demote_ = false;  // shaderDemoteToHelperInvocation: HLSL's discard and clip compile to it
     bool custom_border_ = false;
     bool dynamic_rendering_ext_ = false;
@@ -2551,7 +2564,9 @@ VulkanBackend::~VulkanBackend() {
 
 // XBE_VULKAN_DEBUG: the validation layer, its messages in the log
 bool VulkanBackend::CreateInstance() {
-    if (volkInitialize() != VK_SUCCESS) {
+    // the library SDL loaded for the window when it names one (macOS: MoltenVK beside the game), else the loader
+    if (void* gipa = app::VulkanLoaderProc()) volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(gipa));
+    else if (volkInitialize() != VK_SUCCESS) {
         LOGE("vulkan: no Vulkan loader");
         return false;
     }
@@ -2677,7 +2692,6 @@ bool VulkanBackend::PickDevice() {
         else if (!ext_ok) lacks = "Vulkan 1.3, or the extensions for dynamic rendering, extended dynamic state, timeline semaphores and host query resets";
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
         else if (!has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) lacks = "push descriptors";
-        else if (!f.features.geometryShader) lacks = "geometry shaders";
         else if (!f.features.textureCompressionBC) lacks = "BC textures";
         else if (!f12.timelineSemaphore || !f12.hostQueryReset) lacks = "timeline semaphores or host query resets";
         else if (!f13.dynamicRendering) lacks = "dynamic rendering or extended dynamic state";
@@ -2709,6 +2723,9 @@ bool VulkanBackend::PickDevice() {
         non_solid_ = f.features.fillModeNonSolid;
         tess_ = f.features.tessellationShader;
         precise_ = f.features.occlusionQueryPrecise;
+        geometry_ = f.features.geometryShader;
+        large_points_ = f.features.largePoints;
+        portability_ = HasExtension(exts, "VK_KHR_portability_subset");
         demote_ = f13.shaderDemoteToHelperInvocation;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
         hdr_metadata_ = HasExtension(exts, VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -2756,6 +2773,9 @@ bool VulkanBackend::PickDevice() {
     }
 #endif
     g_spirv_1_6 = core13_;
+    g_point_size = !geometry_;
+    if (g_point_size)
+        LOGR("vulkan: no geometry shaders: points drawn at their own size%s", large_points_ ? "" : " (one pixel: no large points)");
     // the driver's name: core in 1.2, an extension before
     VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     bool driver_known = dev_api_ >= VK_API_VERSION_1_2;
@@ -2846,7 +2866,8 @@ bool VulkanBackend::CreateDevice() {
     VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
     hq.hostQueryReset = VK_TRUE;
     VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, core13_ ? static_cast<void*>(&f12) : &hq};
-    f.features.geometryShader = VK_TRUE;
+    f.features.geometryShader = geometry_;
+    f.features.largePoints = !geometry_ && large_points_;
     f.features.textureCompressionBC = VK_TRUE;
     f.features.samplerAnisotropy = aniso_;
     f.features.fillModeNonSolid = non_solid_;
@@ -2865,6 +2886,8 @@ bool VulkanBackend::CreateDevice() {
         f12.shaderOutputViewportIndex = motion_inst_ok_;
     }
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    // a portability implementation (MoltenVK) must be told the application knows it is one
+    if (portability_) exts.push_back("VK_KHR_portability_subset");
     // a pipeline's own shading rate (ProgramShading::coarse): 1.2 for the render pass 2 it needs, without the extension
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
     if (dev_api_ >= VK_API_VERSION_1_2) {
@@ -4588,9 +4611,11 @@ VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const DrawShaders& sh) {
     }
     if (!pso) {
         uint64_t gh;
-        const Spirv* gs = k.topo == uint32_t(Topology::Points) ? Compile(PointHlsl(), "main", "gs_5_0", gh) : nullptr;
-        // a point list needs the geometry shader that sizes its points: without it there is no point size
-        if (k.topo == uint32_t(Topology::Points) && !gs) {
+        const Spirv* gs = k.topo == uint32_t(Topology::Points) && !g_point_size
+                              ? Compile(PointHlsl(), "main", "gs_5_0", gh)
+                              : nullptr;
+        // a point list needs the geometry shader that sizes its points, or the vertex shader's size (g_point_size)
+        if (k.topo == uint32_t(Topology::Points) && !gs && !g_point_size) {
             psos_[h] = VK_NULL_HANDLE;
             return VK_NULL_HANDLE;
         }
@@ -4624,8 +4649,8 @@ void VulkanBackend::OpenDiskCaches() {
     pcache_write_ = app::Instance() <= 1;
     // spirv.bin: g_spirv_1_6 is set by now (PickDevice)
     const glslang::Version gv = glslang::GetVersion();
-    const uint32_t stamp_in[5] = {kSpirvRevision, g_spirv_1_6 ? 1u : 0u, uint32_t(gv.major), uint32_t(gv.minor),
-                                  uint32_t(gv.patch)};
+    const uint32_t stamp_in[5] = {kSpirvRevision, (g_spirv_1_6 ? 1u : 0u) | (g_point_size ? 2u : 0u), uint32_t(gv.major),
+                                  uint32_t(gv.minor), uint32_t(gv.patch)};
     spirv_.Open(dir, Hash(stamp_in, sizeof(stamp_in)), pcache_write_);
     // pipelines.vkc: handed to the driver only when its header names this device, as some drivers trust it blindly
     std::vector<uint8_t> b = shader_record::ReadFile(dir / "pipelines.vkc");
@@ -4863,7 +4888,8 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
     Spirv gs;
     std::string err;
     const std::string point_src = PointHlsl();
-    bool have_gs = CompileCached(point_src, "main", "gs_5_0", SourceHash(point_src, "main", "gs_5_0"), gs, err);
+    bool have_gs = !g_point_size &&
+                   CompileCached(point_src, "main", "gs_5_0", SourceHash(point_src, "main", "gs_5_0"), gs, err);
     std::atomic<size_t> n{0};
     ParallelFor(list.size(), warm_.stop, [&](size_t i) {
         // counted for the overlay however it ends
@@ -4907,9 +4933,9 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
         k.vs = vs->second.hash;
         k.ps = ps->second.hash;
         bool points = k.topo == uint32_t(Topology::Points);
-        if (points && !have_gs) return;
+        if (points && !have_gs && !g_point_size) return;
         if (k.topo == uint32_t(Topology::Patches)) return;  // made as drawn: the record keeps no shading entry
-        VkPipeline pso = CreateDrawPipeline(k, *vs->second.code, *ps->second.code, points ? &gs : nullptr);
+        VkPipeline pso = CreateDrawPipeline(k, *vs->second.code, *ps->second.code, points && have_gs ? &gs : nullptr);
         if (!pso) return;
         std::lock_guard<std::mutex> lock(warm_.lock);
         if (!warm_.psos.emplace(Hash(&k, sizeof(k)), pso).second) {

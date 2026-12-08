@@ -40,6 +40,12 @@ struct VOut {
     float4 tc3 : TEXCOORD3;
     float fogamt : TEXCOORD4;
     float psize : TEXCOORD6;  // a point's size in console pixels, PointHlsl reads it
+#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_VS)
+    float ptsz : XBE_POINTSIZE;   // no geometry shader (Vulkan's g_point_size): the point's size in host pixels
+#endif
+#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_PS)
+    float2 ptco : XBE_POINTCOORD;  // ... and where in the point a pixel is, 0, 0 at the top left
+#endif
 )";
 // a motion pass's shaders (MotionVertexHlsl) hand on the position as drawn and as the picture before had it, in clip
 // space, and read the constants the picture before had as cp, the fixed function's transform as mwvp
@@ -276,6 +282,18 @@ const char* kVsEpilogue = R"(
     o.tc3 = oT3;
     o.fogamt = fogfactor(oFog.x);
     o.psize = oPts.x;
+)";
+// no geometry shader (Vulkan's g_point_size): the point's size and place as PointHlsl would have drawn it
+const char* kVsPointSize = R"(
+#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_VS)
+    // PointHlsl's quad as the API's point: as wide as the point and the half host pixel it reaches back, its middle a
+    // quarter host pixel up-left. ptpx is set for points alone
+    {
+        float px = ptpx.x > 0 ? max(ptpx.x, ptpx.y) : 1;
+        o.ptsz = max(clamp(o.psize, pts.z, pts.w), 1) * px + 0.5;
+        if (ptpx.x > 0 && ptpx.y > 0) o.pos.xy += float2(-0.25, 0.25) * 2 * o.pos.w / surf.xy / ptpx.xy;
+    }
+#endif
 )";
 const char* kVsReturn = "    return o;\n}\n";
 
@@ -834,6 +852,7 @@ std::string VertexProgramHlsl(const std::vector<uint32_t>& prog, uint16_t regs, 
         s += ProgramBody(prog, regs, "m", "cp", false, unused);
     }
     s += kVsEpilogue;
+    s += kVsPointSize;
     if (motion) s += kVsMotionEpilogue;
     // a program that never writes oFog leaves its draws unfogged: Conker's blood drops (point sprites) are drawn with
     // the vertex fog the library pushes for D3DFOG_NONE, which on a zero oFog came out flat fog color
@@ -1168,7 +1187,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     }
     s += "    oFog = " + v(5, "float4(0,0,0,0)") + ";\n";
     // D3DRS_POINTSIZE, scaled by the eye distance under D3DRS_POINTSCALEENABLE: Vh * size * sqrt(1 / (A + B d + C d^2))
-    if (pretransformed) return s + "    oPts.x = pts.x;\n" + kVsEpilogue + kVsReturn;
+    if (pretransformed) return s + "    oPts.x = pts.x;\n" + kVsEpilogue + kVsPointSize + kVsReturn;
     s += "    float de = length(vp);\n";
     s += "    oPts.x = pts.y ? pts.x * pts.y * rsqrt(max(ptsk.x + ptsk.y * de + ptsk.z * de * de, 1e-20)) : pts.x;\n";
     s += R"(
@@ -1192,6 +1211,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.fogamt = fogfactor(abs(cp.z));
     o.psize = oPts.x;
 )";
+    s += kVsPointSize;
     // a ProgramShading's texture_key entry: the positions its pixel shader works in, then its own hook
     if (shading) s += "    o.x0 = float4(vp, 1);\n    o.x1 = float4(ip.xyz, 1);\n" + std::string(Shading(shading).fixed_vs) + "\n";
     return s + kVsReturn;
@@ -1211,6 +1231,12 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
         if (t.kind == kTex2D && !t.shadow && (t.flags & kTexWide)) s += SpreadTap(i);
     }
     s += motion ? "float4 shade(VOut i, bool front) {\n" : "float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n";
+    // a point sprite's corners from the point coordinate, where no geometry shader set them (PointHlsl); ptsk.w is set
+    // for points alone
+    s += "#if defined(XBE_POINT_SIZE) && defined(XBE_STAGE_PS)\n"
+         "    if (ptsk.w == 1) i.tc3 = float4(i.ptco, 0, 1);\n"
+         "    if (ptsk.w == 2) i.tc0 = float4(i.ptco, 0, 1);\n"
+         "#endif\n";
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
     s += "    if (misc.w == 0) v1 = float4(0, 0, 0, 1);\n";

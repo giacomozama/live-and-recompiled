@@ -296,6 +296,9 @@ uint64_t GpuDriverVersion(uint32_t vendor, uint32_t device);
 // its size in pixels, and ImGui's platform frame; any thread
 std::vector<const char*> VulkanExtensions();
 bool VulkanSurface(void* instance, void* surface);
+// the Vulkan library SDL loaded for the window: its vkGetInstanceProcAddr (macOS: MoltenVK, bundled beside the game),
+// null for the system's loader
+void* VulkanLoaderProc();
 void PixelSize(uint32_t& w, uint32_t& h);
 void UiNewFrame();
 // any thread, before handing the window over to a relaunched instance (kernel::Relaunch): losing the focus to it no
