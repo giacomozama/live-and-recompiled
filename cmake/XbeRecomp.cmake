@@ -80,24 +80,14 @@ set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
 set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
 FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
     GIT_TAG vulkan-sdk-1.3.296.0 GIT_SHALLOW TRUE)
-# FreeType, for a game's hooks that draw glyphs (Conker's custom fonts, src/conker/game/game_fonts.cpp): fonts,
-# collections and variable fonts' axes. None of its optional libraries; its version resource is left out (it wants
-# windres on Windows)
-foreach(option FT_DISABLE_ZLIB FT_DISABLE_BZIP2 FT_DISABLE_PNG FT_DISABLE_HARFBUZZ FT_DISABLE_BROTLI SKIP_INSTALL_ALL)
-    set(${option} ON CACHE BOOL "" FORCE)
-endforeach()
-FetchContent_Declare(freetype GIT_REPOSITORY https://github.com/freetype/freetype.git GIT_TAG VER-2-13-3 GIT_SHALLOW TRUE)
 # Android builds only the game (a shared library, cmake/zig-android.cmake): the tools run on the PC, so their
 # libraries are left out
 if(ANDROID)
-    FetchContent_MakeAvailable(tomlplusplus imgui roboto SDL3 vulkan_headers volk vma glslang spirv_cross freetype)
+    FetchContent_MakeAvailable(tomlplusplus imgui roboto SDL3 vulkan_headers volk vma glslang spirv_cross)
 else()
     FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz vulkan_headers volk vma glslang spirv_cross
-        fltk uecc freetype)
+        fltk uecc)
 endif()
-get_target_property(ft_sources freetype SOURCES)
-list(FILTER ft_sources EXCLUDE REGEX "\\.rc$")
-set_target_properties(freetype PROPERTIES SOURCES "${ft_sources}")
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
 # the DLSS module, a library of its own beside the game (Zig builds for the PC)
 if(XBE_ZIG_TARGET AND NOT ANDROID)
@@ -121,6 +111,15 @@ if(XBE_PDB)
     string(REPLACE "-g0" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 endif()
 
+# the build's version (generated/version.h, cmake/version.cmake): the checkout's `git describe`, read again every build;
+# the settings menu and Setup's window show it. Outside the tools' block below: the game's own host library takes it
+# on Android too
+set(VERSION_H ${CMAKE_BINARY_DIR}/generated/version.h)
+add_custom_target(version_header
+    COMMAND ${CMAKE_COMMAND} -DROOT=${XBE_ROOT_DIR} -DOUT=${VERSION_H} -P ${XBE_ROOT_DIR}/cmake/version.cmake
+    BYPRODUCTS ${VERSION_H}
+    VERBATIM)
+
 if(NOT ANDROID)
 # x86 to C++ recompiler
 file(GLOB XBE_RECOMP_SOURCES CONFIGURE_DEPENDS ${XBE_ROOT_DIR}/src/recomp/*.cpp)
@@ -135,22 +134,15 @@ target_include_directories(xbe_symbols PRIVATE ${XBE_ROOT_DIR}/src/runtime)
 target_compile_definitions(xbe_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xbe_symbols PRIVATE Zydis tomlplusplus::tomlplusplus)
 
-# the build's version (generated/version.h, cmake/version.cmake): the checkout's `git describe`, read again every build;
-# the settings menu and Setup's window show it
-set(VERSION_H ${CMAKE_BINARY_DIR}/generated/version.h)
-add_custom_target(version_header
-    COMMAND ${CMAKE_COMMAND} -DROOT=${XBE_ROOT_DIR} -DOUT=${VERSION_H} -P ${XBE_ROOT_DIR}/cmake/version.cmake
-    BYPRODUCTS ${VERSION_H}
-    VERBATIM)
-
 # The executables' icon on Windows (src/runtime/app/icon, tools/icon.py): icon.rc compiled by `zig rc` into a .res that
 # Game.exe's link line (and a player kit's, add_xbe_player_kit) and setup-windows.exe's take as an input. Linux
-# executables carry none: the windows set it from app/icon.h
+# executables carry none: the windows set it from app/icon.h. icon.rc includes no headers, so zig rc looks for no
+# system include folders (/:auto-includes none): its search for the Windows SDK's crashed on some machines
 if(WIN32)
     set(XBE_ICON_DIR ${XBE_ROOT_DIR}/src/runtime/app/icon)
     set(XBE_ICON_RES ${CMAKE_BINARY_DIR}/icon.res)
     add_custom_command(OUTPUT ${XBE_ICON_RES}
-        COMMAND ${ZIG_HOST_DIR}/zig${HOST_EXE} rc /fo ${XBE_ICON_RES} -- ${XBE_ICON_DIR}/icon.rc
+        COMMAND ${ZIG_HOST_DIR}/zig${HOST_EXE} rc /:auto-includes none /fo ${XBE_ICON_RES} -- ${XBE_ICON_DIR}/icon.rc
         DEPENDS ${XBE_ICON_DIR}/icon.rc ${XBE_ICON_DIR}/icon.ico
         WORKING_DIRECTORY ${XBE_ICON_DIR}
         COMMENT "Compiling the icon"
@@ -251,6 +243,8 @@ else()
     set(gui_x11 ${CMAKE_BINARY_DIR}/setup-gui/setup-gui-x11.so)
     set(gui_wayland ${CMAKE_BINARY_DIR}/setup-gui/setup-gui-wayland.so)
     target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui_linux.cpp)
+    # the part of libmspack that takes the font out of the kit's trebuc32.exe (src/setup/mspack/README.md)
+    target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/mspack/mspack.c)
     set_source_files_properties(${XBE_ROOT_DIR}/src/setup/gui_linux.cpp PROPERTIES
         COMPILE_DEFINITIONS "SETUP_GUI_X11=\"${gui_x11}\";SETUP_GUI_WAYLAND=\"${gui_wayland}\""
         OBJECT_DEPENDS "${gui_x11};${gui_wayland}")
@@ -328,8 +322,8 @@ extern const size_t kUiFontJaSize = sizeof(kUiFontJa);
 list(APPEND XBE_IMGUI_SOURCES ${XBE_UI_FONT_JA})
 
 # The host's window, events, display modes and audio come from SDL3 everywhere (app/main_sdl.cpp, audio/sdl_audio.cpp,
-# XBE_SDL). Vulkan and OpenGL draw on both, D3D11 on Windows too. Windows keeps its own crash dumps, system info, boot splash and
-# relaunch handover; each side's own sources are left out of the other's build.
+# XBE_SDL). Vulkan and OpenGL draw on both, D3D11 on Windows too. Windows keeps its own crash dumps, system info and relaunch
+# handover; each side's own sources are left out of the other's build.
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_ROOT_DIR}/src/runtime/*/*.cpp)
 list(APPEND XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
 # app/android.cpp, the JNI calls of the Android app's own activities, goes to Android alone, and the OpenGL renderer
@@ -351,11 +345,45 @@ if(WIN32)
         ${XBE_ROOT_DIR}/src/runtime/audio/sdl_audio.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
 else()
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX
-        "/(app/crash|app/splash|app/handover|app/system_info)\\.cpp$")
+        "/(app/crash|app/handover|app/system_info)\\.cpp$")
     set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
         ${XBE_ROOT_DIR}/src/runtime/app/touch.cpp
         ${XBE_ROOT_DIR}/src/runtime/audio/sdl_audio.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
 endif()
+# FSR 3.1's upscaler shaders (src/runtime/gpu/ffx, AMD's FidelityFX SDK, MIT) as text in the executable, each by its
+# path under ffx/ and ending in a 0: the Vulkan renderer compiles them with glslang when FSR 3.1 is first asked for
+# (gpu/fsr3.cpp)
+set(XBE_FFX_DIR ${XBE_ROOT_DIR}/src/runtime/gpu/ffx)
+file(GLOB_RECURSE XBE_FFX_FILES CONFIGURE_DEPENDS ${XBE_FFX_DIR}/*.h ${XBE_FFX_DIR}/*.glsl)
+list(SORT XBE_FFX_FILES)
+set(XBE_FFX_ARRAYS "")
+set(XBE_FFX_TABLE "")
+set(i 0)
+foreach(f ${XBE_FFX_FILES})
+    file(RELATIVE_PATH rel ${XBE_FFX_DIR} ${f})
+    file(READ ${f} hex HEX)
+    string(REGEX REPLACE "(..)" "0x\\1," hex "${hex}")
+    string(APPEND XBE_FFX_ARRAYS "const unsigned char k${i}[] = {${hex}0};\n")
+    string(APPEND XBE_FFX_TABLE "    {\"${rel}\", reinterpret_cast<const char*>(k${i}), sizeof(k${i}) - 1},\n")
+    math(EXPR i "${i} + 1")
+endforeach()
+set(XBE_FFX_SOURCES ${CMAKE_BINARY_DIR}/xbe_ffx_sources.cpp)
+file(CONFIGURE OUTPUT ${XBE_FFX_SOURCES} @ONLY CONTENT "// generated from src/runtime/gpu/ffx
+#include <cstddef>
+namespace gpu::fsr3 {
+struct SourceFile {
+    const char* path;
+    const char* text;
+    size_t size;
+};
+namespace {
+${XBE_FFX_ARRAYS}}
+extern const SourceFile kSources[] = {
+${XBE_FFX_TABLE}};
+extern const size_t kSourceCount = sizeof(kSources) / sizeof(kSources[0]);
+}
+")
+list(APPEND XBE_RUNTIME_SOURCES ${XBE_FFX_SOURCES})
 # SDL's headers go to the code that uses it alone (it is linked LINK_ONLY), so the generated sources' compile line stays
 # the same
 set_source_files_properties(${XBE_SDL_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
@@ -364,6 +392,9 @@ set(XBE_VULKAN_INCLUDES ${vulkan_headers_SOURCE_DIR}/include ${volk_SOURCE_DIR})
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_DEFINITIONS "ENABLE_HLSL;IMGUI_IMPL_VULKAN_USE_VOLK" COMPILE_OPTIONS -Wno-nullability-completeness)
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
+    COMPILE_OPTIONS -Wno-nullability-completeness)
 set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK)
 # the OpenGL renderer: SDL's headers for its GL headers and context, its shaders glslang's and SPIRV-Cross's
@@ -372,9 +403,9 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl.cpp PROPERTIE
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl_glsl.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include;${spirv_cross_SOURCE_DIR}"
     COMPILE_DEFINITIONS "ENABLE_HLSL")
-# glslang's libraries in the order they link, SPIRV-Cross's after them (GLSL before its core), and FreeType: the
+# glslang's libraries in the order they link, SPIRV-Cross's after them (GLSL before its core): the
 # static libraries the host links and a player kit carries
-set(XBE_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-glsl spirv-cross-core freetype)
+set(XBE_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-glsl spirv-cross-core)
 
 # a whole archive as --whole-archive ... --no-whole-archive, the way a player kit's link line has it. CMake's own
 # WHOLE_ARCHIVE wraps it in --push-state and --pop-state when lld takes them, which zig c++ rejects
@@ -387,7 +418,7 @@ set(XBE_GEN_COMPILE_OPTIONS -O2 -fno-strict-aliasing -Wno-unused-label -Wno-pare
 set(XBE_HOST_DEFINITIONS UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 # what the host links besides SDL
 if(WIN32)
-    set(XBE_HOST_SYSTEM_LIBS d3d11 dxgi d3dcompiler_47 dxguid ole32 shell32 windowscodecs dbghelp winmm dwmapi ws2_32)
+    set(XBE_HOST_SYSTEM_LIBS d3d11 dxgi d3dcompiler_47 dxguid ole32 shell32 dbghelp winmm dwmapi ws2_32)
 elseif(ANDROID)
     # Bionic has threads in libc; log and android for the log and the window
     set(XBE_HOST_SYSTEM_LIBS dl log android)
@@ -468,9 +499,8 @@ function(add_xbe_image target xbe config partitions game_dir)
         add_library(${host} STATIC ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${XBE_IMGUI_SOURCES} ${XBE_HASH})
         add_dependencies(${host} recompile_${target})
         target_include_directories(${host} PUBLIC ${XBE_GAME_SRC} ${XBE_ROOT_DIR}/src/runtime ${GEN})
-        # ImGui's headers, and FreeType's (its generated options first) for a game's hooks that draw glyphs
-        target_include_directories(${host} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${freetype_BINARY_DIR}/include
-            ${freetype_SOURCE_DIR}/include)
+        # ImGui's headers, its copy of stb_truetype among them for a game's hooks that draw glyphs
+        target_include_directories(${host} SYSTEM PRIVATE ${imgui_SOURCE_DIR})
         target_compile_options(${host} PUBLIC -fno-strict-aliasing)
         target_compile_definitions(${host} PUBLIC ${XBE_HOST_DEFINITIONS})
         target_link_libraries(${host} PUBLIC tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> ${XBE_HOST_SYSTEM_LIBS})

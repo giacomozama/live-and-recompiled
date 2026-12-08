@@ -16,8 +16,24 @@ include(cmake/XbeRecomp.cmake)
 set(XBE_GAME_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/conker)
 file(GLOB XBE_HOST_SOURCES CONFIGURE_DEPENDS ${XBE_GAME_SRC}/*/*.cpp)
 list(FILTER XBE_HOST_SOURCES EXCLUDE REGEX "/src/conker/game/")
-# the prompts' key sprites decode with SDL's PNG loader
-set_source_files_properties(${XBE_GAME_SRC}/common/prompts.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+# the prompts' key sprites and the redrawn HUD art decode with SDL's PNG loader
+set_source_files_properties(${XBE_GAME_SRC}/common/prompts.cpp ${XBE_GAME_SRC}/common/hud_art.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+
+# the redrawn HUD art's pictures: rasterized from the SVGs under src/conker/common/hud_art/svg by tools/hud_art.py
+# (resvg, numpy and Pillow) into the build folder, never committed; hud_art.cpp embeds them through the art.inc there.
+# Python runs with -E -P, not -I, so numpy and Pillow from pip install --user (the user site) are found too.
+# A player kit carries them in its prebuilt host library
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_program(RESVG resvg REQUIRED)
+set(HUD_ART_DIR ${CMAKE_BINARY_DIR}/generated/hud_art)
+file(GLOB_RECURSE HUD_ART_SVGS CONFIGURE_DEPENDS ${XBE_GAME_SRC}/common/hud_art/svg/*.svg)
+add_custom_command(OUTPUT ${HUD_ART_DIR}/art.inc
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=$ENV{PATH}" ${Python3_EXECUTABLE} -E -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/hud_art.py ${HUD_ART_DIR}
+    DEPENDS ${HUD_ART_SVGS} ${CMAKE_CURRENT_SOURCE_DIR}/tools/hud_art.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/sight_glow.py
+    COMMENT "Rasterizing the redrawn HUD art"
+    VERBATIM)
+add_custom_target(hud_art_pictures DEPENDS ${HUD_ART_DIR}/art.inc)
 
 # partitions as xbe_symbols wrote them into src/conker/game.toml
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${XBE_GAME_SRC}/game.toml)
@@ -30,9 +46,12 @@ if(NOT GAME_PARTITIONS)
     set(GAME_PARTITIONS 8)
 endif()
 
-# the Microsoft Store package's default.xbe: the disc's code and data, only the header (signature, certificate) is
-# different
-set(XBE_ALSO_SHA1 68a37f0d03d73dabc86a848df5ec1820dd551254)
+# the supported default.xbe: the USA disc's, and the European disc's, which the Microsoft Store package has too: the
+# same code and data, only the header (signature, certificate) is different. Both are named, whichever of the two
+# assets/ holds at build time
+set(XBE_ALSO_SHA1
+    2232a1b3874d67b4bb4cf53a940420d2dab59535
+    68a37f0d03d73dabc86a848df5ec1820dd551254)
 
 # target name = GAME_EXE in tools/build.bat, xbe = GAME_XBE
 add_xbe_image(Game default.xbe game.toml ${GAME_PARTITIONS} game)
@@ -40,7 +59,7 @@ add_xbe_image(Game default.xbe game.toml ${GAME_PARTITIONS} game)
 # the version the settings menu shows (generated/version.h, version_header in cmake/XbeRecomp.cmake)
 foreach(host Game_host Game_host_debug)
     if(TARGET ${host})
-        add_dependencies(${host} version_header)
+        add_dependencies(${host} version_header hud_art_pictures)
         target_include_directories(${host} PRIVATE ${CMAKE_BINARY_DIR}/generated)
     endif()
 endforeach()

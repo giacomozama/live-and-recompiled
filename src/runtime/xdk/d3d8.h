@@ -62,6 +62,12 @@ std::pair<uint32_t, uint8_t> HudScopeNow();
 // a line in the frame capture, in order with the draws (the HUD trace)
 void HudNote(const char* text);
 
+// A title's pause screen from one picture (gpu::Backend::PausePicture): keep, the frame being pushed keeps its
+// picture as the 2D comes to draw over it; !keep, that picture written back into the back buffer (the device's now),
+// in order with the commands pushed before. PausePictures: whether the renderer does it. Game thread
+void PausePicture(bool keep, bool shown = false);
+bool PausePictures();
+
 // One vertex program constant (hardware order, D3D register + 96) for the draws the title pushes next, as
 // SetVertexShaderConstant would: the commands pushed before are read first. For a game's own data handed to its
 // shading hooks in a register no program of the title reads. Game thread
@@ -83,6 +89,11 @@ void OutlineMark(uint8_t mark);
 // flash on a player or vehicle doesn't cut holes in its outline. Returns the scope it replaced, to be passed back at
 // the end. The commands pushed before are read first. Game thread
 uint8_t OutlineObject(uint8_t scope);
+
+// While gpu::g_outlines is on: the outlines drawn over the frame again, by the marks the stencil holds, before the
+// next draw the title pushes (the MP Sneeker drone's overlay covers the whole view, the outlines drawn under it). The
+// commands pushed before are read first. Game thread
+void OutlinesAgain();
 
 // Whether a title's loading screen, about to be drawn into the front buffer, should be drawn. Each one shown is a
 // Present the loader waits on, and those drawn unshown still cost the GPU their whole picture in the first frame

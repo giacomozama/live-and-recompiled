@@ -293,6 +293,7 @@ void FillShadingConstants(const State& s, uint32_t shading, DrawConstants& c) {
     const ProgramShading& ps = g_program_shading[shading - 1];
     c.xc[1] = g_shading_clock;
     c.xc[2] = s.ps && ((s.rs[kRsPsTextureModes] >> 15) & 0x1F) ? 1.0f : 0.0f;
+    c.xc[3] = ps.level ? float(*ps.level) / 100.0f : 0.0f;
     if (ps.fill) {
         const bool reg = ps.fill_register >= 0 && ps.fill_register < int(s.vsc.size());
         ps.fill(c.xs, reg ? s.vsc[size_t(ps.fill_register)].data() : nullptr);
@@ -1194,9 +1195,10 @@ void LogPerf() {
              (p.p_end - p.wait) / n, p.swap / n,
              (p.present - p.p_held - p.p_dlss - p.p_submit - p.p_acquire - p.p_frame - p.p_ui - p.p_end - p.swap) / n);
         LOGR("perf: draw steps per frame: setup %.2f vs %.2f ps %.2f pso %.2f consts %.2f record %.2f | %.0f of %.0f "
-             "draws in the state before (%.0f with registers of their own), drawn as %.0f runs (%.0f reused)",
+             "draws in the state before (%.0f with registers of their own, %.0f of them run with them), drawn as %.0f runs "
+             "(%.0f reused)",
              p.d_setup / n, p.d_vs / n, p.d_ps / n, p.d_pso / n, p.d_consts / n, p.d_record / n, p.fast / n,
-             p.draws / n, p.own_constants / n, p.runs / n, p.reused / n);
+             p.draws / n, p.own_constants / n, p.run_constants / n, p.runs / n, p.reused / n);
         {
             uint64_t cyc[5], all = 0;
             for (int i = 0; i < 5; i++) all += cyc[i] = g_perf_rec_cycles[i].exchange(0);
@@ -1221,6 +1223,17 @@ void LogPerf() {
              p.sig_bytes / n / 1048576.0, p.texups / n, p.texup_bytes / n / 1048576.0, p.newtex / n,
              p.targets / n, p.rtups / n, p.shrinks / n, p.syncs / n, p.lates / n,
              (unsigned long long)p.shaders, (unsigned long long)p.psos);
+        LOGR("perf: frame's draws again (ReuseDraw) per frame: %.0f drawn, %.2f ms (%.2f us each): find and targets "
+             "%.2f, textures %.2f, constants %.2f, recording %.2f, keeping %.2f",
+             p.reuse_n / n, (p.reuse_ms[0] + p.reuse_ms[1] + p.reuse_ms[2] + p.reuse_ms[3] + p.reuse_ms[4]) / n,
+             p.reuse_n ? (p.reuse_ms[0] + p.reuse_ms[1] + p.reuse_ms[2] + p.reuse_ms[3] + p.reuse_ms[4]) * 1000.0 /
+                             double(p.reuse_n)
+                       : 0.0,
+             p.reuse_ms[0] / n, p.reuse_ms[1] / n, p.reuse_ms[2] / n, p.reuse_ms[3] / n, p.reuse_ms[4] / n);
+        LOGR("perf: frame copies per frame: %.1f for draws reading their target (%.1f first, %.1f draws between, "
+             "%.1f writes between, %.1f other shader; %.1f shared), %.1f screen, %.1f in the HUD redraw, %.1f 3D copies",
+             (p.fb_first + p.fb_gap + p.fb_writes + p.fb_ps) / n, p.fb_first / n, p.fb_gap / n, p.fb_writes / n,
+             p.fb_ps / n, p.fb_shared / n, p.fb_screen / n, p.fb_hud / n, p.hdr_copies / n);
         {
             // the programs that took the most time, with why their draws missed the fast path: changed (state set
             // between), unkept (the draw before not kept), gated (capture, post effects, a surface's depth), inputs
@@ -1246,10 +1259,11 @@ void LogPerf() {
         }
         if (p.motion_slow || p.motion_reused) {
             const double* m = p.ms_steps;
-            LOGR("perf: motion draw steps per frame: worked out %.0f: assemble %.2f vs %.2f textures %.2f ps %.2f pso %.2f "
-                 "consts %.2f before %.2f record %.2f | taken %.0f: consts %.2f before %.2f record %.2f",
-                 p.motion_slow / n, m[0] / n, m[1] / n, m[2] / n, m[3] / n, m[4] / n, m[5] / n, m[6] / n, m[7] / n,
-                 p.motion_reused / n, m[8] / n, m[9] / n, m[10] / n);
+            LOGR("perf: motion draw steps per frame: worked out %.0f (%.0f in the state before): assemble %.2f vs %.2f "
+                 "textures %.2f ps %.2f pso %.2f consts %.2f before %.2f record %.2f | taken %.0f: consts %.2f before %.2f "
+                 "record %.2f",
+                 p.motion_slow / n, p.motion_same / n, m[0] / n, m[1] / n, m[2] / n, m[3] / n, m[4] / n, m[5] / n,
+                 m[6] / n, m[7] / n, p.motion_reused / n, m[8] / n, m[9] / n, m[10] / n);
         }
         if (g_slow_draw.ms > 0) {
             const SlowDraw& d = g_slow_draw;

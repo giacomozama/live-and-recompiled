@@ -11,6 +11,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <span>
 #include <utility>
 #include <unordered_map>
@@ -19,11 +20,15 @@
 #include "gpu/backend.h"
 #include "core/diag.h"
 #include "gpu/draw.h"
+#include "gpu/draw_steps.h"
+#include "gpu/frame_pictures.h"
 #include "gpu/d3d11_shaders.h"
 #include "gpu/fsr_hlsl.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
+#include "gpu/post_effects.h"
 #include "gpu/post_hlsl.h"
+#include "gpu/targets.h"
 #include "gpu/smaa_tex.h"
 #include "app/app.h"
 #include "core/log.h"
@@ -31,11 +36,6 @@
 
 namespace gpu {
 namespace {
-// XDK surface headers store physical addresses; texture descriptions and locks
-// use virtual addresses. Every resource lookup must use the same canonical form.
-uint64_t ResourceKey(uint32_t address,bool depth) {
-    return TargetMapKey(mem::VirtualFromPhysical(address),depth);
-}
 template<class T> class Com {
     T* p_ = nullptr;
 public:
@@ -222,7 +222,12 @@ static_assert(sizeof(ShaderRecord)==24);
 constexpr uint64_t kShaderCacheMagic=0x3145484341433344ull; // D3CACHE1, source/profile keyed FXC bytecode
 constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurHlsl's
 
-class D3D11Backend final : public Backend {
+class D3D11Backend final : public Backend, Targets<D3D11Backend, Image>, FramePictures<D3D11Backend, Image>, DrawSteps<D3D11Backend, Image>, PostEffects<D3D11Backend, Image, ID3D11ShaderResourceView*> {
+    friend class Targets<D3D11Backend, Image>;
+    friend class FramePictures<D3D11Backend, Image>;
+    friend class DrawSteps<D3D11Backend, Image>;
+    friend class PostEffects<D3D11Backend, Image, ID3D11ShaderResourceView*>;
+    static constexpr const char* kName = "d3d11";
     Com<ID3D11Device> dev_;
     Com<ID3D11DeviceContext> ctx_;
     Com<IDXGISwapChain> swap_;
@@ -240,7 +245,7 @@ class D3D11Backend final : public Backend {
     double driver_timing_[9]{};
     uint32_t driver_frames_=0;
     PerfClock::time_point driver_start_=PerfClock::now();
-    std::unordered_map<uint64_t, Image> targets_, textures_, feedback_, depth_bytes_;
+    std::unordered_map<uint64_t, Image> textures_;
     std::unordered_map<uint64_t, Shader> shaders_;
     std::unordered_map<uint64_t, Shader> vertex_shaders_, pixel_shaders_;
     std::unordered_map<uint32_t, std::pair<Shader, Shader>> tessellation_;
@@ -286,27 +291,9 @@ class D3D11Backend final : public Backend {
     Shader copy_ps_, copy_depth_ps_, copy_stencil_ps_;
     Shader resolve_depth_ps_, resolve_stencil_ps_;
     Shader depth_bytes_ps_, depth_bytes_ms_ps_;
-    Shader grade_ps_, smaa_edges_ps_, smaa_weights_ps_, smaa_blend_ps_, easu_ps_, rcas_ps_;
-    Shader occlusion_ps_, occlusion_x_ps_, occlusion_y_ps_, occlusion_apply_ps_, motion_ps_, outline_ps_;
-    Image post_edges_, post_weights_, post_blend_, fsr_easu_;
-    Image occlusion_, occlusion_blur_, motion_blur_, outline_;
+    std::map<std::pair<const char*, std::string_view>, Shader> pass_shaders_;  // PostEffects' passes
     HudSplit hud_;  // g_hud_split: the HUD's elements, and the draw's remap (its viewport and scissor)
     Com<ID3D11ShaderResourceView> smaa_area_, smaa_search_;
-    std::unordered_map<uint64_t, int> position_w_;
-    uint64_t post_target_ = 0;
-    uint64_t post_depth_ = 0;
-    bool post_done_ = false, occlusion_done_ = false, view_ok_ = false, many_views_ = false;
-    float post_zscale_ = 1;
-    std::array<float, 4> view_viewport_[2], view_projection_[4];
-    std::array<float, 4> camera_[3], previous_camera_[3];
-    uint32_t camera_frame_ = 0, previous_camera_frame_ = 0;
-    bool camera_seen_ = false, previous_camera_seen_ = false;
-    std::array<Image, 4> generated_;
-    uint32_t taken_ = 0, generated_count_ = 0, next_picture_ = 0;
-    int last_picture_ = -1;
-    bool replaying_ = false, keeping_pictures_ = false;
-    std::chrono::steady_clock::time_point schedule_{};
-    std::chrono::steady_clock::duration picture_interval_{};
     Com<ID3D11SamplerState> blit_sampler_, copy_sampler_;
     Com<ID3D11BlendState> blit_blend_;
     Com<ID3D11DepthStencilState> blit_depth_;
@@ -314,20 +301,10 @@ class D3D11Backend final : public Backend {
     Com<ID3D11BlendState> clear_blend_[2];
     Com<ID3D11DepthStencilState> clear_depth_[4];
     Com<ID3D11DepthStencilState> copy_depth_, copy_stencil_[8];
-    Image native_color_;  // GPU transfer at the guest's size for CPU surface locks
     std::vector<Query> counted_;
     std::vector<Report> reports_;
-    uint64_t frame_=0, shown_=0;
     uint32_t ww_=0, wh_=0;
-    GuestExtent guest_frame_{};
-    app::Scale render_scale_{1, 1};
-    GuestExtent requested_frame_{};
-    uint32_t samples_ = 1, requested_samples_ = 0, supported_samples_ = 1;
     bool ui_=false;
-    std::chrono::steady_clock::time_point last_{};
-    std::chrono::steady_clock::time_point fps_since_{};
-    uint32_t fps_pictures_ = 0;
-    float fps_=0;
     State sprite_;
     Assembled assembled_;
     std::array<std::vector<uint8_t>,16> color_buffers_;
@@ -497,45 +474,6 @@ class D3D11Backend final : public Backend {
         }
         return true;
     }
-    bool CreateMultisample(Image& image, uint32_t samples) {
-        if (samples == 1 || image.guest.w != guest_frame_.w || image.guest.h != guest_frame_.h) return true;
-        auto ms = std::make_unique<Image>();
-        ms->w = image.w;
-        ms->h = image.h;
-        ms->guest = image.guest;
-        ms->depth = image.depth;
-        ms->data = image.data;
-        ms->samples = samples;
-        if (!CreateTargetImage(*ms)) return false;
-        image.ms = std::move(ms);
-        image.newest = Image::Newest::Single;
-        return true;
-    }
-    Image* Target(const Surface& surface, bool depth) {
-        if (!surface.header || !surface.data) return nullptr;
-        GuestExtent guest{};
-        SurfaceSize(surface, guest.w, guest.h);
-        if (!guest.w || !guest.h || guest.w > 8192 || guest.h > 8192) return nullptr;
-        const auto key = ResourceKey(surface.data, depth);
-        auto it = targets_.find(key);
-        if (it != targets_.end() && it->second.guest.w == guest.w && it->second.guest.h == guest.h) {
-            it->second.frame = frame_;
-            return &it->second;
-        }
-        Image im;
-        im.guest = guest;
-        im.w = RenderSize(guest.w * render_scale_.x);
-        im.h = RenderSize(guest.h * render_scale_.y);
-        im.data = mem::VirtualFromPhysical(surface.data);
-        im.depth = depth;
-        im.surface = surface;
-        im.frame = frame_;
-        if (!CreateTargetImage(im)) return nullptr;
-        if (!im.depth) UploadTarget(im);
-        CreateMultisample(im, samples_);
-        im.epoch = DirtyEpoch(im.data);
-        return &targets_.insert_or_assign(key, std::move(im)).first->second;
-    }
     Image* SnapshotResource(Image& source) {
         Unbind();
         auto& copy=feedback_[ResourceKey(source.data,source.depth) | (uint64_t(source.samples) << 40)];
@@ -559,9 +497,6 @@ class D3D11Backend final : public Backend {
             }
         }
         ctx_->CopyResource(copy.resource.get(),source.resource.get());return &copy;
-    }
-    Image* Snapshot(Image& source) {
-        return Resolve(source) ? SnapshotResource(source) : nullptr;
     }
     Image* DepthBytes(Image& source,uint32_t format, Image* furred = nullptr) {
         uint64_t key=uint64_t(source.data)<<32|format;auto& out=depth_bytes_[key];
@@ -634,29 +569,6 @@ class D3D11Backend final : public Backend {
         Unbind();
         return true;
     }
-    bool CopyRect(const Image& source, Image& destination, GuestRect rect, GuestPoint point) {
-        // Clip in guest space so the source and destination move together.
-        const int64_t dx = int64_t(point.x) - rect.left;
-        const int64_t dy = int64_t(point.y) - rect.top;
-        const int64_t left = std::max({int64_t(rect.left), int64_t(0), -dx});
-        const int64_t top = std::max({int64_t(rect.top), int64_t(0), -dy});
-        const int64_t right = std::min({int64_t(rect.right), int64_t(source.guest.w),
-                                        int64_t(destination.guest.w) - dx});
-        const int64_t bottom = std::min({int64_t(rect.bottom), int64_t(source.guest.h),
-                                         int64_t(destination.guest.h) - dy});
-        if (left >= right || top >= bottom) return false;
-        const auto from = RenderRect(source, {int32_t(left), int32_t(top), int32_t(right), int32_t(bottom)});
-        const auto to = RenderRect(destination, {int32_t(left + dx), int32_t(top + dy),
-                                                 int32_t(right + dx), int32_t(bottom + dy)});
-        if (Empty(from) || Empty(to)) return false;
-        if (from.right - from.left != to.right - to.left || from.bottom - from.top != to.bottom - to.top)
-            return BlitColor(source, from, destination, to, copy_sampler_.get());
-
-        const D3D11_BOX box{UINT(from.left), UINT(from.top), 0, UINT(from.right), UINT(from.bottom), 1};
-        ctx_->CopySubresourceRegion(destination.resource.get(), 0, UINT(to.left), UINT(to.top), 0,
-                                    source.resource.get(), 0, &box);
-        return true;
-    }
     bool PreserveDepth(Image& source, Image& destination) {
         Shader* depth = &copy_depth_ps_;
         Shader* stencil = &copy_stencil_ps_;
@@ -691,33 +603,6 @@ class D3D11Backend final : public Backend {
         }
         Unbind();
         return true;
-    }
-    bool Resolve(Image& image) {
-        if (!image.ms || image.newest != Image::Newest::Multisampled) return true;
-        if (image.depth) {
-            if (!PreserveDepth(*image.ms, image)) return false;
-        } else {
-            Unbind();
-            ctx_->ResolveSubresource(image.resource.get(), 0, image.ms->resource.get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
-        }
-        image.newest = Image::Newest::Both;
-        return true;
-    }
-    Image* Attachment(Image* image, bool multisampled) {
-        if (!image) return nullptr;
-        if (!multisampled || !image->ms) return Resolve(*image) ? image : nullptr;
-        if (image->newest == Image::Newest::Single) {
-            const bool copied = image->depth ? PreserveDepth(*image, *image->ms) :
-                BlitColor(*image, WholeImage(*image), *image->ms, WholeImage(*image->ms), copy_sampler_.get());
-            if (!copied) return nullptr;
-            image->newest = Image::Newest::Both;
-        }
-        return image->ms.get();
-    }
-    void MarkWritten(Image& image, bool multisampled = false) {
-        image.drawn = true;
-        image.frame = frame_;
-        if (image.ms) image.newest = multisampled ? Image::Newest::Multisampled : Image::Newest::Single;
     }
     bool InitTransfers() {
         copy_ps_ = Compile(d3d11::kCopyColor, "main", "ps_5_0");
@@ -754,15 +639,6 @@ class D3D11Backend final : public Backend {
         const float width = std::min(float(ww_), wh_ * aspect);
         const float height = width / aspect;
         return {(ww_ - width) / 2, (wh_ - height) / 2, width, height, 0, 1};
-    }
-    bool ScratchColor(Image& image, uint32_t width, uint32_t height) {
-        if (image.resource && image.w == width && image.h == height) return true;
-        Image next;
-        next.w = width;
-        next.h = height;
-        if (!CreateTargetImage(next)) return false;
-        image = std::move(next);
-        return true;
     }
     bool FullScreenPass(Shader& shader, const char* source, const char* entry,
                         ID3D11RenderTargetView* destination, const D3D11_VIEWPORT& viewport,
@@ -801,241 +677,70 @@ class D3D11Backend final : public Backend {
         return Check(dev_->CreateTexture2D(&desc, &data, texture.put()), "SMAA lookup texture") &&
                Check(dev_->CreateShaderResourceView(texture.get(), nullptr, view.put()), "SMAA lookup view");
     }
-    bool Smaa(Image& source, Image& destination) {
+    // what Targets asks of a backend, beside the images' own making and copying
+    static bool HasTexture(const Image& image) { return bool(image.resource); }
+    void Fill(const Image& image, const std::vector<uint8_t>& pixels, uint32_t pitch) {
+        ctx_->UpdateSubresource(image.resource.get(), 0, nullptr, pixels.data(), pitch, 0);
+    }
+    bool BlitWhole(const Image& source, Image& destination, bool linear) {
+        return BlitColor(source, WholeImage(source), destination, WholeImage(destination),
+                         linear ? blit_sampler_.get() : copy_sampler_.get());
+    }
+    void ResolveColor(const Image& source, Image& destination) {
+        Unbind();
+        ctx_->ResolveSubresource(destination.resource.get(), 0, source.resource.get(), 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+    }
+    bool CopyPixels(const Image& source, GuestRect source_rect, Image& destination, GuestRect destination_rect) {
+        const auto from = RenderRect(source, source_rect);
+        const auto to = RenderRect(destination, destination_rect);
+        if (Empty(from) || Empty(to)) return false;
+        if (from.right - from.left != to.right - to.left || from.bottom - from.top != to.bottom - to.top)
+            return BlitColor(source, from, destination, to, copy_sampler_.get());
+        const D3D11_BOX box{UINT(from.left), UINT(from.top), 0, UINT(from.right), UINT(from.bottom), 1};
+        ctx_->CopySubresourceRegion(destination.resource.get(), 0, UINT(to.left), UINT(to.top), 0,
+                                    source.resource.get(), 0, &box);
+        return true;
+    }
+    void BeforeResize() { Unbind(); }
+    // what DrawSteps asks of a backend
+    bool VertexConstants(const void* data, size_t size) { return Upload(vc_.get(), data, size); }
+    // what PostEffects asks of a backend
+    static D3D11_VIEWPORT ViewportOf(uint32_t width, uint32_t height) {
+        return {0, 0, float(width), float(height), 0, 1};
+    }
+    static std::pair<float, float> ViewportSize(const D3D11_VIEWPORT& viewport) {
+        return {viewport.Width, viewport.Height};
+    }
+    static ID3D11ShaderResourceView* In(const Image& image) { return image.srv.get(); }
+    static ID3D11ShaderResourceView* StencilIn(const Image& image) { return image.stencil.get(); }
+    bool FullScreenPass(const char* source, const char* entry, ID3D11RenderTargetView* destination,
+                        const D3D11_VIEWPORT& viewport, std::initializer_list<ID3D11ShaderResourceView*> views,
+                        std::span<const float> constants) {
+        return FullScreenPass(pass_shaders_[{source, entry}], source, entry, destination, viewport, views, constants);
+    }
+    bool FullScreenPass(const char* source, const char* entry, Image& destination, const D3D11_VIEWPORT& viewport,
+                        std::initializer_list<ID3D11ShaderResourceView*> views, std::span<const float> constants) {
+        return FullScreenPass(source, entry, destination.rtv.get(), viewport, views, constants);
+    }
+    bool SmaaLookups(ID3D11ShaderResourceView*& area, ID3D11ShaderResourceView*& search) {
         if (!SmaaLookup(smaa_area_, DXGI_FORMAT_R8G8_UNORM, kSmaaAreaW, kSmaaAreaH, kSmaaArea, kSmaaAreaW * 2) ||
-            !SmaaLookup(smaa_search_, DXGI_FORMAT_R8_UNORM, kSmaaSearchW, kSmaaSearchH, kSmaaSearch, kSmaaSearchW) ||
-            !ScratchColor(post_edges_, source.w, source.h) || !ScratchColor(post_weights_, source.w, source.h)) return false;
-        const float params[8] = {1.0f / source.w, 1.0f / source.h, float(source.w), float(source.h)};
-        const D3D11_VIEWPORT viewport{0, 0, float(source.w), float(source.h), 0, 1};
+            !SmaaLookup(smaa_search_, DXGI_FORMAT_R8_UNORM, kSmaaSearchW, kSmaaSearchH, kSmaaSearch, kSmaaSearchW))
+            return false;
+        area = smaa_area_.get();
+        search = smaa_search_.get();
+        return true;
+    }
+    void ClearColor(Image& image) {
         const float zero[4] = {};
-        ctx_->ClearRenderTargetView(post_edges_.rtv.get(), zero);
-        return FullScreenPass(smaa_edges_ps_, SmaaHlsl(0), "edges", post_edges_.rtv.get(), viewport,
-                              {source.srv.get()}, params) &&
-               FullScreenPass(smaa_weights_ps_, SmaaHlsl(1), "weights", post_weights_.rtv.get(), viewport,
-                              {post_edges_.srv.get(), smaa_area_.get(), smaa_search_.get()}, params) &&
-               FullScreenPass(smaa_blend_ps_, SmaaHlsl(2), "blend", destination.rtv.get(), viewport,
-                              {source.srv.get(), post_weights_.srv.get()}, params);
+        ctx_->ClearRenderTargetView(image.rtv.get(), zero);
     }
-    bool PostWanted() const {
-        const auto& set = app::Get();
-        return set.smaa || set.film_grain || set.chromatic_aberration ||
-               (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
-               (set.motion_blur && g_view_constants.camera >= 0) || g_outlines.load(std::memory_order_relaxed);
-    }
-    void TrackView(const State& s, const Image* depth) {
-        const auto& set = app::Get();
-        const auto& vc = g_view_constants;
-        if ((!set.ambient_occlusion && !set.motion_blur && !g_outlines.load(std::memory_order_relaxed)) || !depth ||
-            vc.viewport < 0 || vc.projection < 0 || !(s.vs_handle & 1) || !s.zscale) return;
-        const std::array<float, 4> vp[] = {s.vsc[size_t(vc.viewport)], s.vsc[size_t(vc.viewport + 1)]};
-        std::array<float, 4> pr[4];
-        for (int i = 0; i < 4; ++i) pr[i] = s.vsc[size_t(vc.projection + i)];
-        const bool perspective = pr[0][0] && pr[1][1] && pr[2][3] &&
-            pr[3][0] == 0 && pr[3][1] == 0 && pr[3][2] == -1 && pr[3][3] == 0 &&
-            vp[0][0] && vp[0][1] && vp[0][2];
-        if (!perspective) return;
-        if (view_ok_ && (vp[0] != view_viewport_[0] || vp[1] != view_viewport_[1])) many_views_ = true;
-        std::copy(std::begin(vp), std::end(vp), view_viewport_);
-        std::copy(std::begin(pr), std::end(pr), view_projection_);
-        post_depth_ = ResourceKey(depth->data, true);
-        post_zscale_ = s.zscale;
-        view_ok_ = true;
-
-        if (vc.camera < 0) return;
-        const auto& tag = s.vsc[size_t(vc.camera + 3)];
-        if (tag[3] != 1 || tag[1] != 0 || tag[2] != 0) return;
-        const uint32_t frame = uint32_t(tag[0]);
-        if (!camera_seen_ || frame != camera_frame_) {
-            std::copy(std::begin(camera_), std::end(camera_), previous_camera_);
-            previous_camera_frame_ = camera_frame_;
-            previous_camera_seen_ = camera_seen_;
-        }
-        for (int i = 0; i < 3; ++i) camera_[i] = s.vsc[size_t(vc.camera + i)];
-        camera_frame_ = frame;
-        camera_seen_ = true;
-    }
-    Image* PostDepth(const Image& target) {
-        if (!view_ok_ || many_views_) return nullptr;
-        auto it = targets_.find(post_depth_);
-        if (it == targets_.end() || it->second.w != target.w || it->second.h != target.h) return nullptr;
-        return Snapshot(it->second);
-    }
-    std::array<float, 20> ViewParams(const Image& target, float strength, float reach) const {
-        const auto& s = view_viewport_[0];
-        const auto& o = view_viewport_[1];
-        const auto& x = view_projection_[0];
-        const auto& y = view_projection_[1];
-        const auto& z = view_projection_[2];
-        return {1.0f / target.w, 1.0f / target.h, strength, reach,
-                float(target.guest.w), float(target.guest.h), (o[2] - s[2] * z[2]) / post_zscale_,
-                s[2] * z[3] / post_zscale_, s[0], s[1], o[0], o[1], x[0], x[2], x[3], 0,
-                y[1], y[2], y[3], 0};
-    }
-    void ApplyOcclusion(Image& target) {
-        occlusion_done_ = true;
-        const auto& set = app::Get();
-        if (!set.ambient_occlusion) return;
-        Image* depth = PostDepth(target);
-        if (!depth) return;
-        Image* source = Snapshot(target);
-        if (!source) return;
-        const uint32_t w = (target.w + 1) / 2, h = (target.h + 1) / 2;
-        if (!ScratchColor(occlusion_, w, h) || !ScratchColor(occlusion_blur_, w, h)) return;
-        const auto params = ViewParams(target, float(set.ambient_occlusion_radius), set.ambient_occlusion / 100.0f);
-        const D3D11_VIEWPORT small{0, 0, float(w), float(h), 0, 1};
-        const D3D11_VIEWPORT full{0, 0, float(target.w), float(target.h), 0, 1};
-        auto* z = depth->srv.get();
-        auto* ao = occlusion_.srv.get();
-        if (FullScreenPass(occlusion_ps_, kOcclusionHlsl, "occlusion", occlusion_.rtv.get(), small, {z, z}, params) &&
-            FullScreenPass(occlusion_x_ps_, kOcclusionHlsl, "blurx", occlusion_blur_.rtv.get(), small, {ao, z}, params) &&
-            FullScreenPass(occlusion_y_ps_, kOcclusionHlsl, "blury", occlusion_.rtv.get(), small,
-                           {occlusion_blur_.srv.get(), z}, params) &&
-            FullScreenPass(occlusion_apply_ps_, kOcclusionHlsl, "apply", target.rtv.get(), full,
-                           {source->srv.get(), ao}, params)) MarkWritten(target);
-    }
-    bool ApplyMotion(Image& source, Image& destination, const Image& target) {
-        const auto& set = app::Get();
-        if (!set.motion_blur || !camera_seen_ || !previous_camera_seen_ ||
-            ((camera_frame_ - previous_camera_frame_) & 0xFFFFFF) != 1) return false;
-        float path[12];
-        if (!CameraMotion(camera_, previous_camera_, path)) return false;
-        Image* depth = PostDepth(target);
-        if (!depth) return false;
-        const auto view = ViewParams(target, set.motion_blur / 100.0f, 0.06f);
-        float params[32];
-        std::copy(view.begin(), view.end(), params);
-        std::copy(std::begin(path), std::end(path), params + view.size());
-        const D3D11_VIEWPORT vp{0, 0, float(target.w), float(target.h), 0, 1};
-        return FullScreenPass(motion_ps_, kMotionBlurHlsl, "blur", destination.rtv.get(), vp,
-                              {source.srv.get(), depth->srv.get()}, params);
-    }
-    // g_outlines: the stencil holding the marks (d3d::OutlineMark), the frame's depth buffer (TrackView) at the
-    // picture's size, as Vulkan's ApplyPost finds it
-    Image* OutlineMarks(const Image& target) {
-        if (!g_outlines.load(std::memory_order_relaxed) || !post_depth_) return nullptr;
-        auto it = targets_.find(post_depth_);
-        if (it == targets_.end() || it->second.w != target.w || it->second.h != target.h) return nullptr;
-        Image* z = Snapshot(it->second);
+    Image* StencilSnapshot(Image& depth) {
+        Image* z = Snapshot(depth);
         return z && z->stencil ? z : nullptr;
     }
-    // the outlines round the marked players (kOutlineHlsl): the line one of the console's pixels wide, at least one
-    // of the picture's, thinner past 600 units (6 m) where the frame's view is known
-    bool ApplyOutline(Image& source, Image& destination, Image& marks, const Image& target) {
-        const float width = std::max(1.0f, float(target.w) / float(std::max<uint32_t>(target.guest.w, 1)));
-        const auto &vs = view_viewport_[0], &vo = view_viewport_[1], &vz = view_projection_[2];
-        const bool known = view_ok_ && post_zscale_ != 0;
-        const float params[] = {1.0f / target.w, 1.0f / target.h, width, 600.0f,
-                                known ? (vo[2] - vs[2] * vz[2]) / post_zscale_ : 0.0f,
-                                known ? vs[2] * vz[3] / post_zscale_ : 0.0f, known ? 1.0f : 0.0f,
-                                float(g_team_colors.load(std::memory_order_relaxed))};
-        static const std::string src = std::string("#define STENCIL_GREEN\n") + kOutlineHlsl;
-        const D3D11_VIEWPORT vp{0, 0, float(target.w), float(target.h), 0, 1};
-        return FullScreenPass(outline_ps_, src.c_str(), "outline", destination.rtv.get(), vp,
-                              {source.srv.get(), marks.stencil.get(), marks.srv.get()}, params);
-    }
-    // the draw's program's PositionWSource, kPosWUnknown without one
-    int PosW(const State& s) {
-        if (!(s.vs_handle & 1) || !s.vs || s.vs->program.empty()) return kPosWUnknown;
-        EnsureProgramHash(s);
-        auto [it, inserted] = position_w_.try_emplace(s.vs->hash, kPosWUnknown);
-        if (inserted) it->second = PositionWSource(s.vs->program);
-        return it->second;
-    }
-    void ApplyPost(Image& target) {
-        post_done_ = true;
-        const auto& set = app::Get();
-        const bool grade = set.film_grain || set.chromatic_aberration;
-        if (!occlusion_done_) ApplyOcclusion(target);
-        Image* marks = OutlineMarks(target);
-        if (!set.smaa && !grade && !set.motion_blur && !marks) return;
-        Image* source = Snapshot(target);
-        if (!source) return;
-        // each effect reads what the one before wrote, the last writes the target
-        if (set.motion_blur) {
-            if (!set.smaa && !grade && !marks) {
-                if (ApplyMotion(*source, target, target)) MarkWritten(target);
-                return;
-            }
-            if (ScratchColor(motion_blur_, target.w, target.h) && ApplyMotion(*source, motion_blur_, target))
-                source = &motion_blur_;
-        }
-        if (marks) {
-            if (!set.smaa && !grade) {
-                if (ApplyOutline(*source, target, *marks, target)) MarkWritten(target);
-                return;
-            }
-            if (ScratchColor(outline_, target.w, target.h) && ApplyOutline(*source, outline_, *marks, target))
-                source = &outline_;
-        }
-        if (set.smaa) {
-            if (!grade) {
-                if (Smaa(*source, target)) MarkWritten(target);
-                return;
-            }
-            if (ScratchColor(post_blend_, target.w, target.h) && Smaa(*source, post_blend_))
-                source = &post_blend_;
-        }
-        if (!grade) return;
-        const float params[] = {1.0f / target.w, 1.0f / target.h, float(target.w), float(target.h),
-                                set.chromatic_aberration / 100.0f, set.film_grain / 100.0f,
-                                float(frame_ % 1024), 0.0f};
-        const D3D11_VIEWPORT viewport{0, 0, float(target.w), float(target.h), 0, 1};
-        if (FullScreenPass(grade_ps_, kPostHlsl, "grade", target.rtv.get(), viewport, {source->srv.get()}, params))
-            MarkWritten(target);
-    }
-    void TrackPost(const State& state, const Assembled& assembled, bool program, Image* target, Image* depth) {
-        if (!target || post_done_ || (!PostWanted() && !HdrHighlights())) return;
-        const int w_source = program ? PosW(state) : kPosWUnknown;
-        const auto key = ResourceKey(target->data, false);
-        const bool flat = ScreenSpace(state, assembled, w_source);
-        if (flat && !occlusion_done_ && post_target_ && app::Get().ambient_occlusion) {
-            bool uses_frame = key == post_target_;
-            for (uint32_t header : state.textures) {
-                if (uses_frame) break;
-                TextureDesc texture;
-                uses_frame = header && Describe(header, texture) &&
-                             ResourceKey(texture.data, false) == post_target_;
-            }
-            auto it = targets_.find(post_target_);
-            if (uses_frame && it != targets_.end()) ApplyOcclusion(it->second);
-        }
-        if (target->guest.w != guest_frame_.w || target->guest.h != guest_frame_.h) return;
-        if (!flat) {
-            post_target_ = key;
-            TrackView(state, depth);
-            return;
-        }
-        if (post_target_ != key) return;
-        TextureDesc texture;
-        if (state.textures[0] && Describe(state.textures[0], texture) &&
-            targets_.count(ResourceKey(texture.data, Format(texture.format).depth))) return;
-        ApplyPost(*target);
-        KeepHdrWorld(*target);
-    }
-    bool DrawFsr(Image& picture, ID3D11RenderTargetView* screen, const D3D11_VIEWPORT& viewport) {
-        const auto& set = app::Get();
-        const uint32_t width = RenderSize(viewport.Width), height = RenderSize(viewport.Height);
-        const float fur_sharpening = picture.fur_frame != UINT64_MAX ? set.fur_sharpness/100.0f : 1.0f;
-        Image* source = &picture;
-        if (picture.w < width || picture.h < height) {
-            const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
-            const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;
-            const float constants[] = {ratio_x, ratio_y, 0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,
-                                       inv_w, inv_h, inv_w, -inv_h, -inv_w, 2 * inv_h, inv_w, 2 * inv_h,
-                                       0.0f, 4 * inv_h, float(width), float(height), fur_sharpening, 0.0f, 0.0f, 0.0f};
-            const D3D11_VIEWPORT scaled{0, 0, float(width), float(height), 0, 1};
-            if (!ScratchColor(fsr_easu_, width, height) ||
-                !FullScreenPass(easu_ps_, kFsrHlsl, "easu", fsr_easu_.rtv.get(), scaled,
-                                {picture.srv.get()}, constants)) return false;
-            source = &fsr_easu_;
-        }
-        // con1.w the colour vision simulation (none here); con2.x no separate fur mark, con2.y the fade
-        const float constants[] = {1.0f / width, 1.0f / height, set.fsr_sharpness / 100.0f, 0.0f,
-                                   fur_sharpening, float(set.gamma) / 220.0f, float(set.brightness) / 100.0f, 0.0f,
-                                   0.0f, g_fade.load(), 0.0f, 0.0f};
-        static const std::string rcas_source = std::string("#define FSR_PRESENTATION_FADE\n") + kFsrHlsl;
-        return FullScreenPass(rcas_ps_, rcas_source.c_str(), "rcas", screen, viewport,
-                              {source->srv.get()}, constants);
+    static const char* OutlineSource() {
+        static const std::string source = std::string("#define STENCIL_GREEN\n") + kOutlineHlsl;
+        return source.c_str();
     }
     bool HdrHighlights() const { return hdr_active_ && app::Get().hdr_highlights > 0; }
     void KeepHdrWorld(Image& target) {
@@ -1052,93 +757,6 @@ class D3D11Backend final : public Backend {
         const float unused[4]{};
         return FullScreenPass(hdr_mask_ps_,kHdrHlsl,"mask",mask.rtv.get(),viewport,
                               {target.srv.get(),hdr_world_.srv.get()},unused);
-    }
-    void ApplyRenderScale() {
-        const auto viewport = PictureViewport();
-        const float percent = app::Get().render_percent / 100.0f;
-        const GuestExtent requested{RenderSize(viewport.Width * percent), RenderSize(viewport.Height * percent)};
-        const auto& set = app::Get();
-        const uint32_t wanted = set.smaa ? 1 : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
-        if (requested.w == requested_frame_.w && requested.h == requested_frame_.h && wanted == requested_samples_)
-            return;
-        requested_frame_ = requested;
-        requested_samples_ = wanted;
-        uint32_t samples = wanted;
-        while (!(supported_samples_ & samples)) samples >>= 1;
-        if (wanted != samples) LOGR("d3d11: MSAA %ux unsupported, using %ux", wanted, samples);
-        const app::Scale next{float(requested.w) / guest_frame_.w, float(requested.h) / guest_frame_.h};
-        if (next.x == render_scale_.x && next.y == render_scale_.y && samples == samples_) {
-            LOGR("d3d11: render resolution %ux%u at %u%%, %ux MSAA", requested.w, requested.h, set.render_percent, samples_);
-            return;
-        }
-
-        // The title can draw a texture once and sample it much later. Keep that
-        // picture, the last presented frame, and the depth/stencil at the new size.
-        std::unordered_map<uint64_t, Image> resized;
-        for (auto& [key, old] : targets_) {
-            const uint32_t w = RenderSize(old.guest.w * next.x);
-            const uint32_t h = RenderSize(old.guest.h * next.y);
-            if (w == old.w && h == old.h && samples == samples_) continue;
-            if (!Resolve(old)) return;
-            Image im;
-            im.w = w;
-            im.h = h;
-            im.data = old.data;
-            im.guest = old.guest;
-            im.epoch = old.epoch;
-            im.signature = old.signature;
-            im.frame = old.frame;
-            im.depth = old.depth;
-            im.drawn = old.drawn;
-            im.surface = old.surface;
-            if (!CreateTargetImage(im)) return;
-            const bool copied = im.depth ? (!im.drawn || PreserveDepth(old, im)) :
-                BlitColor(old, WholeImage(old), im, WholeImage(im), blit_sampler_.get());
-            if (!copied || !CreateMultisample(im, samples)) return;
-            resized.emplace(key, std::move(im));
-        }
-        Unbind();
-        for (auto& [key, image] : resized) targets_.at(key) = std::move(image);
-        feedback_.clear();
-        depth_bytes_.clear();
-        render_scale_ = next;
-        samples_ = samples;
-        LOGR("d3d11: render resolution %ux%u at %u%%, %ux MSAA", requested.w, requested.h, set.render_percent, samples_);
-    }
-    bool NativeColor(GuestExtent size) {
-        if (native_color_.resource && native_color_.w == size.w && native_color_.h == size.h) return true;
-        Image im;
-        im.w = size.w;
-        im.h = size.h;
-        if (!CreateTargetImage(im)) return false;
-        native_color_ = std::move(im);
-        return true;
-    }
-    bool UploadTarget(Image& im) {
-        TextureDesc d;
-        if (im.depth || !DescribeSurface(im.surface,d) || Format(d.format).host != Host::BGRA8) return false;
-        std::vector<uint8_t> px; uint32_t pitch=0;
-        DecodeLevel(d,0,0,static_cast<const uint8_t*>(kernel::HostPtr(d.data)),nullptr,px,pitch);
-        if (!pitch || px.empty()) return false;
-        if (im.w == d.width && im.h == d.height) {
-            ctx_->UpdateSubresource(im.resource.get(), 0, nullptr, px.data(), pitch, 0);
-        } else {
-            if (!NativeColor({d.width, d.height})) return false;
-            ctx_->UpdateSubresource(native_color_.resource.get(), 0, nullptr, px.data(), pitch, 0);
-            if (!BlitColor(native_color_, WholeImage(native_color_), im, WholeImage(im), copy_sampler_.get()))
-                return false;
-        }
-        im.signature = MemSig(d.data, TotalSize(d));
-        if (im.ms) im.newest = Image::Newest::Single;
-        return true;
-    }
-    void CpuWrite(Image& im) {
-        uint64_t e=DirtyEpoch(im.data);
-        if (!im.depth && e>im.epoch) {
-            TextureDesc d;
-            if (!DescribeSurface(im.surface, d) || MemSig(d.data, TotalSize(d)) == im.signature || UploadTarget(im))
-                im.epoch = e;
-        }
     }
     Image* Texture(const State& s,int stage,TexInfo& info,bool& target,bool sampled) {
         PerfScope timing{g_perf.bind};
@@ -1461,42 +1079,6 @@ class D3D11Backend final : public Backend {
         if (a.index_count) ctx_->DrawIndexed(a.index_count,0,a.base_vertex);
         else ctx_->Draw(a.draw_count,0);
     }
-    void DrawFurShells(const State& s, const Assembled& a, uint32_t shading, bool beyond) {
-        if (!shading) return;
-        const auto& fur = g_program_shading[shading - 1];
-        if (fur.top < 0 || fur.top >= int(s.vsc.size())) return;
-        const auto& top = s.vsc[size_t(fur.top)];
-        const float* reg = fur.fill_register >= 0 && fur.fill_register < int(s.vsc.size()) ?
-            s.vsc[size_t(fur.fill_register)].data() : nullptr;
-        int count;
-        float from, to;
-        if (beyond) {
-            if (!fur.beyond_of || !fur.top_layers || top[0] <= 0 || int(top[3]) != fur.top_layers - 1)
-                return;
-            float reach = 0;
-            count = fur.beyond_of(reg,top.data(),&reach);
-            from = top[0];
-            to = from * (1 + reach);
-        } else {
-            count = fur.between_live ? int(*fur.between_live) : fur.between;
-            if (fur.between_of) {
-                const int picked = fur.between_of(reg,top.data());
-                if (picked >= 0) count = picked;
-            }
-            from = ShadingBefore(shading);
-            to = top[0];
-        }
-        if (count <= 0 || from < 0 || to <= from) return;
-        auto vertices = s.vsc.v;
-        if (fur.between_mark >= 0 && fur.between_mark < int(s.vsc.size()))
-            vertices[size_t(fur.between_mark)][1] = -1;
-        for (int shell = 1; shell <= count; ++shell) {
-            vertices[size_t(fur.top)][0] = from + (to - from) * float(shell) / float(count + !beyond);
-            if (!Upload(vc_.get(),vertices.data(),sizeof(vertices))) break;
-            IssueGeometry(a);
-        }
-        last_vsc_valid_ = Upload(vc_.get(),s.vsc.data(),sizeof(s.vsc.v));
-    }
     void PollReports(bool wait=false) {
         for(auto it=reports_.begin();it!=reports_.end();) {
             double samples=0; bool ready=true;
@@ -1640,41 +1222,23 @@ class D3D11Backend final : public Backend {
         PerfScope timing{g_perf.swap};
         HRESULT hr=swap_->Present(app::Get().vsync?1:0,0);
         if(FAILED(hr)) { Check(hr,"present"); Check(dev_->GetDeviceRemovedReason(),"device removed reason"); }
-        if (hr == S_OK && count) {
-            const auto now = std::chrono::steady_clock::now();
-            if (fps_since_ == decltype(fps_since_){} || now - fps_since_ > std::chrono::seconds(2)) {
-                fps_since_ = now;
-                fps_pictures_ = 0;
-            } else if (++fps_pictures_; now - fps_since_ >= std::chrono::milliseconds(500)) {
-                fps_ = fps_pictures_ / std::chrono::duration<float>(now - fps_since_).count();
-                fps_since_ = now;
-                fps_pictures_ = 0;
-            }
-        }
+        if (hr == S_OK && count) CountPicture();
     }
     void FinishPicture(Image& image,Image& mask) {
-        if (!post_done_ && post_target_ == ResourceKey(image.data,false)) {
-            if (PostWanted()) ApplyPost(image);
-            KeepHdrWorld(image);
-        }
+        FinishPost(image);
         Resolve(image);
         if (!MakeHdrMask(image,mask)) mask = {};
         hdr_world_key_ = 0;
-        post_target_ = 0;
-        post_done_ = occlusion_done_ = view_ok_ = many_views_ = false;
+        ResetView();
     }
-    void KeepPicture(const Surface& front, uint32_t slot) {
-        Image* picture = Target(front,false);
-        if (!picture) return;
-        CpuWrite(*picture);
-        FinishPicture(*picture,generated_masks_[slot]);
-        auto& copy = generated_[slot];
-        if (!ScratchColor(copy,picture->w,picture->h)) return;
+    // what FramePictures asks of a backend
+    void FinishPicture(Image& image,uint32_t slot) { FinishPicture(image,generated_masks_[slot]); }
+    void CopyPicture(const Image& source,Image& destination) {
         Unbind();
-        ctx_->CopyResource(copy.resource.get(),picture->resource.get());
-        copy.fur_frame = picture->fur_frame;
-        taken_ |= 1u << slot;
+        ctx_->CopyResource(destination.resource.get(),source.resource.get());
     }
+    void DisplayKept(int slot,bool count) { Display(&generated_[slot],&generated_masks_[slot],count); }
+    void DisplayAlone(Image* image,bool count) { Display(image,&hdr_mask_,count); }
 public:
     ~D3D11Backend() override {
         if(ui_) {std::lock_guard lock(app::UiLock()); ImGui_ImplDX11_Shutdown();}
@@ -1827,67 +1391,33 @@ public:
         trace_point_material_=trace_color_material_=0;
         auto step_start=PerfClock::now();
         auto step=[&](unsigned part){driver_timing_[part]+=PerfMs(step_start);step_start=PerfClock::now();};
-        const State* sp=&original;
-        if(FixedSprite(original,prim)) {sprite_=original;SpriteStage(sprite_);sp=&sprite_;}
-        const State& s=*sp; PollReports();
+        const State& s=SpriteState(original,prim); PollReports();
         if (!replaying_) WatchDraw(s,start,count,indices);
         auto assembly_start=PerfClock::now();
         const bool patches = TessellatedDraw(s,prim);
         Assembled& a=assembled_; if(!Assemble(s,prim,start,count,indices,a,patches)) return;
         g_perf.assemble+=PerfMs(assembly_start);
-        // D3D11 aligns an element to min(4, its format size). Xbox SHORT3
-        // streams can have six-byte offsets/strides; repack those locally.
+        if(!AlignStreams(a,color_buffers_,InputBytes)) return;
+        // Normalize packed colors without changing guest memory.
         for(uint32_t slot=0;slot<a.buffer_count;slot++) {
             auto& b=a.buffers[slot];auto& storage=color_buffers_[slot];
-            bool repack=false,copied=false;
-            for(int r=0;r<16;r++)if((a.regs>>r)&1) {
-                const auto& e=a.elements[r];if(e.buffer!=slot)continue;
-                uint32_t align=std::min(4u,InputBytes(e.format));
-                if(align && (e.offset%align || b.stride%align))repack=true;
-            }
-            if(repack && b.stride) {
-                uint32_t offsets[16]{},stride=0;
-                for(int r=0;r<16;r++)if(((a.regs>>r)&1) && a.elements[r].buffer==slot) {
-                    uint32_t size=InputBytes(a.elements[r].format),align=std::min(4u,size);
-                    if(!align)return;
-                    stride=(stride+align-1)&~(align-1);offsets[r]=stride;stride+=size;
-                }
-                stride=(stride+3)&~3u;
-                uint32_t vertices=b.bytes/b.stride;
-                storage.assign(size_t(vertices)*stride,0);
-                for(int r=0;r<16;r++)if(((a.regs>>r)&1) && a.elements[r].buffer==slot) {
-                    auto& e=a.elements[r];uint32_t size=InputBytes(e.format);
-                    for(uint32_t v=0;v<vertices;v++) {
-                        size_t source=size_t(v)*b.stride+e.offset;
-                        if(source<b.bytes)std::memcpy(storage.data()+size_t(v)*stride+offsets[r],b.src+source,std::min(size_t(size),size_t(b.bytes)-source));
-                    }
-                    e.offset=uint16_t(offsets[r]);
-                }
-                b.src=storage.data();b.bytes=uint32_t(storage.size());b.stride=stride;copied=true;
-            }
-            // Normalize packed colors without changing guest memory.
             for(int r=0;r<16;r++)if((a.regs>>r)&1) {
                 auto& e=a.elements[r];if(e.buffer!=slot || e.format!=DXGI_FORMAT_B8G8R8A8_UNORM)continue;
-                if(!copied){storage.assign(b.src,b.src+b.bytes);b.src=storage.data();copied=true;}
+                if(b.src!=storage.data()){storage.assign(b.src,b.src+b.bytes);b.src=storage.data();}
                 if(b.stride)for(size_t at=e.offset;at+3<b.bytes;at+=b.stride)std::swap(storage[at],storage[at+2]);
                 e.format=DXGI_FORMAT_R8G8B8A8_UNORM;
             }
         }
         step(0);
-        Image* rt=Target(s.rt,false);
-        Image* ds=(s.rs[kRsZEnable] || s.rs[kRsStencilEnable])?Target(s.zs,true):nullptr;
-        if(rt && ds && (rt->w!=ds->w || rt->h!=ds->h))ds=nullptr;
-        if(!rt && !ds) return;
+        Image* rt=nullptr; Image* ds=nullptr; bool hud=false;
+        if(!DrawTargets(s,a,start,count,indices,rt,ds,hud)) return;
         const Image& target = rt ? *rt : *ds;
-        if(rt) CpuWrite(*rt);
-        // g_hud_split: a HUD draw onto the frame drawn narrowed to its place
-        const bool hud = rt && hud_.Place(s,a,start,count,indices,PosW(s),rt->guest.w,rt->guest.h,
-                                          guest_frame_.w,guest_frame_.h,replaying_);
         step(1);
         ShaderChoice sh; ClassifyShaders(s,a,count,sh); if(sh.prog) EnsureProgramHash(s);
         TrackPost(s, a, sh.prog, rt, ds);
         sh.shading=DrawShading(s,sh);
         const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading-1] : nullptr;
+        StartFurOcclusion(s,shading,rt);
         ID3D11HullShader* hull = nullptr;
         ID3D11DomainShader* domain = nullptr;
         if (a.topology == Topology::Patches && shading) {
@@ -1906,27 +1436,11 @@ public:
         Shader& vs=vit->second; if(!vs.vs) return;
         step(2);
         bool clamp=UnitTexcoords(s,a);
-        TexInfo info[4]{}; bool is_rt[4]{}, exact[4]{}; float scale[4]={1,1,1,1},wide[4]{};
+        StageTextures t; auto& info=t.info; auto& is_rt=t.is_rt; auto& sampled_images=t.images;
         ID3D11ShaderResourceView* views[4]{}; ID3D11SamplerState* samplers[4]{};
-        Image* sampled_images[4]{};
-        uint32_t sampled=SampledStages(s);
-        for(int i=0;i<4;i++) {
-            Image* tx=Texture(s,i,info[i],is_rt[i],((sampled>>i)&1)!=0);
-            if(tx && (tx==rt || tx==ds)) tx=Snapshot(*tx);
-            sampled_images[i]=tx;if(tx) views[i]=tx->srv.get();
-            exact[i]=(info[i].flags&kTexDepthBytes)!=0;
-            if (tx && is_rt[i]) {
-                scale[i] = float(tx->w) / tx->guest.w;
-                const float sy = float(tx->h) / tx->guest.h;
-                // Keep scaled downsample passes from skipping bright console texels.
-                if (!tx->depth && !exact[i] && std::max(scale[i], sy) > 1.1f &&
-                    (tx->guest.w > target.guest.w || tx->guest.h > target.guest.h)) {
-                    wide[i] = std::max(scale[i], sy);
-                    info[i].flags |= kTexWide;
-                }
-            }
-            if((sampled>>i)&1)samplers[i]=Sampler(s,i,info[i].shadow!=0,clamp);
-        }
+        ReadStageTextures(s,rt,ds,target,t,views);
+        const uint32_t sampled=SampledStages(s);
+        for(int i=0;i<4;i++) if((sampled>>i)&1)samplers[i]=Sampler(s,i,info[i].shadow!=0,clamp);
         step(3);
         ID3D11ShaderResourceView* material[2]{};
         if (shading) {
@@ -1943,27 +1457,17 @@ public:
         Image* depth_target = Attachment(ds, multi);
         if ((rt && !color_target) || (ds && !depth_target)) return;
         const uint32_t samples = (color_target ? color_target : depth_target)->samples;
-        const bool blend_enabled = SimpleState(s,kMBlendEnable) != 0;
-        const bool depth_write = SimpleState(s,kMZWriteEnable) != 0;
         Shader* depth_ps = nullptr;
         Pipeline* depth_p = nullptr;
-        if (ds && s.rs[kRsZEnable] && blend_enabled) {
-            float alpha = 0;
-            if (depth_write && shading && shading->depth_alpha > 0 &&
-                (shading->top < 0 || s.vsc[size_t(shading->top)][0] > 0))
-                alpha = shading->depth_alpha;
-            else if (!depth_write && SurfaceDepth(s,start,count,indices))
-                alpha = g_surface_depth.alpha;
-            if (alpha > 0) {
-                PixelKey key = pk;
-                key.depth_pass = std::bit_cast<uint32_t>(alpha);
-                auto [it, added] = pixel_shaders_.try_emplace(Hash(&key,sizeof(key)));
-                if (added) it->second = Compile(PixelHlsl(key),"main","ps_5_0");
-                auto& depth = StateObjects(s,a,vs,samples,DepthPass::Depth);
-                if (it->second.ps && depth.blend && depth.depth) {
-                    depth_ps = &it->second;
-                    depth_p = &depth;
-                }
+        if (const float alpha = DepthPassAlpha(s,start,count,indices,ds,shading); alpha > 0) {
+            PixelKey key = pk;
+            key.depth_pass = std::bit_cast<uint32_t>(alpha);
+            auto [it, added] = pixel_shaders_.try_emplace(Hash(&key,sizeof(key)));
+            if (added) it->second = Compile(PixelHlsl(key),"main","ps_5_0");
+            auto& depth = StateObjects(s,a,vs,samples,DepthPass::Depth);
+            if (it->second.ps && depth.blend && depth.depth) {
+                depth_ps = &it->second;
+                depth_p = &depth;
             }
         }
         const bool fur_mask = rt && shading && shading->unsharpened && (app::Get().fsr || DepthOfFieldLately());
@@ -1986,27 +1490,7 @@ public:
         }
         step(5);
         DrawConstants c{}; const GuestExtent extent = target.guest;
-        FillSurfaceConstants(s,extent,c); if(app::Get().fog!=app::Fog::Disabled) FillFogConstants(s,sh.prog,c);
-        FillCombinerConstants(s,c); FillTextureConstants(s,is_rt,exact,scale,wide,c);
-        if (sh.shading) FillShadingConstants(s,sh.shading,c);
-        if (!sh.shading && blend_enabled && (pk.tex[0].flags & kTexDepthBytes)) {
-            PsoKey blend_key{};
-            KeyBlend(s,blend_key);
-            NoteDepthOfField(pk,c.pc,blend_key.dst);
-        }
-        for (int i = 0; i < 4; ++i) {
-            const Image* tx = sampled_images[i];
-            if (!tx || !is_rt[i] || exact[i]) continue;
-            c.texsize[i][3] = -0.5f / tx->h;
-            if (wide[i] > 0) c.spread[i][1] = c.spread[i][0] * tx->w / tx->h;
-        }
-        if(sh.fixed_transform) {FillTransformConstants(s,extent,c);FillLightConstants(s,sh.fk,c);}
-        if (a.topology == Topology::Points) {
-            c.surf[3] = 1;
-            c.ptpx[0] = float(target.w) / extent.w;
-            c.ptpx[1] = float(target.h) / extent.h;
-            FillPointConstants(s,sh.prog,sp==&sprite_,c);
-        }
+        FillDrawConstants(s,a,sh,pk,t,target,&s==&sprite_,c);
         TraceEffect(s,a,prim,count,vs,ps,pk,c,clamp,sampled_images,is_rt);
         auto constants_start=PerfClock::now();
         if(!last_vsc_valid_ || std::memcmp(last_vsc_.data(),s.vsc.data(),sizeof(s.vsc.v))) {
@@ -2070,22 +1554,8 @@ public:
         const float hud_sc = float(target.w) / float(std::max<uint32_t>(target.guest.w, 1));
         if (hud) {vp.TopLeftX = hud_.shift * hud_sc; vp.Width = float(target.w) * hud_.scale;}
         if(!draw_state_valid_ || std::memcmp(&bound_viewport_,&vp,sizeof(vp))){ctx_->RSSetViewports(1,&vp);bound_viewport_=vp;}
-        GuestRect clip{int32_t(s.viewport.x), int32_t(s.viewport.y),
-                       int32_t(s.viewport.x+s.viewport.w), int32_t(s.viewport.y+s.viewport.h)};
-        if (s.scissor_count) {
-            clip.left = std::max(clip.left, int32_t(s.scissors[0]));
-            clip.top = std::max(clip.top, int32_t(s.scissors[1]));
-            clip.right = std::min(clip.right, int32_t(s.scissors[2]));
-            clip.bottom = std::min(clip.bottom, int32_t(s.scissors[3]));
-        }
-        auto rect = RenderRect(target, clip);
-        if (hud && (hud_.scale != 1 || hud_.shift != 0)) {
-            const float vx = hud_.shift * hud_sc;
-            rect.left = LONG(std::clamp(std::floor(float(rect.left) * hud_.scale + vx), 0.0f, float(target.w)));
-            rect.right = LONG(std::clamp(std::ceil(float(rect.right) * hud_.scale + vx), 0.0f, float(target.w)));
-        }
-        rect.right = std::max(rect.right, rect.left);
-        rect.bottom = std::max(rect.bottom, rect.top);
+        auto rect = RenderRect(target, DrawClip(s));
+        FinishScissor(rect, target, hud);
         if(!draw_state_valid_ || std::memcmp(&bound_scissor_,&rect,sizeof(rect))){ctx_->RSSetScissorRects(1,&rect);bound_scissor_=rect;}
         if(!draw_state_valid_ || bound_input_!=p.input.get()){ctx_->IASetInputLayout(p.input.get());bound_input_=p.input.get();}
         auto topo=hull && domain?D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST:
@@ -2115,12 +1585,7 @@ public:
         }
         step(8);
         draw_state_valid_=true;g_perf.d_record+=PerfMs(record_start);
-        if (hud_.bars && color_target) HudBars(*color_target, target);
-        if (rt) {
-            if (fur_mask) rt->fur_frame = frame_;
-            MarkWritten(*rt, multi);
-        }
-        if (ds && (depth_write || depth_p || s.rs[kRsStencilEnable])) MarkWritten(*ds, multi);
+        FinishDraw(s,rt,ds,color_target,target,fur_mask,multi,depth_p!=nullptr);
         DebugPointRaster(a,c,target,views,samplers);
         if(trace_color_material_ && rt) {
             const auto dir=std::filesystem::path(diag::WEnv(L"XBE_D3D11_EFFECT_TRACE"))/("capture-"+std::to_string(effect_capture_));
@@ -2130,63 +1595,20 @@ public:
     void Copy(const Surface& src,const Surface& dst,uint32_t count,uint32_t rects,uint32_t points) override {
         PerfScope timing{g_perf.copy};
         if(!ctx_) return; Unbind();
-        auto si=targets_.find(ResourceKey(src.data,false));
-        GuestExtent guest{};
-        SurfaceSize(src, guest.w, guest.h);
-        if (si == targets_.end() || !si->second.drawn ||
-            si->second.guest.w != guest.w || si->second.guest.h != guest.h) {
-            if (CopySurfaceMemory(src, dst, count, rects, points)) {
-                auto di = targets_.find(ResourceKey(dst.data, false));
-                if (di != targets_.end()) CpuWrite(di->second);
-            }
-            return;
-        }
-        Image& in = si->second;
-        if (!Resolve(in)) return;
-        if (ResourceKey(dst.data, false) == si->first) return;
-        Image* out = Target(dst, false);
-        if (!out) return;
-        CpuWrite(*out);
-        if (!Resolve(*out)) return;
-        const bool listed = count && rects;
-        bool copied = false;
-        for (uint32_t i = 0; i < (listed ? count : 1); ++i) {
-            const GuestRect rect = listed ? ReadGuestRect(rects, i) :
-                GuestRect{0, 0, int32_t(in.guest.w), int32_t(in.guest.h)};
-            const GuestPoint point = points ? ReadGuestPoint(points, i) : GuestPoint{rect.left, rect.top};
-            copied |= CopyRect(in, *out, rect, point);
-        }
-        if (copied) MarkWritten(*out);
+        CopySurfaces(src,dst,count,rects,points);
     }
     void Present(const Surface& front) override {
         if(!ctx_)return;
-        if (!std::exchange(hud_.rolled, false)) hud_.Roll(guest_frame_.w); Image* image=Target(front,false);if(image) {CpuWrite(*image);shown_=ResourceKey(front.data,false);}
-        if (!keeping_pictures_ && next_picture_ < generated_count_ && last_picture_ >= 0)
-            Display(&generated_[last_picture_],&generated_masks_[last_picture_]);
-        last_picture_ = keeping_pictures_ && (taken_ & (1u << (generated_count_ - 1))) ? int(generated_count_ - 1) : -1;
-        keeping_pictures_ = false;
+        Image* image=FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image,hdr_mask_);
         if(g_capture.exchange(false))BeginEffectCapture(last_picture_ < 0 ? image : &generated_[last_picture_]);
         else if(effect_trace_active_ && diag::Env("XBE_D3D11_TRACE_FRAME")) {
             LOGR("d3d11: captured one frame, %zu materials",traced_effects_.size());effect_trace_active_=false;
         }
-        const auto now = std::chrono::steady_clock::now();
-        const auto pictures = last_picture_ < 0 ? 1 : std::popcount(taken_);
-        using Duration = std::chrono::steady_clock::duration;
-        const auto elapsed = last_ == decltype(last_){} ? Duration(std::chrono::milliseconds(16)) : now - last_;
-        picture_interval_ = std::clamp(elapsed, Duration(std::chrono::milliseconds(4)),
-                                       Duration(std::chrono::milliseconds(50))) / pictures;
-        last_ = now;
+        PacePictures();
         {
             PerfScope timing{g_perf.present};
-            if (last_picture_ < 0) {
-                next_picture_ = generated_count_;
-                Display(image,&hdr_mask_);
-            } else {
-                next_picture_ = 0;
-                schedule_ = now;
-                Show();
-            }
+            ShowFrame(image);
             EndShadingFrame();
             PollReports();
             ApplyRenderScale();
@@ -2205,58 +1627,20 @@ public:
         if(frame_%120==0) {for(auto it=textures_.begin();it!=textures_.end();) if(it->second.frame+120<frame_) it=textures_.erase(it); else ++it;}
     }
     void Redisplay(bool=true) override {
-        next_picture_ = generated_count_;
-        Display(last_picture_ < 0 ? nullptr : &generated_[last_picture_],
-                last_picture_ < 0 ? &hdr_mask_ : &generated_masks_[last_picture_],false);
+        ShowAgain();
         ApplyRenderScale();
         PollReports();
     }
     uint32_t Pictures() override {
         if (!swap_ || effect_trace_active_ || g_capture.load() || IsIconic(static_cast<HWND>(app::NativeWindow()))) return 1;
-        const auto& set = app::Get();
-        const uint32_t wanted = std::clamp(set.frame_generation,1u,4u);
-        if (!set.vsync || wanted == 1) return wanted;
-        // A 60 Hz display with VSync can present one picture per 60 Hz game frame.
-        return std::min(wanted,std::max(1u,(app::MonitorRefresh()+1)/60));
+        return PicturesWanted();
     }
     // own is always true here: no frame is drawn light (Light) and the last picture time is the frame's own
-    void Keep(const Surface& front, bool /*own*/) override {
-        if (next_picture_ < generated_count_ && last_picture_ >= 0)
-            Display(&generated_[last_picture_],&generated_masks_[last_picture_]);
-        generated_count_ = std::clamp(app::Get().frame_generation,2u,4u);
-        if (app::Get().vsync)
-            generated_count_ = std::clamp((app::MonitorRefresh()+1)/60,2u,generated_count_);
-        next_picture_ = generated_count_;
-        taken_ = 0;
-        keeping_pictures_ = true;
-        KeepPicture(front,generated_count_ - 1);
-    }
-    void Between(const Surface& front, uint32_t pass) override {
-        if (pass < generated_count_) KeepPicture(front,pass - 1);
-    }
-    void Replaying(bool on) override {
-        if (on && !hud_.rolled) {  // the frame's draws again take its own boxes
-            hud_.Roll(guest_frame_.w);
-            hud_.rolled = true;
-        }
-        replaying_ = on;
-    }
-    bool Due(std::chrono::steady_clock::time_point& at) override {
-        if (next_picture_ >= generated_count_) return false;
-        at = schedule_;
-        return true;
-    }
-    void Show() override {
-        const auto now = std::chrono::steady_clock::now();
-        while (next_picture_ < generated_count_ && schedule_ <= now) {
-            const uint32_t slot = next_picture_++;
-            schedule_ += picture_interval_;
-            if ((taken_ & (1u << slot)) && (schedule_ > now || next_picture_ == generated_count_)) {
-                Display(&generated_[slot],&generated_masks_[slot]);
-                break;
-            }
-        }
-    }
+    void Keep(const Surface& front, bool /*own*/) override { KeepFirst(front); }
+    void Between(const Surface& front, uint32_t pass) override { KeepBetween(front,pass); }
+    void Replaying(bool on) override { SetReplaying(on); }
+    bool Due(std::chrono::steady_clock::time_point& at) override { return PictureDue(at); }
+    void Show() override { ShowDue(); }
     void Sync(uint32_t data,uint32_t) override {
         PerfScope timing{g_perf.sync};
         if(!ctx_)return;

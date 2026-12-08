@@ -82,7 +82,12 @@ struct Perf {
     uint64_t fast = 0;  // draws that took the kept draw's state up again (FastDraw)
     uint64_t runs = 0;  // runs of fast draws drawn as one
     uint64_t reused = 0;  // runs a frame drawn again took from the frame's own
-    uint64_t own_constants = 0;  // fast draws (or reused runs) with registers of their own uploaded (KeptConstants)
+    uint64_t own_constants = 0;
+    uint64_t run_constants = 0;  // of those, joined to a run with their registers (the renderer's constants runs)  // fast draws (or reused runs) with registers of their own uploaded (KeptConstants)
+    // copies of a target for draws reading it as they draw to it (Feedback): why each didn't share the copy before
+    // (none yet, draws between, a write between, another pixel shader), ProgramShading::screen's, in the HUD drawn
+    // again at the output's size, and the 3D picture's copies (KeepHdr3d)
+    uint64_t fb_first = 0, fb_gap = 0, fb_writes = 0, fb_ps = 0, fb_shared = 0, fb_screen = 0, fb_hud = 0, hdr_copies = 0;
     uint64_t redrawn = 0;  // draws a frame drawn again took from the frame's own whole-way draws (ReuseDraw)
     // drawn again the whole way instead: changed for the picture (moved vertices, a decal), the frame's draw not kept
     // (a FastDraw one, fur, a depth pass), or refused (ring, targets, textures)
@@ -90,11 +95,17 @@ struct Perf {
     uint64_t redraw_textures = 0;  // refused: its stages of other kinds than the frame's draw had
     // motion passes' draws: worked out the whole way, taken whole from the frame's first pass, left out
     uint64_t motion_slow = 0, motion_reused = 0, motion_skipped = 0;
+    uint64_t motion_same = 0;  // motion draws worked out with the setup of the draw before (MotionSame)
     double motion_slow_ms = 0, motion_reused_ms = 0;  // the backend's time for each kind
     // inside them, logged as 'perf: motion draw steps': worked out (assemble and classify, vertex shader, textures,
     // pixel shader, pipeline, constants, the picture before's constants, recording), then taken from the first pass
     // (constants, the picture before's, recording)
     double ms_steps[11] = {};
+    // the frame's whole-way draws drawn again (ReuseDraw), logged as 'perf: frame's draws again': how many drew, and
+    // the time of its steps: finding the draw and binding its targets, its stage textures, its constants, recording,
+    // keeping its state for the fast draws after it
+    uint64_t reuse_n = 0;
+    double reuse_ms[5] = {};
 };
 inline Perf g_perf;
 // XBE_PERF: the frame's own draws (not frame generation's) per vertex program (its hash, or the fixed function's

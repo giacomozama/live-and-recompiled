@@ -25,6 +25,10 @@
 // when done); --launcher starts the game, building it first when it is missing or was made by another kit (on the
 // console); --root is the folder Setup would be in. --help lists them all with their defaults.
 #include <miniz.h>
+#ifndef _WIN32
+#include "mspack/mspack.h"
+#include <strings.h>
+#endif
 #include <toml++/toml.hpp>
 
 #include <algorithm>
@@ -228,7 +232,7 @@ bool UnpackKit(const fs::path& dir, std::string& error) {
     }
     if (ours && line == g_kit_stamp && fs::exists(dir / "kit.toml", ec)) return true;
     if (ours) {
-        for (const char* d : {"bin", "config", "xdk", "include", "lib", "files"}) fs::remove_all(dir / d, ec);
+        for (const char* d : {"bin", "config", "xdk", "include", "lib", "files", "trebuc"}) fs::remove_all(dir / d, ec);
         for (const char* f : {"kit.toml", "windows.toml", "linux.toml", ".payload"}) fs::remove(dir / f, ec);
     }
 
@@ -314,8 +318,8 @@ bool LoadKit(const fs::path& kit_dir, Kit& k, std::string& error) {
         error = "exe, xbe and sha1 must be set";
         return false;
     }
-    if (!k.toolchain_archive.empty() && k.toolchain_sha256.size() != 64) {
-        error = target + ".toml: [toolchain." + kHost + "] needs the sha256 of its archive";
+    if (k.toolchain_archive.empty() || k.toolchain_sha256.size() != 64) {
+        error = target + ".toml: [toolchain." + kHost + "] needs its archive and the archive's sha256";
         return false;
     }
 #ifdef _WIN32
@@ -726,18 +730,13 @@ bool EnsureToolchain(const fs::path& kit_dir, const Kit& k) {
     fs::path tc = k.toolchain, stamp = tc / "sha256.txt";
     std::error_code ec;
     std::vector<uint8_t> have;
-    if (fs::exists(k.cxx, ec) && (k.toolchain_archive.empty() || (ReadFile(stamp, have) &&
-                                                                  std::string(have.begin(), have.end()) == k.toolchain_sha256)))
+    if (fs::exists(k.cxx, ec) && ReadFile(stamp, have) && std::string(have.begin(), have.end()) == k.toolchain_sha256)
         return true;
-    if (k.toolchain_archive.empty()) {
-        Say("The tools for building the game are missing (%s) and this Setup carries none.\n", k.cxx.string().c_str());
-        return false;
-    }
     fs::path archive = tc.string() + ".archive", fresh = tc.string() + ".new";
     fs::create_directories(tc.parent_path(), ec);
     fs::remove(archive, ec);
     fs::remove_all(fresh, ec);
-    Say("Unpacking the tools needed to build the game (only the first time) ...\n");
+    Say("Unpacking the tools needed to build the game...\n");
     if (!ExtractToolchain(k.toolchain_archive, archive)) {
         fs::remove(archive, ec);
         return false;
@@ -774,7 +773,7 @@ bool Stage(const setup::Options& opt, const Kit& k, Source& src, fs::path& asset
     fs::create_directories(assets, ec);
     switch (src.kind) {
         case Kind::Package: {
-            Say("Unpacking the game's package into %s (about 5 GB, a few seconds) ...\n", assets.string().c_str());
+            Say("Unpacking the game's package into %s ...\n", assets.string().c_str());
             std::string error;
             if (!store::Unpack(src.path, assets, Say, error)) {
                 Say("\nCould not unpack %s: %s\n", src.path.string().c_str(), error.c_str());
@@ -829,6 +828,35 @@ void FindDiscPrograms(const Source& src, const fs::path& assets, const fs::path&
     if (!programs.empty() && dp::Write(game_dir / dp::kFileName, programs)) Say("  %zu found\n", programs.size());
     else Say("  none found; the game looks for them itself on its first run\n");
 }
+
+#ifndef _WIN32
+// the game's text font on Linux: Trebuchet MS Bold, out of the kit's trebuc32.exe (Microsoft's installer, a CAB
+// inside) into fonts/ beside the game, with THIRD_PARTY.txt for its licence. Without it the game draws its own font
+void InstallFont(const fs::path& kit_dir, const fs::path& game_dir) {
+    std::error_code ec;
+    const fs::path from = kit_dir / "trebuc", to = game_dir / "fonts";
+    if (!fs::exists(from / "trebuc32.exe", ec)) return;
+    fs::create_directories(to, ec);
+    // libmspack keeps the names' pointers while the cabinet is open
+    const std::string exe = (from / "trebuc32.exe").string(), font = (to / "Trebucbd.ttf").string();
+    bool ok = false;
+    if (mscab_decompressor* cab = mspack_create_cab_decompressor(nullptr)) {
+        if (mscabd_cabinet* found = cab->search(cab, exe.c_str())) {
+            for (mscabd_file* f = found->files; f && !ok; f = f->next)
+                if (strcasecmp(f->filename, "Trebucbd.ttf") == 0) ok = cab->extract(cab, f, font.c_str()) == MSPACK_ERR_OK;
+            cab->close(cab, found);
+        }
+        mspack_destroy_cab_decompressor(cab);
+    }
+    if (ok) ok = fs::copy_file(from / "THIRD_PARTY.txt", to / "THIRD_PARTY.txt", fs::copy_options::overwrite_existing, ec);
+    if (ok) {
+        Say("Installed the Trebuchet MS font, under Microsoft's licence in %s\n", (to / "THIRD_PARTY.txt").string().c_str());
+    } else {
+        fs::remove(font, ec);  // never without its licence, nor half written
+        Say("  (could not install the Trebuchet MS font; the game uses its own)\n");
+    }
+}
+#endif
 
 // double-clicked: the console would close before the player reads it
 void Pause() {
@@ -937,6 +965,21 @@ fs::path FindStoreInstall() {
     }
 #endif
     return {};
+}
+
+Existing FindExisting(const Options& opt) {
+    Existing e;
+    Kit k;
+    std::string error;
+    if (opt.game_dir.empty() || !LoadKit(opt.work, k, error)) return e;
+    std::error_code ec;
+    e.game = fs::is_regular_file(opt.game_dir / k.Game(), ec);
+    std::ifstream f(opt.game_dir / kStampName, std::ios::binary);
+    std::string stamp;
+    e.current = e.game && std::getline(f, stamp) && stamp == g_kit_stamp;
+    fs::path assets = opt.game_dir / "assets";
+    if (fs::is_directory(assets, ec) && Resolve(assets, k).kind != Kind::Missing) e.source = assets;
+    return e;
 }
 
 Probe CheckSource(const Options& opt) {
@@ -1048,7 +1091,7 @@ bool Build(const Options& opt) {
     auto finish = [&]() {
         if (!opt.keep) {
             clear();
-            for (const char* d : {"bin", "config", "xdk", "include", "lib", "files"}) fs::remove_all(work / d, ec);
+            for (const char* d : {"bin", "config", "xdk", "include", "lib", "files", "trebuc"}) fs::remove_all(work / d, ec);
             for (const char* f : {"kit.toml", "windows.toml", "linux.toml", ".payload", "unpack.log"})
                 fs::remove(work / f, ec);
         }
@@ -1191,6 +1234,10 @@ bool Build(const Options& opt) {
     for (auto& f : k.files)
         if (!Place(f, game_dir / f.filename())) Say("  (the game runs without %s)\n", f.filename().string().c_str());
 
+#ifndef _WIN32
+    InstallFont(work, game_dir);
+#endif
+
     // what the game was made from, for --launcher to tell it is current
     std::ofstream(game_dir / kStampName, std::ios::binary) << BuildStamp(opt.debug_features);
 
@@ -1309,7 +1356,10 @@ int main(int argc, char** argv) {
         DWORD ids[2];
         if (GetConsoleProcessList(ids, 2) <= 1) FreeConsole();  // double-clicked: no console behind the window
 #endif
-        if (opt.source.empty()) opt.source = setup::FindStoreInstall();
+        if (opt.source.empty()) {
+            opt.source = setup::FindStoreInstall();
+            opt.source_found = true;
+        }
         int code = setup::RunWindow(opt);
         if (code != setup::kNoWindow) return code;
     }

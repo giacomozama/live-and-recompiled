@@ -18,7 +18,7 @@ void SetFrameRate(uint32_t rate);
 // as 59.94 for 60, counts), past which more pictures only cost; 240 past 240 Hz. A setting above it runs at it
 uint32_t MostFrameRate();
 // the most of 30, 60, 120, 180 and 240 the monitor shows (a rate just under, as 59.94 for 60, counts), up to
-// MostFrameRate: 120 at 165 Hz. The Enhanced preset's, and what an old "Highest" setting (0) becomes
+// MostFrameRate: 120 at 165 Hz. What an old "Highest" setting (0) becomes
 uint32_t HighestFrameRate();
 // in a system link session with another machine: the frame rate setting can't change, and the game's rate stays as it
 // was when the other came in (peers must tick alike, link.cpp). Any thread
@@ -66,6 +66,14 @@ extern uint32_t g_look_up;
 // to its edge of the display (display.cpp, HUD); off, it stretches with the frame as on a widescreen console. Read
 // each frame
 extern bool g_hud_split;
+// a match's pause menu or cylinder menu (the spawn point choice, the results) is up and drawn 4:3 in the middle of the display
+// (hud_split on; its draws are 0x2A60B0's), for the mouse on it to be taken there too. Game thread
+bool MatchPauseCentred();
+
+// settings.toml sharp_drone_view: the screen grab (0x3EB67B, laid over the MP Sneeker drone's whole view, refracted by
+// water and heat) made at the frame's size and copied into pixel for pixel, and the drone's haze (0x1D9790) skipped;
+// off, the grab is 256x256 and filtered, the haze pulses as on the console (display.cpp). Read each frame
+extern bool g_sharp_drone;
 
 // settings.toml player_tags: what a match shows over the other players, the game's tag (0x347330): their names
 // (kTagNames, as on the console), a marker in place of the name (kTagMarkers: a triangle pointing down at them, green

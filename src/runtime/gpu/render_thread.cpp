@@ -12,6 +12,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
 #endif
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -65,7 +66,7 @@ constexpr uint32_t kMoveRing = 1u << 20, kMoveHeaders = 1u << 16;
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Redisplay, Refresh, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Note };
+enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Redisplay, Refresh, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Note, PausePicture };
 
 struct Cmd {
     Op op;
@@ -344,6 +345,15 @@ public:
         c.data = Put(text, uint32_t(std::strlen(text) + 1));
         cur_->cmds.push_back(c);
     }
+
+    void PausePicture(bool keep, const Surface& target, bool shown) override {
+        Cmd c{Op::PausePicture};
+        c.a = keep;
+        c.b = shown;
+        c.s1 = target;
+        cur_->cmds.push_back(c);
+    }
+    bool PausePictures() const override { return inner_->PausePictures(); }
 
     void ClearReport() override { cur_->cmds.push_back(Cmd{Op::ClearReport}); }
     // the batches made so far, those waiting in the pool and the memory their vectors keep (the pool's are idle)
@@ -687,11 +697,19 @@ private:
 
     void Run() {
         NameThread(L"render", "render");
+#ifdef __ANDROID__
+        g_render_tid.store(int(gettid()), std::memory_order_relaxed);
+#endif
+        Clock::time_point busy_from{};
         for (;;) {
             Batch* b;
             {
                 std::unique_lock lock(m_);
                 const auto wait_start = Clock::now();
+                if (busy_from != Clock::time_point{})
+                    g_render_busy_ns.fetch_add(
+                        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(wait_start - busy_from).count()),
+                        std::memory_order_relaxed);
                 // a held picture is shown at its time, between batches or while there are none
                 for (Clock::time_point at; queue_.empty() && !stop_ && inner_->Due(at);) {
                     if (cv_.wait_until(lock, at, [&] { return stop_ || !queue_.empty(); })) break;
@@ -703,6 +721,7 @@ private:
                 g_render_wait_ns.fetch_add(
                     uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wait_start).count()),
                     std::memory_order_relaxed);
+                busy_from = Clock::now();
                 if (queue_.empty()) break;
                 b = queue_.front();
                 queue_.pop_front();
@@ -868,12 +887,16 @@ private:
                         }
                         auto blend_start = perf ? PerfClock::now() : PerfClock::time_point{};
                         interp::Blended how = interp::Blend(n, t, rs, undo);
+                        if (perf) gen_blend_how_ns_ += Ns(blend_start);
                         uint32_t start = c.b;
                         // a 2D draw placed on the CPU reads a copy of its vertices moved part way instead
                         const bool moved = interp::MoveVertices(n, t, how, rs, start, undo);
                         if (moved) changed = true;
                         n++;
-                        if (perf) gen_blend_ns_ += Ns(blend_start);
+                        if (perf) {
+                            gen_blend_ns_ += Ns(blend_start);
+                            gen_blended_++;
+                        }
                         if (!interp::Hidden(how)) {
                             inner_->Changed(changed);
                             changed = false;
@@ -896,7 +919,9 @@ private:
                         } else {
                             inner_->Pass();  // the frame drew it: the backend's count of draws stays the frame's
                         }
+                        auto undo_start = perf ? PerfClock::now() : PerfClock::time_point{};
                         undo.Restore(rs);  // the draw's own constants and transforms, for the commands after
+                        if (perf) gen_undo_ns_ += Ns(undo_start);
                         break;
                     }
                     case Op::Clear:
@@ -907,12 +932,126 @@ private:
                         changed = true;
                         inner_->Copy(c.s1, c.s2, c.a, c.b, c.c);
                         break;
+                    case Op::PausePicture:  // the kept picture back under the pause drawn again; no keeping twice
+                        changed = true;
+                        if (!c.a) inner_->PausePicture(false, c.s1, c.b != 0);
+                        break;
                     default: changed = true; break;
                 }
             }
         };
         for (const Batch* b : plain ? held_frame_ : frame_) run(*b);
         if (last) run(*last);
+    }
+
+    // the HUD at the output's size (Backend::SetHudDraw): the frame's draws from from on, and the clears after, drawn
+    // again at the time of the picture in slot (hud_t_), the draws before stepped over, the state between them all
+    // applied; no copies (the backend takes no picture with one after from). Nothing when the frame's draws number
+    // other than the backend counted
+    // whole: no copy, the picture's first clears too (from 0 alone can be a copy taken before the first draw: a match's
+    // pause picture written back over the frame's clear, which drawn again blacked it out)
+    static bool HudDrawThunk(void* self, uint32_t slot, uint32_t from, uint32_t total, bool whole) {
+        return static_cast<Threaded*>(self)->ReplayHud(slot, from, total, whole);
+    }
+    bool ReplayHud(uint32_t slot, uint32_t from, uint32_t total, bool whole) {
+        if (!hud_last_) return false;
+        const size_t batches = frame_.size() + 1;
+        auto batch = [&](size_t i) -> const Batch& { return i < frame_.size() ? *frame_[i] : *hud_last_; };
+        HudStart& hs = hud_start_;
+        if (!hs.counted) {
+            hs.draws = 0;
+            for (size_t i = 0; i < batches; i++)
+                for (const Cmd& c : batch(i).cmds) hs.draws += c.op == Op::Draw;
+            hs.counted = true;
+        }
+        if (hs.draws != total) {
+            static uint32_t told = 0;
+            if (told++ < 8) LOGR("hud native: picture slot %u laid over instead: %u draws recorded, the backend counted %u", slot, hs.draws, total);
+            return false;
+        }
+        const float t = slot < std::size(hud_t_) ? hud_t_[slot] : 1.0f;
+        const bool blend = t < 1.0f;
+        State& rs = replay_state_;
+        // the frame's state up to draw from, walked once a Present: the draws before it are stepped over, the clears
+        // before it too (but from 0's), so each picture's pass from there is the same. XBE_HUD_START=0: walked by
+        // each picture, as before, to compare against
+        static const bool keep_start = [] {
+            const char* e = diag::Env("XBE_HUD_START");
+            return !(e && *e == '0');
+        }();
+        if (!keep_start) hs.ok = false;
+        if (from && !(hs.ok && hs.from == from)) {
+            hs.ok = false;
+            rs = frame_start_;
+            uint32_t k = 0;
+            for (size_t i = 0; i < batches && !hs.ok; i++) {
+                const Batch& b = batch(i);
+                for (size_t j = 0; j < b.cmds.size(); j++) {
+                    const Cmd& c = b.cmds[j];
+                    if (c.op == Op::State) Apply(rs, b, c, nullptr);
+                    if (c.op != Op::Draw) continue;
+                    if (k++ < from) continue;
+                    hs.st = rs;
+                    hs.from = from;
+                    hs.batch = i;
+                    hs.cmd = j;
+                    hs.ok = true;
+                    break;
+                }
+            }
+            if (!hs.ok) return false;  // fewer draws than from: as counted, not reached
+        }
+        size_t first_batch = 0, first_cmd = 0;
+        if (from) {
+            rs = hs.st;
+            first_batch = hs.batch;
+            first_cmd = hs.cmd;
+        } else {
+            rs = frame_start_;
+        }
+        uint32_t n = from;
+        bool changed = true;
+        interp::Undo undo;
+        if (blend) interp::BeginPass(t);  // the followers' kept blends are this pass's
+        auto run = [&](const Batch& b, size_t at_cmd) {
+            ShowDue();
+            for (size_t j = at_cmd; j < b.cmds.size(); j++) {
+                const Cmd& c = b.cmds[j];
+                const uint8_t* data = b.bytes.data() + c.data;
+                if (c.op == Op::State) {
+                    Apply(rs, b, c, &changed);
+                    continue;
+                }
+                // a clear after the copy (taken as draw from began; whole: the whole picture, its first clears too)
+                if (c.op == Op::Clear) {
+                    if (n > from || whole) {
+                        changed = true;
+                        inner_->Clear(rs, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d);
+                    }
+                    continue;
+                }
+                if (c.op != Op::Draw) continue;
+                const uint32_t at = n++;
+                if (at < from) continue;
+                inner_->HudDrawAt(at);
+                interp::g_run_tag = c.tag;  // the HUD's placement reads it (gpu::g_hud_split)
+                uint32_t start = c.b;
+                bool shown = true;
+                if (blend) {
+                    const interp::Blended how = interp::Blend(at, t, rs, undo);
+                    if (interp::MoveVertices(at, t, how, rs, start, undo)) changed = true;
+                    shown = !interp::Hidden(how);
+                }
+                if (shown) {
+                    inner_->Changed(changed);
+                    changed = false;
+                    inner_->Draw(rs, c.a, start, c.c, c.d ? data : nullptr);
+                }
+                undo.Restore(rs);
+            }
+        };
+        for (size_t i = first_batch; i < batches; i++) run(batch(i), i == first_batch ? first_cmd : 0);
+        return true;
     }
 
     // the frozen frame drawn again and presented, the settings read as they are now; without one kept, the picture
@@ -942,16 +1081,20 @@ private:
         interp::BeginMotion();
         ShadingReplay(true, t);
         inner_->MotionPass(true, slot);
+        bool changed = true;  // state between the draws the backend works out (MotionChanged)
         auto run = [&](const Batch& b) {
             ShowDue();
             for (const Cmd& c : b.cmds) {
                 const uint8_t* data = b.bytes.data() + c.data;
-                if (c.op == Op::State) Apply(rs, b, c, nullptr);
+                if (c.op == Op::State) Apply(rs, b, c, &changed);
+                else if (c.op != Op::Draw) changed = true;
                 if (c.op != Op::Draw) continue;
                 if (inner_->MotionSkips()) {
                     n++;
                     continue;
                 }
+                inner_->MotionChanged(changed);
+                changed = false;
                 // the picture before's constants and transforms, then the draw's at t
                 was.vsc.clear();
                 was.xf.clear();
@@ -1004,16 +1147,20 @@ private:
         interp::BeginMotion();
         ShadingReplay(true, 1);
         inner_->MotionPasses(true, slots, n);
+        bool changed = true;  // state between the draws the backend works out (MotionChanged)
         auto run = [&](const Batch& b) {
             ShowDue();
             for (const Cmd& c : b.cmds) {
                 const uint8_t* data = b.bytes.data() + c.data;
-                if (c.op == Op::State) Apply(rs, b, c, nullptr);
+                if (c.op == Op::State) Apply(rs, b, c, &changed);
+                else if (c.op != Op::Draw) changed = true;
                 if (c.op != Op::Draw) continue;
                 if (inner_->MotionSkips()) {
                     k++;
                     continue;
                 }
+                inner_->MotionChanged(changed);
+                changed = false;
                 bool chained = false;  // now holds the picture before's registers
                 for (uint32_t p = 0; p < n; p++) {
                     auto at_start = perf ? PerfClock::now() : PerfClock::time_point{};
@@ -1091,6 +1238,9 @@ private:
                        was_textures = g_perf.redraw_textures, was_mslow = g_perf.motion_slow,
                        was_mreused = g_perf.motion_reused, was_mskipped = g_perf.motion_skipped;
         const double was_mslow_ms = g_perf.motion_slow_ms, was_mreused_ms = g_perf.motion_reused_ms;
+        // the pictures' times by slot for the HUD drawn again at the output's size (ReplayHud): 1, the frame's own,
+        // but for those drawn again
+        for (float& h : hud_t_) h = 1.0f;
         if (gen) {
             // the frame's own picture takes the last slot, those drawn again the first ones in turn
             const uint32_t own_slot = std::max(inner_->Pictures(), 1u) - 1;
@@ -1111,6 +1261,7 @@ private:
             const uint32_t again = own ? pictures - 1 : pictures;
             for (uint32_t i = 1; i <= again; i++) {
                 float t = times[i - 1];
+                if (i - 1 < std::size(hud_t_)) hud_t_[i - 1] = t;
                 inner_->Replaying(true);
                 ShadingReplay(true, t);
                 interp::BeginPass(t);
@@ -1155,10 +1306,14 @@ private:
         }
         // XBE_PERF: what frame generation costs the render thread, a frame
         if (diag::Perf() && keeping_ && ++gen_frames_ >= 120) {
-            LOGR("perf: frame generation: matching %.2f ms, drawing again %.2f ms a frame (blending %.2f), %u draws, "
+            LOGR("perf: frame generation: matching %.2f ms, drawing again %.2f ms a frame (blending %.2f: %.0f draws "
+                 "blended, %.2f us each, %.2f picking how, %.2f moving vertices; putting back %.2f), %u draws, "
                  "%u pictures, %u of %u frames drawn light",
                  gen_match_ns_ / 1e6 / gen_frames_, gen_replay_ns_ / 1e6 / gen_frames_, gen_blend_ns_ / 1e6 / gen_frames_,
-                 frame_draws_, pictures, gen_light_, gen_frames_);
+                 double(gen_blended_) / gen_frames_, gen_blended_ ? gen_blend_ns_ / 1e3 / double(gen_blended_) : 0.0,
+                 gen_blend_how_ns_ / 1e6 / gen_frames_, (gen_blend_ns_ - gen_blend_how_ns_) / 1e6 / gen_frames_,
+                 gen_undo_ns_ / 1e6 / gen_frames_, frame_draws_, pictures, gen_light_, gen_frames_);
+            gen_blended_ = gen_blend_how_ns_ = gen_undo_ns_ = 0;
             // matching: the frame's draws recorded (interp::Draw) and their match to the frame before's; drawing
             // again: the backend's draws (slow: the whole way, fast: kept state, reused: a run's draws as one, the
             // rest skipped with it), the pictures handed out, and what's left: the commands' state, the loop (the motion
@@ -1193,7 +1348,14 @@ private:
             gen_motion_ns_ = gen_mslow_ = gen_mreused_ = gen_mskipped_ = gen_motion_at_ns_ = 0;
             gen_mslow_ms_ = gen_mreused_ms_ = 0;
         }
+        // the frame's commands kept: the HUD can be drawn again over the upscaled pictures
+        hud_last_ = keeping_ && frame_draws_ ? &b : nullptr;
+        inner_->SetHudDraw(hud_last_ ? &HudDrawThunk : nullptr, this);
+        hud_start_.counted = hud_start_.ok = false;
         inner_->Present(c.s1);
+        inner_->SetHudDraw(nullptr, nullptr);
+        hud_last_ = nullptr;
+        hud_start_.counted = hud_start_.ok = false;
         interp::EndFrame();  // a frame not tracked leaves none to find draws in
         frame_over_ = true;
     }
@@ -1230,6 +1392,7 @@ private:
             case Op::ClearReport: inner_->ClearReport(); break;
             case Op::GetReport: inner_->GetReport(c.a); break;
             case Op::Note: inner_->Note(reinterpret_cast<const char*>(data)); break;
+            case Op::PausePicture: inner_->PausePicture(c.a != 0, c.s1, c.b != 0); break;
         }
     }
 
@@ -1265,6 +1428,18 @@ private:
     State frame_start_, replay_state_;
     bool keeping_ = false, frame_over_ = false;
     bool motion_ = false;  // the backend wants motion vectors for the frame's pictures (Backend::Motion)
+    // ReplayHud: the Present's batch while the backend presents, and each picture slot's time
+    const Batch* hud_last_ = nullptr;
+    float hud_t_[Backend::kMostPictures + 1] = {};
+    // ReplayHud's walk to the copy, once a Present: the frame's draws counted, and the state at draw from with where
+    // that draw is (batch: frame_'s index, frame_.size() for hud_last_; cmd: its index there), for the other pictures
+    struct HudStart {
+        bool counted = false, ok = false;
+        uint32_t draws = 0, from = 0;
+        size_t batch = 0, cmd = 0;
+        State st;
+    };
+    HudStart hud_start_;
     // the freeze: holding_, the frame is kept whole (frame generation's or g_freeze at its start); the last frame kept
     // past its Present while frozen, the state it started with and its front buffer; DrawFrozen drew it
     bool holding_ = false;
@@ -1274,6 +1449,8 @@ private:
     std::atomic<bool> refreshed_{false};
     uint32_t frame_draws_ = 0;
     uint64_t gen_match_ns_ = 0, gen_replay_ns_ = 0, gen_blend_ns_ = 0;  // XBE_PERF, over gen_frames_
+    // inside blending: the draws blended, interp::Blend's part; interp::Undo's putting back after each draw
+    uint64_t gen_blended_ = 0, gen_blend_how_ns_ = 0, gen_undo_ns_ = 0;
     uint64_t gen_matched_ns_ = 0, gen_draw_ns_ = 0, gen_between_ns_ = 0;  // Match alone, backend draws, Between
     uint64_t gen_draws_ = 0, gen_backend_draws_ = 0, gen_fast_ = 0, gen_reused_ = 0, gen_redrawn_ = 0;
     uint64_t gen_changed_ = 0, gen_unkept_ = 0, gen_refused_ = 0, gen_textures_ = 0;

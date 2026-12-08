@@ -1,8 +1,10 @@
-// OpenGL backend: the D3D11 backend's structure (d3d11.cpp) on desktop OpenGL 4.1+ core, for GPUs whose Vulkan is
+// OpenGL backend: the D3D11 backend's structure (d3d11.cpp) on desktop OpenGL 4.0+ core, for GPUs whose Vulkan is
 // missing or incomplete (Ivy Bridge's HD 4000 on Mesa's crocus: GL 4.2). The same HLSL as the other renderers, made
 // SPIR-V by glslang and GLSL by SPIRV-Cross. glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE) makes every target hold
 // its rows as D3D does (row 0 the top, viewport and scissor rows D3D's, gl_FragCoord SV_Position's, facing kept), so
 // the shared shaders and rectangles carry over unchanged; the window alone is flipped, as the picture is put on it.
+// Without it (Intel's Windows driver for the HD 4000) the last vertex stage does the same (opengl_glsl.h's flip) and
+// the front face is swapped.
 #include <SDL3/SDL.h>
 #define GL_GLEXT_PROTOTYPES 1
 #include <SDL3/SDL_opengl.h>
@@ -29,12 +31,16 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/draw.h"
+#include "gpu/draw_steps.h"
+#include "gpu/frame_pictures.h"
 #include "gpu/dxgi_formats.h"
 #include "gpu/fsr_hlsl.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
 #include "gpu/opengl_glsl.h"
+#include "gpu/post_effects.h"
 #include "gpu/post_hlsl.h"
+#include "gpu/targets.h"
 #include "gpu/smaa_tex.h"
 #include "kernel/memory.h"
 
@@ -67,7 +73,7 @@ bool Load() {
 #define XBE_GL_LOAD(name) name = reinterpret_cast<decltype(name)>(SDL_GL_GetProcAddress("gl" #name));
     XBE_GL_FUNCTIONS(XBE_GL_LOAD)
 #undef XBE_GL_LOAD
-    // those a 4.1 context may lack, used only where present: ClipControl (ARB_clip_control, checked at Init),
+    // those a 4.0 context may lack, used only where present: ClipControl (ARB_clip_control),
     // ViewportIndexedf (else integer viewports), DebugMessageCallback (XBE_GL_DEBUG), BufferStorage (else the rings
     // mapped a piece at a time)
     bool ok = true;
@@ -89,7 +95,6 @@ void APIENTRY DebugMessage(GLenum, GLenum type, GLuint, GLenum severity, GLsizei
     if (n++ < 1000) LOGW("opengl: %s%s", type == GL_DEBUG_TYPE_ERROR ? "error: " : "", message);
 }
 
-uint64_t ResourceKey(uint32_t address, bool depth) { return TargetMapKey(mem::VirtualFromPhysical(address), depth); }
 
 // a texture name, deleted with its owner; what referred to it (framebuffers, unit bindings) is dropped with it
 void (*g_forget)(GLuint) = nullptr;
@@ -324,8 +329,10 @@ struct CacheRecord {
 };
 static_assert(sizeof(CacheRecord) == 24);
 constexpr uint64_t kShaderCacheMagic = 0x3145484341434C47ull;  // GLCACHE1: a stage's binds then its GLSL
+// a stage's or program's key apart when it does glClipControl's work
+constexpr uint64_t kFlipKey = 0x9E3779B97F4A7C15ull;
 // bump when HlslToGlsl makes other GLSL of the same source
-constexpr uint64_t kGlslRevision = 1;
+constexpr uint64_t kGlslRevision = 2;
 constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurHlsl's
 
 // a buffer written a piece at a time behind the GPU (D3D11's NO_OVERWRITE maps), started over, orphaned, when full
@@ -350,11 +357,17 @@ struct Ring {
 };
 constexpr size_t kRingStores = 6;  // stores a ring keeps behind the GPU before it waits for the oldest
 
-class OpenGLBackend final : public Backend {
+class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, FramePictures<OpenGLBackend, Image>, DrawSteps<OpenGLBackend, Image>, PostEffects<OpenGLBackend, Image, View> {
+    friend class Targets<OpenGLBackend, Image>;
+    friend class FramePictures<OpenGLBackend, Image>;
+    friend class DrawSteps<OpenGLBackend, Image>;
+    friend class PostEffects<OpenGLBackend, Image, View>;
+    static constexpr const char* kName = "opengl";
     SDL_Window* window_ = nullptr;
     SDL_GLContext context_ = nullptr;
     std::thread::id owner_{};
     uint32_t glsl_version_ = 420;
+    bool clip_control_ = true;
     bool stencil_texturing_ = false, s3tc_ = false, anisotropic_ = false;
     int ubo_align_ = 256;
     int vsync_ = -1;
@@ -365,7 +378,7 @@ class OpenGLBackend final : public Backend {
     double driver_timing_[9]{};
     uint32_t driver_frames_ = 0;
     PerfClock::time_point driver_start_ = PerfClock::now();
-    std::unordered_map<uint64_t, Image> targets_, textures_, feedback_, depth_bytes_;
+    std::unordered_map<uint64_t, Image> textures_;
     // stages by source hash, programs by their stages' hashes
     std::unordered_map<uint64_t, Stage> stages_;
     std::unordered_map<uint64_t, Stage*> vertex_stages_, pixel_stages_;
@@ -382,7 +395,6 @@ class OpenGLBackend final : public Backend {
     std::unordered_map<uint64_t, GLuint> framebuffers_;
     std::unordered_map<uint64_t, Raster> rasters_;
     std::unordered_map<uint64_t, GLuint> samplers_;
-    std::unordered_map<uint64_t, int> position_w_;
     // the GL state as last set (Set*): what is set again only when it differs
     struct Bound {
         bool valid = false;
@@ -410,27 +422,10 @@ class OpenGLBackend final : public Backend {
     Stage *blit_vs_ = nullptr, *blit_ps_ = nullptr, *copy_ps_ = nullptr, *copy_depth_ps_ = nullptr,
           *copy_stencil_ps_ = nullptr;
     std::unordered_map<std::string, Stage*> pass_stages_;  // full-screen passes by entry and source
-    Image post_edges_, post_weights_, post_blend_, fsr_easu_;
-    Image occlusion_, occlusion_blur_, motion_blur_, outline_;
     Image screen_;  // the window's picture as drawn, upside down for the window (Display)
     HudSplit hud_;  // g_hud_split: the HUD's elements, and the draw's remap (its viewport and scissor)
     Image smaa_area_, smaa_search_;
-    uint64_t post_target_ = 0;
-    uint64_t post_depth_ = 0;
-    bool post_done_ = false, occlusion_done_ = false, view_ok_ = false, many_views_ = false;
-    float post_zscale_ = 1;
-    std::array<float, 4> view_viewport_[2], view_projection_[4];
-    std::array<float, 4> camera_[3], previous_camera_[3];
-    uint32_t camera_frame_ = 0, previous_camera_frame_ = 0;
-    bool camera_seen_ = false, previous_camera_seen_ = false;
-    std::array<Image, 4> generated_;
-    uint32_t taken_ = 0, generated_count_ = 0, next_picture_ = 0;
-    int last_picture_ = -1;
-    bool replaying_ = false, keeping_pictures_ = false;
-    std::chrono::steady_clock::time_point schedule_{};
-    std::chrono::steady_clock::duration picture_interval_{};
     GLuint blit_sampler_ = 0, copy_sampler_ = 0;
-    Image native_color_;  // GPU transfer at the guest's size for CPU surface locks
     std::vector<Query> counted_;
     struct Recorded {
         Image im;
@@ -458,18 +453,9 @@ class OpenGLBackend final : public Backend {
     uint32_t serial_ = 0;
     bool as_drawn_ = false, uncounted_ = false;  // AsDrawn and Uncounted, for the next Draw
     bool keep_geometry_ = false;
-    uint64_t frame_ = 0, shown_ = 0;
     uint32_t ww_ = 0, wh_ = 0;
-    GuestExtent guest_frame_{};
-    app::Scale render_scale_{1, 1};
-    GuestExtent requested_frame_{};
-    uint32_t samples_ = 1, requested_samples_ = 0, supported_samples_ = 1;
     int max_texture_ = 8192;
     bool ui_ = false;
-    std::chrono::steady_clock::time_point last_{};
-    std::chrono::steady_clock::time_point fps_since_{};
-    uint32_t fps_pictures_ = 0;
-    float fps_ = 0;
     State sprite_;
     Assembled assembled_;
     std::array<std::vector<uint8_t>, 16> color_buffers_;
@@ -552,10 +538,11 @@ class OpenGLBackend final : public Backend {
     }
 
     // ---- stages and programs
-    Stage Compile(const std::string& source, const char* entry, const char* profile) {
+    // flip: the stage does glClipControl's work (opengl_glsl.h)
+    Stage Compile(const std::string& source, const char* entry, const char* profile, bool flip) {
         PerfScope timing{g_perf.compile};
         Stage out;
-        out.hash = SourceHash(source, entry, profile);
+        out.hash = SourceHash(source, entry, profile) ^ (flip ? kFlipKey : 0);
         if (profile[0] == 'v') out.source = source;
         const uint64_t key = out.hash ^ (uint64_t(glsl_version_) << 48) ^ (kGlslRevision << 40);
         std::string glsl;
@@ -573,7 +560,7 @@ class OpenGLBackend final : public Backend {
             g_perf.shaders++;
             const auto start = std::chrono::steady_clock::now();
             std::string err;
-            if (!HlslToGlsl(source, entry, profile, glsl_version_, glsl, out.binds, err)) {
+            if (!HlslToGlsl(source, entry, profile, glsl_version_, glsl, out.binds, err, flip)) {
                 LOGE("opengl: shader %s/%s: %s", entry, profile, err.c_str());
                 return out;
             }
@@ -602,10 +589,12 @@ class OpenGLBackend final : public Backend {
         out.shader = shader;
         return out;
     }
-    Stage* CachedStage(const std::string& source, const char* entry, const char* profile) {
-        const uint64_t key = SourceHash(source, entry, profile);
+    // last: no tessellation or geometry stage follows this vertex stage
+    Stage* CachedStage(const std::string& source, const char* entry, const char* profile, bool last = true) {
+        const bool flip = !clip_control_ && last && (profile[0] == 'v' || profile[0] == 'd' || profile[0] == 'g');
+        const uint64_t key = SourceHash(source, entry, profile) ^ (flip ? kFlipKey : 0);
         auto [it, added] = stages_.try_emplace(key);
-        if (added) it->second = Compile(source, entry, profile);
+        if (added) it->second = Compile(source, entry, profile, flip);
         return it->second.shader ? &it->second : nullptr;
     }
     Program* Link(std::initializer_list<const Stage*> stages) {
@@ -738,7 +727,7 @@ class OpenGLBackend final : public Backend {
     void SetRaster(bool cull, GLenum front, bool wire, float zslope, float zbias) {
         SetEnable(GL_CULL_FACE, cull, bound_.cull);
         if (!bound_.valid || bound_.front != front) {
-            gl::FrontFace(front);
+            gl::FrontFace(clip_control_ ? front : front == GL_CW ? GL_CCW : GL_CW);  // mirrored by the vertex stage
             bound_.front = front;
         }
         const GLenum polygon = wire ? GL_LINE : GL_FILL;
@@ -1024,45 +1013,6 @@ class OpenGLBackend final : public Backend {
         }
         return true;
     }
-    bool CreateMultisample(Image& image, uint32_t samples) {
-        if (samples == 1 || image.guest.w != guest_frame_.w || image.guest.h != guest_frame_.h) return true;
-        auto ms = std::make_unique<Image>();
-        ms->w = image.w;
-        ms->h = image.h;
-        ms->guest = image.guest;
-        ms->depth = image.depth;
-        ms->data = image.data;
-        ms->samples = samples;
-        if (!CreateTargetImage(*ms)) return false;
-        image.ms = std::move(ms);
-        image.newest = Image::Newest::Single;
-        return true;
-    }
-    Image* Target(const Surface& surface, bool depth) {
-        if (!surface.header || !surface.data) return nullptr;
-        GuestExtent guest{};
-        SurfaceSize(surface, guest.w, guest.h);
-        if (!guest.w || !guest.h || guest.w > 8192 || guest.h > 8192) return nullptr;
-        const auto key = ResourceKey(surface.data, depth);
-        auto it = targets_.find(key);
-        if (it != targets_.end() && it->second.guest.w == guest.w && it->second.guest.h == guest.h) {
-            it->second.frame = frame_;
-            return &it->second;
-        }
-        Image im;
-        im.guest = guest;
-        im.w = RenderSize(guest.w * render_scale_.x);
-        im.h = RenderSize(guest.h * render_scale_.y);
-        im.data = mem::VirtualFromPhysical(surface.data);
-        im.depth = depth;
-        im.surface = surface;
-        im.frame = frame_;
-        if (!CreateTargetImage(im)) return nullptr;
-        if (!im.depth) UploadTarget(im);
-        CreateMultisample(im, samples_);
-        im.epoch = DirtyEpoch(im.data);
-        return &targets_.insert_or_assign(key, std::move(im)).first->second;
-    }
     // what a framebuffer's attachments are read as, copied so drawing into one while reading it is no feedback loop
     void Blit(const Image& source, const Rect& from, const Image& destination, const Rect& to, GLbitfield mask,
               GLenum filter) {
@@ -1117,7 +1067,6 @@ class OpenGLBackend final : public Backend {
         }
         return {snapshot.stencil.get(), snapshot.target};
     }
-    Image* Snapshot(Image& source) { return Resolve(source) ? SnapshotResource(source) : nullptr; }
     Image* DepthBytes(Image& source, uint32_t format, Image* furred = nullptr) {
         const uint64_t key = uint64_t(source.data) << 32 | format;
         auto& out = depth_bytes_[key];
@@ -1196,24 +1145,6 @@ class OpenGLBackend final : public Backend {
         gl::DrawArrays(GL_TRIANGLES, 0, 3);
         return true;
     }
-    bool CopyRect(const Image& source, Image& destination, GuestRect rect, GuestPoint point) {
-        // Clip in guest space so the source and destination move together.
-        const int64_t dx = int64_t(point.x) - rect.left;
-        const int64_t dy = int64_t(point.y) - rect.top;
-        const int64_t left = std::max({int64_t(rect.left), int64_t(0), -dx});
-        const int64_t top = std::max({int64_t(rect.top), int64_t(0), -dy});
-        const int64_t right =
-            std::min({int64_t(rect.right), int64_t(source.guest.w), int64_t(destination.guest.w) - dx});
-        const int64_t bottom =
-            std::min({int64_t(rect.bottom), int64_t(source.guest.h), int64_t(destination.guest.h) - dy});
-        if (left >= right || top >= bottom) return false;
-        const auto from = RenderRect(source, {int32_t(left), int32_t(top), int32_t(right), int32_t(bottom)});
-        const auto to = RenderRect(destination,
-                                   {int32_t(left + dx), int32_t(top + dy), int32_t(right + dx), int32_t(bottom + dy)});
-        if (Empty(from) || Empty(to)) return false;
-        Blit(source, from, destination, to, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        return true;
-    }
     // source's depth and stencil into destination: a blit (resolving, or scaled), or into a multisampled target from a
     // single sampled one, drawn (the stencil a bit a pass, kept only with stencil textures)
     bool PreserveDepth(Image& source, Image& destination) {
@@ -1255,47 +1186,11 @@ class OpenGLBackend final : public Backend {
         }
         return true;
     }
-    bool Resolve(Image& image) {
-        if (!image.ms || image.newest != Image::Newest::Multisampled) return true;
-        if (image.depth) {
-            if (!PreserveDepth(*image.ms, image)) return false;
-        } else {
-            Blit(*image.ms, WholeImage(*image.ms), image, WholeImage(image), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        }
-        image.newest = Image::Newest::Both;
-        return true;
-    }
-    Image* Attachment(Image* image, bool multisampled) {
-        if (!image) return nullptr;
-        if (!multisampled || !image->ms) return Resolve(*image) ? image : nullptr;
-        if (image->newest == Image::Newest::Single) {
-            const bool copied = image->depth ? PreserveDepth(*image, *image->ms)
-                                             : BlitColor(*image, WholeImage(*image), *image->ms,
-                                                         WholeImage(*image->ms), copy_sampler_);
-            if (!copied) return nullptr;
-            image->newest = Image::Newest::Both;
-        }
-        return image->ms.get();
-    }
-    void MarkWritten(Image& image, bool multisampled = false) {
-        image.drawn = true;
-        image.frame = frame_;
-        if (image.ms) image.newest = multisampled ? Image::Newest::Multisampled : Image::Newest::Single;
-    }
     Viewport PictureViewport() const {
         const float aspect = app::FrameAspect();
         const float width = std::min(float(ww_), wh_ * aspect);
         const float height = width / aspect;
         return {(ww_ - width) / 2, (wh_ - height) / 2, width, height};
-    }
-    bool ScratchColor(Image& image, uint32_t width, uint32_t height) {
-        if (image.tex && image.w == width && image.h == height) return true;
-        Image next;
-        next.w = width;
-        next.h = height;
-        if (!CreateTargetImage(next)) return false;
-        image = std::move(next);
-        return true;
     }
     bool SmaaLookup(Image& image, GLenum internal, GLenum format, uint32_t width, uint32_t height,
                     const uint8_t* pixels) {
@@ -1305,367 +1200,56 @@ class OpenGLBackend final : public Backend {
         gl::PixelStorei(GL_UNPACK_ALIGNMENT, 1);
         return ColorTexture(image, internal, format, GL_UNSIGNED_BYTE, pixels);
     }
-    bool Smaa(Image& source, Image& destination) {
+    // what Targets asks of a backend, beside the images' own making and copying
+    static bool HasTexture(const Image& image) { return bool(image.tex); }
+    bool BlitWhole(const Image& source, Image& destination, bool linear) {
+        return BlitColor(source, WholeImage(source), destination, WholeImage(destination),
+                         linear ? blit_sampler_ : copy_sampler_);
+    }
+    void ResolveColor(const Image& source, Image& destination) {
+        Blit(source, WholeImage(source), destination, WholeImage(destination), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    bool CopyPixels(const Image& source, GuestRect source_rect, Image& destination, GuestRect destination_rect) {
+        const auto from = RenderRect(source, source_rect);
+        const auto to = RenderRect(destination, destination_rect);
+        if (Empty(from) || Empty(to)) return false;
+        Blit(source, from, destination, to, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        return true;
+    }
+    void BeforeResize() {}
+    // what DrawSteps asks of a backend
+    bool VertexConstants(const void* data, size_t size) { return Constants(0, data, uint32_t(size), &vc_offset_); }
+    // what PostEffects asks of a backend, beside FullScreenPass
+    static Viewport ViewportOf(uint32_t width, uint32_t height) { return {0, 0, float(width), float(height)}; }
+    static std::pair<float, float> ViewportSize(const Viewport& viewport) { return {viewport.w, viewport.h}; }
+    static View In(const Image& image) { return image.view(); }
+    View StencilIn(Image& image) { return StencilView(image); }
+    bool SmaaLookups(View& area, View& search) {
         if (!SmaaLookup(smaa_area_, GL_RG8, GL_RG, kSmaaAreaW, kSmaaAreaH, kSmaaArea) ||
-            !SmaaLookup(smaa_search_, GL_R8, GL_RED, kSmaaSearchW, kSmaaSearchH, kSmaaSearch) ||
-            !ScratchColor(post_edges_, source.w, source.h) || !ScratchColor(post_weights_, source.w, source.h))
+            !SmaaLookup(smaa_search_, GL_R8, GL_RED, kSmaaSearchW, kSmaaSearchH, kSmaaSearch))
             return false;
-        const float params[8] = {1.0f / source.w, 1.0f / source.h, float(source.w), float(source.h)};
-        const Viewport viewport{0, 0, float(source.w), float(source.h)};
-        SetDrawFbo(FramebufferOf(post_edges_));
+        area = smaa_area_.view();
+        search = smaa_search_.view();
+        return true;
+    }
+    void ClearColor(Image& image) {
+        SetDrawFbo(FramebufferOf(image));
         Neutral();
         const float zero[4] = {};
         gl::ClearBufferfv(GL_COLOR, 0, zero);
-        return FullScreenPass(SmaaHlsl(0), "edges", post_edges_, viewport, {source.view()}, params) &&
-               FullScreenPass(SmaaHlsl(1), "weights", post_weights_, viewport,
-                              {post_edges_.view(), smaa_area_.view(), smaa_search_.view()}, params) &&
-               FullScreenPass(SmaaHlsl(2), "blend", destination, viewport, {source.view(), post_weights_.view()},
-                              params);
     }
-    bool PostWanted() const {
-        const auto& set = app::Get();
-        return set.smaa || set.film_grain || set.chromatic_aberration ||
-               (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
-               (set.motion_blur && g_view_constants.camera >= 0) || g_outlines.load(std::memory_order_relaxed);
-    }
-    void TrackView(const State& s, const Image* depth) {
-        const auto& set = app::Get();
-        const auto& vc = g_view_constants;
-        if ((!set.ambient_occlusion && !set.motion_blur && !g_outlines.load(std::memory_order_relaxed)) || !depth ||
-            vc.viewport < 0 || vc.projection < 0 || !(s.vs_handle & 1) || !s.zscale)
-            return;
-        const std::array<float, 4> vp[] = {s.vsc[size_t(vc.viewport)], s.vsc[size_t(vc.viewport + 1)]};
-        std::array<float, 4> pr[4];
-        for (int i = 0; i < 4; ++i) pr[i] = s.vsc[size_t(vc.projection + i)];
-        const bool perspective = pr[0][0] && pr[1][1] && pr[2][3] && pr[3][0] == 0 && pr[3][1] == 0 &&
-                                 pr[3][2] == -1 && pr[3][3] == 0 && vp[0][0] && vp[0][1] && vp[0][2];
-        if (!perspective) return;
-        if (view_ok_ && (vp[0] != view_viewport_[0] || vp[1] != view_viewport_[1])) many_views_ = true;
-        std::copy(std::begin(vp), std::end(vp), view_viewport_);
-        std::copy(std::begin(pr), std::end(pr), view_projection_);
-        post_depth_ = ResourceKey(depth->data, true);
-        post_zscale_ = s.zscale;
-        view_ok_ = true;
-
-        if (vc.camera < 0) return;
-        const auto& tag = s.vsc[size_t(vc.camera + 3)];
-        if (tag[3] != 1 || tag[1] != 0 || tag[2] != 0) return;
-        const uint32_t frame = uint32_t(tag[0]);
-        if (!camera_seen_ || frame != camera_frame_) {
-            std::copy(std::begin(camera_), std::end(camera_), previous_camera_);
-            previous_camera_frame_ = camera_frame_;
-            previous_camera_seen_ = camera_seen_;
-        }
-        for (int i = 0; i < 3; ++i) camera_[i] = s.vsc[size_t(vc.camera + i)];
-        camera_frame_ = frame;
-        camera_seen_ = true;
-    }
-    Image* PostDepth(const Image& target) {
-        if (!view_ok_ || many_views_) return nullptr;
-        auto it = targets_.find(post_depth_);
-        if (it == targets_.end() || it->second.w != target.w || it->second.h != target.h) return nullptr;
-        return Snapshot(it->second);
-    }
-    std::array<float, 20> ViewParams(const Image& target, float strength, float reach) const {
-        const auto& s = view_viewport_[0];
-        const auto& o = view_viewport_[1];
-        const auto& x = view_projection_[0];
-        const auto& y = view_projection_[1];
-        const auto& z = view_projection_[2];
-        return {1.0f / target.w,
-                1.0f / target.h,
-                strength,
-                reach,
-                float(target.guest.w),
-                float(target.guest.h),
-                (o[2] - s[2] * z[2]) / post_zscale_,
-                s[2] * z[3] / post_zscale_,
-                s[0],
-                s[1],
-                o[0],
-                o[1],
-                x[0],
-                x[2],
-                x[3],
-                0,
-                y[1],
-                y[2],
-                y[3],
-                0};
-    }
-    void ApplyOcclusion(Image& target) {
-        occlusion_done_ = true;
-        const auto& set = app::Get();
-        if (!set.ambient_occlusion) return;
-        Image* depth = PostDepth(target);
-        if (!depth) return;
-        Image* source = Snapshot(target);
-        if (!source) return;
-        const uint32_t w = (target.w + 1) / 2, h = (target.h + 1) / 2;
-        if (!ScratchColor(occlusion_, w, h) || !ScratchColor(occlusion_blur_, w, h)) return;
-        const auto params = ViewParams(target, float(set.ambient_occlusion_radius), set.ambient_occlusion / 100.0f);
-        const Viewport small{0, 0, float(w), float(h)};
-        const Viewport full{0, 0, float(target.w), float(target.h)};
-        const View z = depth->view(), ao = occlusion_.view();
-        if (FullScreenPass(kOcclusionHlsl, "occlusion", occlusion_, small, {z, z}, params) &&
-            FullScreenPass(kOcclusionHlsl, "blurx", occlusion_blur_, small, {ao, z}, params) &&
-            FullScreenPass(kOcclusionHlsl, "blury", occlusion_, small, {occlusion_blur_.view(), z}, params) &&
-            FullScreenPass(kOcclusionHlsl, "apply", target, full, {source->view(), ao}, params))
-            MarkWritten(target);
-    }
-    bool ApplyMotion(Image& source, Image& destination, const Image& target) {
-        const auto& set = app::Get();
-        if (!set.motion_blur || !camera_seen_ || !previous_camera_seen_ ||
-            ((camera_frame_ - previous_camera_frame_) & 0xFFFFFF) != 1)
-            return false;
-        float path[12];
-        if (!CameraMotion(camera_, previous_camera_, path)) return false;
-        Image* depth = PostDepth(target);
-        if (!depth) return false;
-        const auto view = ViewParams(target, set.motion_blur / 100.0f, 0.06f);
-        float params[32];
-        std::copy(view.begin(), view.end(), params);
-        std::copy(std::begin(path), std::end(path), params + view.size());
-        const Viewport vp{0, 0, float(target.w), float(target.h)};
-        return FullScreenPass(kMotionBlurHlsl, "blur", destination, vp, {source.view(), depth->view()}, params);
-    }
-    // g_outlines: the stencil holding the marks (d3d::OutlineMark), the frame's depth buffer (TrackView) at the
-    // picture's size, as Vulkan's ApplyPost finds it; none without stencil textures
-    Image* OutlineMarks(const Image& target) {
-        if (!g_outlines.load(std::memory_order_relaxed) || !post_depth_ || !stencil_texturing_) return nullptr;
-        auto it = targets_.find(post_depth_);
-        if (it == targets_.end() || it->second.w != target.w || it->second.h != target.h) return nullptr;
-        return Snapshot(it->second);
-    }
-    // the outlines round the marked players (kOutlineHlsl): the line one of the console's pixels wide, at least one
-    // of the picture's, thinner past 600 units (6 m) where the frame's view is known
-    bool ApplyOutline(Image& source, Image& destination, Image& marks, const Image& target) {
-        const float width = std::max(1.0f, float(target.w) / float(std::max<uint32_t>(target.guest.w, 1)));
-        const auto &vs = view_viewport_[0], &vo = view_viewport_[1], &vz = view_projection_[2];
-        const bool known = view_ok_ && post_zscale_ != 0;
-        const float params[] = {1.0f / target.w,
-                                1.0f / target.h,
-                                width,
-                                600.0f,
-                                known ? (vo[2] - vs[2] * vz[2]) / post_zscale_ : 0.0f,
-                                known ? vs[2] * vz[3] / post_zscale_ : 0.0f,
-                                known ? 1.0f : 0.0f,
-                                float(g_team_colors.load(std::memory_order_relaxed))};
-        const Viewport vp{0, 0, float(target.w), float(target.h)};
-        const View stencil = StencilView(marks);
-        return FullScreenPass(kOutlineHlsl, "outline", destination, vp, {source.view(), stencil, marks.view()},
-                              params);
-    }
-    // the draw's program's PositionWSource, kPosWUnknown without one
-    int PosW(const State& s) {
-        if (!(s.vs_handle & 1) || !s.vs || s.vs->program.empty()) return kPosWUnknown;
-        EnsureProgramHash(s);
-        auto [it, inserted] = position_w_.try_emplace(s.vs->hash, kPosWUnknown);
-        if (inserted) it->second = PositionWSource(s.vs->program);
-        return it->second;
-    }
-    void ApplyPost(Image& target) {
-        post_done_ = true;
-        const auto& set = app::Get();
-        const bool grade = set.film_grain || set.chromatic_aberration;
-        if (!occlusion_done_) ApplyOcclusion(target);
-        Image* marks = OutlineMarks(target);
-        if (!set.smaa && !grade && !set.motion_blur && !marks) return;
-        Image* source = Snapshot(target);
-        if (!source) return;
-        // each effect reads what the one before wrote, the last writes the target
-        if (set.motion_blur) {
-            if (!set.smaa && !grade && !marks) {
-                if (ApplyMotion(*source, target, target)) MarkWritten(target);
-                return;
-            }
-            if (ScratchColor(motion_blur_, target.w, target.h) && ApplyMotion(*source, motion_blur_, target))
-                source = &motion_blur_;
-        }
-        if (marks) {
-            if (!set.smaa && !grade) {
-                if (ApplyOutline(*source, target, *marks, target)) MarkWritten(target);
-                return;
-            }
-            if (ScratchColor(outline_, target.w, target.h) && ApplyOutline(*source, outline_, *marks, target))
-                source = &outline_;
-        }
-        if (set.smaa) {
-            if (!grade) {
-                if (Smaa(*source, target)) MarkWritten(target);
-                return;
-            }
-            if (ScratchColor(post_blend_, target.w, target.h) && Smaa(*source, post_blend_)) source = &post_blend_;
-        }
-        if (!grade) return;
-        const float params[] = {1.0f / target.w,
-                                1.0f / target.h,
-                                float(target.w),
-                                float(target.h),
-                                set.chromatic_aberration / 100.0f,
-                                set.film_grain / 100.0f,
-                                float(frame_ % 1024),
-                                0.0f};
-        const Viewport viewport{0, 0, float(target.w), float(target.h)};
-        if (FullScreenPass(kPostHlsl, "grade", target, viewport, {source->view()}, params)) MarkWritten(target);
-    }
-    void TrackPost(const State& state, const Assembled& assembled, bool program, Image* target, Image* depth) {
-        if (!target || post_done_ || !PostWanted()) return;
-        const int w_source = program ? PosW(state) : kPosWUnknown;
-        const auto key = ResourceKey(target->data, false);
-        const bool flat = ScreenSpace(state, assembled, w_source);
-        if (flat && !occlusion_done_ && post_target_ && app::Get().ambient_occlusion) {
-            bool uses_frame = key == post_target_;
-            for (uint32_t header : state.textures) {
-                if (uses_frame) break;
-                TextureDesc texture;
-                uses_frame = header && Describe(header, texture) && ResourceKey(texture.data, false) == post_target_;
-            }
-            auto it = targets_.find(post_target_);
-            if (uses_frame && it != targets_.end()) ApplyOcclusion(it->second);
-        }
-        if (target->guest.w != guest_frame_.w || target->guest.h != guest_frame_.h) return;
-        if (!flat) {
-            post_target_ = key;
-            TrackView(state, depth);
-            return;
-        }
-        if (post_target_ != key) return;
-        TextureDesc texture;
-        if (state.textures[0] && Describe(state.textures[0], texture) &&
-            targets_.count(ResourceKey(texture.data, Format(texture.format).depth)))
-            return;
-        ApplyPost(*target);
-    }
-    bool DrawFsr(Image& picture, Image& screen, const Viewport& viewport) {
-        const auto& set = app::Get();
-        const uint32_t width = RenderSize(viewport.w), height = RenderSize(viewport.h);
-        const float fur_sharpening = picture.fur_frame != UINT64_MAX ? set.fur_sharpness / 100.0f : 1.0f;
-        Image* source = &picture;
-        if (picture.w < width || picture.h < height) {
-            const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
-            const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;
-            const float constants[] = {ratio_x,       ratio_y,        0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,
-                                       inv_w,         inv_h,          inv_w,                 -inv_h,
-                                       -inv_w,        2 * inv_h,      inv_w,                 2 * inv_h,
-                                       0.0f,          4 * inv_h,      float(width),          float(height),
-                                       fur_sharpening, 0.0f,          0.0f,                  0.0f};
-            const Viewport scaled{0, 0, float(width), float(height)};
-            if (!ScratchColor(fsr_easu_, width, height) ||
-                !FullScreenPass(kFsrHlsl, "easu", fsr_easu_, scaled, {picture.view()}, constants))
-                return false;
-            source = &fsr_easu_;
-        }
-        // con1.w the colour vision simulation (none here); con2.x no separate fur mark, con2.y the fade
-        const float constants[] = {1.0f / width,
-                                   1.0f / height,
-                                   set.fsr_sharpness / 100.0f,
-                                   0.0f,
-                                   fur_sharpening,
-                                   float(set.gamma) / 220.0f,
-                                   float(set.brightness) / 100.0f,
-                                   0.0f,
-                                   0.0f,
-                                   g_fade.load(),
-                                   0.0f,
-                                   0.0f};
-        static const std::string rcas_source = std::string("#define FSR_PRESENTATION_FADE\n") + kFsrHlsl;
-        return FullScreenPass(rcas_source.c_str(), "rcas", screen, viewport, {source->view()}, constants);
-    }
-    void ApplyRenderScale() {
-        const auto viewport = PictureViewport();
-        const float percent = app::Get().render_percent / 100.0f;
-        const GuestExtent requested{RenderSize(viewport.w * percent), RenderSize(viewport.h * percent)};
-        const auto& set = app::Get();
-        const uint32_t wanted = set.smaa ? 1 : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
-        if (requested.w == requested_frame_.w && requested.h == requested_frame_.h && wanted == requested_samples_)
-            return;
-        requested_frame_ = requested;
-        requested_samples_ = wanted;
-        uint32_t samples = wanted;
-        while (!(supported_samples_ & samples)) samples >>= 1;
-        if (wanted != samples) LOGR("opengl: MSAA %ux unsupported, using %ux", wanted, samples);
-        const app::Scale next{float(requested.w) / guest_frame_.w, float(requested.h) / guest_frame_.h};
-        if (next.x == render_scale_.x && next.y == render_scale_.y && samples == samples_) {
-            LOGR("opengl: render resolution %ux%u at %u%%, %ux MSAA", requested.w, requested.h, set.render_percent,
-                 samples_);
-            return;
-        }
-
-        // The title can draw a texture once and sample it much later. Keep that
-        // picture, the last presented frame, and the depth/stencil at the new size.
-        std::unordered_map<uint64_t, Image> resized;
-        for (auto& [key, old] : targets_) {
-            const uint32_t w = RenderSize(old.guest.w * next.x);
-            const uint32_t h = RenderSize(old.guest.h * next.y);
-            if (w == old.w && h == old.h && samples == samples_) continue;
-            if (!Resolve(old)) return;
-            Image im;
-            im.w = w;
-            im.h = h;
-            im.data = old.data;
-            im.guest = old.guest;
-            im.epoch = old.epoch;
-            im.signature = old.signature;
-            im.frame = old.frame;
-            im.depth = old.depth;
-            im.drawn = old.drawn;
-            im.surface = old.surface;
-            if (!CreateTargetImage(im)) return;
-            const bool copied = im.depth ? (!im.drawn || PreserveDepth(old, im))
-                                         : BlitColor(old, WholeImage(old), im, WholeImage(im), blit_sampler_);
-            if (!copied || !CreateMultisample(im, samples)) return;
-            resized.emplace(key, std::move(im));
-        }
-        for (auto& [key, image] : resized) targets_.at(key) = std::move(image);
-        feedback_.clear();
-        depth_bytes_.clear();
-        render_scale_ = next;
-        samples_ = samples;
-        LOGR("opengl: render resolution %ux%u at %u%%, %ux MSAA", requested.w, requested.h, set.render_percent,
-             samples_);
-    }
-    bool NativeColor(GuestExtent size) {
-        if (native_color_.tex && native_color_.w == size.w && native_color_.h == size.h) return true;
-        Image im;
-        im.w = size.w;
-        im.h = size.h;
-        if (!CreateTargetImage(im)) return false;
-        native_color_ = std::move(im);
-        return true;
-    }
+    // none without stencil textures
+    Image* StencilSnapshot(Image& depth) { return stencil_texturing_ ? Snapshot(depth) : nullptr; }
+    static const char* OutlineSource() { return kOutlineHlsl; }
+    // no HDR output here
+    bool HdrHighlights() const { return false; }
+    void KeepHdrWorld(Image&) {}
     void Fill(const Image& im, const std::vector<uint8_t>& px, uint32_t pitch) {
         gl::ActiveTexture(kEditUnit);
         gl::BindTexture(GL_TEXTURE_2D, im.tex.get());
         gl::PixelStorei(GL_UNPACK_ROW_LENGTH, GLint(pitch / 4));
         gl::TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(im.w), GLsizei(im.h), GL_BGRA, GL_UNSIGNED_BYTE, px.data());
         gl::PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    }
-    bool UploadTarget(Image& im) {
-        TextureDesc d;
-        if (im.depth || !DescribeSurface(im.surface, d) || Format(d.format).host != Host::BGRA8) return false;
-        std::vector<uint8_t> px;
-        uint32_t pitch = 0;
-        DecodeLevel(d, 0, 0, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), nullptr, px, pitch);
-        if (!pitch || px.empty() || px.size() < size_t(pitch) * d.height) return false;
-        if (im.w == d.width && im.h == d.height) {
-            Fill(im, px, pitch);
-        } else {
-            if (!NativeColor({d.width, d.height})) return false;
-            Fill(native_color_, px, pitch);
-            if (!BlitColor(native_color_, WholeImage(native_color_), im, WholeImage(im), copy_sampler_)) return false;
-        }
-        im.signature = MemSig(d.data, TotalSize(d));
-        if (im.ms) im.newest = Image::Newest::Single;
-        return true;
-    }
-    void CpuWrite(Image& im) {
-        const uint64_t e = DirtyEpoch(im.data);
-        if (!im.depth && e > im.epoch) {
-            TextureDesc d;
-            if (!DescribeSurface(im.surface, d) || MemSig(d.data, TotalSize(d)) == im.signature || UploadTarget(im))
-                im.epoch = e;
-        }
     }
     Image* Texture(const State& s, int stage, TexInfo& info, bool& target, bool sampled) {
         PerfScope timing{g_perf.bind};
@@ -1955,42 +1539,6 @@ class OpenGLBackend final : public Backend {
         else
             gl::DrawArrays(mode_, 0, GLsizei(a.draw_count));
     }
-    void DrawFurShells(const State& s, const Assembled& a, uint32_t shading, bool beyond) {
-        if (!shading) return;
-        const auto& fur = g_program_shading[shading - 1];
-        if (fur.top < 0 || fur.top >= int(s.vsc.size())) return;
-        const auto& top = s.vsc[size_t(fur.top)];
-        const float* reg = fur.fill_register >= 0 && fur.fill_register < int(s.vsc.size())
-                               ? s.vsc[size_t(fur.fill_register)].data()
-                               : nullptr;
-        int count;
-        float from, to;
-        if (beyond) {
-            if (!fur.beyond_of || !fur.top_layers || top[0] <= 0 || int(top[3]) != fur.top_layers - 1) return;
-            float reach = 0;
-            count = fur.beyond_of(reg, top.data(), &reach);
-            from = top[0];
-            to = from * (1 + reach);
-        } else {
-            count = fur.between_live ? int(*fur.between_live) : fur.between;
-            if (fur.between_of) {
-                const int picked = fur.between_of(reg, top.data());
-                if (picked >= 0) count = picked;
-            }
-            from = ShadingBefore(shading);
-            to = top[0];
-        }
-        if (count <= 0 || from < 0 || to <= from) return;
-        auto vertices = s.vsc.v;
-        if (fur.between_mark >= 0 && fur.between_mark < int(s.vsc.size()))
-            vertices[size_t(fur.between_mark)][1] = -1;
-        for (int shell = 1; shell <= count; ++shell) {
-            vertices[size_t(fur.top)][0] = from + (to - from) * float(shell) / float(count + !beyond);
-            if (!Constants(0, vertices.data(), sizeof(vertices))) break;
-            IssueGeometry(a);
-        }
-        last_vsc_valid_ = Constants(0, s.vsc.data(), sizeof(s.vsc.v), &vc_offset_);
-    }
     // the reports whose queries are done, written in the order made: the GPU ends them in that order, so the first
     // not done ends the look (each look is a driver call per query, once asked every draw for every report)
     void PollReports(bool wait = false) {
@@ -2068,9 +1616,9 @@ class OpenGLBackend final : public Backend {
             if (app::Welcoming()) app::DrawWelcome();
             else if (app::kGame.ui) app::kGame.ui(fps_);
             ImGui::Render();
-            gl::ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);  // ImGui draws the window's way up
+            if (clip_control_) gl::ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);  // ImGui draws the window's way up
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-            gl::ClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+            if (clip_control_) gl::ClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
             Invalidate();
             gl::BindVertexArray(vao_);
             gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_.buffer);
@@ -2085,35 +1633,20 @@ class OpenGLBackend final : public Backend {
             LOG_FIRST(4, "opengl: swap failed: %s", SDL_GetError());
             return;
         }
-        if (count) {
-            const auto now = std::chrono::steady_clock::now();
-            if (fps_since_ == decltype(fps_since_){} || now - fps_since_ > std::chrono::seconds(2)) {
-                fps_since_ = now;
-                fps_pictures_ = 0;
-            } else if (++fps_pictures_; now - fps_since_ >= std::chrono::milliseconds(500)) {
-                fps_ = fps_pictures_ / std::chrono::duration<float>(now - fps_since_).count();
-                fps_since_ = now;
-                fps_pictures_ = 0;
-            }
-        }
+        if (count) CountPicture();
     }
     void FinishPicture(Image& image) {
-        if (!post_done_ && post_target_ == ResourceKey(image.data, false) && PostWanted()) ApplyPost(image);
+        FinishPost(image);
         Resolve(image);
-        post_target_ = 0;
-        post_done_ = occlusion_done_ = view_ok_ = many_views_ = false;
+        ResetView();
     }
-    void KeepPicture(const Surface& front, uint32_t slot) {
-        Image* picture = Target(front, false);
-        if (!picture) return;
-        CpuWrite(*picture);
-        FinishPicture(*picture);
-        auto& copy = generated_[slot];
-        if (!ScratchColor(copy, picture->w, picture->h)) return;
-        Blit(*picture, WholeImage(*picture), copy, WholeImage(copy), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        copy.fur_frame = picture->fur_frame;
-        taken_ |= 1u << slot;
+    // what FramePictures asks of a backend
+    void FinishPicture(Image& image, uint32_t /*slot*/) { FinishPicture(image); }
+    void CopyPicture(const Image& source, Image& destination) {
+        Blit(source, WholeImage(source), destination, WholeImage(destination), GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
+    void DisplayKept(int slot, bool count) { Display(&generated_[slot], count); }
+    void DisplayAlone(Image* image, bool count) { Display(image, count); }
     // a vertex attribute at its register's location, set again only when it changed
     bool Attribute(int r, const VertexElement& e, uint32_t stride, uint32_t base) {
         const uint32_t offset = base + e.offset;
@@ -2187,13 +1720,13 @@ public:
         const bool debug = diag::Env("XBE_GL_DEBUG") != nullptr;
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0);
-        for (int minor : {2, 1}) {
+        for (int minor : {2, 1, 0}) {
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
             if ((context_ = SDL_GL_CreateContext(window_))) break;
         }
         if (!context_) {
-            LOGE("opengl: no OpenGL 4.1 context: %s", SDL_GetError());
+            LOGE("opengl: no OpenGL 4.0 context: %s", SDL_GetError());
             return false;
         }
         owner_ = std::this_thread::get_id();
@@ -2212,17 +1745,24 @@ public:
         for (GLint i = 0; i < count; i++)
             if (auto* e = reinterpret_cast<const char*>(gl::GetStringi(GL_EXTENSIONS, GLuint(i)))) extensions.insert(e);
         const auto has = [&](const char* e) { return extensions.count(e) != 0; };
-        const bool at_least = major > 4 || (major == 4 && minor >= 2);
-        if (!gl::ClipControl || (!(major > 4 || (major == 4 && minor >= 5)) && !has("GL_ARB_clip_control"))) {
-            LOGE("opengl: the driver lacks ARB_clip_control, which this renderer needs");
+        const auto since = [&](GLint v) { return major > 4 || (major == 4 && minor >= v); };
+        // GLSL 4.00 gets its binding and location layouts from these
+        if ((!since(2) && !has("GL_ARB_shading_language_420pack")) ||
+            (!since(1) && !has("GL_ARB_separate_shader_objects"))) {
+            LOGE("opengl: the driver lacks ARB_shading_language_420pack or ARB_separate_shader_objects");
             return false;
         }
+        {
+            const char* e = diag::Env("XBE_GL_CLIP_CONTROL");  // 0: as on a driver without it
+            clip_control_ = gl::ClipControl && (since(5) || has("GL_ARB_clip_control")) && !(e && *e == '0');
+        }
+        if (!since(1) && !has("GL_ARB_viewport_array")) gl::ViewportIndexedf = nullptr;
         stencil_texturing_ = has("GL_ARB_stencil_texturing") || major > 4 || (major == 4 && minor >= 3);
         s3tc_ = has("GL_EXT_texture_compression_s3tc");
         anisotropic_ = has("GL_EXT_texture_filter_anisotropic") || has("GL_ARB_texture_filter_anisotropic");
-        glsl_version_ = at_least ? 420 : 410;
-        LOGR("opengl: GLSL %u, stencil textures %s, S3TC %s", glsl_version_, stencil_texturing_ ? "yes" : "no",
-             s3tc_ ? "yes" : "no");
+        glsl_version_ = since(2) ? 420 : since(1) ? 410 : 400;
+        LOGR("opengl: GLSL %u, clip control %s, stencil textures %s, S3TC %s", glsl_version_,
+             clip_control_ ? "yes" : "no", stencil_texturing_ ? "yes" : "no", s3tc_ ? "yes" : "no");
         {
             const char* e = diag::Env("XBE_GL_PERSISTENT");
             persistent_ = gl::BufferStorage && (major > 4 || (major == 4 && minor >= 4) || has("GL_ARB_buffer_storage")) &&
@@ -2239,7 +1779,7 @@ public:
             gl::Enable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
             gl::DebugMessageCallback(DebugMessage, nullptr);
         }
-        gl::ClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+        if (clip_control_) gl::ClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
         gl::GetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ubo_align_);
         ubo_align_ = std::max(ubo_align_, 16);
         gl::GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_texture_);
@@ -2267,7 +1807,7 @@ public:
         if (!blit_vs_ || !blit_ps_ || !Link({blit_vs_, blit_ps_})) return false;
         {
             std::lock_guard lock(app::UiLock());
-            ui_ = ImGui_ImplOpenGL3_Init("#version 410 core");
+            ui_ = ImGui_ImplOpenGL3_Init("#version 400 core");
         }
         Invalidate();
         gl::BindVertexArray(vao_);
@@ -2363,13 +1903,7 @@ public:
             driver_timing_[part] += PerfMs(step_start);
             step_start = PerfClock::now();
         };
-        const State* sp = &original;
-        if (FixedSprite(original, prim)) {
-            sprite_ = original;
-            SpriteStage(sprite_);
-            sp = &sprite_;
-        }
-        const State& s = *sp;
+        const State& s = SpriteState(original, prim);
         const bool uncounted = std::exchange(uncounted_, false);
         if (!uncounted) serial_++;
         const bool as_drawn = std::exchange(as_drawn_, false) && replaying_ && !uncounted;
@@ -2386,60 +1920,13 @@ public:
         // drawn again as the frame drew it: its geometry as the frame put it in the rings, repacked as it was (a left
         // as assembled, its vertices read through its own layout; the attributes take the kept one)
         const KeptGeometry* kept = as_drawn ? KeptFor(a, index_bytes) : nullptr;
-        // an element aligned to min(4, its size), as D3D11 and Vulkan want: Xbox SHORT3 streams can have six byte
-        // offsets and strides; those repacked locally
-        for (uint32_t slot = 0; slot < a.buffer_count; slot++) {
-            if (kept) break;
-            auto& b = a.buffers[slot];
-            auto& storage = color_buffers_[slot];
-            bool repack = false;
-            for (int r = 0; r < 16; r++)
-                if ((a.regs >> r) & 1) {
-                    const auto& e = a.elements[r];
-                    if (e.buffer != slot) continue;
-                    const uint32_t align = std::min(4u, Attrib(e.format).bytes);
-                    if (align && (e.offset % align || b.stride % align)) repack = true;
-                }
-            if (repack && b.stride) {
-                uint32_t offsets[16]{}, stride = 0;
-                for (int r = 0; r < 16; r++)
-                    if (((a.regs >> r) & 1) && a.elements[r].buffer == slot) {
-                        const uint32_t size = Attrib(a.elements[r].format).bytes, align = std::min(4u, size);
-                        if (!align) return;
-                        stride = (stride + align - 1) & ~(align - 1);
-                        offsets[r] = stride;
-                        stride += size;
-                    }
-                stride = (stride + 3) & ~3u;
-                const uint32_t vertices = b.bytes / b.stride;
-                storage.assign(size_t(vertices) * stride, 0);
-                for (int r = 0; r < 16; r++)
-                    if (((a.regs >> r) & 1) && a.elements[r].buffer == slot) {
-                        auto& e = a.elements[r];
-                        const uint32_t size = Attrib(e.format).bytes;
-                        for (uint32_t v = 0; v < vertices; v++) {
-                            const size_t source = size_t(v) * b.stride + e.offset;
-                            if (source < b.bytes)
-                                std::memcpy(storage.data() + size_t(v) * stride + offsets[r], b.src + source,
-                                            std::min(size_t(size), size_t(b.bytes) - source));
-                        }
-                        e.offset = uint16_t(offsets[r]);
-                    }
-                b.src = storage.data();
-                b.bytes = uint32_t(storage.size());
-                b.stride = stride;
-            }
-        }
+        if (!kept && !AlignStreams(a, color_buffers_, [](uint32_t format) { return Attrib(format).bytes; })) return;
         step(0);
-        Image* rt = Target(s.rt, false);
-        Image* ds = (s.rs[kRsZEnable] || s.rs[kRsStencilEnable]) ? Target(s.zs, true) : nullptr;
-        if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
-        if (!rt && !ds) return;
+        Image* rt = nullptr;
+        Image* ds = nullptr;
+        bool hud = false;
+        if (!DrawTargets(s, a, start, count, indices, rt, ds, hud)) return;
         const Image& target = rt ? *rt : *ds;
-        if (rt) CpuWrite(*rt);
-        // g_hud_split: a HUD draw onto the frame drawn narrowed to its place
-        const bool hud = rt && hud_.Place(s, a, start, count, indices, PosW(s), rt->guest.w, rt->guest.h,
-                                          guest_frame_.w, guest_frame_.h, replaying_);
         step(1);
         ShaderChoice sh;
         ClassifyShaders(s, a, count, sh);
@@ -2447,6 +1934,7 @@ public:
         TrackPost(s, a, sh.prog, rt, ds);
         sh.shading = DrawShading(s, sh);
         const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
+        StartFurOcclusion(s, shading, rt);
         Stage *hull = nullptr, *domain = nullptr;
         if (a.topology == Topology::Patches && shading) {
             auto [it, inserted] = tessellation_.try_emplace(sh.shading);
@@ -2458,40 +1946,26 @@ public:
             domain = it->second.second;
             if (!hull || !domain) hull = domain = nullptr;
         }
-        auto [vit, new_vs] = vertex_stages_.try_emplace(VertexKey(s, a, sh));
+        // without glClipControl a vertex stage differs when tessellation or the points' geometry stage follows it
+        const bool vs_last = !hull && a.topology != Topology::Points;
+        auto [vit, new_vs] =
+            vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ (!clip_control_ && vs_last ? kFlipKey : 0));
         if (new_vs) {
             const auto ve = MakeVertexEntry(s, a, sh);
-            vit->second = CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0");
+            vit->second = CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0", vs_last);
         }
         Stage* vs = vit->second;
         if (!vs) return;
         step(2);
         const bool clamp = UnitTexcoords(s, a);
-        TexInfo info[4]{};
-        bool is_rt[4]{}, exact[4]{};
-        float scale[4] = {1, 1, 1, 1}, wide[4]{};
+        StageTextures t;
+        auto& info = t.info;
         View views[6]{};
         GLuint samplers[6]{};
-        Image* sampled_images[4]{};
+        ReadStageTextures(s, rt, ds, target, t, views);
         const uint32_t sampled = SampledStages(s);
-        for (int i = 0; i < 4; i++) {
-            Image* tx = Texture(s, i, info[i], is_rt[i], ((sampled >> i) & 1) != 0);
-            if (tx && (tx == rt || tx == ds)) tx = Snapshot(*tx);
-            sampled_images[i] = tx;
-            if (tx) views[i] = tx->view();
-            exact[i] = (info[i].flags & kTexDepthBytes) != 0;
-            if (tx && is_rt[i]) {
-                scale[i] = float(tx->w) / tx->guest.w;
-                const float sy = float(tx->h) / tx->guest.h;
-                // Keep scaled downsample passes from skipping bright console texels.
-                if (!tx->depth && !exact[i] && std::max(scale[i], sy) > 1.1f &&
-                    (tx->guest.w > target.guest.w || tx->guest.h > target.guest.h)) {
-                    wide[i] = std::max(scale[i], sy);
-                    info[i].flags |= kTexWide;
-                }
-            }
+        for (int i = 0; i < 4; i++)
             if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp);
-        }
         step(3);
         if (shading) {
             views[4] = GetField(shading->field);
@@ -2511,30 +1985,20 @@ public:
         Image* depth_target = Attachment(ds, multi);
         if ((rt && !color_target) || (ds && !depth_target)) return;
         const uint32_t samples = (color_target ? color_target : depth_target)->samples;
-        const bool blend_enabled = SimpleState(s, kMBlendEnable) != 0;
-        const bool depth_write = SimpleState(s, kMZWriteEnable) != 0;
         Stage* geometry = a.topology == Topology::Points ? CachedStage(PointHlsl(), "main", "gs_5_0") : nullptr;
         if (a.topology == Topology::Points && !geometry) return;
         Program* program = Link({vs, hull, domain, geometry, ps});
         if (!program) return;
         Program* depth_program = nullptr;
         const Raster* depth_raster = nullptr;
-        if (ds && s.rs[kRsZEnable] && blend_enabled) {
-            float alpha = 0;
-            if (depth_write && shading && shading->depth_alpha > 0 &&
-                (shading->top < 0 || s.vsc[size_t(shading->top)][0] > 0))
-                alpha = shading->depth_alpha;
-            else if (!depth_write && SurfaceDepth(s, start, count, indices))
-                alpha = g_surface_depth.alpha;
-            if (alpha > 0) {
-                PixelKey key = pk;
-                key.depth_pass = std::bit_cast<uint32_t>(alpha);
-                auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
-                if (added) it->second = CachedStage(PixelHlsl(key), "main", "ps_5_0");
-                if (it->second) {
-                    depth_program = Link({vs, hull, domain, geometry, it->second});
-                    if (depth_program) depth_raster = &RasterOf(s, a, vs->hash, samples, DepthPass::Depth);
-                }
+        if (const float alpha = DepthPassAlpha(s, start, count, indices, ds, shading); alpha > 0) {
+            PixelKey key = pk;
+            key.depth_pass = std::bit_cast<uint32_t>(alpha);
+            auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
+            if (added) it->second = CachedStage(PixelHlsl(key), "main", "ps_5_0");
+            if (it->second) {
+                depth_program = Link({vs, hull, domain, geometry, it->second});
+                if (depth_program) depth_raster = &RasterOf(s, a, vs->hash, samples, DepthPass::Depth);
             }
         }
         const bool fur_mask = rt && shading && shading->unsharpened && (app::Get().fsr || DepthOfFieldLately());
@@ -2597,32 +2061,7 @@ public:
         step(5);
         DrawConstants c{};
         const GuestExtent extent = target.guest;
-        FillSurfaceConstants(s, extent, c);
-        if (app::Get().fog != app::Fog::Disabled) FillFogConstants(s, sh.prog, c);
-        FillCombinerConstants(s, c);
-        FillTextureConstants(s, is_rt, exact, scale, wide, c);
-        if (sh.shading) FillShadingConstants(s, sh.shading, c);
-        if (!sh.shading && blend_enabled && (pk.tex[0].flags & kTexDepthBytes)) {
-            PsoKey blend_key{};
-            KeyBlend(s, blend_key);
-            NoteDepthOfField(pk, c.pc, blend_key.dst);
-        }
-        for (int i = 0; i < 4; ++i) {
-            const Image* tx = sampled_images[i];
-            if (!tx || !is_rt[i] || exact[i]) continue;
-            c.texsize[i][3] = -0.5f / tx->h;
-            if (wide[i] > 0) c.spread[i][1] = c.spread[i][0] * tx->w / tx->h;
-        }
-        if (sh.fixed_transform) {
-            FillTransformConstants(s, extent, c);
-            FillLightConstants(s, sh.fk, c);
-        }
-        if (a.topology == Topology::Points) {
-            c.surf[3] = 1;
-            c.ptpx[0] = float(target.w) / extent.w;
-            c.ptpx[1] = float(target.h) / extent.h;
-            FillPointConstants(s, sh.prog, sp == &sprite_, c);
-        }
+        FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
         auto constants_start = PerfClock::now();
         const uint64_t store = uniforms_.generation;
         Reserve(uniforms_, 2 * uint32_t(sizeof(s.vsc.v) + sizeof(c) + ubo_align_));
@@ -2656,22 +2095,8 @@ public:
             vp.w = float(target.w) * hud_.scale;
         }
         SetViewport(vp);
-        GuestRect clip{int32_t(s.viewport.x), int32_t(s.viewport.y), int32_t(s.viewport.x + s.viewport.w),
-                       int32_t(s.viewport.y + s.viewport.h)};
-        if (s.scissor_count) {
-            clip.left = std::max(clip.left, int32_t(s.scissors[0]));
-            clip.top = std::max(clip.top, int32_t(s.scissors[1]));
-            clip.right = std::min(clip.right, int32_t(s.scissors[2]));
-            clip.bottom = std::min(clip.bottom, int32_t(s.scissors[3]));
-        }
-        auto rect = RenderRect(target, clip);
-        if (hud && (hud_.scale != 1 || hud_.shift != 0)) {
-            const float vx = hud_.shift * hud_sc;
-            rect.left = int32_t(std::clamp(std::floor(float(rect.left) * hud_.scale + vx), 0.0f, float(target.w)));
-            rect.right = int32_t(std::clamp(std::ceil(float(rect.right) * hud_.scale + vx), 0.0f, float(target.w)));
-        }
-        rect.right = std::max(rect.right, rect.left);
-        rect.bottom = std::max(rect.bottom, rect.top);
+        auto rect = RenderRect(target, DrawClip(s));
+        FinishScissor(rect, target, hud);
         SetScissor(rect);
         Validate();
         mode_ = hull && domain                     ? GL_PATCHES
@@ -2705,59 +2130,18 @@ public:
         }
         step(8);
         g_perf.d_record += PerfMs(record_start);
-        if (hud_.bars && color_target) HudBars(*color_target, target);
-        if (rt) {
-            if (fur_mask) rt->fur_frame = frame_;
-            MarkWritten(*rt, multi);
-        }
-        if (ds && (depth_write || depth_program || s.rs[kRsStencilEnable])) MarkWritten(*ds, multi);
+        FinishDraw(s, rt, ds, color_target, target, fur_mask, multi, depth_program != nullptr);
     }
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) override {
         PerfScope timing{g_perf.copy};
         if (!context_) return;
         Begin();
-        auto si = targets_.find(ResourceKey(src.data, false));
-        GuestExtent guest{};
-        SurfaceSize(src, guest.w, guest.h);
-        if (si == targets_.end() || !si->second.drawn || si->second.guest.w != guest.w ||
-            si->second.guest.h != guest.h) {
-            if (CopySurfaceMemory(src, dst, count, rects, points)) {
-                auto di = targets_.find(ResourceKey(dst.data, false));
-                if (di != targets_.end()) CpuWrite(di->second);
-            }
-            return;
-        }
-        Image& in = si->second;
-        if (!Resolve(in)) return;
-        if (ResourceKey(dst.data, false) == si->first) return;
-        Image* out = Target(dst, false);
-        if (!out) return;
-        CpuWrite(*out);
-        if (!Resolve(*out)) return;
-        const bool listed = count && rects;
-        bool copied = false;
-        for (uint32_t i = 0; i < (listed ? count : 1); ++i) {
-            const GuestRect rect =
-                listed ? ReadGuestRect(rects, i) : GuestRect{0, 0, int32_t(in.guest.w), int32_t(in.guest.h)};
-            const GuestPoint point = points ? ReadGuestPoint(points, i) : GuestPoint{rect.left, rect.top};
-            copied |= CopyRect(in, *out, rect, point);
-        }
-        if (copied) MarkWritten(*out);
+        CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
         if (!context_) return;
         Begin();
-        if (!std::exchange(hud_.rolled, false)) hud_.Roll(guest_frame_.w);
-        Image* image = Target(front, false);
-        if (image) {
-            CpuWrite(*image);
-            shown_ = ResourceKey(front.data, false);
-        }
-        if (!keeping_pictures_ && next_picture_ < generated_count_ && last_picture_ >= 0)
-            Display(&generated_[last_picture_]);
-        last_picture_ =
-            keeping_pictures_ && (taken_ & (1u << (generated_count_ - 1))) ? int(generated_count_ - 1) : -1;
-        keeping_pictures_ = false;
+        Image* image = FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image);
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
@@ -2770,24 +2154,10 @@ public:
                 Record(*image, "the frame's own, alone", 1, 1);
             }
         }
-        const auto now = std::chrono::steady_clock::now();
-        const auto pictures = last_picture_ < 0 ? 1 : std::popcount(taken_);
-        using Duration = std::chrono::steady_clock::duration;
-        const auto elapsed = last_ == decltype(last_){} ? Duration(std::chrono::milliseconds(16)) : now - last_;
-        picture_interval_ =
-            std::clamp(elapsed, Duration(std::chrono::milliseconds(4)), Duration(std::chrono::milliseconds(50))) /
-            pictures;
-        last_ = now;
+        PacePictures();
         {
             PerfScope timing{g_perf.present};
-            if (last_picture_ < 0) {
-                next_picture_ = generated_count_;
-                Display(image);
-            } else {
-                next_picture_ = 0;
-                schedule_ = now;
-                Show();
-            }
+            ShowFrame(image);
             EndShadingFrame();
             PollReports();
             ApplyRenderScale();
@@ -2831,8 +2201,7 @@ public:
     void Redisplay(bool = true) override {
         if (!context_) return;
         Begin();
-        next_picture_ = generated_count_;
-        Display(last_picture_ < 0 ? nullptr : &generated_[last_picture_], false);
+        ShowAgain();
         ApplyRenderScale();
         PollReports();
         // the welcome screen draws from the window's thread, the title from its own after it: handed over
@@ -2840,26 +2209,16 @@ public:
     }
     uint32_t Pictures() override {
         if (!context_ || g_capture.load() || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) return 1;
-        const auto& set = app::Get();
-        const uint32_t wanted = std::clamp(set.frame_generation, 1u, 4u);
-        if (!set.vsync || wanted == 1) return wanted;
-        // A 60 Hz display with VSync can present one picture per 60 Hz game frame.
-        return std::min(wanted, std::max(1u, (app::MonitorRefresh() + 1) / 60));
+        return PicturesWanted();
     }
     // own is always true here: no frame is drawn light (Light) and the last picture time is the frame's own
     void Keep(const Surface& front, bool /*own*/) override {
         Current();
-        if (next_picture_ < generated_count_ && last_picture_ >= 0) Display(&generated_[last_picture_]);
-        generated_count_ = std::clamp(app::Get().frame_generation, 2u, 4u);
-        if (app::Get().vsync) generated_count_ = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, generated_count_);
-        next_picture_ = generated_count_;
-        taken_ = 0;
-        keeping_pictures_ = true;
-        KeepPicture(front, generated_count_ - 1);
+        KeepFirst(front);
     }
     void Between(const Surface& front, uint32_t pass) override {
         Current();
-        if (pass < generated_count_) KeepPicture(front, pass - 1);
+        KeepBetween(front, pass);
     }
     void AsDrawn(bool same) override { as_drawn_ = same; }
     void Uncounted() override { uncounted_ = true; }
@@ -2870,28 +2229,12 @@ public:
         serial_ = 0;
         kept_next_ = 0;
         as_drawn_ = uncounted_ = false;
-        if (on && !hud_.rolled) {  // the frame's draws again take its own boxes
-            hud_.Roll(guest_frame_.w);
-            hud_.rolled = true;
-        }
-        replaying_ = on;
+        SetReplaying(on);
     }
-    bool Due(std::chrono::steady_clock::time_point& at) override {
-        if (next_picture_ >= generated_count_) return false;
-        at = schedule_;
-        return true;
-    }
+    bool Due(std::chrono::steady_clock::time_point& at) override { return PictureDue(at); }
     void Show() override {
         Current();
-        const auto now = std::chrono::steady_clock::now();
-        while (next_picture_ < generated_count_ && schedule_ <= now) {
-            const uint32_t slot = next_picture_++;
-            schedule_ += picture_interval_;
-            if ((taken_ & (1u << slot)) && (schedule_ > now || next_picture_ == generated_count_)) {
-                Display(&generated_[slot]);
-                break;
-            }
-        }
+        ShowDue();
     }
     void Sync(uint32_t data, uint32_t) override {
         PerfScope timing{g_perf.sync};

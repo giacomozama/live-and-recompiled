@@ -68,21 +68,19 @@
 #include "common/achievements.h"
 #include "common/menus.h"
 #include "common/mouse.h"
+#include "common/hud_art.h"
 #include "common/warp.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
 
 namespace display {
 
-#if !defined(XBE_HEADLESS)
-uint32_t g_frame_rate = 60;
-#else
-uint32_t g_frame_rate = 30;
-#endif
+uint32_t g_frame_rate;
 
 namespace {
 
 constexpr uint32_t kPresentInterval = 0x549BF4;    // D3DRS_PRESENTATIONINTERVAL in the render state shadow
+constexpr uint32_t kFrameGrab = 0x847194;          // the 256x256 screen grab texture (gpu::g_frame_grab)
 constexpr uint32_t kIntervalImmediate = 0x80000000u;
 
 constexpr uint32_t kGameMost = 60;     // the ticks are 60ths of a second: the game runs no faster
@@ -163,9 +161,41 @@ uint32_t GameRate() { return Rate(); }
 std::atomic<uint32_t> g_ticks{0};
 uint32_t Ticks() { return g_ticks.load(std::memory_order_relaxed); }
 
-uint32_t g_fov = kFov;
-uint32_t g_look_up = 0;
-bool g_hud_split = true;
+uint32_t g_fov;
+uint32_t g_look_up;
+bool g_hud_split;
+bool MatchPauseCentred() {
+    constexpr uint32_t kMatchPauseUp = 0x862D90;  // set while a match's pause menu is up (0x1F77C0)
+    // the match's cylinder menu (the pause menu's, the spawn point choice's, the results'): 0x204770 draws it while
+    // all three are set, from the frontend's state 0 in a match (0x204970) and from its state 14 for the results
+    // after one (0x207B70, the cylinder alone)
+    constexpr uint32_t kCylinderOn = 0x849AC0, kCylinder = 0x849AA4, kCylinderPage = 0x849ACC;
+    constexpr uint32_t kFrontendState = 0x776574, kResultsState = 14;
+    static const bool off = [] {
+        const char* e = diag::Env("XBE_HUD_SPLIT");
+        return e && *e == '0';
+    }();
+    if (off || !g_hud_split) return false;
+    const uint8_t* b = kernel::g_base;
+    const bool match = warp::Multiplayer() && !warp::Frontend();
+    const bool results = b[kFrontendState] == kResultsState;
+    const bool cylinder = b[kCylinderOn] && kernel::R32(kCylinder) && kernel::R32(kCylinderPage);
+    const bool on = (match && (b[kMatchPauseUp] || cylinder)) || (results && cylinder);
+    // XBE_HUD_TRACE=1: what it found, each time it changes
+    static const bool trace = diag::Env("XBE_HUD_TRACE") != nullptr;
+    if (trace) {
+        static uint64_t last = ~0ull;
+        const uint64_t key = uint64_t(uint32_t(warp::CurrentLevel())) << 32 | uint32_t(b[kFrontendState]) << 16 |
+                             uint32_t(b[kMatchPauseUp]) << 8 | uint32_t(b[kCylinderOn]) << 4 |
+                             uint32_t(kernel::R32(kCylinderPage) & 0xF) << 1 | (kernel::R32(kCylinder) != 0);
+        if (key != std::exchange(last, key))
+            LOGR("hud: menu centred %d, level %d, frontend state %u, pause %u, cylinder %u model %08X page %u", on,
+                 warp::CurrentLevel(), b[kFrontendState], b[kMatchPauseUp], b[kCylinderOn], kernel::R32(kCylinder),
+                 kernel::R32(kCylinderPage));
+    }
+    return on;
+}
+bool g_sharp_drone;
 
 std::atomic<float> g_camera_fov{50.0f};
 float CameraFov() { return g_camera_fov.load(std::memory_order_relaxed); }
@@ -346,6 +376,24 @@ void ConkerFarCameraCeiling(X86Context& ctx, uint8_t* base) {
     if (up && ctx.xmm[5].f[0] == -30.0f && ctx.xmm[0].f[0] == -5.0f + float(up)) ctx.xmm[0].f[0] = -5.0f;
 }
 
+// The 256x256 screen grab (0x3EB67B shrinks the frame into it; the MP Sneeker drone lays it over its whole view,
+// 0x1D6F80, water and heat refract it, the pause screen shows it): at the frame's size, its blur gone, with
+// sharp_drone_view (display::g_sharp_drone), only while a drone screen was in a view in the last two frames. Every view
+// grabs the frame through 0x64B60, some (glass, water) up to three times: at the frame's size (the upscaler's output
+// under DLSS, from a smaller picture) those cost 8 ms of the GPU's frame (capture 160439, a glass shell under the
+// player). XBE_FRAME_GRAB=0: at its own, as on the console, whatever the setting
+namespace {
+uint32_t g_drone_view = 0;  // d3d::Presents() + 1 as 0x2A3FD0 last grabbed a view with a drone screen in it, 0 never
+
+bool DroneGrabWanted() {
+    static const bool grab_off = [] {
+        const char* e = diag::Env("XBE_FRAME_GRAB");
+        return e && *e == '0';
+    }();
+    return !grab_off && display::g_sharp_drone && g_drone_view && d3d::Presents() + 1 - g_drone_view <= 2;
+}
+}  // namespace
+
 // 0x2A7B60: the frame timer, called once a frame by the frame loop before it renders and presents. Above 30 the game
 // paces itself: the runtime still paces Swap to the fps cap, and to 30 for the console's interval, so the render
 // state the runtime reads each Swap asks for no blank wait. The time this waits is the time the timer then measures,
@@ -354,10 +402,13 @@ X86_EXTERN_FUNC(__imp__sub_002A7B60);
 X86_FUNC(sub_002A7B60) {
     warp::Poll(ctx);  // a frame of the level loop: the Debug tab's warps can run
     achievements::Poll(ctx);
+    hud_art::Poll();  // the redrawn HUD art's textures, by name
     gpu::g_hud_split.store(display::HudSplit(), std::memory_order_relaxed);
     gpu::g_outlines.store(display::g_player_outlines && warp::Multiplayer() && !warp::Frontend(),
                           std::memory_order_relaxed);
     gpu::g_team_colors.store(display::g_team_colors, std::memory_order_relaxed);
+    gpu::g_frame_grab.store(DroneGrabWanted() ? kernel::R32(display::kFrameGrab) : 0, std::memory_order_relaxed);
+    gpu::g_grab_texture.store(kernel::R32(display::kFrameGrab), std::memory_order_relaxed);
     using clock = std::chrono::steady_clock;
     static bool owned = false;
     static uint32_t shown = 0;
@@ -407,7 +458,7 @@ X86_FUNC(sub_002A7B60) {
 // fade and cutscene clock from them step alike, as if the frame had taken that long, and the sound plays as fast
 // (audio::g_speed). Frames come as often as before; what steps once a frame keeps its pace. Not in a shared system
 // link session
-bool display::g_fast_forward_enabled = false;
+bool display::g_fast_forward_enabled;
 bool display::FastForwardEnabled() {
     static const bool env = diag::Env("XBE_FAST_FORWARD") != nullptr;
     return diag::kDebugFeatures && (g_fast_forward_enabled || env);
@@ -513,6 +564,23 @@ void ConkerCameraAspect(X86Context& ctx, uint8_t* base) {
     }
 }
 
+// [[hook]] before 0x202B6B in 0x202AC0, the camera the frontend's picture frame (pausePubPicFrameFrontend, around a
+// game's picture) is drawn with, 3D after the menu's 2D: it puts 4:3 in the view's aspect ([view+0x108], width over
+// height here, the projection's x scale its y over it) instead of building it through 0x64468, so the frame came out
+// 4:3 in the frame and stretched across a wide display with the 2D. Widened as the scene's camera is, the frame keeps
+// its shape and lands around the picture, which the scene's camera draws (capture 003345: x scale 1.299 against
+// 1.732, the corridor's 0.489 against 1.612 at 32:9). The pause menu in a level draws its scene (the cloth behind its
+// frame, made to fill a 4:3 view) with this camera too: widened, it shows the dark past the cloth's edge, so there it
+// stays 4:3 and stretched. XBE_FRAME_ASPECT=0 leaves it 4:3 in the frontend too, for an A/B.
+void ConkerFrontendFrameAspect(X86Context& ctx, uint8_t*) {
+    static const bool off = [] {
+        const char* e = diag::Env("XBE_FRAME_ASPECT");
+        return e && e[0] == '0';
+    }();
+    if (off || !warp::Frontend()) return;
+    ctx.xmm[0].f[0] *= app::FrameAspect() * 0.75f;
+}
+
 // 0x3D2A40, the text drawing's setup. Set up for the scene's perspective (its branch at 0x3D2B5B: [0x8086C6], a
 // current camera), the glyphs' horizontal scale [0x8076B4] comes from the camera's aspect, C / ([[0x84B868]+0x108] * K)
 // (0x3D2C43): the one ConkerCameraAspect widened. Most text set up so is drawn flat on the frame after (the end
@@ -611,7 +679,9 @@ bool HudTrace() {
     return on;
 }
 
-bool HudScopes() { return gpu::g_hud_split.load(std::memory_order_relaxed); }
+bool g_pause_scoped = false;  // the match's pause menu's scope is open: none opens inside it
+
+bool HudScopes() { return !g_pause_scoped && gpu::g_hud_split.load(std::memory_order_relaxed); }
 
 float HudF(uint32_t va) {
     const uint32_t v = kernel::R32(va);
@@ -671,6 +741,22 @@ void HudNoteF(const char* fmt, ...) {
 }
 
 }  // namespace
+
+// 0x2A60B0, the frame's menus drawn over the game (0x201E20 and the text list's first pass): with a match's pause menu
+// or its cylinder up (the spawn point choice, the results after it: 0x204770 from 0x204970 or 0x207B70, the cylinder
+// and its pages by 0x216DB0), all of
+// it (the scoreboard, the cylinder's models, the words) in one scope, 4:3 in the middle of the display
+// (gpu::kHudCentred). Its menus' camera is a fixed 4:3 one, so it stretched with the frame
+X86_EXTERN_FUNC(__imp__sub_002A60B0);
+X86_FUNC(sub_002A60B0) {
+    if (!display::MatchPauseCentred()) return __imp__sub_002A60B0(ctx, base);
+    constexpr uint32_t kPauseElement = 0xFD000001u;
+    d3d::HudScope(kPauseElement, gpu::kHudCentred);
+    g_pause_scoped = true;
+    __imp__sub_002A60B0(ctx, base);
+    g_pause_scoped = false;
+    d3d::HudScopeEnd();
+}
 
 X86_EXTERN_FUNC(__imp__sub_0037E230);
 X86_FUNC(sub_0037E230) {
@@ -769,6 +855,19 @@ CONKER_HUD_CALL(001CB0E0, kHudInPlace, kHudMeters)
 // a prompt of A ("exit" on a vehicle): its icon (0x1CAAA0) and label one element, centred (menus::ActionPrompt)
 X86_EXTERN_FUNC(__imp__sub_001C9DF0);
 X86_FUNC(sub_001C9DF0) { menus::ActionPrompt(ctx, base, HudCall<__imp__sub_001C9DF0, gpu::kHudEdge, kHudPrompt>); }
+
+// 0x37A9F0, the radar's markers (up to two objects of kind '4', each a 0x1CAAA0 quad about the radar's middle): drawn by
+// 0x37C020 after the HUD's scene graph, so in no scope of the radar's node, and they stayed stretched off the radar,
+// kept to the left edge (capture 110448 draw 0265). Their own element, kept to the left edge as the radar is: by its
+// box a marker right of the radar's middle (x 200 of 640) is nearer the frame's middle
+X86_EXTERN_FUNC(__imp__sub_0037A9F0);
+X86_FUNC(sub_0037A9F0) {
+    if (!HudScopes() || g_hud_object) return __imp__sub_0037A9F0(ctx, base);
+    constexpr uint32_t kHudRadarMarkers = 0xFE000005u;
+    d3d::HudScope(kHudRadarMarkers, gpu::kHudLeftEdge);
+    __imp__sub_0037A9F0(ctx, base);
+    d3d::HudScopeEnd();
+}
 
 // 0x1F2BC0, the text list drawn: its entries in place are counted from the start (TextPlace)
 X86_EXTERN_FUNC(__imp__sub_001F2BC0);
@@ -870,4 +969,64 @@ X86_FUNC(sub_00231050) {
     std::memcpy(base + at, &middle, 4);
     __imp__sub_00231050(ctx, base);
     std::memcpy(base + at, &x, 4);
+}
+
+// The MP Sneeker drone's view: 0x2A3FD0 shrinks each view with a drone screen up (objects 0x7B/0x7A found) into the
+// 256x256 grab (0x64B60, before the drone's overlay 0x1D6F80 lays it over the view), and before that, for all views,
+// 0x1D9790 hazes the frame on top: the frame shrunk into a 128x128 target and added back over it at alpha 50/255
+// (captures 042731 0457/0458), a loss of focus that pulses (a cosine of the time) while the drone flies. Skipped while
+// the drone's grab ran in the last two frames (0x1D9790 comes before 0x64B60 in the frame: the first drone frame keeps
+// it). Only with sharp_drone_view (display::g_sharp_drone); XBE_DRONE_HAZE=1: the haze kept, as on the console
+namespace {
+uint32_t g_drone_grab = 0;  // d3d::Presents() + 1 as 0x64B60 last ran, 0 never
+bool g_in_grab = false;     // inside 0x64B60: 0x3EAFB0 shrinking the frame into the grab
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_00064B60);
+X86_FUNC(sub_00064B60) {
+    if (warp::Multiplayer()) g_drone_grab = d3d::Presents() + 1;
+    // 0x2A3FD0's call (returning to 0x2A41D6), made with a drone screen (objects 0x7B/0x7A) in the view: the grab at
+    // the frame's size from this one on, the first drone frame's too (set before the shrink is recorded)
+    if (kernel::R32(ctx.esp) == 0x2A41D6u) {
+        g_drone_view = d3d::Presents() + 1;
+        if (DroneGrabWanted())
+            gpu::g_frame_grab.store(kernel::R32(display::kFrameGrab), std::memory_order_relaxed);
+    }
+    g_in_grab = true;
+    __imp__sub_00064B60(ctx, base);
+    g_in_grab = false;
+}
+
+// The grab's shrink (0x3EAFB0 at 0x3EB67B) is a 4 tap filter: its vertex program (0x750070) puts the taps at v9 -c0,
+// -c1, +c0, +c1, c0 (2 0) and c1 (0 2) in its doubled texel units, a console texel left, up, right and down of each
+// pixel, averaged. Into the 256x256 grab that smoothed the shrink; with the grab at the frame's size (gpu::g_frame_grab)
+// the four taps land on pixels of their own, the view four times over a console texel apart (capture 110448 0255). The
+// two offsets are 0 then (sharp_drone_view on, the grab at the frame's size): each pixel copied. XBE_GRAB_TAPS=1 keeps
+// them
+// [[hook]] at 0x3EB365, c0 at [esp+0x44] and c1 at [esp+0x34] made, before they are set (0x536AA0, 0x60 and 0x61)
+void ConkerGrabTaps(X86Context& ctx, uint8_t*) {
+    static const bool keep = diag::Env("XBE_GRAB_TAPS") != nullptr;
+    if (keep || !g_in_grab || !gpu::g_frame_grab.load(std::memory_order_relaxed)) return;
+    for (uint32_t at : {0x34u, 0x44u})
+        for (uint32_t k = 0; k < 16; k += 4) kernel::W32(ctx.esp + at + k, 0);
+}
+
+X86_EXTERN_FUNC(__imp__sub_001D9790);
+X86_FUNC(sub_001D9790) {
+    static const bool keep = diag::Env("XBE_DRONE_HAZE") != nullptr;
+    if (!keep && display::g_sharp_drone && g_drone_grab && d3d::Presents() + 1 - g_drone_grab <= 2 &&
+        warp::Multiplayer()) {
+        ctx.esp += 4;  // its return address: no arguments
+        return;
+    }
+    __imp__sub_001D9790(ctx, base);
+}
+
+// The drone's overlay (0x1D6F80) lays the grab over the whole view after the effects, the player outlines under it,
+// and greys it (dot of the grab and its pixel shader constant 0): the outlines drawn again over it after
+// (d3d::OutlinesAgain, before the next draw), in their colours
+X86_EXTERN_FUNC(__imp__sub_001D6F80);
+X86_FUNC(sub_001D6F80) {
+    __imp__sub_001D6F80(ctx, base);
+    if (warp::Multiplayer()) d3d::OutlinesAgain();
 }

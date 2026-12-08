@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="32"
+   height="16"
+   viewBox="0 0 32 16"
+   version="1.1"
+   id="svg1"
+   sodipodi:docname="TankFuture.svg"
+   xml:space="preserve"
+   inkscape:version="1.4.4 (dcaf3e7d9e, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg"><defs
+     id="defs1" /><sodipodi:namedview
+     id="namedview1"
+     pagecolor="#222222"
+     bordercolor="#666666"
+     borderopacity="1.0"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="true"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="22.627417"
+     inkscape:cx="29.676388"
+     inkscape:cy="-2.7621359"
+     inkscape:window-width="2546"
+     inkscape:window-height="1266"
+     inkscape:window-x="0"
+     inkscape:window-y="0"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svg1" /><path
+     id="path1"
+     style="fill:#ffffff;stroke:none;stroke-width:0.00625"
+     d="m 5.1503906,1.0507812 c 0,0 0.7204477,4.3125431 0.8613282,4.4277344 L 7.6894531,6.8496094 5.0117188,6.8535156 4.5214844,7.8125 H 3.1132812 c -4.00736,-0.158891 -1.4885385,3.15625 -0.08598,3.15625 h 9.5312931 l -0.339844,0.732422 h -1.521484 c -0.533496,0.01408 -0.5,0.399179 -0.5,0.701172 0,0 -0.4572609,0.0046 -0.478516,0.0078 -1.435575,0.217542 -2.9708257,2.633365 -0.3496094,2.53711 H 23.837891 C 24.413979,14.666957 25.66147,12.868011 25.974609,11.6875 25.951943,10.101453 24.566769,9.9883067 23.3125,9.7636719 L 22.037109,8.109375 H 19.875 L 18.458984,7.0117188 H 16.667969 C 16.273908,7.2699201 15.92385,7.629895 15.5625,7.9316406 H 13.308594 V 7.1699219 h -2.136719 l -0.02734,-1.265625 19.46875,-0.34375 c 0.690001,-0.6656131 0.367265,-1.6495151 0,-1.9472657 l -14.75,-0.1953124 -0.816406,-0.4550782 -2.964844,0.03125 C 11.443314,1.6344549 9.2022259,2.132115 9.1660156,2.6738281 L 8.9921875,1.0507812 Z"
+     sodipodi:nodetypes="cccccccccsccccccccccccccccccccccc" /></svg>

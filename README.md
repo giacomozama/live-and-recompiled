@@ -2,10 +2,7 @@
 
 <p align="center">
   <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="400">
-  <br/>
-  <em>I assume pareidolia qualifies as fair use.</em>
 </p>
-<br/>
 
 An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Linux and Windows, and
 experimentally [Android](#android).
@@ -25,10 +22,11 @@ trademarks of their respective owners.
 
 - **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30.
 - **Any aspect ratio** - Play the game at any aspect ratio.
-- **Better graphics** - Vulkan rendering at any resolution (with Direct3D 11 and OpenGL renderers as options for weaker machines), SMAA or MSAA anti-aliasing, AMD FSR 1.0 upscaling and sharpening, NVIDIA DLSS on RTX cards, per-pixel lighting, ambient occlusion, smooth baked shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
+- **Better graphics** - Vulkan rendering at any resolution (with Direct3D 11 and OpenGL renderers as options for weaker machines), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS (RTX cards), per-pixel lighting, ambient occlusion, smooth baked shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
 - **Redone fur** - Optional strand-based fur with hair lighting, tuned per character.
-- **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons, mouse aim for scopes, aircraft and the Sneeker's drone, rebindable Walk and Creep keys, adjustable field of view and extra look up.
-- **Multiplayer** - Full multiplayer support, with local split-screen, LAN autodiscovery and direct IP over the internet. It adds text chat, a Friendly Fire match option, player names, outlines, health bars and rank emblems, netcode fixes, a visible medgun beam, high quality character models, and color-blind-friendly blue / orange team colors.
+- **Redrawn HUD and text** - Vector-drawn sights, menu and multiplayer HUD art, redrawn speech bubbles or subtitles, and high-quality fonts.
+- **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons.
+- **Multiplayer** - Full multiplayer support, with local split-screen, LAN autodiscovery and direct IP over the internet. It adds text chat, a Friendly Fire match option, accessibility options, netcode fixes, a visible medgun beam, high quality character models.
 - **Achievements** - Local achievements, kept with your saves.
 - **Mods** - Convenient, plug-and-play modding layer to easily install mods, such as the [Decensor Patch/Mod](https://github.com/nastys/conker-live-and-reloaded-decensor) by nastys.
 - **Quality of life** - Bypass loading screens and skip any cutscene without having seen it once first, by holding any button. Optional English speech bubbles in the throne monologues.
@@ -56,7 +54,10 @@ Releases contain neither the game's code nor its assets. Setup performs the enti
 
 **Supported versions**
 - The USA disc release (`default.xbe` SHA-1 = `2232a1b3874d67b4bb4cf53a940420d2dab59535`)
-- The digital XBOX Backwards Compatibility release from the XBOX Store (equivalent to the USA version).
+- The European disc release (`default.xbe` SHA-1 = `68a37f0d03d73dabc86a848df5ec1820dd551254`)
+- The digital XBOX Backwards Compatibility release from the XBOX Store (the same `default.xbe` as the European disc).
+
+Modified copies, such as patched disc images, are not accepted.
 
 Download the release for your system, `LiveAndRecompiled-<version>-windows-x86_64.zip` or `LiveAndRecompiled-<version>-linux-x86_64.tar.gz`, and unpack it.
 Then it is two steps: run Setup, run the game.
@@ -69,9 +70,9 @@ Then it is two steps: run Setup, run the game.
      puts the game's files in an `assets` folder in the game folder, where the game looks for them.
      - **Windows:** if it is installed from the XBOX Store in its default place
        (`C:\XboxGames\Conker- Live and Reloaded\Content\Game`, not encrypted), pick that folder.
-       - **NOTE:** You have to run the original app and let it extract the game once first, otherwise the files will not decode correctly.
-     - **Linux:** if you bought it on the XBOX Store, download its package with the
-       [Xodus project](https://github.com/xodus-gaming/xodus) or copy it from a Windows install. You can use streaming mode to extract the files automatically.
+       - **NOTE:** You have to run the original app once first, otherwise the files will not decode correctly.
+     - **Linux:** if you bought it on the XBOX Store, ~~download its package with the
+       [Xodus project](https://github.com/xodus-gaming/xodus) or~~ (package moved MSIXVC2 and xodus currently lacks support) copy it from a Windows install. You can use streaming mode to extract the files automatically.
    - **Working folder**: `work` beside Setup by default (made if it's missing). The compiler that comes inside Setup is unpacked into it (once) and the
      game is built there. Setup removes the temporary files and the unpacked compiler when done.
    - **Game folder**: `game` beside Setup by default; where the game is made, with the game's files in an `assets` folder inside it.
@@ -143,6 +144,7 @@ See [BUILDING.md](BUILDING.md).
 - [toml++](https://github.com/marzer/tomlplusplus) for the configs.
 - [Dear ImGui](https://github.com/ocornut/imgui) for the settings overlay.
 - [FLTK](https://www.fltk.org) for the Setup UI.
+- [libmspack](https://github.com/kyz/libmspack) by Stuart Caie, for the Linux Setup's font installation (LGPL 2.1).
 - [micro-ecc](https://github.com/kmackay/micro-ecc) for signing the Android app.
 - [SDL](https://github.com/libsdl-org/SDL) for the window, input and controllers.
 - [Zig](https://ziglang.org) (`zig c++`: Clang, LLD, mingw-w64 and glibc stubs, libc++), the compiler Setup builds the game with, on both systems.

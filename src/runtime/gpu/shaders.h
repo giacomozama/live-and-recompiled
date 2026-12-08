@@ -35,6 +35,9 @@ enum : uint8_t {
 // and upscaled, made it a splat of light many times the beam's. Fur reads no higher than the sprites' strongest
 constexpr float kFurGlowAlpha = 0.3f;
 constexpr int kTexDepthLayoutShift = 5;
+// depth_pass's value for a pass that wants only the alpha (DEPTH_PASS 1: the shading's light left out) and no
+// threshold of its own: a fur shell's motion pass, which takes the draw's alpha test (-0.0f's bits)
+constexpr uint32_t kDepthPassAlphaOnly = 0x80000000u;
 
 struct PixelKey {
     uint32_t programmable = 0;
@@ -149,6 +152,8 @@ struct ProgramShading {
     // had the chip's fog on, this frame or the one before, zero once a frame had none (or the fog setting is off),
     // for its vs to fog by what the title's own fogged draws would have
     bool world_fog = false;
+    // when set, read on each draw: xc.w = *level / 100 (a setting's percent, for its shaders to scale by)
+    const uint32_t* level = nullptr;
 };
 inline std::vector<ProgramShading> g_program_shading;  // filled before the title boots, unchanged after
 
@@ -224,10 +229,21 @@ inline std::atomic<bool> g_outlines{false};
 // the outlines' colours: 0 green teammates, red opponents, light blue neutrals; 1 blue, orange, light grey (for red-green
 // colour blindness). The game sets it each frame, game thread
 inline std::atomic<uint32_t> g_team_colors{0};
+// A texture the title shrinks its whole frame into, to read it back as a picture of the screen (a game's 256x256
+// grab): its target is made at the frame's size, not the texture's, so what reads it back has the frame's detail.
+// Its header's address, 0 none. The game sets it each frame, game thread
+inline std::atomic<uint32_t> g_frame_grab{0};
+// the same texture's header whatever its size (0 none): a draw into its target is the shrink into the grab, not one of
+// the title's passes over the finished 3D, so the ambient occlusion doesn't start there (3D is drawn after it: some 114
+// draws in capture 154207, the characters among them). The game sets it each frame, game thread
+inline std::atomic<uint32_t> g_grab_texture{0};
 // how the draws of a HUD scope (d3d::HudScope) are placed: by the edge the element's box keeps nearest to (held),
 // unstretched where it is (about the element's box, or each draw's own), or as the frame has them. kHudInPlaceBars is
-// kHudInPlace with black down the sides of a draw that covers the frame (a sniper's scope, no longer to the edges)
-enum HudMode : uint8_t { kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars };
+// kHudInPlace with black down the sides of a draw that covers the frame (a sniper's scope, no longer to the edges);
+// kHudLeftEdge is kHudEdge kept to the left edge whatever its box (what is drawn over the radar)
+enum HudMode : uint8_t {
+    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge
+};
 
 uint64_t Hash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
 
@@ -248,6 +264,13 @@ std::string MotionInstancedHlsl(std::string motion_vs);
 // a motion vertex shader drawing into a layer of an array target (SV_RenderTargetArrayIndex): MotionInstancedHlsl's
 // the instance's, others the layer after mwvp in b0 (mlayer_c.x); empty for one it can't make so
 std::string MotionLayeredHlsl(std::string motion_vs, bool instanced);
+// a vertex program's shader for a run of draws in one state but for the registers it reads (the renderer's
+// constants runs): vertex v reads its draw's registers from rc (binding regs_binding, the draw's regs.size() float4s
+// at rv[v] * regs.size(), in regs' order), rv (binding draws_binding) its draw by vertex index; empty for a shader that
+// indexes c by anything but a number or reads a register regs leaves out. The bindings are as declared: glslang takes
+// a StructuredBuffer for a texture, so CompileSpirv adds its texture shift
+std::string RunConstantsHlsl(const std::string& vs, const std::vector<uint16_t>& regs, uint32_t regs_binding,
+                             uint32_t draws_binding);
 // the g_program_shading entries a program matches, bit i for entry i + 1 (the first 64), whether they are on or not
 uint64_t MatchProgramShading(const std::vector<uint32_t>& program);
 // the g_program_watch entries a program matches, bit i for entry i (the first 64): each sees the draw

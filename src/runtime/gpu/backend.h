@@ -85,6 +85,8 @@ public:
     // drawing again, before a Draw: the draw is one the frame didn't have (interp::Extra: the frame before's indices
     // of the draw just drawn), counted in no pass or run of the frame's draws, drawn the whole way
     virtual void Uncounted() {}
+    // the HUD drawn again at the output's size (SetHudDraw's), before each of its draws: its number in the frame
+    virtual void HudDrawAt(uint32_t /*draw*/) {}
     // motion vectors, for a temporal upscaler: Motion says the backend wants them for each of the frame's pictures.
     // Between MotionPass(true, slot) and MotionPass(false, slot) the frame's draws come again through DrawMotion, at
     // the picture's own t, each with what its constants were in the picture shown before it (Before). slot numbers
@@ -96,6 +98,9 @@ public:
     // asked before each draw of a motion pass: true, the backend leaves it out (it counted it), so its constants for
     // the picture before and this one needn't be worked out
     virtual bool MotionSkips() { return false; }
+    // told before a motion pass's draw that isn't left out: whether state came between it and the last such draw
+    // (more than constants and vertex sources), so the backend may take up the setup it worked out for that one
+    virtual void MotionChanged(bool /*any*/) {}
     // MotionAll: the backend takes all the frame's pictures in one pass after the last is drawn. Each picture's depth is
     // kept right after it is drawn (MotionDepth), then between MotionPasses(true, slots, n) and MotionPasses(false, ..)
     // each draw comes through DrawMotionAt once for each picture p (0..n-1, slots[p] its slot), in turn, the first's
@@ -105,6 +110,13 @@ public:
     virtual void MotionPasses(bool /*on*/, const uint32_t* /*slots*/, uint32_t /*n*/) {}
     virtual void DrawMotionAt(uint32_t /*p*/, const State& /*s*/, const Before& /*before*/, uint32_t /*prim*/,
                               uint32_t /*start*/, uint32_t /*count*/, const uint8_t* /*indices*/) {}
+    // the HUD drawn at the output's size: set around Present while the frame's commands can be drawn again (null
+    // otherwise). Present, a picture upscaled, calls it for a slot (numbered as Keep and Between do) whose 2D it can
+    // take there: the frame's draws from draw from (0 its first) drawn again at that picture's time, the draws before
+    // only stepped over; total, the picture's draws as the backend counted them (a frame counted otherwise draws none:
+    // false)
+    using HudDraw = bool (*)(void* self, uint32_t slot, uint32_t from, uint32_t total, bool whole);
+    virtual void SetHudDraw(HudDraw /*draw*/, void* /*self*/) {}
     // the CPU is about to touch this resource's memory: write GPU results back first
     virtual void Sync(uint32_t data_va, uint32_t size) = 0;
     // a lock that does not wait for the GPU (NOOVERWRITE): a result a frame or two old is what the console gives too
@@ -121,6 +133,14 @@ public:
     virtual void GetReport(uint32_t /*report*/) {}
     // a line for the frame capture, in order with the draws (state the draws alone don't show, e.g. who set it)
     virtual void Note(const char* /*text*/) {}
+    // A title's pause screen drawn from one picture of the game instead of the game drawn again under it each frame
+    // (d3d::PausePicture): keep, the frame target's picture as the 2D comes to draw over it in this frame (the 3D and
+    // the title's own passes, no HUD); !keep, that picture written back into the target it came from, in order with
+    // the draws, into target (the title's back buffer now: it changes with each Swap). PausePictures: whether the
+    // backend does it (the title draws its game under the pause when not) shown: the picture written back is
+    // what the screen shows, the effects in it: none run over it again this frame
+    virtual void PausePicture(bool /*keep*/, const Surface& /*target*/, bool /*shown*/) {}
+    virtual bool PausePictures() const { return false; }
     // XBE_TRACE_MEM: log what the backend holds; the renderer's own lines come at its next present (g_mem_report)
     virtual void MemoryReport();
     // before a Draw: whether anything changed since the Draw before it besides vertex sources (streams, indices, the
@@ -176,6 +196,16 @@ inline std::atomic<uint64_t> g_perf_rec_cycles[5];
 // but failed to start, 3 an NVIDIA GPU but no DLSS module beside the game (the log says why), 4 a renderer without
 // DLSS (D3D11, OpenGL)
 inline std::atomic<int> g_dlss_state{0};
+// the GPU runs DLSS's transformer well: an NVIDIA card from the RTX 40 series on (Ada's device IDs start at 0x2680),
+// whose FP8 the transformer is made for; on the RTX 20 and 30 series it costs several times the CNN
+inline std::atomic<bool> g_dlss_transformer_fits{false};
+// whether DLSS runs its CNN, by app::Settings::dlss_network (0: the one the GPU fits)
+inline bool DlssCnn(uint32_t network) {
+    return network == 2 || (network == 0 && !g_dlss_transformer_fits.load());
+}
+// FSR 3.1 as the Vulkan renderer found it, for the menu: 0 not there (another renderer, or a GPU without what it
+// needs), 1 there, 2 there but its shaders failed to compile (the log says why)
+inline std::atomic<int> g_fsr3_state{0};
 // the D3D11 renderer draws: the menu greys out what only Vulkan's draws (adaptive fur shading, picture timing, the
 // colour vision simulation, the calibration's patterns)
 inline std::atomic<bool> g_d3d11{false};
@@ -198,6 +228,10 @@ inline std::atomic<bool> g_record_dump{false};
 inline std::atomic<bool> g_freeze{false};
 // the render thread's time waiting for work, in ns, added up (the backend's pacing takes how busy it is from it)
 inline std::atomic<uint64_t> g_render_wait_ns{0};
+// the render thread's time working, in ns, added up, and its thread id (Android, 0 elsewhere): Android's
+// performance hints (app::Pace, XBE_ECO) take its work a frame from the one and add it to their session by the other
+inline std::atomic<uint64_t> g_render_busy_ns{0};
+inline std::atomic<int> g_render_tid{0};
 // Debug: a colour vision deficiency simulated over the picture put on screen (the settings menu left out): 0 none,
 // 1 protanopia, 2 deuteranopia, 3 tritanopia, 4 achromatopsia (cvd_hlsl.h). Not saved
 inline std::atomic<uint32_t> g_cvd_sim{0};

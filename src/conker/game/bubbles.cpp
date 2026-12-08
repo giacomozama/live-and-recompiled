@@ -50,6 +50,15 @@ bool Trace() {
     static const bool on = diag::Env("XBE_BUBBLE_TRACE") != nullptr;
     return on;
 }
+// XBE_BUBBLE_TRACE=2: a line every frame a bubble draws (its scale, turn, page, place and size), for opening, closing
+// and the move between lines
+bool TraceFrames() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_BUBBLE_TRACE");
+        return e && *e == '2';
+    }();
+    return on;
+}
 
 constexpr uint32_t kThought = 2;
 // a thought's circles: 0x356750 from 0xE1C9D and 0xE1E4F, and from 0xE215C as a speech bubble's tail
@@ -57,8 +66,9 @@ constexpr uint32_t kThoughtCall1 = 0xE1CA2, kThoughtCall2 = 0xE1E54;
 constexpr uint32_t kTailCall = 0xE2161, kTailTurnedCall1 = 0xE2027, kTailTurnedCall2 = 0xE212F, kBodyCall = 0xE21FD;
 constexpr uint32_t kBoxLeft = 0x801740, kBoxTop = 0x80173C, kBoxWidth = 0x801734, kBoxHeight = 0x801730;
 constexpr uint32_t kColoured = 0x80174C, kRed = 0x801758, kGreen = 0x801759, kBlue = 0x80175A;
-constexpr uint32_t kSpriteAlpha = 0xA;
+constexpr uint32_t kSpriteAlpha = 0xA, kSpriteFlips = 0xD;
 constexpr uint32_t kState = 0x35, kShowing = 0x20, kWords = 0xE2940;
+constexpr uint32_t kLineCount = 0x8472E0;  // the page's lines, as 0xE2940 last counted them
 constexpr uint32_t kScale = 0x50, kAnchor = 0x68, kTextX = 0x78, kTextY = 0x7C, kPage = 0x48, kToward = 0xB4;
 constexpr uint32_t kSpriteZ = 0x648D1C;  // the sprites' z
 constexpr uint32_t kDrawVerticesUP = 0x53A600, kTriangleList = 5;
@@ -91,11 +101,34 @@ struct Bubble {
     uint32_t page = 0;
     Box words;                   // over the page so far, from the body's middle, unmoved
     Box unseen;                  // as MeasureWords last measured them, for their size alone
+    // a scrolling page's (more than four lines) all lines as MeasureWords measured them stepping through its scroll:
+    // their widest (x0..x1) and the tallest of the steps (y1 - y0), for their size alone; swept once a page
+    Box whole;
+    bool swept = false;
     float raw_x = 0, raw_y = 0;  // the body's middle as the game placed it this frame
     float x = 0, y = 0;          // the ellipse's middle
     float width = 0, tall = 0;   // its size, eased (the display's pixels)
     float tip_x = 0, tip_y = 0;  // the tail's tip on the frame
     bool tip = false;
+    // its place, size, tail tip and the game's tail base as it started closing, kept while it closes (DrawBubble)
+    bool held = false, held_tail = false;
+    float held_x = 0, held_y = 0, held_w = 0, held_h = 0, held_tip_x = 0, held_tip_y = 0, held_base_x = 0,
+          held_base_y = 0;
+    // BubbleDrawing saw the page change: from one line to the next the game keeps the bubble open and changes the
+    // page, and the bubble takes the new page's size at once (DrawBubble)
+    bool new_page = false;
+    // From one line to the next the game changes the page, and the cutscene may move the anchor to the next speaker a
+    // few frames after. On a new page the bubble waits (pending) as it was, its words hidden, for the anchor's move up
+    // to kWait, then takes all of the new line at once. The last page's words have faded out by then (state 0x40), so
+    // it was empty already. An anchor moving first (a cut as the last words fade) is taken at once: waiting for the
+    // page, which came up to 7 frames later, left the empty bubble where the shot before had it. gone: the anchor moved
+    // as the last page's words faded out (a cut at the line's end), and the bubble isn't drawn until the next page,
+    // which takes its place at once: moved, it showed the last line fading over the next shot, then empty
+    int pending = 0;
+    bool gone = false;
+    bool anchored = false;
+    float last_ax = 0, last_ay = 0;
+    std::chrono::steady_clock::time_point pending_at{};
     float scale = 0;        // the scale drawn (DrawBubble)
     float game_last = 0;    // the game's the frame before
     int turn = 0;           // 1 opening, -1 closing, 0 neither
@@ -111,14 +144,26 @@ uint32_t g_obj = 0;
 bool g_tail = false, g_tail_turned = false;
 bool g_thought = false;  // the bubble is a thought's (descriptor flag 2): a cloud and a trail of circles, no tail
 float g_tail_x0, g_tail_y0, g_tail_w, g_tail_h;
+uint8_t g_tail_flips = 0;  // the tail sprite's flips (+0xD): 1 mirrored across, 2 upside down
 bool g_words = false;
 Box g_words_now;
 // the words are drawing unseen (MeasureWords): drawn as the game places them while it opens, which is not where it
 // shows them (a box of both came out twice as wide), so only their size is kept
 bool g_unseen = false;
+// the words are drawing unseen with their alpha (MeasureWords' sweep): the lines' draws (0x1F31B0, 0x1F3340) get alpha 0
+bool g_sweeping = false;
+// the words are drawing hidden: their glyphs measured but folded (BubbleGlyph), while the bubble waits for the line's
+// other change (Bubble::pending)
+bool g_hide_words = false;
+
+// the bubble is being placed alone (BubblePlacing): its sprites and words drawn not at all, the body's box at full
+// scale kept (on the 640 by 480 frame)
+bool g_place = false;
+bool g_placed = false;
+float g_placed_x, g_placed_y, g_placed_w, g_placed_h;
 
 uint32_t g_vertices = 0;
-constexpr uint32_t kCapacity = 16384;  // vertices (a thought's cloud, shadow and trail some 4200)
+constexpr uint32_t kCapacity = 65536;  // vertices (a thought's cloud, shadow, rim and lobed trail some 25000)
 
 float Wider() {
     const float w = app::FrameAspect() * 0.75f;
@@ -191,28 +236,31 @@ std::vector<Point> Outline(float hx, float hy, bool tail, float tx, float ty, fl
 
 // a thought's cloud's lobes' radius on average, and how far it stands out of its ellipse, about (Cloud): the frame's
 // pixels
-float CloudLobe(float hy) { return std::clamp(hy * 0.84f, 12.0f, 80.0f); }
+float CloudLobe(float hy) { return std::clamp(hy * 0.74f, 11.0f, 70.0f); }
 float CloudOut(float hy) { return CloudLobe(hy) * 0.35f; }
+constexpr int kCloudFewest = 6;  // lobes, the least a cloud has
+// each lobe's radius moves back and forth by this share over time, at this rate (rad/s)
+constexpr float kWobble = 0.04f, kWobbleRate = 3.1f;
+// points along each lobe's arc
+constexpr int kArcSteps = 32;
 
 // A thought's cloud: round lobes about the ellipse, its edge their circles' outer arcs. The circles' middles go
 // round an ellipse inside it, evenly along it (by its length: by its angle they bunched at its narrow ends and left
-// gaps along its long sides), each of CloudLobe's radius on average (and some 7% back and forth over time, by
-// clock), of sizes and spaced a little unevenly (from seed, the same while the page shows), close enough that each
-// meets the next. Each lobe's arc
-// runs outside from where it meets the one before to where it meets the next, with its circle's normals (each lobe's
-// soft edge its own: the edge's normals, sharp at the dips, overlapped there in streaks); smooth gets them averaged
-// over a lobe each side, for the shadow
-std::vector<Point> Cloud(float hx, float hy, uint32_t seed, float clock, std::vector<Point>& smooth) {
+// gaps along its long sides), each of lobe's radius on average (at least fewest of them; kWobble back and forth over
+// time, by clock), its edge out of the ellipse by out, of sizes and spaced a little unevenly (from seed, the same
+// while the page shows), close enough that each meets the next. Each lobe's arc runs outside from where it meets the
+// one before to where it meets the next, with its circle's normals (each lobe's soft edge its own: the edge's
+// normals, sharp at the dips, overlapped there in streaks); smooth gets them averaged over a lobe each side, for the
+// shadow
+std::vector<Point> Cloud(float hx, float hy, float lobe, float out, int fewest, uint32_t seed, float clock,
+                         std::vector<Point>& smooth) {
     constexpr float kTurn = 6.2831853f;
-    constexpr int kArcSteps = 16;
-    constexpr float kWobble = 0.07f, kWobbleRate = 3.1f;  // each lobe's radius back and forth by this share, rad/s
     auto random = [&](uint32_t i) {  // 0..1
         uint32_t x = seed * 0x9E3779B1u ^ (i + 1) * 0x85EBCA77u;
         x ^= x >> 15, x *= 0x2C1B3C6Du, x ^= x >> 12, x *= 0x297A2D39u, x ^= x >> 15;
         return float(x >> 8) / float(1 << 24);
     };
-    const float lobe = CloudLobe(hy);  // its middles inside the ellipse by as much less CloudOut, its edge out by that
-    const float in = lobe - CloudOut(hy);
+    const float in = lobe - out;  // its middles inside the ellipse by lobe less out, its edge out by that
     const float ax = std::max(hx - in, hx * 0.3f), ay = std::max(hy - in, hy * 0.3f);
     // the inner ellipse's length at each of kTable angles, to space the middles by it
     constexpr int kTable = 512;
@@ -222,7 +270,7 @@ std::vector<Point> Cloud(float hx, float hy, uint32_t seed, float clock, std::ve
         run[i + 1] = run[i] + std::hypot(ax * std::sin(m), ay * std::cos(m)) * kTurn / kTable;
     }
     const float perimeter = run[kTable];
-    const int lobes = std::max(5, int(std::ceil(perimeter / (lobe * 1.3f))));
+    const int lobes = std::max(fewest, int(std::ceil(perimeter / (lobe * 1.3f))));
     struct Circle {
         float x, y, r;
     };
@@ -379,6 +427,9 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
     // the game's scale of the bubble [obj+0x50]: from 0 as each line's opens (0xE0CD0) to 1, and back as it closes.
     // The body's box is scaled by it; the ellipse is sized at full scale, eased, then scaled
     const float game_scale = std::clamp(F(g_obj + kScale), 0.0f, 1.0f);
+    if (TraceFrames() && !(game_scale > 0.01f))
+        LOGR("bubbles: frame %u %08X page %08X state %02X game scale %.3f: not drawn", g_frame, g_obj, R32(g_obj + kPage),
+             B(g_obj + kState), double(F(g_obj + kScale)));
     if (!(game_scale > 0.01f)) return;
     const float full = bh / game_scale;  // the body's height at full scale
     // The scale drawn: the game's moves a third a tick ([obj+0x54], 0xE0CD0), in steps, so it runs a curve of its own
@@ -403,39 +454,98 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
         };
         bub.scale = bub.turn == 1 ? curve(t / kTurnTime) : bub.turn == -1 ? 1 - curve(t / kTurnClose) : 1.0f;
     }
-    if (!(bub.scale > 0.01f)) return;
     const float scale = bub.scale;
-    // the bubble fades in and out with the scale drawn, always at its full size, its tail or trail out throughout
     const auto now = std::chrono::steady_clock::now();
+    // the bubble fades in and out with the scale drawn, always at its full size, its tail or trail out throughout
     const float shown = scale;
+    if (!(shown > 0.01f)) return;
+    // the line changing: the page and the anchor's move after it taken together (Bubble::pending)
+    bool snap = false;
+    const bool paged = bub.new_page;
+    bub.new_page = false;
+    {
+        constexpr float kJump = 40.0f;  // the frame's pixels the anchor moves in a frame to the next speaker
+        constexpr float kWait = 0.07f;  // seconds: the cutscene's move came 3 frames after the page
+        constexpr uint8_t kFading = 0x40;  // the page's words fading out, its last frames
+        const float ax = F(g_obj + kAnchor), ay = F(g_obj + kAnchor + 4);
+        const bool jumped = bub.anchored && std::hypot(ax - bub.last_ax, ay - bub.last_ay) > kJump;
+        bub.last_ax = ax, bub.last_ay = ay, bub.anchored = true;
+        const bool start = bub.at == std::chrono::steady_clock::time_point{} ||
+                           std::chrono::duration<float>(now - bub.at).count() > 0.5f;
+        if (start) {
+            bub.pending = 0, bub.gone = false;
+        } else if (bub.gone) {
+            if (paged) bub.gone = false, snap = true;
+        } else if (jumped && B(g_obj + kState) == kFading && bub.held && bub.turn != -1) {
+            bub.pending = 0, bub.gone = true;
+        } else if (bub.pending) {
+            if (jumped || paged || std::chrono::duration<float>(now - bub.pending_at).count() >= kWait)
+                bub.pending = 0, snap = true;
+        } else if (paged && !jumped && bub.held && bub.turn != -1) {
+            bub.pending = 1, bub.pending_at = now;
+        } else if (paged) {
+            snap = true;
+        }
+    }
+    if (bub.gone) {
+        if (TraceFrames())
+            LOGR("bubbles: frame %u %08X page %08X state %02X: gone at a cut as its words fade, until the next page",
+                 g_frame, g_obj, R32(g_obj + kPage), B(g_obj + kState));
+        bub.at = now;
+        return;
+    }
     // the ellipse about the words' box and a margin, its half axes kSnug times the box's half sides (the least ellipse
     // around a box has them root 2 times: a little less, as a page's last line is short), no taller than the body;
     // before the words have drawn, their size as measured unseen (MeasureWords), else the body narrowed
     constexpr float kMargin = 8.0f, kSnug = 1.35f;
     float width = bw / scale, height = full;  // the display's pixels (the frame's x times wider)
+    // a scrolling page at least as big as all its lines (a wide line or a tall icon scrolling in grew it midway)
     const Box& words = !bub.words.Empty() ? bub.words : bub.unseen;
-    if (!words.Empty()) {
-        width = 2 * kSnug * ((words.x1 - words.x0) * wider * 0.5f + kMargin);
-        height = std::min(2 * kSnug * ((words.y1 - words.y0) * 0.5f + kMargin), full);
+    if (!words.Empty() || !bub.whole.Empty()) {
+        float ww = words.Empty() ? 0.0f : words.x1 - words.x0, wh = words.Empty() ? 0.0f : words.y1 - words.y0;
+        if (!bub.whole.Empty()) ww = std::max(ww, bub.whole.x1 - bub.whole.x0), wh = std::max(wh, bub.whole.y1);
+        width = 2 * kSnug * (ww * wider * 0.5f + kMargin);
+        height = std::min(2 * kSnug * (wh * 0.5f + kMargin), full);
     }
     width = std::max(width, height);
     // the tail's tip: toward its speaker from the turned tail's middle, as far as half its sprite's height, or the
     // bubble's anchor (the game sets its body off from it at an angle, its tail's corner on it)
     float tip_x = 0, tip_y = 0;
-    if (g_tail && g_tail_turned) {
-        float dx = float(int32_t(R32(g_obj + kToward))), dy = float(int32_t(R32(g_obj + kToward + 4)));
-        const float l = std::hypot(dx, dy);
-        if (l > 1e-3f) dx /= l, dy /= l;
-        else dx = 0, dy = 1;
-        tip_x = g_tail_x0 + dx * g_tail_h * 0.5f / wider, tip_y = g_tail_y0 + dy * g_tail_h * 0.5f;
-    } else if (g_tail || g_thought) {
+    // The game's tail sprite is a slanted triangle: its base along the box's top, its tip at the bottom corner on the
+    // right, on the left mirrored (flip 1), upside down with flip 2. 0xE1880 mirrors it toward the side its speaker is
+    // on, and a turned one (0x356790) it turns about its middle by -atan(dx / dy) of the way to its speaker
+    // ([obj+0xB4], [obj+0xB8]), which takes the sprite's down to that way: its tip leans past the way, as the game's
+    // shows. Its base's middle and its tip on the frame, which the tail takes after
+    bool game_tail = false;
+    float game_base_x = 0, game_base_y = 0;
+    if (g_tail && !g_thought) {
+        const float s = (g_tail_flips & 1) ? -1.0f : 1.0f, u = (g_tail_flips & 2) ? -1.0f : 1.0f;
+        float bx0 = 0, by0 = -u * g_tail_h * 0.5f, tx0 = s * g_tail_w * 0.5f, ty0 = u * g_tail_h * 0.5f;
+        float mx = g_tail_x0 + g_tail_w * 0.5f, my = g_tail_y0 + g_tail_h * 0.5f;
+        if (g_tail_turned) {
+            mx = g_tail_x0, my = g_tail_y0;  // 0x356950 keeps its middle in the box's corner
+            const float dx = float(int32_t(R32(g_obj + kToward))), dy = float(int32_t(R32(g_obj + kToward + 4)));
+            const float l = std::hypot(dx, dy);
+            const float c = l > 1e-3f ? dy / l : 1.0f, sn = l > 1e-3f ? -dx / l : 0.0f;
+            auto turn = [&](float& x, float& y) {
+                const float rx = x * c - y * sn, ry = x * sn + y * c;
+                x = rx, y = ry;
+            };
+            turn(bx0, by0), turn(tx0, ty0);
+        }
+        game_tail = std::isfinite(mx + my + bx0 + by0 + tx0 + ty0);
+        game_base_x = mx + bx0, game_base_y = my + by0, tip_x = mx + tx0, tip_y = my + ty0;
+    }
+    if (!game_tail && (g_tail || g_thought)) {
         tip_x = F(g_obj + kAnchor), tip_y = F(g_obj + kAnchor + 4);
     }
     // its place and tip as the game's are, which jump where the game's do (a camera cut in a cutscene); its size eased
-    // by the time gone, most of the way in a tenth of a second (a page's words of another width), but a bubble just
-    // opening (as each line's does) or not drawn for a while starts at its size
+    // by the time gone, most of the way in a tenth of a second (a scrolling page's words of another width), but a
+    // bubble just opening or not drawn for a while starts at its size, and a new page takes its size at once: from
+    // one line to the next the game keeps the bubble open, and the cutscene cuts as the line changes (eased, the old
+    // bubble shrank to the new line over some frames, then the cut moved it)
     const float dt = std::chrono::duration<float>(now - bub.at).count();
-    const bool fresh = bub.at == std::chrono::steady_clock::time_point{} || dt > 0.5f || shown < 0.15f;
+    const bool fresh = bub.at == std::chrono::steady_clock::time_point{} || dt > 0.5f || shown < 0.15f || snap;
     const float k = fresh ? 1.0f : 1.0f - std::exp(-std::max(dt, 0.0f) / 0.05f);
     bub.at = now;
     auto ease = [&](float& was, float to) { was += (to - was) * k; };
@@ -448,10 +558,32 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
         const float ax = F(g_obj + kAnchor), ay = F(g_obj + kAnchor + 4);
         bub.x = ax + (bub.raw_x - ax) / game_scale, bub.y = ay + (bub.raw_y - ay) / game_scale;
     }
+    // A closing bubble stays where it started closing, its size and tail as they were: across a cut the game moved the
+    // one fading out to the next line's speaker, tail and all, while it still showed its words
+    const bool hold = (bub.turn == -1 || bub.pending) && bub.held;
+    float draw_w = bub.width, draw_h = bub.tall;
+    if (hold) {
+        bub.x = bub.held_x, bub.y = bub.held_y, tip_x = bub.held_tip_x, tip_y = bub.held_tip_y;
+        game_tail = bub.held_tail, game_base_x = bub.held_base_x, game_base_y = bub.held_base_y;
+        draw_w = bub.held_w, draw_h = bub.held_h;
+    } else {
+        bub.held = true, bub.held_tail = game_tail;
+        bub.held_x = bub.x, bub.held_y = bub.y, bub.held_tip_x = tip_x, bub.held_tip_y = tip_y;
+        bub.held_base_x = game_base_x, bub.held_base_y = game_base_y;
+        bub.held_w = bub.width, bub.held_h = bub.tall;
+    }
     bub.tip_x = tip_x, bub.tip_y = tip_y;
     bub.tip = g_tail || g_thought;
+    if (TraceFrames())
+        LOGR("bubbles: frame %u %08X page %08X state %02X game scale %.3f turn %d drawn %.3f, body %.1f %.1f %.1f x %.1f "
+             "anchor %.1f %.1f, at %.1f %.1f%s%s, size %.1f x %.1f to %.1f x %.1f, words %s, tip %.1f %.1f",
+             g_frame, g_obj, R32(g_obj + kPage), B(g_obj + kState), double(game_scale), bub.turn, double(shown),
+             double(bx), double(by), double(bw), double(bh), double(F(g_obj + kAnchor)),
+             double(F(g_obj + kAnchor + 4)), double(bub.x), double(bub.y), hold ? " (held)" : "",
+             paged ? " (new page)" : bub.pending ? " (waiting)" : snap ? " (taken)" : "", double(draw_w), double(draw_h), double(width), double(height),
+             !bub.words.Empty() ? "seen" : !bub.unseen.Empty() ? "unseen" : "none", double(tip_x), double(tip_y));
     const float cx = bub.x, cy = bub.y;
-    const float hx = std::max(bub.width * 0.5f, 1.0f), hy = std::max(bub.tall * 0.5f, 1.0f);
+    const float hx = std::max(draw_w * 0.5f, 1.0f), hy = std::max(draw_h * 0.5f, 1.0f);
     // the soft edge: a pixel as drawn (the frame's pixels times the render scale down), half in and half out
     const app::Scale render = app::RenderScale(640, 480);
     const float soft = render.y > 0.1f && std::isfinite(render.y) ? 1.0f / render.y : 1.0f;
@@ -459,7 +591,7 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
     // middle of its base to its tip, its base kTailBase along the ellipse each side of that middle. Its base's middle
     // is on the ellipse's bottom, a kTailArc share of its perimeter about its lowest point: there, the point nearest
     // the bubble's anchor. From it the tail aims at the anchor, no more than kSlant off square to the ellipse
-    constexpr float kTailBase = 9.0f, kTailLong = 18.0f, kTailArc = 1.0f / 3, kSlant = 0.35f;
+    constexpr float kTailBase = 7.0f, kTailLong = 23.0f, kTailArc = 1.0f / 3, kSlant = 0.9f;
     constexpr float kTurn = 6.2831853f, kBottom = kTurn / 4;  // the ellipse's angle at its lowest point (y down)
     float tx = (bub.tip_x - cx) * wider, ty = bub.tip_y - cy;
     float t0 = kBottom;
@@ -472,11 +604,20 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
         const float perimeter = kTurn / 2 * (hx + hy) * (1 + 3 * h / (10 + std::sqrt(4 - 3 * h)));
         const float left = Along(hx, hy, kBottom, 1, perimeter * kTailArc / 2);   // toward -x (angle up from 90)
         const float right = Along(hx, hy, kBottom, -1, perimeter * kTailArc / 2);  // toward +x
-        const float nearest = kBottom + std::remainder(Nearest(hx, hy, tx, ty) - kBottom, kTurn);
-        t0 = std::clamp(nearest, right, left);
+        // A speech tail's base: where the line from the middle toward the game's tail's base leaves the ellipse; it
+        // aims the way the game's leans, from its base to its tip. (Its base nearest the tip, it stood square to the
+        // ellipse there whatever way the game's leaned)
+        const float gbx = (game_base_x - cx) * wider, gby = game_base_y - cy;
+        float base;
+        if (tail && game_tail) base = std::hypot(gbx, gby) > 1e-3f ? std::atan2(gby / hy, gbx / hx) : kBottom;
+        else base = Nearest(hx, hy, tx, ty);
+        t0 = std::clamp(kBottom + std::remainder(base - kBottom, kTurn), right, left);
         ex = hx * std::cos(t0), ey = hy * std::sin(t0);
         const float normal = std::atan2(std::sin(t0) / hy, std::cos(t0) / hx);
-        const float toward = std::hypot(tx - ex, ty - ey) > 1e-3f ? std::atan2(ty - ey, tx - ex) : normal;
+        const float toward = tail && game_tail && std::hypot(tx - gbx, ty - gby) > 1e-3f
+                                 ? std::atan2(ty - gby, tx - gbx)
+                             : std::hypot(tx - ex, ty - ey) > 1e-3f ? std::atan2(ty - ey, tx - ex)
+                                                                     : normal;
         aim = normal + std::clamp(std::remainder(toward - normal, kTurn), -kSlant, kSlant);
         tx = ex + std::cos(aim) * length, ty = ey + std::sin(aim) * length;
     }
@@ -484,7 +625,7 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
     std::vector<Point> smooth_normals;  // a cloud's along the ellipse's normals: its shadow's
     std::vector<Point> p;
     if (g_thought) {
-        p = Cloud(hx, hy, g_obj ^ bub.page, Clock(now), smooth_normals);
+        p = Cloud(hx, hy, CloudLobe(hy), CloudOut(hy), kCloudFewest, g_obj ^ bub.page, Clock(now), smooth_normals);
     } else {
         p = Outline(hx, hy, tail, tx, ty, t0, kTailBase, &gap_from, &gap_to);
         Normals(p);
@@ -503,17 +644,31 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
         if (l > 1e-3f) sx = tip.x / hx / l, sy = tip.y / hy / l;
     }
     constexpr float kShade = 0.22f, kLight = 0.06f;
+    // the fill more opaque than the game's sprite, by a factor, so its fades still reach 0; a black bubble more so
+    constexpr float kOpacity = 1.15f, kDarkOpacity = 1.3f, kDark = 0.25f;  // kDark: the colour's luminance below
+    const bool black = 0.299f * fr + 0.587f * fg + 0.114f * fb < kDark;
+    const float fill_alpha = std::min(alpha * (black ? kDarkOpacity : kOpacity), 1.0f);
     auto fill = [&](float x, float y) {
         const float g = std::clamp((x / hx) * sx + (y / hy) * sy, -1.0f, 1.0f);  // 1 at the ellipse's edge by the tail
         const float dark = 1 - kShade * std::max(g, 0.0f), up = kLight * std::max(-g, 0.0f);
-        return Colour((fr + (1 - fr) * up) * dark, (fg + (1 - fg) * up) * dark, (fb + (1 - fb) * up) * dark, alpha);
+        return Colour((fr + (1 - fr) * up) * dark, (fg + (1 - fg) * up) * dark, (fb + (1 - fb) * up) * dark, fill_alpha);
     };
-    // a soft shadow below, outside the ellipse only (it is see-through): from its edge out by kBlur of its half
-    // height, moved down by kDrop of it, kShadow dark, falling off fast
-    constexpr float kBlur = 0.35f, kDrop = 0.12f, kShadow = 0.4f;
-    const float blur = hy * kBlur, drop = hy * kDrop;
-    const uint32_t shade0 = Colour(0, 0, 0, alpha * kShadow), shade1 = Colour(0, 0, 0, alpha * kShadow * 0.3f),
-                   shade2 = Colour(0, 0, 0, 0);
+    // Lit from the upper left (y down), so it reads raised off the picture: a short shadow cast down and to the right,
+    // as if the bubble stood a little off it, and a rim shaded inside its edge, light toward the light and dark away
+    // from it (Rim). The shadow outside the bubble only (it is see-through): from its edge out by blur, moved by lift
+    // away from the light, kShadow dark, falling off fast; where the edge faces the light little of it shows
+    constexpr float kLightX = -0.55f, kLightY = -0.835f;
+    constexpr float kShadow = 0.5f;
+    const float blur = std::clamp(hy * 0.18f, 4.0f, 10.0f), lift = std::clamp(hy * 0.12f, 3.0f, 6.0f);
+    const float lift_x = -kLightX * lift, lift_y = -kLightY * lift;
+    auto shade = [&](float f) { return Colour(0, 0, 0, alpha * kShadow * f); };
+    const uint32_t shade2 = Colour(0, 0, 0, 0);
+    auto cast = [&](float nx, float ny) {  // how much of the shadow shows past an edge of normal (nx, ny)
+        const float l = std::hypot(nx, ny);
+        const float d = l > 1e-6f ? -(nx * kLightX + ny * kLightY) / l : 0.0f;  // 1 facing away from the light
+        const float s = std::clamp((d + 0.6f) / 1.6f, 0.0f, 1.0f);
+        return s * s * (3 - 2 * s);
+    };
     const float z = F(kSpriteZ);
     // a point of the display's back on the frame
     auto at = [&](float x, float y, uint32_t c) { return Vertex{cx + x / wider, cy + y, z, c, 0.5f, 0.5f, 0}; };
@@ -525,32 +680,82 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
     };
     const size_t n = p.size();
     auto off = [](const Point& q, float d, float& x, float& y) { x = q.x + q.nx * d, y = q.y + q.ny * d; };
-    // the shadow first, under the bubble's soft edge: the ellipse's alone (a short tail's spread into a fan)
-    // It fades out under the tail, which is see-through too: over the shadow it came out darker than the bubble. Gone
-    // within its base's arc, back over as far again each side
-    // (a thought's, the cloud cast along the ellipse's normals: by its own, sharp in its dips, it threw spikes out)
-    const std::vector<Point> e = g_thought ? smooth_normals : Outline(hx, hy, false, 0, 0, 0, 0);
-    const float under = tail ? (gap_to - gap_from) * 0.5f : 0.0f;
-    auto clear_of_tail = [&](size_t i) {
-        if (!tail) return 1.0f;
-        const float t = kTurn * float(i % e.size()) / float(e.size());  // the ellipse's points by angle
-        const float d = std::fabs(std::remainder(t - t0, kTurn));
-        const float f = std::clamp((d - under) / std::max(under, 1e-3f), 0.0f, 1.0f);
-        return f * f * (3 - 2 * f);
-    };
     auto faded = [](uint32_t c, float f) { return (c & 0x00FFFFFFu) | uint32_t(float(c >> 24) * f + 0.5f) << 24; };
+    // a shadow's band from the edge a..b (unit normals, moved by ox, oy) out by spread and lift times share, fa and fb
+    // of it dark at the edge
+    auto shadow_band = [&](const Point& a, const Point& b, float ox, float oy, float fa, float fb, float spread,
+                           float share) {
+        const float sx = lift_x * share, sy = lift_y * share;
+        const float axm = a.x + a.nx * spread * 0.4f + sx * 0.6f, aym = a.y + a.ny * spread * 0.4f + sy * 0.6f;
+        const float bxm = b.x + b.nx * spread * 0.4f + sx * 0.6f, bym = b.y + b.ny * spread * 0.4f + sy * 0.6f;
+        const float ax1 = a.x + a.nx * spread + sx, ay1 = a.y + a.ny * spread + sy;
+        const float bx1 = b.x + b.nx * spread + sx, by1 = b.y + b.ny * spread + sy;
+        band(ox + a.x, oy + a.y, ox + b.x, oy + b.y, shade(fa), shade(fb), ox + axm, oy + aym, ox + bxm, oy + bym,
+             shade(fa * 0.3f), shade(fb * 0.3f));
+        band(ox + axm, oy + aym, ox + bxm, oy + bym, shade(fa * 0.3f), shade(fb * 0.3f), ox + ax1, oy + ay1, ox + bx1,
+             oy + by1, shade2, shade2);
+    };
+    // The rim: from the edge (moved by ox, oy) in by width, toward the light lighter (white over a coloured bubble),
+    // away from it darker, and a little darker all round, so it bulges; falling off fast inward, out over the soft edge
+    // with it. A point's inset along its unit normal at most cap (the tail's tip, its normal a long miter)
+    constexpr float kRimDark = 0.22f, kRimLight = 0.5f;
+    auto rim_colour = [&](float nx, float ny) {
+        const float l = std::hypot(nx, ny);
+        const float d = l > 1e-6f ? (nx * kLightX + ny * kLightY) / l : 0.0f;  // 1 facing the light
+        const float k = kRimDark * (1 - d) * 0.5f * alpha, h = kRimLight * std::max(d, 0.0f) * alpha;
+        const float a = h + k - h * k;  // white over the bubble, then black over that
+        const float w = a > 1e-6f ? h * (1 - k) / a : 0.0f;
+        return Colour(w, w, w, a);
+    };
+    auto rim = [&](const std::vector<Point>& q, float ox, float oy, float width, float cap) {
+        const size_t m = q.size();
+        // a point's rim width: width along its (miter) normal, at most cap far; its inner lines share it alike
+        auto inset = [&](const Point& r) {
+            const float l = std::hypot(r.nx, r.ny);
+            return l > 1e-6f && width * l > cap ? cap / l : width;
+        };
+        auto in = [&](const Point& r, float s, float& x, float& y) {
+            x = ox + r.x - r.nx * s, y = oy + r.y - r.ny * s;
+        };
+        // The tail's tip takes none of the rim: its sides' bands meet down its middle whatever their width (it is
+        // narrower than the rim near the tip), and the side toward the light drew a whitish cone there
+        auto colour = [&](const Point& r) {
+            const uint32_t c = rim_colour(r.nx, r.ny);
+            return r.tip ? c & 0x00FFFFFFu : c;
+        };
+        for (size_t i = 0; i < m; i++) {
+            const Point& a = q[i];
+            const Point& b = q[(i + 1) % m];
+            const uint32_t ca = colour(a), cb = colour(b);
+            const float wa = inset(a), wb = inset(b);
+            float ax0, ay0, bx0, by0, axm, aym, bxm, bym, axe, aye, bxe, bye, axo, ayo, bxo, byo;
+            in(a, wa, ax0, ay0), in(b, wb, bx0, by0);
+            in(a, wa * 0.35f, axm, aym), in(b, wb * 0.35f, bxm, bym);
+            in(a, soft * 0.5f, axe, aye), in(b, soft * 0.5f, bxe, bye);
+            in(a, -soft * 0.5f, axo, ayo), in(b, -soft * 0.5f, bxo, byo);
+            band(ax0, ay0, bx0, by0, ca & 0x00FFFFFFu, cb & 0x00FFFFFFu, axm, aym, bxm, bym, faded(ca, 0.4f),
+                 faded(cb, 0.4f));
+            band(axm, aym, bxm, bym, faded(ca, 0.4f), faded(cb, 0.4f), axe, aye, bxe, bye, ca, cb);
+            band(axe, aye, bxe, bye, ca, cb, axo, ayo, bxo, byo, ca & 0x00FFFFFFu, cb & 0x00FFFFFFu);
+        }
+    };
+    // the shadow first, under the bubble's soft edge, out from the whole outline, the tail's sides too: the outline's
+    // miter normals, so where the tail leaves the ellipse the bands meet instead of overlapping, and none lies under
+    // the bubble, which is see-through (the shadow under the tail came out darker than the bubble). The ellipse's
+    // alone, faded out about the tail's base, left a diagonal gap beside it where the tail cast none. The tip casts
+    // none, its sides' shadow fading out toward it, and its normal is cut short: out along the tail by the blur, the
+    // two sides' bands met in a dark point past the tip
+    // (a thought's, the cloud cast along the ellipse's normals: by its own, sharp in its dips, it threw spikes out)
+    std::vector<Point> e = g_thought ? smooth_normals : p;
+    for (Point& q : e) {
+        const float l = std::hypot(q.nx, q.ny);
+        if (q.tip && l > 0.25f) q.nx *= 0.25f / l, q.ny *= 0.25f / l;
+    }
+    auto cast_at = [&](const Point& q) { return q.tip ? 0.0f : cast(q.nx, q.ny); };
     for (size_t i = 0; i < e.size(); i++) {
         const Point& a = e[i];
         const Point& b = e[(i + 1) % e.size()];
-        const float fa = clear_of_tail(i), fb = clear_of_tail(i + 1);
-        float ax0, ay0, bx0, by0, axm, aym, bxm, bym, ax1, ay1, bx1, by1;
-        off(a, 0, ax0, ay0), off(b, 0, bx0, by0);
-        off(a, blur * 0.35f, axm, aym), off(b, blur * 0.35f, bxm, bym);
-        off(a, blur, ax1, ay1), off(b, blur, bx1, by1);
-        aym += drop * 0.5f, bym += drop * 0.5f, ay1 += drop, by1 += drop;
-        band(ax0, ay0, bx0, by0, faded(shade0, fa), faded(shade0, fb), axm, aym, bxm, bym, faded(shade1, fa),
-             faded(shade1, fb));
-        band(axm, aym, bxm, bym, faded(shade1, fa), faded(shade1, fb), ax1, ay1, bx1, by1, shade2, shade2);
+        shadow_band(a, b, 0, 0, cast_at(a), cast_at(b), blur, 1.0f);
     }
     // the fill: the whole ellipse fanned from its middle, and the tail fanned from its tip over the ellipse's arc
     // under its base, so no triangle reaches from the middle to the tip (its shading streaked across the bubble). Their
@@ -621,32 +826,50 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
         const uint32_t ca = fa & 0x00FFFFFFu, cb = fb2 & 0x00FFFFFFu;  // the same, clear
         band(fx[i], fy[i], fx[(i + 1) % n], fy[(i + 1) % n], fa, fb2, ax1, ay1, bx1, by1, ca, cb);
     }
-    // a thought's trail: kTrail circles of the frame's pixels from where it leaves the cloud toward the anchor, a
-    // gap between, a soft shadow below each
+    // the rim over the fill (a cloud's lobes each their own, the dips between them creased)
+    rim(p, 0, 0, std::clamp(hy * 0.3f, 4.0f, 12.0f), tail ? length * 0.4f : 1e30f);
+    // a thought's trail: kTrail small clouds of the frame's pixels (their lobes' outer edge about that far from their
+    // middle) from where it leaves the cloud toward the anchor, a gap between, a soft shadow below each
     if (g_thought) {
-        constexpr float kTrail[] = {11.0f, 7.0f}, kGap = 6.0f;
-        // from past the cloud's edge: its largest lobe at its fullest, from its middle inside the ellipse
-        float along = kGap + std::max(CloudLobe(hy) * 1.15f * 1.07f - (CloudLobe(hy) - CloudOut(hy)), 0.0f);
+        constexpr float kTrail[] = {22.0f, 13.0f}, kGap = -2.0f;  // overlapping a little
+        constexpr float kFirstIn = 4.0f;  // the first pulled this much further into the cloud
+        constexpr float kTrailLobe = 0.55f;  // their lobes' radius, of theirs
+        constexpr int kTrailFewest = 5;
+        constexpr float kSwell = 0.08f, kSwellRate = 3.1f;  // each grows and shrinks by this share as well, rad/s
+        // from past the cloud's edge: a lobe of its average size, from its middle inside the ellipse
+        float along = kGap - kFirstIn + std::max(CloudLobe(hy) - (CloudLobe(hy) - CloudOut(hy)), 0.0f);
+        const uint32_t c = fill(0, 0), cc = c & 0x00FFFFFFu;
         for (size_t k = 0; k < std::size(kTrail); k++) {
-            const float wobble = 1 + 0.08f * std::sin(Clock(now) * 3.1f + 2.1f * float(k + 1));
-            const float r = kTrail[k] * wobble;
-            const float ox = ex + std::cos(aim) * (along + kTrail[k]), oy = ey + std::sin(aim) * (along + kTrail[k]);
-            along += 2 * kTrail[k] + kGap;
-            if (r < soft) continue;
-            constexpr int kRound = 32;
-            const uint32_t c = fill(0, 0), cc = c & 0x00FFFFFFu;
-            for (int i = 0; i < kRound; i++) {
-                const float a0 = kTurn * float(i) / kRound, a1 = kTurn * float(i + 1) / kRound;
-                const float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
-                const float rs = r + blur * 0.35f;  // the shadow's, down by its drop
-                band(ox + c0 * r, oy + s0 * r, ox + c1 * r, oy + s1 * r, shade0, shade0, ox + c0 * rs,
-                     oy + s0 * rs + drop, ox + c1 * rs, oy + s1 * rs + drop, shade2, shade2);
-                const float ri = r - soft * 0.5f, ro = r + soft * 0.5f;
-                v.push_back(at(ox, oy, c)), v.push_back(at(ox + c0 * ri, oy + s0 * ri, c));
-                v.push_back(at(ox + c1 * ri, oy + s1 * ri, c));
-                band(ox + c0 * ri, oy + s0 * ri, ox + c1 * ri, oy + s1 * ri, c, c, ox + c0 * ro, oy + s0 * ro,
-                     ox + c1 * ro, oy + s1 * ro, cc, cc);
+            const float r0 = kTrail[k];
+            const float ox = ex + std::cos(aim) * (along + r0), oy = ey + std::sin(aim) * (along + r0);
+            along += 2 * r0 + kGap;
+            if (r0 < soft) continue;
+            // its size swells and shrinks about its place, each out of step with the other
+            const float r = kTrail[k] * (1 + kSwell * std::sin(Clock(now) * kSwellRate + 2.1f * float(k + 1)));
+            // a cloud's edge is its inner ellipse plus a lobe: that ellipse r less a lobe out, so the edge is r out
+            const float lobe = r * kTrailLobe, out = lobe * 0.35f;
+            std::vector<Point> sm;
+            const std::vector<Point> q = Cloud(r - out, r - out, lobe, out, kTrailFewest,
+                                               (g_obj ^ bub.page) * 0x9E3779B1u + uint32_t(k + 1), Clock(now), sm);
+            const size_t m = q.size();
+            // the shadow's along the smoothed normals, shorter and closer (it stands less high)
+            for (size_t i = 0; i < m; i++) {
+                const Point& a = sm[i];
+                const Point& b = sm[(i + 1) % m];
+                shadow_band(a, b, ox, oy, cast(a.nx, a.ny), cast(b.nx, b.ny), blur * 0.6f, 0.6f);
             }
+            // the fill fanned from its middle (inside every lobe, so it sees all the edge), then the soft edge
+            for (size_t i = 0; i < m; i++) {
+                const Point& a = q[i];
+                const Point& b = q[(i + 1) % m];
+                float aix, aiy, bix, biy, aox, aoy, box, boy;
+                off(a, -soft * 0.5f, aix, aiy), off(b, -soft * 0.5f, bix, biy);
+                off(a, soft * 0.5f, aox, aoy), off(b, soft * 0.5f, box, boy);
+                v.push_back(at(ox, oy, c)), v.push_back(at(ox + aix, oy + aiy, c));
+                v.push_back(at(ox + bix, oy + biy, c));
+                band(ox + aix, oy + aiy, ox + bix, oy + biy, c, c, ox + aox, oy + aoy, ox + box, oy + boy, cc, cc);
+            }
+            rim(q, ox, oy, std::max(r * 0.35f, 2.0f), 1e30f);
         }
     }
     if (v.size() > kCapacity) {
@@ -683,11 +906,12 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
             traced = g_frame;
             LOGR("bubbles: %08X body %.1f %.1f %.1f x %.1f, words %.1f..%.1f %.1f..%.1f, "
                  "ellipse at %.1f %.1f %.1f x %.1f, tip %.1f %.1f, tail %d%s %.1f %.1f %.1f x %.1f, "
-                 "colour %d %02X%02X%02X alpha %02X, wider %.3f, state %02X, thought %d",
+                 "colour %d %02X%02X%02X alpha %02X, wider %.3f, state %02X, thought %d, flips %d, toward %d %d",
                  g_obj, bx, by, bw, bh, bub.words.x0, bub.words.x1, bub.words.y0, bub.words.y1, cx, cy, bub.width,
                  bub.tall, bub.tip_x, bub.tip_y, int(g_tail), g_tail_turned ? " turned" : "", g_tail_x0, g_tail_y0,
                  g_tail_w, g_tail_h, int(coloured), B(kRed), B(kGreen), B(kBlue), B(rec + kSpriteAlpha),
-                 double(wider), B(g_obj + kState), int(g_thought));
+                 double(wider), B(g_obj + kState), int(g_thought), int(g_tail_flips),
+                 int(int32_t(R32(g_obj + kToward))), int(int32_t(R32(g_obj + kToward + 4))));
         }
     }
 }
@@ -698,19 +922,79 @@ void DrawBubble(X86Context& ctx, uint32_t rec) {
 // than four lines skips its faint lines, so its box grows as it would have. Before 0xE1880 runs: the words' drawing
 // takes the texture off (0x1F31B0), and in the body's draw it left the body and the ellipse drawn without the
 // bubble's texture, opaque white
+//
+// A page of more than four lines scrolls, its lines faded in and out of a window of four, so only the shown ones were
+// measured and the bubble grew midway when a wider line or a taller icon came in. Once a page it is swept: drawn
+// unseen at steps through its scroll, every line passing the window, with its alpha (the faint lines skip by it) but
+// the lines' draws given alpha 0. 0xE2940 times the scroll by its descriptor ([obj+0x30]): +0x2050 the time gone
+// (each call adds the clock since +0x2054, the clock then) over +0x2044 times [0x64922C] / [0x648D2C], or in a
+// voiced cutscene ([0x76EC82] set, [0x8472A0] 13) the voice's place ([0x76F0F8 + 4 * +0x2038]) past +0x2048 over
+// +0x2044; all four put back after
+void SweepWords(X86Context& ctx, Bubble& b) {
+    b.swept = true;
+    const uint32_t desc = R32(g_obj + 0x30);
+    const uint32_t lines = R32(kLineCount);  // as the measure just now left it
+    if (!desc || lines < 5 || lines > 64) return;
+    const uint32_t duration = R32(desc + 0x2044);
+    if (!duration) return;
+    const uint32_t gone = R32(desc + 0x2050), clock = R32(desc + 0x2054), start = R32(desc + 0x2048);
+    const bool voiced = B(0x76EC82) != 0 && R32(0x8472A0) == 13;
+    const uint32_t voice = voiced ? R32(0x76F0F8 + 4 * R32(desc + 0x2038)) : 0;
+    const float per = F(0x64922C) / F(0x648D2C);  // time gone a whole scroll takes, per +0x2044
+    if (!voiced && !(std::isfinite(per) && per > 0)) return;
+    Box whole;
+    const uint32_t steps = 2 * lines;
+    for (uint32_t i = 0; i <= steps; i++) {
+        const float at = float(i) / float(steps);
+        if (voiced) kernel::W32(desc + 0x2048, voice - uint32_t(int32_t(at * float(int32_t(duration)))));
+        else kernel::W32(desc + 0x2050, uint32_t(int32_t(at * float(int32_t(duration)) * per)));
+        b.unseen = {};
+        g_unseen = g_sweeping = true;
+        kernel::CallGuest(ctx, kWords, {0, 0, 0, 255});
+        g_unseen = g_sweeping = false;
+        if (b.unseen.Empty()) continue;
+        whole.x0 = std::min(whole.x0, b.unseen.x0), whole.x1 = std::max(whole.x1, b.unseen.x1);
+        whole.y0 = 0, whole.y1 = std::max(whole.y1, b.unseen.y1 - b.unseen.y0);
+    }
+    kernel::W32(desc + 0x2050, gone), kernel::W32(desc + 0x2054, clock), kernel::W32(desc + 0x2048, start);
+    b.unseen = {};
+    b.whole = whole;
+    if (Trace())
+        LOGR("bubbles: %08X swept %u lines: %.1f x %.1f", g_obj, lines, double(whole.x1 - whole.x0),
+             double(whole.y1));
+}
+
 void MeasureWords(X86Context& ctx, uint8_t* base) {
     if (!g_obj) return;
-    const Bubble& b = g_bubbles[g_obj];
+    Bubble& b = g_bubbles[g_obj];
     if (!b.words.Empty() || !R32(g_obj + kPage)) return;
     const uint8_t state = base[g_obj + kState];
     base[g_obj + kState] = kShowing;
     const uint32_t eax = ctx.eax;
     ctx.eax = g_obj;
+    kernel::W32(kLineCount, 0);  // left as it is if the words return before counting
     g_unseen = true;
     kernel::CallGuest(ctx, kWords, {0, 0, 0, 0});
     g_unseen = false;
+    if (!b.swept) {
+        const Box unseen = b.unseen;
+        SweepWords(ctx, b);
+        b.unseen = unseen;
+    }
     ctx.eax = eax;
     base[g_obj + kState] = state;
+}
+
+// 0x1F31B0 and 0x1F3340, a line of words drawn (cdecl, its alpha the sixth argument): alpha 0 while swept
+X86_EXTERN_FUNC(__imp__sub_001F31B0);
+X86_FUNC(sub_001F31B0) {
+    if (g_sweeping) kernel::W32(ctx.esp + 0x18, 0);
+    __imp__sub_001F31B0(ctx, base);
+}
+X86_EXTERN_FUNC(__imp__sub_001F3340);
+X86_FUNC(sub_001F3340) {
+    if (g_sweeping) kernel::W32(ctx.esp + 0x18, 0);
+    __imp__sub_001F3340(ctx, base);
 }
 
 // a tail or body sprite drawn see-through: its box kept, the draw's state left for the bubble's
@@ -725,7 +1009,7 @@ void SeeThrough(X86Context& ctx, uint8_t* base) {
 
 }  // namespace
 
-bool subtitles::g_redraw = true;
+bool subtitles::g_redraw;
 
 // [[hook]] 0xE1880 (subtitles.cpp) calls this around the bubble's drawing: obj the bubble, 0 at the end
 void subtitles::BubbleDrawing(uint32_t obj) {
@@ -739,8 +1023,9 @@ void subtitles::BubbleDrawing(uint32_t obj) {
         Bubble& b = g_bubbles[obj];
         const uint32_t page = R32(obj + kPage);
         if (b.page != page) {
+            b.new_page = b.page != 0;
             b.page = page;
-            b.words = {}, b.unseen = {};
+            b.words = {}, b.unseen = {}, b.whole = {}, b.swept = false;
         }
         b.seen = ++g_frame;
         return;
@@ -754,13 +1039,35 @@ void subtitles::BubbleDrawing(uint32_t obj) {
             it = g_frame - it->second.seen > 120 ? g_bubbles.erase(it) : std::next(it);
 }
 
-// from ConkerTextQuad: a glyph's quad; one of a bubble's words into its box
+// [[hook]] 0xE1880 (subtitles.cpp) calls this around a key-paced bubble's draw: obj the bubble, 0 at the end
+void subtitles::BubblePlacing(uint32_t obj) {
+    g_obj = obj;
+    g_place = obj != 0;
+    g_placed = false;
+    g_tail = false;
+    const uint32_t desc = obj ? R32(obj + 0x30) : 0;
+    g_thought = desc && (R32(desc) & kThought) != 0;
+}
+
+bool subtitles::BubblePlaced(float& x, float& y, float& w, float& h) {
+    if (!g_placed) return false;
+    x = g_placed_x, y = g_placed_y, w = g_placed_w, h = g_placed_h;
+    return true;
+}
+
+// from ConkerTextQuad: a glyph's quad; one of a bubble's words into its box. Drawn unseen, the quad is then folded
+// to its first corner, so it covers no pixel: alpha 0 didn't hide the sweep's glyphs, every step of the scroll drawn
+// over the page for its first frame
 void subtitles::BubbleGlyph() {
     if (!g_words) return;
     float sx[4], sy[4];
     if (!menus::GlyphScreen(sx, sy)) return;
     g_words_now.Add(std::min({sx[0], sx[1], sx[2], sx[3]}), std::min({sy[0], sy[1], sy[2], sy[3]}),
                     std::max({sx[0], sx[1], sx[2], sx[3]}), std::max({sy[0], sy[1], sy[2], sy[3]}));
+    if (!g_unseen && !g_hide_words) return;
+    constexpr uint32_t kQuad = 0x807230, kVertex = 0x1C;  // the glyph's four vertices (x, y, z first)
+    for (uint32_t i = 1; i < 4; i++)
+        for (uint32_t k = 0; k < 12; k += 4) kernel::W32(kQuad + i * kVertex + k, R32(kQuad + k));
 }
 
 X86_EXTERN_FUNC(__imp__sub_00356750);
@@ -769,11 +1076,23 @@ X86_FUNC(sub_00356750) {
     const bool circle = g_thought && (from == kThoughtCall1 || from == kThoughtCall2 || from == kTailCall);
     if (!g_obj || (!circle && from != kTailCall && from != kBodyCall)) return __imp__sub_00356750(ctx, base);
     const uint32_t rec = ctx.eax;
+    const uint8_t flips = base[rec + kSpriteFlips];
     SeeThrough<__imp__sub_00356750>(ctx, base);
     if (circle) return;
     if (from == kTailCall) {
-        g_tail = true, g_tail_turned = false;
+        g_tail = true, g_tail_turned = false, g_tail_flips = flips;
         g_tail_x0 = F(kBoxLeft), g_tail_y0 = F(kBoxTop), g_tail_w = F(kBoxWidth), g_tail_h = F(kBoxHeight);
+        return;
+    }
+    if (g_place) {
+        // the body at full scale: the game scales its box by [obj+0x50] and sets it off from the anchor by as much
+        const float bx = F(kBoxLeft), by = F(kBoxTop), bw = F(kBoxWidth), bh = F(kBoxHeight);
+        const float scale = std::clamp(F(g_obj + kScale), 0.0f, 1.0f);
+        if (!(bw > 1 && bh > 1) || !std::isfinite(bx + by + bw + bh) || !(scale > 0.01f)) return;
+        const float ax = F(g_obj + kAnchor), ay = F(g_obj + kAnchor + 4);
+        g_placed_x = ax + (bx + bw * 0.5f - ax) / scale, g_placed_y = ay + (by + bh * 0.5f - ay) / scale;
+        g_placed_w = bw / scale, g_placed_h = bh / scale;
+        g_placed = std::isfinite(g_placed_x + g_placed_y);
         return;
     }
     DrawBubble(ctx, rec);
@@ -783,6 +1102,7 @@ X86_EXTERN_FUNC(__imp__sub_00356790);
 X86_FUNC(sub_00356790) {
     const uint32_t from = R32(ctx.esp);
     if (!g_obj || (from != kTailTurnedCall1 && from != kTailTurnedCall2)) return __imp__sub_00356790(ctx, base);
+    g_tail_flips = base[ctx.eax + kSpriteFlips];
     SeeThrough<__imp__sub_00356790>(ctx, base);
     // 0x356950 keeps its middle where the box's left would be
     g_tail = true, g_tail_turned = true;
@@ -795,6 +1115,7 @@ X86_EXTERN_FUNC(__imp__sub_000E2940);
 X86_FUNC(sub_000E2940) {
     const uint32_t obj = ctx.eax;
     if (!g_obj || obj != g_obj) return __imp__sub_000E2940(ctx, base);
+    if (g_place) return kernel::Return(ctx, ctx.eax, 0);  // cdecl
     Bubble& b = g_bubbles[obj];
     // the words' middle as the game would draw them, from the body's, to the ellipse's
     const float mx = b.words.Empty() || g_unseen ? 0.0f : b.x - (b.raw_x + (b.words.x0 + b.words.x1) * 0.5f);
@@ -803,8 +1124,10 @@ X86_FUNC(sub_000E2940) {
     PutF(obj + kTextX, x + mx), PutF(obj + kTextY, y + my);
     g_words = true;
     g_words_now = {};
+    g_hide_words = b.pending != 0 || b.gone;  // the next page's in the bubble as it was; the last one's, gone
     __imp__sub_000E2940(ctx, base);
     g_words = false;
+    g_hide_words = false;
     PutF(obj + kTextX, x), PutF(obj + kTextY, y);
     if (g_words_now.Empty()) return;
     if (g_unseen) {

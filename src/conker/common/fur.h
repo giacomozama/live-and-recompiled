@@ -5,13 +5,12 @@
 #include <vector>
 
 // Fur shells (src/conker/common/fur.cpp): the vertex programs that draw a character's fur as shells pushed out along the
-// normal, one draw per shell, get the renderer's gpu::ProgramShading; with fur_shading off too, for the depth only
-// their opaque strands write (a depth of field then blurs the backdrop seen through their faint edges).
+// normal, one draw per shell, get the renderer's gpu::ProgramShading; with the alternative shading off too, for the
+// depth only their opaque strands write (a depth of field then blurs the backdrop seen through their faint edges).
 namespace fur {
 
-// settings.toml fur_shading: the shells darken toward the roots and catch a highlight along the strands and a rim
-// of light, and their cut out strands blend in at the edges instead of stepping. Read on each draw, so the F1 menu
-// applies it live.
+// Alternative fur shading, off for now: not a setting and not in the menu. The shells darken toward the roots and catch
+// a highlight along the strands and a rim of light, and their cut out strands blend in at the edges instead of stepping.
 extern bool g_shading;
 
 // settings.toml fur_strands, shown as Super fur: the shells' strands drawn procedurally rather than from the game's
@@ -103,7 +102,7 @@ struct ModelDefault {
 };
 inline constexpr ModelDefault kModelDefaults[] = {
     {0, {55, 7, 60, 60, 75, 120, 0, 8, 50, 150, 100, 0}},     // Conker, all his models but Van Helsing's and the Heist's
-    {150, {20, 7, 100, 140, 75, 70, 0, 0, 50, 50, 100, 0, 110}},  // ConkerMatrix, the Heist's
+    {150, {35, 7, 70, 120, 75, 20, 0, 7, 50, 50, 100, 0, 110}},  // ConkerMatrix, the Heist's
     {276, {32, 7, 60, 90, 75, 150, 0, 0, 50, 50, 100, 0, 120}},  // ConkerHelsing (his hair its own, below)
     {59, {24, 5, 30, 120, 65, 35, 2, 2, 50, 50, 100, 40}},   // Weasel: every weasel model (fur.cpp kSharedLooks)
     {118, {20, 10, 100, 60, 75, 70, 5, 10, 50, 50, 100, 0}},  // a weasel of the weasels' program
@@ -111,10 +110,12 @@ inline constexpr ModelDefault kModelDefaults[] = {
     {91, {40, 12, 90, 130, 75, 85, 2, 0, 65, 50, 100, 0}},   // CombatSquirrelrodent
     {135, {12, 12, 70, 110, 75, 110, 2, 2, 70, 50, 100, 100, 100, 0, 100, 30, 110}},  // CombatGeneral
     {445, {36, 10, 60, 100, 70, 110, 2, 2, 70, 90, 100, 0}},     // multiplayer's WWII sharpshooter class
+    {425, {20, 4, 20, 150, 75, 60, 5, 5, 120, 50, 100, 0, 120}},  // multiplayer's Future sky jockey squirrel class
+    {433, {20, 7, 40, 190, 75, 30, 5, 5, 50, 50, 100, 0}},     // multiplayer's Future poisoner squirrel class
     {441, {20, 16, 20, 60, 75, 70, 5, 0, 50, 50, 100, 0, 100, 0, 100, 8, 100}},  // a multiplayer class
     {461, {24, 15, 20, 200, 70, 90, 5, 20, 30, 70, 70, 0, 100, 0, 100, 30, 170}},  // a Sneeker (multiplayer)
-    {13, {64, 1, 0, 200, 100, 150, 0, 0, 150, 150, 100, 50, 100, 0, 100, 15, 100}, 0},  // Haystack
-    {69, {12, 4, 20, 100, 100, 60, 0, 0, 200, 150, 100, 100, 100, 0, 100, 0, 100}, 0},  // TerminatorHaystack
+    {13, {50, 1, 0, 50, 100, 150, 0, 0, 150, 150, 100, 50, 100, 0, 100, 0, 100}, 0},  // Haystack
+    {69, {8, 5, 40, 170, 100, 80, 0, 0, 150, 150, 100, 100, 120, 0, 100, 0, 100}, 0},  // TerminatorHaystack
     {7, {16, 16, 100, 100, 75, 110, 0, 0, 50, 80, 100, 0}},    // QueenBee
     {109, {16, 12, 80, 100, 75, 110, 0, 0, 100, 50, 100, 100, 120}},  // BeeKing
     {114, {24, 16, 100, 200, 100, 120, 0, 0, 30, 70, 100, 10, 150}},  // Berri: BeriMatrix's look, fill 10

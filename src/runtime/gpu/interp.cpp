@@ -215,6 +215,7 @@ struct Snap {
     // for a reason not worth a watch line
     const char* still = "";
     int32_t from = -1;  // the draw of the frame before its kept vertices move part way from (Settle); -1 none
+    int32_t paired = -1;  // the draw of the frame before it was paired with, before Nearest looked about (watch lines)
     // a large tagged draw's indices as it drew them (Frame::indices, from idx_at; idx_count 0 for none kept), its
     // primitive, base vertex and vertex buffers (geo), for drawing the frame before's again (Extra)
     uint32_t idx_at = 0, idx_count = 0, prim = 0, base = 0;
@@ -273,12 +274,13 @@ struct Frame {
     bool matched = false;     // its draws looked for in the frame before (Match)
     // a cut (Match's Cut): so many of its draws found jumped that the pictures before it draw it as it is
     bool cut = false;
-    uint32_t cut_found = 0, cut_jumped = 0;  // the found draws Cut weighed, those that jumped, for the notes
+    uint32_t cut_found = 0, cut_jumped = 0, cut_turned = 0;  // the found draws Cut weighed, those that jumped or
+                                                             // turned, for the notes
     const std::array<float, 4>* Values(const Snap& sn) const { return values.data() + sn.at; }
     void Clear() {
         matched = false;
         cut = false;
-        cut_found = cut_jumped = 0;
+        cut_found = cut_jumped = cut_turned = 0;
         loose.clear();
         Reuse(programs);
         Reuse(lod);
@@ -872,13 +874,23 @@ std::pair<float, float> StepOf(const Frame& prev, const Frame& cur, const Snap& 
 // were paired with their neighbours: those of the same glyph (the dashes, the two s's of a scrolling 'ass') judged
 // carried along whole and went half way to each other (capture 023908 pics 54, 60, 80). So of the draws near the one
 // it was paired with, of its program, the one it moved least from, of the same glyph and carried whole; another than
-// the paired one only within the sprite's own size
+// the paired one only within the sprite's own size. A paired draw judged another sprite yet within half its size of
+// where it was is the same letter with other values: a thought bubble's letters each bob and change a frame on, and
+// one of 'AHH!' took the other H, byte for byte its own a frame before, the two drawn swapped half way (capture
+// 182652 pic 70). It is kept as the frame has it. Near is as far as kNear draws each side: a string's letters follow
+// its first, each paired as far on from the first's match, and when that slipped by a few letters a letter took the
+// same glyph further along, carried whole, its own out of reach of three: the E's of 'hundred years', four draws
+// apart, swapped half way. Recording draws no followers, so the captures never showed it
 void Nearest(const Frame& prev, Frame& cur, uint32_t n, SpriteBox& box) {
-    constexpr int32_t kNear = 3;
+    constexpr int32_t kNear = 32;
+    constexpr float kSame = 0.5f;  // of the sprite's size
     Snap& sn = cur.snaps[n];
     int32_t base = sn.from;
     uint64_t program = ProgramOf(cur, n);
-    float best = sn.still && *sn.still ? INFINITY : StepOf(prev, cur, sn, prev.snaps[size_t(base)]).first;
+    auto [paired, paired_side] = StepOf(prev, cur, sn, prev.snaps[size_t(base)]);
+    bool other = sn.still && *sn.still;
+    if (other && paired <= kSame * kSame * paired_side * paired_side) return;
+    float best = other ? INFINITY : paired;
     for (int32_t d = -kNear; d <= kNear; d++) {
         int32_t q = base + d;
         if (!d || q < 0 || size_t(q) >= prev.snaps.size()) continue;
@@ -904,12 +916,12 @@ void Settle(const Frame& prev, Frame& cur) {
     boxes.clear();
     for (uint32_t n = 0; n < cur.snaps.size(); n++) {
         Snap& sn = cur.snaps[n];
-        sn.from = -1;
+        sn.from = sn.paired = -1;
         if (!sn.verts) continue;
         const Snap* was = MovedFrom(prev, cur, n);
         SpriteBox box;
         sn.still = was ? Judge(prev, cur, sn, *was, box) : "";
-        if (was) sn.from = int32_t(was - prev.snaps.data());
+        if (was) sn.from = sn.paired = int32_t(was - prev.snaps.data());
         if (was) Nearest(prev, cur, n, box);
         if (sn.still && !box.shaped) continue;
         box.n = n;
@@ -1215,6 +1227,38 @@ uint32_t g_at_frame = 0;  // the blend memo (Memoized): the frames matched, its 
 // turn jumps a few draws a picture (a translation crossing zero), none at all most pictures
 constexpr uint32_t kCutMin = 16;
 constexpr float kCutShare = 0.25f;
+// A cut to another shot from about the same place jumps nothing: a row's xyz jumps only past its own length, so a
+// rotation, however far, never does (capture 003549 pic 80: the gargoyle's shot to Conker's, Conker squished between
+// the two). So a draw also counts if a row of a matrix turned past kCutTurn (its cosine) in the frame; a camera turns
+// a few degrees a frame, a cut turns every draw's rows at once
+constexpr float kCutTurn = 0.8f;  // about 37 degrees
+bool RowTurned(const float* a, const float* b) {
+    const float la = std::hypot(a[0], a[1], a[2]), lb = std::hypot(b[0], b[1], b[2]);
+    if (!(la > 1e-4f) || !(lb > 1e-4f) || la > kPacked || lb > kPacked) return false;
+    return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) < kCutTurn * la * lb;
+}
+bool LeaderTurned(const Frame& prev, const Frame& cur, const Snap& sn) {
+    const Snap& was = prev.snaps[size_t(sn.found)];
+    if (!sn.reads) {
+        for (size_t i = 0; i < kXf; i++)
+            for (size_t r = 0; r < 3; r++)  // its rotation's columns (row-vector matrices)
+                if (RowTurned(std::array<float, 3>{was.xf[i][r], was.xf[i][4 + r], was.xf[i][8 + r]}.data(),
+                              std::array<float, 3>{sn.xf[i][r], sn.xf[i][4 + r], sn.xf[i][8 + r]}.data()))
+                    return true;
+        return false;
+    }
+    if (was.reads != sn.reads) return false;
+    const std::array<float, 4>* a = prev.Values(was);
+    const std::array<float, 4>* c = cur.Values(sn);
+    for (size_t j = 0; j < sn.reads->regs.size(); j++) {
+        const uint8_t r = sn.reads->regs[j];
+        if (sn.stale[r] || std::memcmp(&a[j], &c[j], 16) == 0) continue;
+        bool packed = false;
+        for (size_t i = 0; i < 4; i++) packed |= Packed(a[j][i]) || Packed(c[j][i]);
+        if (!packed && RowTurned(a[j].data(), c[j].data())) return true;
+    }
+    return false;
+}
 bool LeaderJumped(const Frame& prev, const Frame& cur, const Snap& sn) {
     const Snap& was = prev.snaps[size_t(sn.found)];
     if (!sn.reads) {
@@ -1254,8 +1298,10 @@ void Cut(const Frame& prev, Frame& cur) {
         if (sn.leader >= 0 || sn.found < 0) continue;
         cur.cut_found++;
         if (LeaderJumped(prev, cur, sn)) cur.cut_jumped++;
+        else if (LeaderTurned(prev, cur, sn)) cur.cut_turned++;
     }
-    cur.cut = cur.cut_found >= kCutMin && float(cur.cut_jumped) > kCutShare * float(cur.cut_found);
+    cur.cut = cur.cut_found >= kCutMin &&
+              float(cur.cut_jumped + cur.cut_turned) > kCutShare * float(cur.cut_found);
 }
 
 void Match() {
@@ -2528,12 +2574,13 @@ bool MoveVertices(uint32_t n, float t, Blended how, State& s, uint32_t& start, U
     if (g_pass.on) {
         g_pass.moved++;
         if (watch) {
-            char line[256];
+            char line[320];
+            int32_t lead = sn.leader < 0 ? int32_t(n) : sn.leader;
             snprintf(line, sizeof(line),
-                     "\n    draw %u program %016llX: %u vertices moved part way, from the frame before's draw %u, by "
-                     "(%g %g), at (%g %g)-(%g %g) in the frame",
-                     n, (unsigned long long)ProgramOf(s), sn.verts, uint32_t(was - prev.snaps.data()), step[0],
-                     step[1], lo[0], lo[1], hi[0], hi[1]);
+                     "\n    draw %u program %016llX: %u vertices moved part way, from the frame before's draw %u "
+                     "(paired with %d; leader %d found %d), by (%g %g), at (%g %g)-(%g %g) in the frame",
+                     n, (unsigned long long)ProgramOf(s), sn.verts, uint32_t(was - prev.snaps.data()), sn.paired,
+                     lead, cur.snaps[size_t(lead)].found, step[0], step[1], lo[0], lo[1], hi[0], hi[1]);
             g_pass.watched += line;
         }
     }
@@ -2904,9 +2951,10 @@ void EndPass(uint32_t slot) {
              g_pass.second,
              g_pass.borrowed, g_pass.across, g_pass.jumped, g_pass.kept, g_loose);
     std::string note = b + suspects;
-    if (g_frames[g_cur].cut) {
-        snprintf(b, sizeof(b), "\n  a cut: %u of %u found draws jumped, every draw drawn as the frame has it",
-                 g_frames[g_cur].cut_jumped, g_frames[g_cur].cut_found);
+    {
+        const Frame& f = g_frames[g_cur];
+        snprintf(b, sizeof(b), "\n  %s: %u of %u found draws jumped, %u more turned%s", f.cut ? "a cut" : "no cut",
+                 f.cut_jumped, f.cut_found, f.cut_turned, f.cut ? ", every draw drawn as the frame has it" : "");
         note += b;
     }
     std::vector<std::pair<uint64_t, std::pair<uint32_t, std::string>>> top(g_pass.unfound_programs.begin(),

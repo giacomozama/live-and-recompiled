@@ -51,6 +51,7 @@
 #include "common/reflection.h"
 #include "common/rope.h"
 #include "common/vignette.h"
+#include "common/hud_art.h"
 #include "common/warp.h"
 #include "common/water.h"
 #include "gpu/shader_record.h"
@@ -69,10 +70,10 @@ int PortError();
 
 namespace ui {
 
-bool g_fps_overlay = false;
-uint32_t g_accent = 4;  // orange
-bool g_menu_resizable = false;
-bool g_decorations = true;
+bool g_fps_overlay;
+uint32_t g_accent;  // orange
+bool g_menu_resizable;
+bool g_decorations;
 
 namespace {
 
@@ -865,7 +866,9 @@ bool Segmented(const char* label, int* v, std::initializer_list<const char*> ite
         ImGui::PushID(i);
         const bool grey = off >> i & 1;
         ImGui::BeginDisabled(grey);
-        if (ImGui::InvisibleButton("##segment", ImVec2(widths[size_t(i)], height))) *v = i, changed = true;
+        // EnableNav: an invisible button is otherwise out of the pad's and the keyboard's reach
+        if (ImGui::InvisibleButton("##segment", ImVec2(widths[size_t(i)], height), ImGuiButtonFlags_EnableNav))
+            *v = i, changed = true;
         ImGui::EndDisabled();
         const ImVec2 a(x, lo.y), b(x + widths[size_t(i)], hi.y);
         const ImDrawFlags corners = names.size() == 1 ? ImDrawFlags_RoundCornersAll
@@ -941,70 +944,6 @@ void Slider(const char* label, uint32_t* v, uint32_t min, uint32_t max, uint32_t
     ImGui::PopID();
 }
 
-// a custom font (game_fonts): the font's name on a button that opens the system's file dialog, Reset back to the
-// game's own; a file that isn't a font it can use says so under it
-void FontRow(const char* label, game_fonts::Kind kind, const char* hint) {
-    ImGui::PushID(label);
-    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
-    const float reset = ImGui::CalcTextSize(T("reset")).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-    Beside(label, reset + spacing);
-    const std::string path = game_fonts::Path(kind);
-    std::string shown = game_fonts::Name(kind);
-    if (shown.empty() && !path.empty()) shown = path.substr(path.find_last_of("/\\") + 1);  // npos + 1: all of it
-    if (shown.empty()) shown = T("the_game_s_own");
-    ImGui::BeginDisabled(D3d11());
-    if (ImGui::Button((shown + "###pick").c_str(), ImVec2(ImGui::CalcItemWidth(), 0.0f)))
-        app::PickFile(
-            T("fonts"), "ttf;otf;ttc",
-            [](void* k, const char* picked) {
-                if (picked) game_fonts::Choose(game_fonts::Kind(reinterpret_cast<intptr_t>(k)), picked);
-            },
-            reinterpret_cast<void*>(intptr_t(kind)));
-    ImGui::SameLine(0.0f, spacing);
-    ImGui::BeginDisabled(path.empty());
-    if (ImGui::Button((std::string(T("reset")) + "###reset_font").c_str())) game_fonts::Clear(kind);
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    Hint(D3d11() ? NoVulkan() : hint, true);
-    if (!path.empty() && !game_fonts::Error(kind).empty()) WarningCard("hint_this_file_isn_t_a_font");
-    ImGui::BeginDisabled(D3d11());
-    // a collection's faces or a variable font's named instances
-    const std::vector<std::string> styles = game_fonts::Styles(kind);
-    if (styles.size() > 1) {
-        const int current = std::clamp(game_fonts::StyleIndex(kind), 0, int(styles.size()) - 1);
-        if (ImGui::BeginCombo(Beside("font_style"), styles[size_t(current)].c_str())) {
-            for (int i = 0; i < int(styles.size()); i++) {
-                ImGui::PushID(i);
-                if (ImGui::Selectable(styles[size_t(i)].c_str(), i == current)) game_fonts::SetStyle(kind, i);
-                if (i == current) ImGui::SetItemDefaultFocus();
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
-        Hint("hint_the_styles_this_font_file", true);
-    }
-    // a weight axis: any weight along it, Reset back to the style's own
-    int min = 0, max = 0;
-    if (game_fonts::WeightRange(kind, min, max)) {
-        Beside("font_weight", reset + spacing);
-        // a mouse drag shows its weight as it goes and sets it on release: each one set draws the font's glyphs again
-        static int held[game_fonts::kKinds] = {};
-        static bool dragging[game_fonts::kKinds] = {};
-        int weight = dragging[kind] ? held[kind] : game_fonts::Weight(kind);
-        const bool moved = ImGui::SliderInt("##weight", &weight, min, max, "%d");
-        held[kind] = weight = std::clamp(weight, min, max);
-        dragging[kind] = ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-        if ((moved && !dragging[kind]) || ImGui::IsItemDeactivatedAfterEdit()) game_fonts::SetWeight(kind, weight);
-        ImGui::SameLine(0.0f, spacing);
-        ImGui::BeginDisabled(!game_fonts::WeightSet(kind));
-        if (ImGui::Button((std::string(T("reset")) + "###reset_weight").c_str())) game_fonts::SetWeight(kind, 0);
-        ImGui::EndDisabled();
-        Hint("hint_how_bold_the_letters_are", true);
-    }
-    ImGui::EndDisabled();
-    ImGui::PopID();
-}
-
 // one whose default, 0, is a level the display reports: shown as `shown` until moved, Reset taking it back to 0
 void DisplaySlider(const char* label, uint32_t* v, uint32_t min, uint32_t max, uint32_t shown) {
     ImGui::PushID(label);
@@ -1030,6 +969,15 @@ void Slider(const char* label, int32_t* v, int32_t min, int32_t max, int32_t def
     if (ImGui::Button(T("reset"))) *v = def;
     ImGui::EndDisabled();
     ImGui::PopID();
+}
+
+// a registry setting's slider, its range and default the registry's
+template <class T>
+void SettingSlider(const char* label, T* v, uint32_t div = 1) {
+    const app::Setting& s = app::SettingAt(v);
+    const T def = T(std::get<int64_t>(s.def.v));
+    if constexpr (std::is_same_v<T, uint32_t>) Slider(label, v, T(s.min), T(s.max), def, div);
+    else Slider(label, v, T(s.min), T(s.max), def);
 }
 
 // Two percentages on one track, lo below hi and kept at least `gap` apart, with a Reset beside it. The handle nearest
@@ -1169,9 +1117,22 @@ void DrawDevices(int player) {
 // a player's controller options, the game's own two (they replace its Options menu's)
 void DrawController(int player) {
     if (!Section("controller")) return;
-    WarningCard("hint_single_player_only_these_settings", true);
+    // the sticks' curves and dead zones, in a match too
+    using gamepad::kStickMin, gamepad::kStickMax, gamepad::kStickDefault;
+    // movement, then the camera; the dead zone's hint, under the movement row, is for both
+    using gamepad::kDeadZoneMax, gamepad::kDeadZoneDefault;
+    Slider("movement_stick", &gamepad::g_move_stick_percent[player], kStickMin, kStickMax, kStickDefault);
+    Hint("hint_stick_sensitivity");
+    Slider("movement_dead_zone", &gamepad::g_move_stick_dead_zone[player], 0, kDeadZoneMax, kDeadZoneDefault);
+    Hint("hint_stick_dead_zone");
+    Slider("camera_stick_x", &gamepad::g_look_stick_x_percent[player], kStickMin, gamepad::kLookXMax, kStickDefault);
+    Slider("camera_stick_y", &gamepad::g_look_stick_y_percent[player], kStickMin, gamepad::kLookYMax, kStickDefault);
+    Hint("hint_camera_stick_speed");
+    Slider("camera_dead_zone", &gamepad::g_look_stick_dead_zone[player], 0, kDeadZoneMax, kDeadZoneDefault);
+    WarningCard("hint_single_player_only_invert_aim", true);
     Check("invert_aim", &gamepad::g_invert_aim[player]);
     Hint("hint_up_on_the_right_stick", true);
+    WarningCard("hint_single_player_only_vibration", true);
     // one slider: 0 is off (the game's own vibration flag follows it)
     uint32_t level = gamepad::g_vibration[player] ? std::min(gamepad::g_vibration_percent[player], 100u) : 0;
     Slider("vibration", &level, 0, 100, 100);
@@ -1757,12 +1718,13 @@ void DrawCalibration(app::Settings& s) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, display.y * 0.45f));
     static int shown = -1;
     if (shown != step) ImGui::SetNextWindowFocus();
-    const bool arrived = shown != step;
+    bool arrived = shown != step;
     shown = step;
     if (ImGui::Begin("##calibrate", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
+        arrived |= ImGui::IsWindowAppearing();  // opened again on the step Esc or B left it on
         const ImGuiStyle& st = ImGui::GetStyle();
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(st.FramePadding.x * 1.25f, st.FramePadding.y * 1.5f));
         ImGui::TextUnformatted(T("display_calibration"));
@@ -1772,16 +1734,15 @@ void DrawCalibration(app::Settings& s) {
         ImGui::TextDisabled("%s", of);
         ImGui::Separator();
         g_first_row = true;
-        const app::Settings def{};
         const char* hint = "";
         const char* label = mode == 1 ? "brightness" : mode == 2 ? "gamma" : mode == 3 ? "paper_white_nits" : "peak_brightness_nits";
         switch (mode) {
             case 1:
-                Slider("brightness", &s.brightness, -20, 20, def.brightness);
+                SettingSlider("brightness", &s.brightness);
                 hint = "hint_calibrate_black";
                 break;
             case 2:
-                Slider("gamma", &s.gamma, 180, 260, def.gamma, 100);
+                SettingSlider("gamma", &s.gamma, 100);
                 hint = "hint_calibrate_gamma";
                 break;
             case 3:
@@ -1892,6 +1853,9 @@ void DrawAchievementToast() {
 
 }  // namespace
 
+// for the overlay drawn elsewhere: subtitles.cpp's how-to panels take "press_key"
+const char* Text(const char* id) { return T(id); }
+
 void Draw(double fps) {
     static bool was_open = false;
     static bool titled = false;
@@ -1916,7 +1880,9 @@ void Draw(double fps) {
         if (now != seen) settings_changed = was_open, seen = std::move(now), seen_at = t;
         else if (t - seen_at >= kSaveDelay) app::SaveChanged();
     } else if (was_open) {
-        app::SaveChanged();
+        grass::Update();  // as shader_gen::Stamp reads it, before the game next runs
+        app::SaveChanged();  // first: the process that makes the disc's records reads the file
+        gpu::shader_record::g_settings_closed.store(true);
     }
     const bool opened_before = was_open;
     was_open = open;
@@ -2009,16 +1975,9 @@ void Draw(double fps) {
     }
 
     // the shader warm-up at work (gpu::shader_record::g_work): a pill at the bottom left, a turning arc and how far
-    // it has come, so a first run's slower frames have a reason on screen. Compiling shows once it has run a second
-    // (a run with everything cached is through before then, and needs no word); finding the disc's shaders, only
-    // ever a first run's, at once
+    // it has come, so a first run's slower frames have a reason on screen
     const auto work = gpu::shader_record::g_work.load();
-    static double work_since = -1.0;
-    if (work == gpu::shader_record::Work::None) work_since = -1.0;
-    else if (work_since < 0.0) work_since = ImGui::GetTime();
-    const bool shown = work == gpu::shader_record::Work::Generating ||
-                       (work != gpu::shader_record::Work::None && ImGui::GetTime() - work_since >= 1.0);
-    if (shown && !quit) {
+    if (work != gpu::shader_record::Work::None && !quit) {
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         const ImVec2 display = ImGui::GetIO().DisplaySize;
         const float font = ImGui::GetFontSize() * 1.1f;
@@ -2248,7 +2207,7 @@ void Draw(double fps) {
                             app::UiAccentColor(int(i), rgb);
                             const ImVec4 color(rgb[0], rgb[1], rgb[2], 1.0f);
                             const ImVec2 p = ImGui::GetCursorScreenPos();
-                            if (ImGui::InvisibleButton("##swatch", ImVec2(size, size))) g_accent = i;
+                            if (ImGui::InvisibleButton("##swatch", ImVec2(size, size), ImGuiButtonFlags_EnableNav)) g_accent = i;
                             ImDrawList* dl = ImGui::GetWindowDrawList();
                             dl->AddRectFilled(p, ImVec2(p.x + size, p.y + size), ImGui::GetColorU32(color), size * 0.25f);
                             if (g_accent == i)
@@ -2297,7 +2256,7 @@ void Draw(double fps) {
                     for (int i = 0; i < kAspects; i++)
                         if (s.aspect == aspects[i]) aspect = i;
                     std::string items;
-                    for (int i = 0; i < kAspects; i++) items += std::string(i ? aspects[i] : T("auto")) + '\0';
+                    for (int i = 0; i < kAspects; i++) items += std::string(i ? aspects[i] : T("monitor")) + '\0';
                     if (aspect < 0) items += s.aspect + '\0', aspect = kAspects;  // a custom W:H from settings.toml
                     items += '\0';
                     if (ImGui::Combo(Beside("aspect_ratio"), &aspect, items.c_str()) && aspect < kAspects) s.aspect = aspects[aspect];
@@ -2338,17 +2297,9 @@ void Draw(double fps) {
                         if (s.renderer != start_renderer) WarningCard("hint_restart_the_game_for_this");
                     }
 
-                    // forced on past the monitor's refresh (app::VsyncForced): shown on and greyed, the setting kept
-                    if (app::VsyncForced(app::Get())) {
-                        bool on = true;
-                        ImGui::BeginDisabled();
-                        Check("v_sync", &on);
-                        ImGui::EndDisabled();
-                        Hint("hint_always_on_while_the_frame", true);
-                    } else {
-                        Check("v_sync", &s.vsync);
-                        Hint("hint_waits_for_the_display_to", true);
-                    }
+                }
+
+                if (Section("tone_and_calibration")) {
                     {
                         // offered once the swap chain found an HDR10 format; kept clickable while on, to turn it off
                         bool can = gpu::HdrAvailable() || s.hdr;
@@ -2361,7 +2312,7 @@ void Draw(double fps) {
                             DisplaySlider("paper_white_nits", &s.hdr_paper_white, app::kPaperWhiteMin,
                                           app::kPaperWhiteMax, app::HdrPaperWhite());
                             Hint("hint_how_bright_white_is_shown", true);
-                            Slider("highlights", &s.hdr_highlights, 0, 100, app::Settings{}.hdr_highlights);
+                            SettingSlider("highlights", &s.hdr_highlights);
                             Hint("hint_makes_the_brightest_parts_of", true);
                             if (s.hdr_highlights) {
                                 DisplaySlider("peak_brightness_nits", &s.hdr_peak, app::kPeakMin, app::kPeakMax,
@@ -2370,64 +2321,18 @@ void Draw(double fps) {
                             }
                         }
                     }
-                    Slider("gamma", &s.gamma, 180, 260, app::Settings{}.gamma, 100);
+                    SettingSlider("gamma", &s.gamma, 100);
                     Hint("hint_higher_darkens_shadows_and_midtones", true);
-                    Slider("brightness", &s.brightness, -20, 20, app::Settings{}.brightness);
+                    SettingSlider("brightness", &s.brightness);
                     Hint("hint_raises_or_lowers_the_black", true);
                     Beside("display_calibration");
                     ImGui::BeginDisabled(D3d11());
                     if (ImGui::Button(T("calibrate_display"))) g_calib_step.store(0);
                     ImGui::EndDisabled();
                     Hint(D3d11() ? NoVulkan() : "hint_test_patterns_for_brightness_and", true);
-                    Check("fps_counter", &g_fps_overlay);
-                    Hint("hint_shows_the_frame_rate_in", true);
                 }
 
-                if (Section("quality")) {
-                    // DLSS: left out on a GPU without it unless already chosen (so it can be turned off), greyed
-                    // out where something can be done about it (the files, a failed start); it sets the render size
-                    // itself, so the render size and FSR 1 step aside while it is on. A renderer without it (4,
-                    // D3D11) draws as if it were off: the setting kept, its rows left out but the box to turn it off
-                    const int dlss_state = gpu::g_dlss_state.load();
-                    bool dlss = s.upscaler == "dlss";
-                    if ((dlss_state != 0 && dlss_state != 4) || dlss) {
-                        ImGui::BeginDisabled(dlss_state != 1 && !dlss);
-                        if (Check("nvidia_dlss", &dlss)) s.upscaler = dlss ? "dlss" : "off";
-                        ImGui::EndDisabled();
-                        Hint(dlss_state == 4   ? NoVulkan()
-                             : dlss_state == 3 ? "hint_the_dlss_files_aren_t"
-                             : dlss_state == 2 ? "hint_dlss_failed_to_start_on"
-                             : dlss_state == 1 ? "hint_dlss_renders_fewer_pixels_and"
-                                               : "hint_dlss_needs_an_nvidia_rtx",
-                             true);
-                    }
-                    if (dlss && dlss_state != 4) {
-                        int quality = int(std::min<uint32_t>(s.upscaler_quality, 4));
-                        if (Segmented("dlss_quality", &quality,
-                                      {"dlaa", "quality", "balanced", "performance", "ultra_performance"}))
-                            s.upscaler_quality = uint32_t(quality);
-                        Hint("hint_how_many_pixels_dlss_renders");
-                        int model = int(std::min<uint32_t>(s.dlss_model, 3));
-                        if (Segmented("dlss_model", &model, {"K", "M", "L", "by_quality"})) s.dlss_model = uint32_t(model);
-                        Hint("hint_k_is_the_lightest_m", true);
-                        Slider("dlss_sharpness", &s.dlss_sharpness, 0, 100, app::Settings{}.dlss_sharpness);
-                        Hint("hint_rcas_sharpening_over_dlss_s", true);
-                        if (s.dlss_sharpness > 0) {
-                            Slider("fur_sharpness", &s.fur_sharpness, 0, 100, app::Settings{}.fur_sharpness);
-                            Hint("hint_how_much_of_fsr_s", true);
-                        }
-                    } else {
-                        Slider("render", &s.render_percent, 25, 200, app::Settings{}.render_percent);
-                        Hint("hint_the_size_the_game_is");
-                        Check("amd_fsr_1", &s.fsr);
-                        Hint("hint_amd_fidelityfx_super_resolution_edge", true);
-                        if (s.fsr) {
-                            Slider("fsr_sharpness", &s.fsr_sharpness, 0, 100, app::Settings{}.fsr_sharpness);
-                            Hint("hint_how_strongly_the_upscaled_picture");
-                            Slider("fur_sharpness", &s.fur_sharpness, 0, 100, app::Settings{}.fur_sharpness);
-                            Hint("hint_how_much_of_fsr_s", true);
-                        }
-                    }
+                if (Section("frame_rate")) {
                     constexpr uint32_t kRates[] = {30, 60, 120, 180, 240};
                     int rate = 0;
                     // past the first rate to reach the monitor's refresh, greyed out (a setting there runs at it)
@@ -2445,6 +2350,17 @@ void Draw(double fps) {
                     ImGui::EndDisabled();
                     Hint(locked ? "hint_can_t_be_changed_during" :
                                   "hint_rates_past_the_monitor_s", true);
+                    // forced on past the monitor's refresh (app::VsyncForced): shown on and greyed, the setting kept
+                    if (app::VsyncForced(app::Get())) {
+                        bool on = true;
+                        ImGui::BeginDisabled();
+                        Check("v_sync", &on);
+                        ImGui::EndDisabled();
+                        Hint("hint_always_on_while_the_frame", true);
+                    } else {
+                        Check("v_sync", &s.vsync);
+                        Hint("hint_waits_for_the_display_to", true);
+                    }
                     // past the monitor's refresh rate with vsync the pictures go one a refresh (VulkanBackend::InStep)
                     // (vsync forced on there)
                     const app::Settings& now = app::Get();
@@ -2457,13 +2373,108 @@ void Draw(double fps) {
                         Hint(D3d11() ? NoVulkan() : "hint_above_the_refresh_rate_lighter", true);
                     }
                     // the pictures between frames fewer while they keep the game from its rate (VulkanBackend::AutoInterp)
-                    if (now.frame_generation > 1) {
+                    if (app::kAdaptiveInterp && now.frame_generation > 1) {
                         ImGui::BeginDisabled(D3d11());
                         Check("adaptive_frame_interpolation", &s.adaptive_interp);
                         ImGui::EndDisabled();
                         Hint(D3d11() ? NoVulkan() : "hint_adaptive_frame_interpolation", true);
                     }
+                    Check("fps_counter", &g_fps_overlay);
+                    Hint("hint_shows_the_frame_rate_in", true);
+                }
 
+                // the picture's size and what rebuilds it; hoisted so the quality section sees what runs even folded
+                const int dlss_state = gpu::g_dlss_state.load();
+                const int fsr3_state = gpu::g_fsr3_state.load();
+                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.fsr ? 1 : 0;
+                bool dlss = pick == 3;
+                bool fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
+                if (Section("upscaling_and_sharpening")) {
+                    // Upscaling, one setting: none, FSR 1.0 (app::Settings::fsr, over the render size), or FSR 3.1 or
+                    // DLSS (app::Settings::upscaler), which set the render size themselves. A choice the GPU or
+                    // renderer can't run is greyed out unless it is the one chosen (so it can be left); a renderer
+                    // without either (D3D11, OpenGL) draws as if none were chosen, the setting kept, their rows left
+                    // out. The hint says what the choice does, or why it can't
+                    const uint32_t greyed = (pick != 3 && dlss_state != 1 ? 8u : 0u) |
+                                            (pick != 2 && (fsr3_state != 1 || D3d11()) ? 4u : 0u);
+                    if (Segmented("upscaling", &pick,
+                                  {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"}, greyed)) {
+                        s.upscaler = pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
+                        s.fsr = pick == 1;
+                    }
+                    const char* why = nullptr;
+                    if (pick == 3)
+                        why = dlss_state == 4   ? NoVulkan()
+                              : dlss_state == 3 ? "hint_the_dlss_files_aren_t"
+                              : dlss_state == 2 ? "hint_dlss_failed_to_start_on"
+                              : dlss_state == 1 ? "hint_dlss_renders_fewer_pixels_and"
+                                                : "hint_dlss_needs_an_nvidia_rtx";
+                    else if (pick == 2)
+                        why = D3d11()             ? NoVulkan()
+                              : fsr3_state == 2   ? "hint_fsr_3_failed_to_start"
+                              : fsr3_state == 1   ? "hint_dlss_renders_fewer_pixels_and"
+                                                  : "hint_fsr_3_needs_more_of_the_gpu";
+                    else if (pick == 1)
+                        why = "hint_amd_fidelityfx_super_resolution_edge";
+                    else
+                        why = dlss_state == 3   ? "hint_the_dlss_files_aren_t"
+                              : dlss_state == 2 ? "hint_dlss_failed_to_start_on"
+                                                : "hint_upscaling_none";
+                    Hint(why, true);
+                    dlss = pick == 3;
+                    fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
+                    if (fsr3_runs) {
+                        int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
+                        if (Segmented("fsr3_quality", &quality,
+                                      {"native_aa", "quality", "balanced", "performance", "ultra_performance", "custom"}))
+                            s.upscaler_quality = uint32_t(quality);
+                        Hint("hint_how_many_pixels_fsr_3_renders", quality != 5);
+                        if (quality == 5) {  // Custom: the render size's share, past the modes' too
+                            SettingSlider("render", &s.upscaler_percent);
+                            Hint("hint_the_size_the_game_is", true);
+                        }
+                        SettingSlider("dlss_sharpness", &s.dlss_sharpness);
+                        Hint("hint_rcas_sharpening_over_fsr_3", true);
+                        if (s.dlss_sharpness > 0) {
+                            SettingSlider("fur_sharpness", &s.fur_sharpness);
+                            Hint("hint_how_much_of_fsr_s", true);
+                        }
+                    } else if (dlss && dlss_state != 4) {
+                        int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
+                        if (Segmented("dlss_quality", &quality,
+                                      {"dlaa", "quality", "balanced", "performance", "ultra_performance", "custom"}))
+                            s.upscaler_quality = uint32_t(quality);
+                        Hint("hint_how_many_pixels_dlss_renders", quality != 5);
+                        if (quality == 5) {  // Custom: the render size's share, past the modes' too
+                            SettingSlider("render", &s.upscaler_percent);
+                            Hint("hint_the_size_the_game_is", true);
+                        }
+                        // Transformer or CNN, the one the GPU fits marked; left alone, the setting follows it
+                        const bool fits = gpu::g_dlss_transformer_fits.load();
+                        int model = gpu::DlssCnn(s.dlss_network) ? 1 : 0;
+                        if (Segmented("dlss_model", &model,
+                                      {fits ? "transformer_recommended" : "transformer", fits ? "cnn" : "cnn_recommended"}))
+                            s.dlss_network = uint32_t(model) + 1;
+                        Hint("hint_dlss_model", true);
+                        SettingSlider("dlss_sharpness", &s.dlss_sharpness);
+                        Hint("hint_rcas_sharpening_over_dlss_s", true);
+                        if (s.dlss_sharpness > 0) {
+                            SettingSlider("fur_sharpness", &s.fur_sharpness);
+                            Hint("hint_how_much_of_fsr_s", true);
+                        }
+                    } else {
+                        SettingSlider("render", &s.render_percent);
+                        Hint("hint_the_size_the_game_is", pick != 1);
+                        if (pick == 1) {
+                            SettingSlider("fsr_sharpness", &s.fsr_sharpness);
+                            Hint("hint_how_strongly_the_upscaled_picture");
+                            SettingSlider("fur_sharpness", &s.fur_sharpness);
+                            Hint("hint_how_much_of_fsr_s", true);
+                        }
+                    }
+                }
+
+                if (Section("quality")) {
                     constexpr uint32_t kAniso[] = {0, 2, 4, 8, 16};
                     int aniso = 0;
                     for (int i = 0; i < 5; i++)
@@ -2476,43 +2487,49 @@ void Draw(double fps) {
                     constexpr uint32_t kAa[] = {0, 1, 2, 4, 8};  // 0 off, 1 SMAA, else MSAA samples
                     // DLSS anti-aliases the picture itself: the choice is kept for when it is off
                     int aa = s.smaa ? 1 : s.msaa >= 8 ? 4 : s.msaa >= 4 ? 3 : s.msaa >= 2 ? 2 : 0;
-                    ImGui::BeginDisabled(dlss);
+                    ImGui::BeginDisabled(dlss || fsr3_runs);
                     if (Segmented("anti_aliasing", &aa, {"off", "SMAA", "MSAA 2x", "MSAA 4x", "MSAA 8x"})) {
                         s.smaa = aa == 1;
                         s.msaa = aa >= 2 ? kAa[aa] : 1;
                     }
                     ImGui::EndDisabled();
-                    Hint(dlss ? "hint_dlss_anti_aliases_the_picture" : "hint_smooths_jagged_edges_smaa_is", true);
+                    Hint(fsr3_runs ? "hint_fsr_3_anti_aliases_the_picture"
+                         : dlss    ? "hint_dlss_anti_aliases_the_picture"
+                                   : "hint_smooths_jagged_edges_smaa_is",
+                         true);
                 }
 
                 if (Section("post_processing")) {
                     Check("vignette", &vignette::g_on);
                     Hint("hint_the_game_s_darkened_screen", true);
-                    Slider("film_grain", &s.film_grain, 0, 100, app::Settings{}.film_grain);
+                    SettingSlider("film_grain", &s.film_grain);
                     Hint("hint_adds_a_fine_noise_over");
-                    Slider("chromatic_aberration", &s.chromatic_aberration, 0, 100, app::Settings{}.chromatic_aberration);
+                    SettingSlider("chromatic_aberration", &s.chromatic_aberration);
                     Hint("hint_splits_colors_apart_toward_the");
-                    Slider("ambient_occlusion", &s.ambient_occlusion, 0, 100, app::Settings{}.ambient_occlusion);
+                    SettingSlider("ambient_occlusion", &s.ambient_occlusion);
                     Hint("hint_darkens_creases_and_corners_where");
                     if (s.ambient_occlusion) {
-                        Slider("ambient_occlusion_reach", &s.ambient_occlusion_radius, 5, 200,
-                               app::Settings{}.ambient_occlusion_radius);
+                        SettingSlider("ambient_occlusion_reach", &s.ambient_occlusion_radius);
                         Hint("hint_how_far_from_a_surface");
                     }
-                    Slider("motion_blur", &s.motion_blur, 0, 100, app::Settings{}.motion_blur);
+                    SettingSlider("motion_blur", &s.motion_blur);
                     Hint("hint_blurs_the_picture_as_the");
                 }
 
                 if (Section("lighting")) {
                     Check("per_pixel_lighting", &lighting::g_per_pixel);
                     Hint("hint_smoother_light_and_shadows_on", true);
+                    if (lighting::g_per_pixel) {
+                        SettingSlider("rim_light", &lighting::g_rim);
+                        Hint("hint_lights_the_edges_of_characters");
+                    }
                     const bool smoother = gpu::g_lightmap_smoothing.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(!smoother);
                     Check("smooth_baked_shadows", &s.smooth_lightmaps);
                     ImGui::EndDisabled();
                     Hint(D3d11() ? NoVulkan() : "hint_straightens_the_jagged_edges_of", true);
                     if (s.smooth_lightmaps && smoother) {
-                        Slider("baked_shadow_smoothing", &s.lightmap_smoothing, 1, 10, app::Settings{}.lightmap_smoothing);
+                        SettingSlider("baked_shadow_smoothing", &s.lightmap_smoothing);
                         Hint("hint_how_far_along_an_edge", true);
                         constexpr uint32_t kSizes[] = {256, 512, 1024, 2048};
                         int size = 1;
@@ -2528,19 +2545,12 @@ void Draw(double fps) {
                 }
 
                 if (Section("fur")) {
-                    // kept in settings.toml as fur_strands (Super) and fur_shading (the legacy shading, Vanilla only): super
-                    // fur lights its strands its own way (and takes the draws first anyway)
+                    // kept in settings.toml as fur_strands (Super)
                     int fur_tech = fur::g_strands ? 1 : 0;
                     if (Segmented("fur_tech", &fur_tech, {"vanilla", "super"})) {
                         fur::g_strands = fur_tech == 1;
-                        if (fur::g_strands) fur::g_shading = false;
                     }
-                    if (fur::g_strands) fur::g_shading = false;
                     Hint("hint_vanilla_keeps_the_game_s");
-                    if (!fur::g_strands) {
-                        Check("improved_fur_shading", &fur::g_shading);
-                        Hint("hint_makes_fur_look_more_voluminous", true);
-                    }
                     // the per-model presets stay out of sight until asked for (not saved: closed on each start)
                     static bool customize_fur = false;
                     if (fur::g_strands) {
@@ -2644,8 +2654,12 @@ void Draw(double fps) {
                 }
 
                 if (Section("detail")) {
-                    Check("force_max_character", &characters::g_max_lod);
-                    Hint("hint_characters_keep_their_full_model", true);
+                    // one choice for the two settings (each kept in settings.toml as its own; full models with
+                    // the console's animation, settable there, shows as the last)
+                    int distant = characters::g_max_lod ? 2 : characters::g_smooth_animation ? 1 : 0;
+                    if (Segmented("far_characters", &distant, {"original", "smooth_animation", "animation_and_model"}))
+                        characters::g_smooth_animation = distant >= 1, characters::g_max_lod = distant == 2;
+                    Hint("hint_far_characters", true);
                     Check("detailed_multiplayer_characters", &characters::g_menu_models);
                     Hint("hint_multiplayer_classes_use_their_more", true);
                     // one choice for the three grass settings (each still kept in settings.toml as its own)
@@ -2656,15 +2670,20 @@ void Draw(double fps) {
                     Hint("hint_water_ripples_and_makes_waves", true);
                     Check("floor_depth_of", &reflection::g_floor_depth);
                     Hint("hint_fixes_the_blur_on_shiny", true);
+                    // the redrawn pictures are bound by the Vulkan renderer alone (gpu::Replacement)
+                    ImGui::BeginDisabled(D3d11());
+                    Check("redrawn_hud", &hud_art::g_on);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
                 }
                 end_tab();
             }
 
             if (tab("tweaks")) {
                 if (Section("camera")) {
-                    Slider("field_of_view", &display::g_fov, display::kFovMin, display::kFovMax, display::kFov);
+                    SettingSlider("field_of_view", &display::g_fov);
                     Hint("hint_how_wide_the_view_is");
-                    Slider("extra_look_up", &display::g_look_up, 0, display::kLookUpMax, 0);
+                    SettingSlider("extra_look_up", &display::g_look_up);
                     Hint("hint_lets_the_third_person_camera");
                 }
 
@@ -2682,8 +2701,17 @@ void Draw(double fps) {
                 }
 
                 if (Section("fonts")) {
-                    FontRow("title_font", game_fonts::kTitle, "hint_the_big_titles_of_the");
-                    FontRow("text_font", game_fonts::kText, "hint_the_text_of_the_menus");
+                    ImGui::BeginDisabled(D3d11());
+                    Check("hq_title_font", &game_fonts::g_title);
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : "hint_hq_title_font", true);
+                    // off and greyed out without Trebuchet, the setting kept
+                    const bool installed = game_fonts::TextInstalled();
+                    bool text = installed && game_fonts::g_text;
+                    ImGui::BeginDisabled(D3d11() || !installed);
+                    if (Check("hq_text_font", &text)) game_fonts::g_text = text;
+                    ImGui::EndDisabled();
+                    Hint(D3d11() ? NoVulkan() : installed ? "hint_hq_text_font" : "hint_trebuchet_missing", true);
                 }
 
                 if (Section("gameplay")) {
@@ -2691,10 +2719,17 @@ void Draw(double fps) {
                     Hint("hint_hold_any_button_but_pause", true);
                     Check("speech_bubbles_in", &cutscenes::g_english_bubbles);
                     Hint("hint_conker_s_monologues_on_the", true);
-                    Check("speech_subtitles", &subtitles::g_on);
-                    Hint("hint_what_characters_say_and_think", true);
-                    Check("redrawn_bubbles", &subtitles::g_redraw);
-                    Hint("hint_redrawn_bubbles", true);
+                    // one of three: the game's bubbles, the runtime's (redrawn_bubbles) or subtitles (speech_subtitles,
+                    // which comes first where an older settings file has both)
+                    int speech = subtitles::g_on ? 2 : subtitles::g_redraw ? 1 : 0;
+                    if (Segmented("speech", &speech, {"game_bubbles", "redrawn_bubbles", "subtitles"})) {
+                        subtitles::g_on = speech == 2;
+                        subtitles::g_redraw = speech == 1;
+                    }
+                    Hint(speech == 2   ? "hint_what_characters_say_and_think"
+                         : speech == 1 ? "hint_redrawn_bubbles"
+                                       : "hint_game_bubbles",
+                         true);
                     Check("fade_instead_of", &loading::g_fade);
                     Hint("hint_loads_fade_to_black_and", true);
                     Check("rope_physics", &rope::g_physics);
@@ -2705,7 +2740,7 @@ void Draw(double fps) {
 
             if (tab("audio")) {
                 if (Section("general")) {
-                    Slider("volume", &s.volume, 0, 100, app::Settings{}.volume);
+                    SettingSlider("volume", &s.volume);
                     {
                         static std::vector<audio::Device> devices;
                         if (devices.empty() || ImGui::IsWindowAppearing()) devices = audio::Devices();
@@ -2745,7 +2780,6 @@ void Draw(double fps) {
                 // the mixer's choices, where how the console sounds isn't settled
                 if (Section("mix", true, false)) {
                     {
-                        const app::Settings def{};
                         // a warning card, not a dimmed hint: it is the first thing to read in this section
                         WarningCard("hint_if_the_game_already_sounds");
                         ImGui::BeginDisabled(s.surround);
@@ -2756,7 +2790,7 @@ void Draw(double fps) {
                         Check("subwoofer_in_stereo", &s.stereo_sub);
                         Hint("hint_folds_the_subwoofer_channel_into", true);
                         ImGui::EndDisabled();
-                        Slider("reverb", &s.reverb, 0, 200, def.reverb);
+                        SettingSlider("reverb", &s.reverb);
                         Hint("hint_the_room_echo_in_caves");
                         int resampler = int(std::min<uint32_t>(s.resampler, 2));
                         if (Segmented("resampling", &resampler, {"linear", "cubic", "sinc"}))
@@ -2779,28 +2813,14 @@ void Draw(double fps) {
                         Check("soft_clipping", &s.soft_clip);
                         Hint("hint_when_the_mix_gets_too", true);
                         // every Mix setting back to its default; greyed out while they already are
-                        const bool same = s.stereo_full_backs == def.stereo_full_backs && s.stereo_sub == def.stereo_sub &&
-                                          s.reverb == def.reverb && s.crosstalk == def.crosstalk &&
-                                          s.doppler == def.doppler && s.distance_filters == def.distance_filters &&
-                                          s.resampler == def.resampler && s.voice_headroom == def.voice_headroom &&
-                                          s.soft_clip == def.soft_clip && s.envelopes == def.envelopes &&
-                                          s.lfo == def.lfo && s.voice_filters == def.voice_filters;
+                        bool same = true;
+                        for (const app::Setting& setting : app::kGame.settings())
+                            if (setting.mix) same = same && setting.IsDefault();
                         ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.75f));
                         ImGui::BeginDisabled(same);
-                        if (ImGui::Button(T("reset_mix_to"))) {
-                            s.stereo_full_backs = def.stereo_full_backs;
-                            s.stereo_sub = def.stereo_sub;
-                            s.reverb = def.reverb;
-                            s.crosstalk = def.crosstalk;
-                            s.doppler = def.doppler;
-                            s.distance_filters = def.distance_filters;
-                            s.resampler = def.resampler;
-                            s.voice_headroom = def.voice_headroom;
-                            s.soft_clip = def.soft_clip;
-                            s.envelopes = def.envelopes;
-                            s.lfo = def.lfo;
-                            s.voice_filters = def.voice_filters;
-                        }
+                        if (ImGui::Button(T("reset_mix_to")))
+                            for (const app::Setting& setting : app::kGame.settings())
+                                if (setting.mix) setting.Set(setting.def);
                         ImGui::EndDisabled();
                     }
                 }
@@ -2811,11 +2831,11 @@ void Draw(double fps) {
                 // whose controls: a card of its own above the sections, not a second row of tabs
                 if (Section("player", false)) {
                     {
+                        // players 3 and 4 are left out: the game doesn't use them
                         // Segmented takes names it can keep for the frame
-                        char names[input::kPorts][64];
-                        for (int p = 0; p < input::kPorts; p++) std::snprintf(names[p], sizeof names[p], T("player_d"), p + 1);
-                        static_assert(input::kPorts == 4, "the segments below are one per port");
-                        Segmented("player", &g_player_now, {names[0], names[1], names[2], names[3]});
+                        char names[2][64];
+                        for (int p = 0; p < 2; p++) std::snprintf(names[p], sizeof names[p], T("player_d"), p + 1);
+                        Segmented("player", &g_player_now, {names[0], names[1]});
                     }
                 }
                 const int p = g_player_now;
@@ -2885,6 +2905,8 @@ void Draw(double fps) {
                     Hint("hint_in_a_match_other_players", true);
                     Check("medgun_beam", &medbeam::g_enabled);
                     Hint("hint_a_beam_joins_a_medgun", true);
+                    Check("sharp_drone_view", &display::g_sharp_drone);
+                    Hint("hint_the_sneeker_drone_s_view", true);
                     int team = int(std::min<uint32_t>(display::g_team_colors, display::kTeamBlueOrange));
                     if (Segmented("team_colors", &team, {"green_red", "blue_orange"}))
                         display::g_team_colors = uint32_t(team);
@@ -3104,13 +3126,36 @@ void Draw(double fps) {
 
 bool Welcome() {
     MenuStyle();
+    bool back = false;  // B or Esc, pressed this frame
     {
         Buttons drive;
         for (int port = 0; port < input::kPorts; port++) drive.Add(ReadPad(port));
         FeedNav(drive);
+        static bool b_was = false;
+        back = (drive.b && !b_was) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+        b_was = drive.b;
     }
     app::Settings& s = app::Get();
-    static int preset = presets::kModern;
+    static constexpr uint32_t kRates[] = {30, 60, 120, 180, 240};
+    static int preset = presets::kHigh;
+    static int rate = -1, shape = 0, hud = 1, fur_tech = 0;
+    if (rate < 0) {
+        const uint32_t now_rate = std::min(display::g_frame_rate, display::MostFrameRate());
+        rate = 0;
+        for (int i = 0; i < int(std::size(kRates)); i++)
+            if (kRates[i] == now_rate) rate = i;
+    }
+    // the display calibration in the screen's place until Done, B or Esc
+    static bool calibrated = false;
+    if (g_calib_step.load() >= 0) {
+        if (!back) {
+            DrawCalibration(s);
+            calibrated = true;
+            return false;
+        }
+        g_calib_step.store(-1);
+    }
+    gpu::g_calibrate.store(0, std::memory_order_relaxed);
     // in as the window opens, out after Start; done once out
     static double shown_at = -1.0, start_at = -1.0;
     const double now = ImGui::GetTime();
@@ -3135,7 +3180,7 @@ bool Welcome() {
     const float width = std::min(std::max(display.x * 0.42f, font * 34.0f), display.x - margin * 2.0f);
     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, display.y - margin * 2.0f));
-    if (first) ImGui::SetNextWindowFocus();
+    if (first || std::exchange(calibrated, false)) ImGui::SetNextWindowFocus();
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(base.WindowPadding.x * 2.5f, base.WindowPadding.y * 2.5f));
     if (ImGui::Begin("##welcome", nullptr,
@@ -3176,10 +3221,41 @@ bool Welcome() {
         }
         gap(0.8f);
 
-        heading("graphics");
+        heading("graphics_quality");
         Segmented("##preset", &preset,
-                  {presets::Name(presets::kNostalgic), presets::Name(presets::kModern), presets::Name(presets::kEnhanced)});
-        Hint(presets::Description(preset));
+                  {presets::Name(presets::kLow), presets::Name(presets::kMedium), presets::Name(presets::kHigh),
+                   presets::Name(presets::kUltra)});
+        gap(0.8f);
+
+        heading("fur_tech");
+        Segmented("##fur", &fur_tech, {"vanilla", "super"});
+        Hint("hint_vanilla_keeps_the_game_s");
+        gap(0.8f);
+
+        heading("frame_rate");
+        {
+            // past the first rate to reach the monitor's refresh, greyed out (as in the settings menu)
+            const uint32_t most = display::MostFrameRate();
+            uint32_t off = 0;
+            for (int i = 0; i < int(std::size(kRates)); i++)
+                if (kRates[i] > most) off |= 1u << i;
+            Segmented("##rate", &rate, {"30_original", " 60", " 120", " 180", " 240"}, off);
+        }
+        gap(0.8f);
+
+        heading("aspect_ratio");
+        Segmented("##shape", &shape, {"fill_the_screen", "4_3_original"});
+        gap(0.8f);
+
+        heading("hud_and_text");
+        Segmented("##hud", &hud, {"original", "enhanced"});
+        Hint("hint_enhanced_redraws_the_hud");
+        gap(0.8f);
+
+        heading("display_calibration");
+        ImGui::BeginDisabled(D3d11());
+        if (ImGui::Button(T("calibrate_display"), ImVec2(-FLT_MIN, 0.0f)) && start_at < 0.0) g_calib_step.store(0);
+        ImGui::EndDisabled();
         gap(1.2f);
 
         // Start, the row's width, in the accent
@@ -3190,6 +3266,12 @@ bool Welcome() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // its lines are drawn below, as the segments' track has
         if (ImGui::Button(T("start"), ImVec2(-FLT_MIN, std::round(ImGui::GetFrameHeight() * 1.3f))) && start_at < 0.0) {
             presets::Apply(preset);
+            display::SetFrameRate(std::min(kRates[rate], display::MostFrameRate()));
+            s.aspect = shape == 1 ? "4:3" : "auto";
+            fur::g_strands = fur_tech == 1;
+            hud_art::g_on = game_fonts::g_title = game_fonts::g_text = subtitles::g_redraw = hud == 1;
+            // High with super fur takes the cheaper anti-aliasing
+            if (preset == presets::kHigh && fur::g_strands) s.smaa = true, s.msaa = 1;
             start_at = now;
         }
         ImGui::PopStyleVar();
@@ -3197,6 +3279,10 @@ bool Welcome() {
             DrawFrame(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
                       ImGui::GetStyle().FrameRounding, fade, 0, 0.0f, 200.0f, 55.0f);
         ImGui::PopStyleColor(3);
+        // out without settings saved: the screen shows again on the next launch
+        PushDangerButton();
+        if (ImGui::Button(T("quit_game"), ImVec2(-FLT_MIN, 0.0f)) && start_at < 0.0) app::Quit();
+        PopDangerButton();
         ImGui::PopStyleVar(2);
         DrawWindowFrame(fade);
     }
@@ -3318,10 +3404,10 @@ void SwallowEsc() { g_esc_swallow.store(true); }
 
 namespace ui {
 
-bool g_fps_overlay = false;
-uint32_t g_accent = 4;  // orange
-bool g_menu_resizable = false;
-bool g_decorations = true;
+bool g_fps_overlay;
+uint32_t g_accent;  // orange
+bool g_menu_resizable;
+bool g_decorations;
 
 void Draw(double) {}
 

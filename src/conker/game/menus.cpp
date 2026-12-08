@@ -30,6 +30,7 @@
 #include "common/display.h"
 #include "common/game_fonts.h"
 #include "common/gamepad.h"
+#include "common/hud_art.h"
 #include "common/keyboard.h"
 #include "common/menus.h"
 #include "common/subtitles.h"
@@ -104,8 +105,8 @@ X86_FUNC(sub_00236030) {
 // (0x1F9E60: no button and every stick axis within 20) it adds the frame's seconds ([0x7FA21C]) to [0x8756A8], and
 // past 120 (0x648EA0) puts the frontend in state 0x10 ([0x776574]), which plays frontend\attract.xmv (0x1F9F80), and
 // returns 1. menus::g_attract off: the timer stays at 0 and it returns 0, so the menu waits however long it is left.
-bool menus::g_attract = true;
-bool menus::g_skip_intro = false;
+bool menus::g_attract;
+bool menus::g_skip_intro;
 namespace {
 bool g_booted = false;  // the main menu has run: the launch movies are behind
 }
@@ -504,7 +505,7 @@ void ConkerPanelQuad(X86Context& ctx, uint8_t* base) {
 // flicker that waves across the strips. Its call at 0x216D4D passes 0x10 (pushed at 0x216CDA), which leaves the text
 // at about a fifth over the menu behind; the menu's title, the other call (0x20E526), passes 0x40 and reads.
 // [[hook]] before 0x216D4D: the hints' alpha the title's, with menus::g_bright_hints
-bool menus::g_bright_hints = true;
+bool menus::g_bright_hints;
 void ConkerPageHintAlpha(X86Context& ctx, uint8_t* base) {
     (void)base;
     if (!menus::g_bright_hints) return;
@@ -706,10 +707,18 @@ void ConkerTriggerIconDone(X86Context& ctx, uint8_t* base) {
     g_trigger_icon = -1;
 }
 
+// [[hook]] at 0x15D59D, 0x15D280's DrawVerticesUP of a screen quad (redrawn HUD art: vertexSight's among them): 48-byte vertices, the
+// texture coordinates the sight's stage reads at 16
+void ConkerScreenQuadDraw(X86Context& ctx, uint8_t* base) {
+    (void)base;
+    hud_art::QuadDraw(ctx, 16);
+}
+
 // [[hook]] before each of the sprite routines' DrawVerticesUP calls (kSpriteDraws in game.toml): a button's icon, while
 // the pause screen is up
 void ConkerSpriteDraw(X86Context& ctx, uint8_t* base) {
     (void)base;
+    hud_art::QuadDraw(ctx, -1);  // before the mouse's part reads the vertices
     const int64_t now = NowUs();
     const int page = menus::KeyPage();
     if (page < 0) return;
@@ -785,6 +794,7 @@ constexpr PanelIcon kPanelIcons[] = {
 constexpr float kTriggerKey = 0.6f;  // the trigger's key, of its box's side
 int g_hud_port = -1;             // whose HUD 0x1C7C60 draws, -1 outside it. Game thread
 uint32_t g_trigger_texture = 0;  // the trigger's box's own texture, while its key's sprite stands in
+uint32_t g_art_texture = 0;      // a quad's own texture, while redrawn art's larger picture stands in
 uint32_t g_corners = 0;          // a panel key's four corners in guest memory
 uint32_t g_trigger_corners = 0;  // the trigger key's
 
@@ -822,8 +832,10 @@ void menus::HudPlayer(uint32_t hud) {
     if (port < input::kPorts) g_hud_port = port;
 }
 
-// [[hook]] at 0x1CB031, 0x1CAD90 about to draw its quad (its texture set): the trigger's box as its key
+// [[hook]] at 0x1CB031, 0x1CAD90 about to draw its quad (its texture set): redrawn HUD art larger than its square drawn
+// so (hud_art::HudQuad), or the trigger's box as its key
 void ConkerHudQuad(X86Context& ctx, uint8_t* base) {
+    if ((g_art_texture = hud_art::HudQuad(ctx))) return;
     if (g_hud_port < 0 || R32(ctx.esp + 8) != kTriggerQuad) return;
     const uint32_t key = prompts::ButtonIcon(g_hud_port, keyboard::kButtonLT);
     if (!key) return;
@@ -839,9 +851,15 @@ void ConkerHudQuad(X86Context& ctx, uint8_t* base) {
 }
 
 // [[hook]] at 0x1CB052, 0x1CAD90's quad drawn (its corners still pushed, ebx the color, esi the texture): the trigger's
-// texture back, or a panel piece's key over its icon
+// texture back (or the redrawn art's), or a panel piece's key over its icon
 void ConkerHudQuadDrawn(X86Context& ctx, uint8_t* base) {
     const uint32_t eax = ctx.eax, ebx = ctx.ebx;
+    if (g_art_texture) {
+        SetTexture(ctx, g_art_texture);
+        g_art_texture = 0;
+        ctx.eax = eax;
+        return;
+    }
     if (g_trigger_texture) {
         SetTexture(ctx, g_trigger_texture);
         g_trigger_texture = 0;
@@ -1400,7 +1418,11 @@ bool CursorInFrame(float& x, float& y, float& wx, float& wy, float& bw, float& b
     const float vw = std::min(ww, wh * aspect), vh = vw / aspect;
     x = (wx - (ww - vw) / 2) / vw * bw;
     y = (wy - (wh - vh) / 2) / vh * bh;
-    return x >= 0 && y >= 0 && x < bw && y < bh;
+    const bool in = x >= 0 && y >= 0 && x < bw && y < bh;
+    // a match's pause menu is drawn 4:3 in the middle: the point on the frame the title drew
+    if (const float wider = aspect * 0.75f; wider >= 1.01f && display::MatchPauseCentred())
+        x = (x - bw / 2) * wider + bw / 2;
+    return in;
 }
 
 // the point in the panel's texture, in its units around its middle with y down the screen: through the quad under it,
@@ -1538,6 +1560,15 @@ void menus::Pad(int port, input::Pad& pad) {
     // a frontend screen with none of those (the multiplayer character choice's army and class carousels): the wheel
     // steps it up or down as the d-pad does, and nothing else
     const bool wheel_only = !list && !pub && !pause && warp::Frontend();
+    // ... except on the class carousel (the port's stage [0x862D32 + port] 1, 0x28EBD0), which steps left or right
+    // (its presses' bits 4 and 8) and takes A to pick the class: there the wheel steps it left or right, a left click
+    // presses A, and the mouse's motion does nothing
+    constexpr uint32_t kCharStage = 0x862D32;
+    const uint8_t char_stage = mem::Base()[kCharStage + uint32_t(port)];
+    const bool carousel = wheel_only && char_stage == 1;
+    // ... and the team roster after it (stage 3, the class picked), whose Ready is A too (Space): a left click
+    // presses A there as well
+    const bool roster = wheel_only && char_stage == 3;
     // the on-screen keyboard over a list takes the mouse itself (sub_002563E0)
     if (ui::Open() || app::Background() || Typing() || (!list && !pub && !pause && !wheel_only)) {
         p = {};
@@ -1616,7 +1647,7 @@ void menus::Pad(int port, input::Pad& pad) {
         g_wheel.fetch_sub(w > 0 ? kNotch : -kNotch);
         p.target = -1, p.pick = false;
         p.press = chapter_step > 0 ? uint16_t(chapter_step)
-                  : pub            ? (w > 0 ? kPadLeft : kPadRight)
+                  : pub || carousel ? (w > 0 ? kPadLeft : kPadRight)
                                    : w > 0 ? kPadUp : kPadDown;
         p.from = -1;  // a step past the end is no reason to stop anything
         p.press_us = now;
@@ -1628,15 +1659,30 @@ void menus::Pad(int port, input::Pad& pad) {
     if (!wheel_only) p.drag_y = -1, p.drag = 0;
     if (wheel_only) {
         constexpr float kDragStep = 40.0f, kDragKept = 2.0f;
-        p.button = app::KeyDown(1);
+        const bool button = app::KeyDown(1), clicked = button && !p.button;
+        p.button = button;
         float x, y, wx, wy, bw = 640, bh = 480;
-        if (!CursorInFrame(x, y, wx, wy, bw, bh) || bh <= 0) {
+        if (!CursorInFrame(x, y, wx, wy, bw, bh) || bh <= 0 || bw <= 0) {
             p.drag_y = -1, p.drag = 0;
             return;
         }
-        if (p.drag_y >= 0)
-            p.drag = std::clamp(p.drag + (y - p.drag_y) * 480.0f / bh, -kDragStep * kDragKept, kDragStep * kDragKept);
-        p.drag_y = y;
+        if (clicked && TraceMouse()) LOGR("menu mouse: frontend click at %.1f,%.1f, stage %u", x, y, char_stage);
+        if ((carousel || roster) && clicked) {
+            if (TraceMouse()) LOGR("menu mouse: %s click, A", carousel ? "class carousel" : "roster");
+            p.drag_y = -1, p.drag = 0;
+            p.target = -1, p.pick = false;
+            p.face = 0;
+            p.press_us = now;
+            pad.analog[0] = 0xFF;
+            return;
+        }
+        if (carousel) {
+            p.drag_y = -1, p.drag = 0;
+            return;
+        }
+        const float at = y * 480.0f / bh;
+        if (p.drag_y >= 0) p.drag = std::clamp(p.drag + at - p.drag_y, -kDragStep * kDragKept, kDragStep * kDragKept);
+        p.drag_y = at;
         if (std::abs(p.drag) < kDragStep) return;
         p.press = p.drag > 0 ? kPadDown : kPadUp;
         p.drag -= p.drag > 0 ? kDragStep : -kDragStep;

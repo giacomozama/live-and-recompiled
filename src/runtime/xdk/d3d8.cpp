@@ -673,6 +673,8 @@ void GuestStack(std::array<uint32_t, 10>& out) {
 
 std::vector<std::pair<uint32_t, uint8_t>> g_hud_scopes;  // d3d::HudScope's, outermost first
 
+bool g_outlines_again = false;  // d3d::OutlinesAgain, for the next draw's tag (TagOfDraw)
+
 gpu::interp::Tag TagOfDraw() {
     gpu::interp::Tag t;
     t.caller = g_lod_caller;
@@ -685,6 +687,7 @@ gpu::interp::Tag TagOfDraw() {
     for (size_t i = 0; i < t.hud.size() && i < g_hud_scopes.size(); i++)
         t.hud[i] = g_hud_scopes[g_hud_scopes.size() - 1 - i].first;
     if (!g_hud_scopes.empty()) t.hud_mode = g_hud_scopes.back().second;
+    t.outlines = std::exchange(g_outlines_again, false);
     if (!g_tag.piece) return t;
     uint64_t key = (uint64_t(g_tag.object) << 32 | g_tag.piece) * 0x9E3779B97F4A7C15ull;
     if (g_tag.group) {
@@ -738,6 +741,17 @@ void HudNote(const char* text) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     if (g_backend) g_backend->Note(text);
+}
+
+void PausePicture(bool keep, bool shown) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // the commands pushed so far come before it
+    if (g_backend) g_backend->PausePicture(keep, SurfaceOf(Dev(kDevBackBuffer)), shown);
+}
+
+bool PausePictures() {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    return g_backend && g_backend->PausePictures();
 }
 
 DrawTag SetDrawTag(DrawTag tag) {
@@ -1063,6 +1077,12 @@ void d3d::OpaqueDraws(bool on) {
     g_opaque = on;
 }
 
+void d3d::OutlinesAgain() {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    g_outlines_again = true;
+}
+
 void d3d::OutlineMark(uint8_t mark) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
@@ -1178,7 +1198,6 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface2, 0) {
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
     x86_profile_frame();
-    app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
     // anything drawn over it right after
     if (app::HandingOver() && g_presents >= 2) {
@@ -1849,6 +1868,11 @@ void BackendDraw(uint32_t prim, uint32_t start, uint32_t count, const uint8_t* i
         c.draws++;
         c.verts += count;
     }
+    // XBE_SKIP_LABEL=NAME: the draws under that label (as the perf labelled line names it) left out, to weigh them
+    static const char* const skip_label = diag::Env("XBE_SKIP_LABEL");
+    if (skip_label && *skip_label && g_tag.label &&
+        strncmp(reinterpret_cast<const char*>(HostPtr(g_tag.label)), skip_label, 0x48) == 0)
+        return;
     struct Untag {
         ~Untag() { gpu::interp::g_draw_tag = {}; }
     } untag;

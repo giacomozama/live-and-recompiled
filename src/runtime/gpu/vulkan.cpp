@@ -25,6 +25,7 @@
 
 #include "gpu/dlss.h"
 #include "gpu/dxgi_formats.h"
+#include "gpu/fsr3.h"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <map>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -142,6 +144,11 @@ constexpr uint32_t kBindTex = 2;
 constexpr uint32_t kBindSampler = 8;
 constexpr uint32_t kBindViews = kBindSampler - kBindTex;
 constexpr uint32_t kBindings = 14;
+// past them, for a constants run's vertex shader alone (RunConstantsHlsl): its draws' registers and each vertex's draw,
+// pushed as the run is drawn (FlushRun); the draws' pushes (PushRaw) leave them as they were
+constexpr uint32_t kBindRunRegs = 14;
+constexpr uint32_t kBindRunDraws = 15;
+constexpr uint32_t kLayoutBindings = 16;
 
 // layouts by use, a depth image's attachment layout aside
 constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -353,8 +360,10 @@ O vs(uint id : SV_VertexID) {
     o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 }
-float depth(O i) : SV_Depth { return depthat(int2(i.p.xy)); }
-void stencilbit(O i) { if (((stencilat(int2(i.p.xy)) >> opts.x) & 1) == 0) discard; }
+// opts.yz: source pixels per target pixel (as floats), nearest: 1 for a copy of the same size
+int2 at(O i) { return int2(i.p.xy * asfloat(opts.yz)); }
+float depth(O i) : SV_Depth { return depthat(at(i)); }
+void stencilbit(O i) { if (((stencilat(at(i)) >> opts.x) & 1) == 0) discard; }
 )";
 
 // a D24S8 depth buffer as the console's memory holds it, read through a 32 bit color format:
@@ -566,6 +575,7 @@ struct Target {
     uint32_t data = 0, bytes = 0;
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
     bool drawn = false;           // the GPU wrote it since the last readback
+    bool grab = false;            // made at the frame's size as the frame grab (FrameGrab)
     std::vector<uint8_t> read;    // what Sync left in guest memory
     ImageRef fb;                  // copy read by draws that sample the target they render to
     uint64_t fb_draw = 0;         // the draw fb was copied for, which its other stages reading the target share
@@ -604,6 +614,12 @@ struct Tex {
     uint32_t font_levels = 1;
     uint64_t font_id = 0;   // FontAtlas::id it was made from
     uint64_t font_sig = 0;  // sig of the title's texels it was made over
+    // a picture drawn in its place (Replacement), found by the texels' hash at each upload: its image once made
+    int repl = -1;
+    bool repl_checked = false;  // looked for since the last upload
+    uint64_t repl_tags = 0;     // ReplacementTags when looked for
+    ImageRef repl_img;
+    uint32_t repl_levels = 1;
 };
 
 // one lightmap for the worker: level 0 as BGRA texels, or the DXT blocks it decodes first
@@ -977,6 +993,7 @@ public:
             hud_.Roll(guest_w_);
             hud_.rolled = true;
         }
+        if (!on && replay_) replay_draws_ = pass_serial_;  // the picture's draws, for its FinishFront (HudAt::total)
         replay_ = on;
         pass_serial_ = skip_to_ = 0;
         kept_run_next_ = kept_draw_next_ = 0;
@@ -1020,6 +1037,8 @@ public:
     void Note(const char* text) override {
         if (cap_) fprintf(cap_, "     note %s\n", text);
     }
+    void PausePicture(bool keep, const Surface& target, bool shown) override;
+    bool PausePictures() const override { return true; }
     // done once the commands being recorded, the next fence value, have run
     void GetReport(uint32_t report) override { reports_.push_back({report, counted_, fence_value_ + 1}); }
 
@@ -1110,20 +1129,68 @@ private:
     // target after a 3D one, else at Present
     bool PostWanted() const;
     bool HdrExpand() const { return swap_hdr_ && app::Get().hdr_highlights > 0; }
+    // the HUD kept out of the upscaler: DLSS or FSR 3.1 take the picture's 3D as the 2D came to draw over it (the
+    // highlights' copy, kept per picture by MakeHdrMask), and the 2D is laid back over what they make where the mask
+    // says it drew (kHudApartHlsl), so it carries none of the 3D's motion and leaves no trails. XBE_HUD_SPLIT=0 off
+    bool HudApart() const {
+        static const bool off = [] {
+            const char* e = diag::Env("XBE_HUD_SPLIT");
+            return e && *e == '0';
+        }();
+        return upscale_ && !off && !MotionView();
+    }
+    // the 3D copy and the masks made: for the highlights or HudApart
+    bool Keep3d() const { return HdrExpand() || HudApart(); }
+    // the HUD drawn at the output's size: a picture's draws after its first copy (2D, the title's 3D after it: menu
+    // text and models, markers, and its passes) drawn again over the upscaler's picture of the 3D before, at the
+    // output's size (the frame's target and the 3D's depth, scaled up from the copy's moment, standing in at it,
+    // BeginHud); a picture with no 3D, all its draws. Not after a surface copy or a CPU upload in the picture (then
+    // HudApart's). XBE_HUD_NATIVE=0 off
+    bool HudNativeWanted() const {
+        static const bool off = [] {
+            const char* e = diag::Env("XBE_HUD_NATIVE");
+            return e && *e == '0';
+        }();
+        return HudApart() && !off;
+    }
+    bool HudNative() const { return HudNativeWanted() && hud_draw_; }
+    void SetHudDraw(HudDraw draw, void* self) override {
+        hud_draw_ = draw;
+        hud_self_ = self;
+    }
+    void EndHud();
+    void HudLost(const char* why);
     void KeepHdr3d(Target& t);
-    void MakeHdrMask(Target& t, ImageRef& mask);
+    // PausePicture: the picture kept, and a keep asked for this frame
+    ImageRef pause_pic_;
+    bool pause_keep_ = false;
+    void KeepPause(Target& t);
+    void MakeHdrMask(Target& t, ImageRef& mask, ImageRef* copy = nullptr);
     bool HdrCompare(Target& t, ImageRef& dst);
     void HdrTrack(const State& s, bool flat);
     void SendHdrMetadata();
     int PosW(const State& s);
     bool ScreenSpaceDraw(const State& s, const Assembled& a);
     bool ReadsTarget(const State& s);
-    void TrackPost(const State& s, bool flat);
+    void TrackPost(const State& s, bool flat, bool can_copy = true);
+    // FSR 3.1's reactive mask: the picture copied before the 3D that blends over it without writing depth (taken again
+    // when such a draw follows one that writes depth), and at the occlusion (the 3D done, before the effects) AMD's
+    // pass over how far the picture has come from it
+    void Fsr3Opaque(const State& s, Target& rt, bool can_copy);
+    void Fsr3Reactive();
     void ApplyPost(Target& t);
+    void OutlinesAgain();
+    ImageRef outline_tmp_;  // OutlinesAgain's copy of the frame
     // the ambient occlusion, first of the effects: the view and depth of the frame's 3D draws (g_view_constants), a
     // draw that reads the frame (the title's bloom and depth of field take their copies so), and the passes
     void TrackView(const State& s);
     bool ReadsFrame(const State& s);
+    // a draw into the screen grab's target (g_grab_texture), whatever size it is made at; data the surface's own
+    // (physical) address
+    bool IntoGrab(uint32_t data);
+    // ProgramShading::depth_alpha's shells onto the frame start the occlusion if nothing has yet; true when it ran
+    bool FurOcclusion(const State& s, uint32_t shading);
+    uint32_t grab_any_tex_ = 0, grab_any_data_ = 0;
     void ApplyOcclusion();
     // motion vectors (Motion): the frame's depth kept for the motion pass of the picture being drawn, as the 3D left
     // it; the sub-pixel offset of a picture slot's 3D draws (Jittering), in host pixels; the debug views
@@ -1139,9 +1206,10 @@ private:
     }
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
-    // the frame's 3D, jittered for a temporal upscaler; never its 2D or the passes over it (bound_rt_ bound)
+    // the frame's 3D, jittered for a temporal upscaler; never its 2D or the passes over it (bound_rt_ bound), nor
+    // what is drawn again at the output's size after the upscaler (HudNative: the menus' 3D text shook)
     std::array<float, 2> DrawJitter(bool flat) const {
-        if (flat || !bound_rt_ || bound_rt_->gw != guest_w_ || bound_rt_->gh != guest_h_) return {};
+        if (flat || hud_replay_ || !bound_rt_ || bound_rt_->gw != guest_w_ || bound_rt_->gh != guest_h_) return {};
         return Jitter(pic_slot_);
     }
     void ShowMotion(std::vector<Image*>& shows, const std::vector<Image*>& sources,
@@ -1154,9 +1222,20 @@ private:
     void UpdateUpscaler();
     VkExtent2D PictureExtent() const;
     app::Scale UpscaleScale();
+    // app::Settings::upscaler_quality's Custom; the mode DLSS is made in for it (its model by the quality, and NGX's
+    // settings), the nearest of its size
+    static constexpr uint32_t kUpscaleCustom = 5;
+    static uint32_t DlssQuality() {
+        const app::Settings& s = app::Get();
+        if (s.upscaler_quality != kUpscaleCustom) return std::min<uint32_t>(s.upscaler_quality, 4);
+        const uint32_t p = s.upscaler_percent;
+        return p >= 100 ? 0 : p >= 63 ? 1 : p >= 54 ? 2 : p >= 42 ? 3 : 4;
+    }
     bool EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h);
-    void Upscale(std::vector<Image*>& shows, const std::vector<Image*>& sources,
-                 const std::vector<uint32_t>& slots, ImageRef& last);
+    // FSR 3.1's camera for the picture in slot (view_cam_)
+    void Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const;
+    void Upscale(std::vector<Image*>& shows, const std::vector<Image*>& sources, const std::vector<Image*>& copies,
+                 const std::vector<Image*>& masks, const std::vector<uint32_t>& slots, ImageRef& last);
     bool EnsureSmaaTextures();
     // Draw, in call order, each callee right after its caller
     bool DepthCopy(const State& s);
@@ -1212,7 +1291,8 @@ private:
     // a run of fast draws (FastDraw) in one state, drawn as one: whether a draw's geometry can join it, its joining,
     // and the run drawn (anything else that records ends it first)
     bool Mergeable(const Assembled& a) const;
-    void JoinRun(const Assembled& a);
+    struct RunPso;
+    void JoinRun(const Assembled& a, const RunPso* consts = nullptr, const State* s = nullptr);
     void FlushRun();
     // a frame drawn again: a run the frame drew starting at this draw, drawn from its geometry still in the ring
     bool ReuseRun(const State& s);
@@ -1241,8 +1321,11 @@ private:
     void SavePipelineCache();
     // the shaders and pipelines shaders.rec lists, made on threads of their own while the title runs
     void StartWarmUp();
+    shader_gen::Context WarmContext() const;
+    void CheckWarmUp();
     void WarmUp(std::vector<shader_record::Entry> entries, shader_record::Programs programs, shader_gen::Context ctx);
-    void AddBaseShaders(std::vector<shader_record::Entry>& entries, std::unordered_set<uint64_t>& ids);
+    void AddBaseShaders(std::vector<shader_record::Entry>& entries, std::unordered_set<uint64_t>& ids,
+                        uint32_t samples);
     struct WarmShader {
         uint64_t hash;
         SpirvRef code;
@@ -1275,7 +1358,7 @@ private:
     void ResizeSwap();
     void DropSurface();
     void UploadGammaRamp();
-    void FinishFront(Target& t, ImageRef* mask = nullptr);
+    void FinishFront(Target& t, ImageRef* mask = nullptr, ImageRef* copy = nullptr, int slot = -1);
     void EndPicture();
     bool KeepPicture(const Surface& front, uint32_t slot);
     bool AcquireImage(uint32_t& bi, VkSemaphore acquired);
@@ -1298,7 +1381,7 @@ private:
     // the display's), for adaptive fur shading: frame generation's pictures missing the screen are frames missed too
     uint64_t pics_drawn_ = 0, pics_seen_ = 0;
     void ApplySettings();
-    void RemakeTargets(app::Scale scale, uint32_t samples);
+    void RemakeTargets(app::Scale scale, app::Scale aside, uint32_t samples);
     ImageRef Shrink(Image& src, VkImageView view, uint32_t w, uint32_t h, const ShrinkOptions& o = {});
     bool ReadBack(Image& im, uint32_t w, uint32_t h, std::vector<uint8_t>& out);
     void CapStep(const Surface& rt);
@@ -1330,12 +1413,19 @@ private:
     bool TargetStale(uint32_t data) const;
     void ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it);
     bool CreateTargetResource(Target& t);
+    bool FrameGrab(uint32_t data);
+    VkExtent2D FrameGrabExtent();
+    uint32_t grab_tex_ = 0, grab_data_ = 0;  // FrameGrab's: g_frame_grab's header as last read, its data
     // multisampling: a frame-sized target's samples, and the copies that keep them and res the same picture
     uint32_t WantSamples() const;
     bool SamplesSupported(VkFormat f, VkImageUsageFlags usage, uint32_t samples) const;
     void CreateSampledTarget(Target& t);
     void ResolveSamples(Target& t);
+    bool ResolveDepthPass(Target& t);
     void SpreadSamples(Target& t);
+    // XBE_PERF: a resolve or spread timed as a pass of its own (kind 4 or 5) on these attachments, inner passes in it
+    void StampBegin(Image* c, Image* z, uint32_t kind);
+    void StampEnd();
     void WriteRes(Target& t, bool whole);
     // UploadTarget, then its step
     void UploadTarget(Target& t, const Surface& s);
@@ -1420,6 +1510,86 @@ private:
     int hdr_part_n_ = -1;
     bool hdr_stale_ = false;
     std::vector<ImageRef> gen_masks_;
+    // HudApart: each picture's 3D copy, the front buffer's alone and frame generation's per slot, as gen_masks_
+    ImageRef front_3d_;
+    std::vector<ImageRef> gen_3d_;
+    // HudNative: the picture being drawn's copy (KeepHdr3d): the draw it came before (from, the end of the picture
+    // when it came after them all), its target, whether the draws after can be drawn again at the output's size, the
+    // picture's draws (total, at FinishFront); each picture slot's as its FinishFront left it
+    // zs: the 3D's depth surface, its depth kept at the copy (hud_z_pic_, per slot hud_z_); whole: no copy, the
+    // picture's draws all drawn again; first: the copy given the upscaler is the first (later ones were taken as 3D
+    // came after 2D), so the picture is right only with its draws after it drawn again
+    struct HudAt {
+        uint32_t from = 0, rt = 0, total = 0, zs = 0;
+        bool ok = false, whole = false, first = false;
+        const char* lost = nullptr;  // why not, for XBE_HUD_NATIVE_TRACE
+    };
+    HudAt hud_pic_;
+    std::array<HudAt, kMaxGen> hud_at_{};
+    ImageRef hud_first_;  // the picture's first copy, when more came after it
+    ImageRef hud_z_pic_;  // the picture's depth at its first copy
+    std::array<ImageRef, kMaxGen> hud_z_;
+    ImageRef hud_zout_;   // that depth at the output's size while the HUD is drawn again
+    bool hud_unsafe_ = false;  // a copy or CPU upload in the picture: no whole picture drawn again
+    void KeepHudDepth(Target& t);
+    // HudNative: the HUD drawn again leaves out the draws into targets other than the frame's (the title's glow passes
+    // after a 2D draw that came before them: a grenade's flash took the glow's shrunk copies and their blurs into the
+    // HUD drawn again at the output's size, the GPU 3-4 ms more). The draws it keeps read those targets from copies
+    // taken as the picture's own draw read them: the glow reuses its targets, a level drawn over the frame, then the
+    // target drawn again for the next. Numbers: a draw 2 * its number in the frame + 1, a clear 2 * the draws before it
+    struct HudSnap {
+        Target* t = nullptr;  // compared, never followed
+        uint32_t idx = 0;     // the first draw that read it
+        uint32_t ver = 0;     // the target's last write then, ~0u none since the HUD's first draw
+        ImageRef image;
+    };
+    std::vector<HudSnap> hud_snaps_;                      // the picture's, so far
+    std::unordered_map<const Target*, uint32_t> hud_writes_;  // its last write to each target
+    uint32_t hud_rec_n_ = 0, hud_rec_first_ = 0, hud_rec_last_ = ~0u;
+    bool hud_snap_failed_ = false;
+    struct HudKeep {
+        std::vector<HudSnap> snaps;
+        uint32_t rt = 0;
+        bool ok = false;
+    };
+    std::array<HudKeep, kMaxGen> hud_keep_{};
+    std::vector<ImageRef> hud_pool_;     // copies free for the next pictures
+    const HudKeep* hud_skip_ = nullptr;  // BeginHud's slot's, while the HUD is drawn again
+    uint32_t hud_draw_at_ = 0;           // HudDrawAt's
+    void HudDrawAt(uint32_t draw) override { hud_draw_at_ = draw; }
+    uint32_t HudWrites(const State& s, Target** w);
+    void HudRecordDraw(const State& s);
+    void HudRecordClear(const State& s, uint32_t flags);
+    bool HudSkips(const State& s);
+    bool HudSkipsClear(const State& s, uint32_t flags);
+    Image* HudSnapFor(const Target& t);
+    void HudKeepSafe(const HudAt& at, size_t slot);
+    uint32_t hud_copies_ = 0;     // the picture's copies so far
+    uint32_t replay_draws_ = 0;   // the draws of the picture drawn again last (Replaying(false) starts the count over)
+    static constexpr uint32_t kHudAtEnd = ~0u;  // HudAt::from: the copy came after the picture's draws
+    bool tracking_draw_ = false;  // TrackPost runs, for the draw pass_serial_ counts
+    bool hud_replay_ = false;     // the HUD being drawn again at the output's size (BeginHud)
+    HudDraw hud_draw_ = nullptr;  // Backend::SetHudDraw's
+    void* hud_self_ = nullptr;
+    struct HudSavedTarget {
+        ImageRef res, ms, fb, zb;
+        uint32_t w = 0, h = 0;
+        bool ms_ahead = false, res_ahead = false;
+        Target* t = nullptr;
+    };
+    // grabs: other targets the frame is shrunk into while the HUD is drawn again (HudGrab), standing in
+    struct HudSaved {
+        HudSavedTarget rt, zs;
+        std::vector<HudSavedTarget> grabs;
+        FILE* cap = nullptr;
+    } hud_saved_;
+    std::vector<ImageRef> hud_grab_pool_;  // HudGrab's images free again (render targets, unlike hud_pool_'s)
+    static void HudStandIn(HudSavedTarget& sv, Target& t, ImageRef image);
+    void HudPutBack(HudSavedTarget& sv);
+    bool HudGrabbed(const Target& t) const;
+    bool HudGrab(const State& s, Target& t);
+    void HudTrace(uint32_t slot, bool split, bool native, const HudAt& at);
+    bool BeginHud(const HudAt& at, uint32_t slot, ImageRef& out);
     bool hdr_metadata_ = false;  // VK_EXT_hdr_metadata
     float hdr_meta_sent_ = 0;    // the peak it last told the swap chain, 0 none yet
     uint32_t swap_gen_ = 1;    // the frame generation it has images for
@@ -1474,6 +1644,9 @@ private:
             uint32_t fail = 0, pass = 0, zfail = 0, sfunc = 0, smask = 0, swmask = 0;
         } dyn;
         bool dyn_set = false;  // dyn is what the command buffer has, since the last pipeline without it
+        // what the push descriptor set holds (PushRaw), which a shell's push between leaves drawn_.b behind on
+        bool pushed_ok = false;
+        Bindings pushed;
     };
     DrawCmd drawn_;
     // the lookups the draws before made, which a run of draws in one state repeats thousands of times a frame; the
@@ -1502,6 +1675,8 @@ private:
         bool ok = false;
         bool surface = false;  // blends and tests depth without writing it: a draw like it may be a g_surface_depth one
         bool solid = false;    // a 3D draw to the effects (TrackPost): one like it, in its state, is one too
+        // a HUD draw g_hud_split placed: one like it is placed too (FastDraw), its place in its viewport
+        bool hud = false;
         std::array<float, 2> jitter{};  // its viewport's offset (Jitter)
         ConstReads reads;
         bool quad = false;
@@ -1520,8 +1695,22 @@ private:
         std::array<VertexElement, 16> elements{};
         bool plain = false;  // no shading program: its registers feed the vertex shader alone (KeptConstants)
         PsoKey k{};          // its whole key: the dynamic state it drew with (SetDynamic)
+        ShaderChoice choice;              // its shaders' choice: a constants run's vertex shader is made again of it
+        const Spirv* ps_code = nullptr;   // its pixel shader, for a constants run's pipeline
     };
     KeptDraw kept_;
+    // A constants run's pipeline for a kept draw's (by its pipeline): its vertex shader reading each draw's registers
+    // (RunConstantsHlsl) in regs' order, the pixel shader's reads (which stay the bound constants'); pso null when
+    // it can't be made, or XBE_RUN_CONSTANTS=0
+    struct RunPso {
+        VkPipeline pso = VK_NULL_HANDLE;
+        std::vector<uint16_t> regs;
+        ConstReads ps_reads;
+    };
+    std::unordered_map<VkPipeline, RunPso> run_psos_;
+    const RunPso* run_pick_ = nullptr;  // KeptConstants' choice for the draw FastDraw joins
+    const RunPso* EnsureRunPso(const State& s, const Assembled& a);
+    bool RunConstants(const State& s, const Assembled& a);
     bool same_state_ = false;  // Changed: nothing the kept draw drew with has changed since
     ProgramPerf::Why fast_why_ = ProgramPerf::kFast;  // XBE_PERF: why FastDraw turned the draw down
     std::unordered_map<uint64_t, VkPipeline> psos_;
@@ -1537,8 +1726,14 @@ private:
         std::unordered_map<uint64_t, SpirvRef> blobs;
         std::unordered_map<uint64_t, VkPipeline> psos;
         std::atomic<bool> stop{false};
+        std::atomic<bool> running{false};
         std::thread thread;
     } warm_;
+    // the render thread's, for warming up again: shader_gen::Stamp of the last warm-up (0: none, or one stopped),
+    // the frames until the settings are checked against it, and the recorded and since drawn vertex programs
+    uint64_t warm_stamp_ = 0;
+    int warm_check_ = 0;
+    shader_record::Programs warm_programs_;
     // the lightmap worker: smooths the lightmaps the draws bind (Tex::lm_job), one at a time, off the render thread
     struct LightmapWorker {
         std::mutex lock;
@@ -1550,8 +1745,12 @@ private:
     void QueueLightmap(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colors);
     void FinishLightmap(Tex& tx);
     void MakeFontAtlas(Tex& tx, const TextureDesc& d, const FontAtlas& a, const uint8_t* p, const uint32_t* colors);
+    void MakeReplacement(Tex& tx, const Replacement& r);
     // the lightmap smoother: compute shaders on a queue of their own that make a lightmap's larger picture and its
-    // levels in an image of its own, one lightmap at a time under its lock (the lightmap worker's)
+    // levels in an image of its own, one lightmap at a time under its lock (the lightmap worker's). With bc7 the
+    // picture and its levels are made in scratch, an RGBA8 image kept for every lightmap, encoded into BC7 blocks
+    // in blocks and copied into the lightmap's own image: a quarter of the video memory (a 2048 lightmap 5.6 MB
+    // with its levels, 22 MB uncompressed)
     struct LightmapSmoother {
         int family = -1;
         uint32_t index = 0;
@@ -1564,6 +1763,13 @@ private:
         VkPipelineLayout smooth_layout = VK_NULL_HANDLE, down_layout = VK_NULL_HANDLE;
         VkPipeline smooth = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
         BufferRef img, tensor;
+        bool bc7 = false;
+        VkDescriptorSetLayout bc7_set = VK_NULL_HANDLE;
+        VkPipelineLayout bc7_layout = VK_NULL_HANDLE;
+        VkPipeline bc7_pipe = VK_NULL_HANDLE;
+        ImageRef scratch;                         // square, its side a power of two, every level
+        std::vector<VkImageView> scratch_views;  // one a level
+        BufferRef blocks;
         std::atomic<bool> ready{false};
     } lms_;
     bool InitLightmapSmoother();
@@ -1628,6 +1834,16 @@ private:
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
     app::Scale scale_{1, 1};  // host pixels per console pixel across and down (app::RenderScale)
+    // a target not of the frame's size (a menu's text panel, glow buffers, shadow silhouettes, lighting maps): under an
+    // upscaler, the output's scale, as without one (AsideScale). The upscaler rebuilds the frame from its jitter and
+    // history; a target drawn smaller is a texture with its detail gone (the MP character select's text, drawn into a
+    // 256x256 target textured onto 3D panels, came out at 205x154 at 20%)
+    app::Scale aside_{1, 1};
+    app::Scale AsideScale(app::Scale frame) {
+        if (!upscale_ || !guest_w_ || !guest_h_) return frame;
+        const VkExtent2D out = PictureExtent();
+        return {float(out.width) / float(guest_w_), float(out.height) / float(guest_h_)};
+    }
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
     struct Late {
         BufferRef rb[kFrames];
@@ -1671,6 +1887,21 @@ private:
     Surface post_surf_{}, post_zs_{};
     float post_zscale_ = 0;
     std::array<float, 4> view_vp_[2]{}, view_pr_[4]{};
+    // the same view as FSR 3.1 takes it (fsr3::Evaluate::depth_to_view) by picture slot, the frame it was seen in
+    // (presents_ + 1 while drawing), and the latest of any slot
+    struct ViewCamera {
+        float depth_to_view[4] = {};
+        uint64_t frame = 0;
+    };
+    std::array<ViewCamera, kMaxGen> view_cam_{};
+    ViewCamera view_cam_last_{};
+    // FSR 3.1's reactive mask (Fsr3Opaque, Fsr3Reactive): by picture slot the copy before what blends and the mask, the
+    // frame the mask was made in (presents_ + 1 while drawing); this picture's copies, whether depth was written
+    // since the last, and whether the picture gave up on one (too many copies, or a copy wanted where it can't be)
+    std::array<ImageRef, kMaxGen> fsr_opaque_, fsr_reactive_;
+    std::array<uint64_t, kMaxGen> fsr_reactive_frame_{};
+    uint32_t fsr_copies_ = 0;
+    bool fsr_solid_since_ = false, fsr_gave_up_ = false;
     ImageRef occlusion_tmp_[3];
     // XBE_POST_TRACE: what the picture's draws did to the effects, logged in FinishFront when it changes
     struct PostTrace {
@@ -1739,6 +1970,11 @@ private:
         bool direct = false;
         Alloc vb{};
         uint64_t bytes = 0;  // the vertices', without the slack after them
+        // a constants run: its draws differ in the registers the vertex shader reads, drawn with pso, each draw's
+        // registers (RunPso::regs) in regs and each vertex's draw in draw_of
+        const RunPso* consts = nullptr;
+        std::vector<std::array<float, 4>> regs;
+        std::vector<uint32_t> draw_of;
     };
     Run run_;
     bool GrowRun(const VertexBuffer& b);
@@ -1851,6 +2087,26 @@ private:
     std::vector<MotionKept> motion_kept_;
     uint32_t motion_n_ = 0, ring_gen_ = 0;
     MotionKept* MotionEntry(uint32_t n, bool make);
+    // the last draw this pass worked out to its end, for the next in its state (DrawMotion): what it was drawn with,
+    // and what of the draw decides that; motion_changed_ is MotionChanged's, taken by the next draw
+    struct MotionSame {
+        bool ok = false;
+        uint32_t prim = 0;
+        bool quad = false, tess = false, zwrite = false, pretransformed = false, inst = false, dc_kept = false;
+        Target* rt = nullptr;
+        DrawShaders sh;
+        ConstReads reads;
+        DrawTextures stages{};
+        PsoKey k;
+        VkPipeline pso = VK_NULL_HANDLE;
+        GuestExtent size{};
+        VkDescriptorBufferInfo dc{};
+        VkImageView view4 = VK_NULL_HANDLE, view5 = VK_NULL_HANDLE;
+    };
+    MotionSame motion_same_;
+    bool motion_changed_ = true;
+    void MotionChanged(bool any) override { motion_changed_ = any; }
+    void MotionTraceLog();
     void DrawMotionKept(const State& s, const Before& before, MotionKept& e, Target* rt);
     // the frame's own draw serial (its pass_serial_) kept for drawing again, when its geometry is the one a assembles;
     // and kept geometry bound and drawn
@@ -1919,6 +2175,11 @@ private:
     // texture LOD bias the render size takes
     const XbeDlssApi* dlss_ = nullptr;
     bool dlss_device_ = false;
+    // FSR 3.1 (gpu/fsr3.h): made with the device when the GPU can run it, its shaders compiled when first asked for;
+    // whether it is the upscaler of the frame's pictures rather than DLSS, and when the last pictures were upscaled
+    std::unique_ptr<fsr3::Upscaler> fsr3_;
+    bool fsr3_on_ = false;
+    std::chrono::steady_clock::time_point fsr3_last_{};
     // VK_KHR_fragment_shading_rate's pipelineFragmentShadingRate (ProgramShading::coarse), and the most samples a
     // coarse pixel may cover (its size times the target's samples)
     bool shading_rate_ = false;
@@ -1931,6 +2192,29 @@ private:
     uint32_t gpu_stamps_[kFrames] = {};
     bool gpu_open_ = false, gpu_failed_ = false;
     double gpu_ns_per_tick_ = 0;
+    // XBE_PERF: each render pass's GPU time (PassStamp), by its attachments' size and format, logged once a second
+    // ('perf: gpu passes'). A pair of stamps a pass, its key and draws beside them, per frame in flight
+    static constexpr uint32_t kPassStamps = 4096;
+    struct PassKey {
+        uint32_t w, h, fmt, depth_only, samples;
+        uint64_t draws;
+        uint64_t prog = 0;  // the program of the pass's first draw, as 'perf: programs' names it
+        uint32_t kind = 0;  // 0 the frame's, 1 drawing again, 2 the HUD at the output's size, 3 motion, 4 msaa resolve,
+                            // 5 msaa spread
+        auto Tie() const { return std::tie(w, h, fmt, depth_only, samples, prog, kind); }
+        bool operator<(const PassKey& o) const { return Tie() < o.Tie(); }
+    };
+    bool pass_prog_set_ = false;
+    bool in_draw_ = false;     // inside Draw, past its count: a pass it begins counts it and takes its program
+    uint64_t draw_prog_ = 0;   // that draw's program
+    VkQueryPool pass_pool_[kFrames] = {};
+    std::vector<PassKey> pass_keys_[kFrames];
+    uint32_t pass_stamps_[kFrames] = {};
+    bool pass_open_ = false, pass_failed_ = false;
+    uint32_t stamp_kind_ = 0;  // StampBegin's kind while its stamp is open
+    uint32_t pass_slot_ = 0;
+    void PassStamp(bool start);
+    void PassFrameDone(uint32_t slot);
     // Adaptive fur shading (dlss_fur_auto, AutoFurRate): the rate in use (0 full, 1 half, 2 quarter); the GPU's time
     // of the last frame measured, smoothed; frames over and under budget in a row; frames before it may try a finer
     // rate again (doubling after each try that fails, back to its least after one that holds); the frames since the
@@ -1997,8 +2281,9 @@ private:
     bool dlss_missing_ = false;  // no module beside the game (LoadDlss)
     int dlss_init_ = 0;
     bool upscale_ = false;
-    std::array<uint32_t, 6> dlss_made_{};
+    std::array<uint32_t, 7> dlss_made_{};  // and 1 DLSS, 2 FSR 3.1
     std::array<ImageRef, kMaxGen> dlss_out_;
+    std::array<ImageRef, kMaxGen> dlss_raw_;  // HudApart: the upscaler's own, before the 2D goes over it into dlss_out_
     std::array<Image*, kMaxGen> dlss_src_{};  // the picture each was made from, for its fur mark; this Present's only
     ImageRef dlss_still_depth_, dlss_still_motion_;
     bool dlss_reset_ = true;
@@ -2090,6 +2375,7 @@ VulkanBackend::~VulkanBackend() {
     if (pw_.thread.joinable()) pw_.thread.join();
     if (dev_) vkDeviceWaitIdle(dev_);
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
+    fsr3_.reset();
     if (ui_) ImGui_ImplVulkan_Shutdown();
     if (cap_) fclose(cap_);
     // every image and buffer before the allocator
@@ -2098,8 +2384,9 @@ VulkanBackend::~VulkanBackend() {
     late_.clear();
     cap_tex_.clear();
     bb_.clear();
-    for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_}) im->reset();
+    for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_}) im->reset();
     gen_masks_.clear();
+    gen_3d_.clear();
     dummy_2d_.reset();
     dummy_3d_.reset();
     dummy_cube_.reset();
@@ -2109,8 +2396,11 @@ VulkanBackend::~VulkanBackend() {
     motion_view_ = {};
     motion_before_.reset();
     dlss_out_ = {};
+    dlss_raw_ = {};
     dlss_still_depth_.reset();
     dlss_still_motion_.reset();
+    fsr_opaque_ = {};
+    fsr_reactive_ = {};
     for (auto& f : frames_) {
         f.garbage.clear();
         f.upload.reset();
@@ -2123,6 +2413,9 @@ VulkanBackend::~VulkanBackend() {
         for (auto& [key, p] : *m) {
             if (p) vkDestroyPipeline(dev_, p, nullptr);
         }
+    }
+    for (auto& [kept, r] : run_psos_) {
+        if (r.pso) vkDestroyPipeline(dev_, r.pso, nullptr);
     }
     SavePipelineCache();
     if (pcache_) vkDestroyPipelineCache(dev_, pcache_, nullptr);
@@ -2590,6 +2883,8 @@ bool VulkanBackend::CreateDevice() {
         return false;
     }
     g_vk = {dev_, vma_};
+    fsr3_ = fsr3::Upscaler::Make(phys_, dev_, vma_);
+    g_fsr3_state = fsr3_ ? 1 : 0;
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
@@ -2746,18 +3041,19 @@ bool VulkanBackend::CreateSwapChain() {
 
 // one push descriptor set for every pipeline: b0 b1, t0 to t5, s0 to s5
 bool VulkanBackend::CreateLayout() {
-    VkDescriptorSetLayoutBinding b[kBindings] = {};
-    for (uint32_t i = 0; i < kBindings; i++) {
+    VkDescriptorSetLayoutBinding b[kLayoutBindings] = {};
+    for (uint32_t i = 0; i < kLayoutBindings; i++) {
         b[i].binding = i;
         b[i].descriptorType = i < kBindTex       ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                               : i < kBindSampler ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                                                 : VK_DESCRIPTOR_TYPE_SAMPLER;
+                              : i < kBindings    ? VK_DESCRIPTOR_TYPE_SAMPLER
+                                                 : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = 1;
-        b[i].stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
+        b[i].stageFlags = i < kBindings ? VK_SHADER_STAGE_ALL_GRAPHICS : VK_SHADER_STAGE_VERTEX_BIT;
     }
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-    li.bindingCount = kBindings;
+    li.bindingCount = kLayoutBindings;
     li.pBindings = b;
     if (vkCreateDescriptorSetLayout(dev_, &li, nullptr, &dsl_) != VK_SUCCESS) return false;
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -2767,7 +3063,8 @@ bool VulkanBackend::CreateLayout() {
 }
 
 constexpr VkBufferUsageFlags kUploadUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+                                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
 bool VulkanBackend::CreateFrames() {
     for (auto& f : frames_) {
@@ -2875,6 +3172,7 @@ void VulkanBackend::LoadSettings() {
     UpdateUpscaler();
     const app::Scale upscaled = UpscaleScale();
     scale_ = upscaled.x > 0 ? upscaled : app::RenderScale(guest_w_, guest_h_);
+    aside_ = AsideScale(scale_);
     msaa_ = WantSamples();
 }
 
@@ -3155,6 +3453,7 @@ void VulkanBackend::EnsureRendering() {
     vkCmdBeginRendering(cmd_, &ri);
     rendering_ = true;
     active_ = desired_;
+    if (diag::Perf() && !stamp_kind_) PassStamp(true);
 }
 
 void VulkanBackend::EndRendering() {
@@ -3162,6 +3461,121 @@ void VulkanBackend::EndRendering() {
     FlushRun();
     vkCmdEndRendering(cmd_);
     rendering_ = false;
+    if (pass_open_ && !stamp_kind_) PassStamp(false);
+}
+
+void VulkanBackend::StampBegin(Image* c, Image* z, uint32_t kind) {
+    if (!diag::Perf()) return;
+    EndRendering();
+    active_ = {c, z};  // only read by PassStamp: rendering_ is false, so the next pass sets it again
+    stamp_kind_ = kind;
+    PassStamp(true);
+    if (!pass_open_) stamp_kind_ = 0;
+}
+
+void VulkanBackend::StampEnd() {
+    if (!stamp_kind_) return;
+    EndRendering();
+    stamp_kind_ = 0;
+    if (pass_open_) PassStamp(false);
+}
+
+// XBE_PERF: a stamp after a render pass begins (true, its attachments taken as its key) or after it ends
+void VulkanBackend::PassStamp(bool start) {
+    if (pass_failed_ || gpu_failed_ || !gpu_pool_[0]) return;  // GpuStamp makes its pools first and finds the period
+    if (!pass_pool_[0]) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = kPassStamps;
+        for (VkQueryPool& q : pass_pool_) {
+            if (vkCreateQueryPool(dev_, &qi, nullptr, &q) != VK_SUCCESS) {
+                pass_failed_ = true;
+                return;
+            }
+            vkResetQueryPool(dev_, q, 0, kPassStamps);
+        }
+    }
+    if (start) {
+        const uint32_t slot = uint32_t(frame_ % kFrames);
+        if (pass_stamps_[slot] + 2 > kPassStamps) return;
+        const Image* c = active_.color;
+        const Image* z = active_.depth;
+        const Image* a = c ? c : z;
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pass_pool_[slot], pass_stamps_[slot]);
+        pass_keys_[slot].push_back({a->w, a->h, uint32_t(a->format), c ? 0u : 1u, uint32_t(a->samples),
+                                    draw_serial_ - (in_draw_ ? 1 : 0), in_draw_ ? draw_prog_ : 0,
+                                    stamp_kind_    ? stamp_kind_
+                                    : motion_pass_ ? 3u
+                                    : hud_replay_  ? 2u
+                                    : replay_      ? 1u
+                                                   : 0u});
+        pass_prog_set_ = in_draw_;
+        pass_slot_ = slot;
+        pass_open_ = true;
+    } else {
+        const uint32_t slot = pass_slot_;
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pass_pool_[slot], pass_stamps_[slot] + 1);
+        pass_stamps_[slot] += 2;
+        pass_keys_[slot].back().draws = draw_serial_ - pass_keys_[slot].back().draws;
+        pass_open_ = false;
+    }
+}
+
+// the frame in flight that last used this slot is done: its passes' times added up by key, logged once a second
+void VulkanBackend::PassFrameDone(uint32_t slot) {
+    if (!pass_pool_[slot]) return;
+    if (pass_open_ && pass_slot_ == slot) return;  // a pass still open in it: read next time round
+    const uint32_t n = pass_stamps_[slot];
+    std::vector<PassKey>& keys = pass_keys_[slot];
+    struct Sum {
+        double ms = 0;
+        double passes = 0, draws = 0;
+    };
+    static std::map<PassKey, Sum> sums;
+    static uint32_t frames = 0;
+    static double total = 0;
+    static auto since = std::chrono::steady_clock::now();
+    if (n >= 2) {
+        std::vector<uint64_t> t(n);
+        const VkResult r = vkGetQueryPoolResults(dev_, pass_pool_[slot], 0, n, n * sizeof(uint64_t), t.data(),
+                                                 sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (r == VK_SUCCESS) {
+            for (uint32_t i = 0; i + 1 < n && i / 2 < keys.size(); i += 2) {
+                const PassKey& k = keys[i / 2];
+                const double ms = t[i + 1] > t[i] ? double(t[i + 1] - t[i]) * gpu_ns_per_tick_ / 1e6 : 0.0;
+                PassKey key = k;
+                key.draws = 0;
+                Sum& s = sums[key];
+                s.ms += ms;
+                s.passes++;
+                s.draws += double(k.draws);
+                total += ms;
+            }
+            frames++;
+        }
+    }
+    vkResetQueryPool(dev_, pass_pool_[slot], 0, kPassStamps);
+    pass_stamps_[slot] = 0;
+    keys.clear();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - since < std::chrono::seconds(1) || !frames) return;
+    std::vector<std::pair<PassKey, Sum>> list(sums.begin(), sums.end());
+    std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    std::string line;
+    static const char* const kKinds[] = {"frame", "again", "hud", "motion", "resolve", "spread", "?", "?"};
+    for (size_t i = 0; i < list.size() && i < 16; i++) {
+        const auto& [k, s] = list[i];
+        char part[200];
+        std::snprintf(part, sizeof(part), "%s%ux%u fmt %u%s x%u %s %llX %.2f ms (%.1f passes, %.0f draws)",
+                      i ? ", " : "", k.w, k.h, k.fmt, k.depth_only ? " depth" : "", k.samples, kKinds[k.kind & 7],
+                      (unsigned long long)k.prog, s.ms / frames, s.passes / frames, s.draws / frames);
+        line += part;
+    }
+    LOGR("perf: gpu passes %.2f ms a frame in %zu kinds: %s", total / frames, list.size(), line.c_str());
+    sums.clear();
+    frames = 0;
+    total = 0;
+    since = now;
 }
 
 void VulkanBackend::Push(const Bindings& b) {
@@ -3169,28 +3583,43 @@ void VulkanBackend::Push(const Bindings& b) {
     PushRaw(b);
 }
 
+// The bindings that differ from what the set holds pushed alone: push descriptors are updated incrementally, and a
+// draw's constants are at another place in the ring each time while its textures stay, so most pushes are of b0 and
+// b1 alone; all 14 each time were much of recording a draw. A command buffer begun or a set disturbed
+// (ForgetDrawCmd) pushes them all. XBE_PUSH_ALL=1: all 14 every push, as before
 void VulkanBackend::PushRaw(const Bindings& b) {
+    static const bool all = diag::Env("XBE_PUSH_ALL") != nullptr;
+    const bool part = drawn_.pushed_ok && !all;
+    const Bindings& was = drawn_.pushed;
     VkDescriptorImageInfo ii[kBindViews];
     VkDescriptorImageInfo si[kBindViews];
     VkWriteDescriptorSet w[kBindings] = {};
-    for (uint32_t i = 0; i < kBindings; i++) {
-        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w[i].dstBinding = i;
-        w[i].descriptorCount = 1;
-    }
+    uint32_t n = 0;
+    auto write = [&](uint32_t binding, VkDescriptorType type) -> VkWriteDescriptorSet& {
+        VkWriteDescriptorSet& x = w[n++];
+        x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        x.dstBinding = binding;
+        x.descriptorCount = 1;
+        x.descriptorType = type;
+        return x;
+    };
     for (uint32_t i = 0; i < 2; i++) {
-        w[kBindCb + i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w[kBindCb + i].pBufferInfo = &b.cb[i];
+        if (part && SameBytes(b.cb[i], was.cb[i])) continue;
+        write(kBindCb + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo = &b.cb[i];
     }
     for (uint32_t i = 0; i < kBindViews; i++) {
-        ii[i] = {VK_NULL_HANDLE, b.view[i] ? b.view[i] : dummy_2d_->view, kRead};
-        w[kBindTex + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        w[kBindTex + i].pImageInfo = &ii[i];
-        si[i] = {b.smp[i] ? b.smp[i] : blit_[0], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-        w[kBindSampler + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-        w[kBindSampler + i].pImageInfo = &si[i];
+        if (!part || b.view[i] != was.view[i]) {
+            ii[i] = {VK_NULL_HANDLE, b.view[i] ? b.view[i] : dummy_2d_->view, kRead};
+            write(kBindTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[i];
+        }
+        if (!part || b.smp[i] != was.smp[i]) {
+            si[i] = {b.smp[i] ? b.smp[i] : blit_[0], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
+        }
     }
-    vkCmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, kBindings, w);
+    if (n) vkCmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
+    drawn_.pushed = b;
+    drawn_.pushed_ok = true;
 }
 
 // a resized target gives back its resources once the GPU is past them
@@ -3202,10 +3631,60 @@ void VulkanBackend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator
     targets_.erase(it);
 }
 
-// the image of a new target at render scale, cleared
+// XBE_GRAB_TRACE=1: the frame grab's target sizes and the HUD drawn again's way with it, each kind of line at most
+// every 2 s, 400 lines in all
+static void GrabTrace(int kind, const char* fmt, ...) {
+    static const bool on = diag::Env("XBE_GRAB_TRACE") != nullptr;
+    if (!on) return;
+    static std::chrono::steady_clock::time_point last[8];
+    static uint32_t lines = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (lines >= 400 || now - last[kind & 7] < std::chrono::seconds(2)) return;
+    last[kind & 7] = now;
+    lines++;
+    char b[320];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    LOGR("grab: %s", b);
+}
+
+// the target the title shrinks its whole frame into (gpu::g_frame_grab), data its target's address
+bool VulkanBackend::FrameGrab(uint32_t data) {
+    const uint32_t tex = g_frame_grab.load(std::memory_order_relaxed);
+    if (!tex) return false;
+    if (tex != grab_tex_) {
+        TextureDesc d;
+        grab_tex_ = tex;
+        grab_data_ = Describe(tex, d) ? d.data : 0;
+        GrabTrace(0, "texture %08X, its target %08X (%ux%u fmt %X)", tex, grab_data_, d.width, d.height, d.format);
+    }
+    return grab_data_ && data == grab_data_;
+}
+
+// the size the frame grab is made at: the frame's as drawn, the render size under an upscaler too, so the shrink into
+// it copies pixel for pixel (into_grab). At the upscaler's output it was larger than the frame and the shrink read it
+// through the 3 console texel box: 0.54 ms a draw at 2560x1440, 8.6 ms of the GPU's frame in the drone view (log
+// 16:39). The HUD drawn again at the output's size makes its own at that size (HudGrab)
+VkExtent2D VulkanBackend::FrameGrabExtent() {
+    return {std::max(1u, uint32_t(std::lround(guest_w_ * scale_.x))),
+            std::max(1u, uint32_t(std::lround(guest_h_ * scale_.y)))};
+}
+
+// the image of a new target at render scale, cleared (t.data set: the frame grab's is the frame's size)
 bool VulkanBackend::CreateTargetResource(Target& t) {
-    t.w = std::max(1u, uint32_t(std::lround(t.gw * scale_.x)));
-    t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_.y)));
+    const app::Scale& sc = t.gw == guest_w_ && t.gh == guest_h_ ? scale_ : aside_;
+    t.w = std::max(1u, uint32_t(std::lround(t.gw * sc.x)));
+    t.h = std::max(1u, uint32_t(std::lround(t.gh * sc.y)));
+    t.grab = false;
+    if (!t.depth && FrameGrab(t.data)) {
+        const VkExtent2D e = FrameGrabExtent();
+        t.w = e.width;
+        t.h = e.height;
+        t.grab = true;
+        GrabTrace(1, "target %08X (%ux%u) made at %ux%u", t.data, t.gw, t.gh, t.w, t.h);
+    }
     ImageSpec sp;
     sp.fmt = t.depth ? depth_fmt_ : t.fmt;
     sp.w = t.w;
@@ -3257,9 +3736,13 @@ void VulkanBackend::CreateSampledTarget(Target& t) {
 void VulkanBackend::ResolveSamples(Target& t) {
     if (!t.ms_ahead) return;
     t.ms_ahead = false;
+    StampBegin(t.depth ? nullptr : t.ms.get(), t.depth ? t.ms.get() : nullptr, 4);
     if (t.depth) {
-        Transition(*t.ms, kRead);
-        CopyDepthStencil(*t.ms, true, *t.res, 1);
+        if (!ResolveDepthPass(t)) {
+            Transition(*t.ms, kRead);
+            CopyDepthStencil(*t.ms, true, *t.res, 1);
+        }
+        StampEnd();
         return;
     }
     Transition(*t.ms, kSrc);
@@ -3270,20 +3753,57 @@ void VulkanBackend::ResolveSamples(Target& t) {
     r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.extent = {t.w, t.h, 1};
     vkCmdResolveImage(cmd_, t.ms->image, kSrc, t.res->image, kDst, 1, &r);
+    StampEnd();
+}
+
+// the samples' depth and stencil into res by the pass's own resolve (sample zero, which Vulkan 1.2's depth stencil
+// resolve always has for both): one empty pass in place of CopyDepthStencil's clear and nine full-screen draws.
+// XBE_DS_RESOLVE=0 draws them again, for an A/B. Not on Qualcomm's Adreno, whose tiler may skip a pass that draws
+// nothing: with MSAA on, a Retroid Pocket Nova (Adreno 740) showed shadows and depth of field flickering in
+// cutscenes, as if what reads the resolved depth found it stale; the draws are taken there instead
+bool VulkanBackend::ResolveDepthPass(Target& t) {
+    static const bool off = [] {
+        const char* e = diag::Env("XBE_DS_RESOLVE");
+        return e && e[0] == '0';
+    }();
+    if (off || props_.vendorID == 0x5143) return false;
+    constexpr VkImageLayout kAttach = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    Transition(*t.ms, kAttach);
+    Transition(*t.res, kAttach);
+    Barrier();
+    VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    za.imageView = t.ms->view;
+    za.imageLayout = kAttach;
+    za.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    za.resolveImageView = t.res->view;
+    za.resolveImageLayout = kAttach;
+    za.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {t.w, t.h}};
+    ri.layerCount = 1;
+    ri.pDepthAttachment = &za;
+    if (t.ms->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &za;
+    vkCmdBeginRendering(cmd_, &ri);
+    vkCmdEndRendering(cmd_);
+    return true;
 }
 
 // the samples take what was written to res since, every sample of a pixel the same
 void VulkanBackend::SpreadSamples(Target& t) {
     if (!t.res_ahead) return;
     t.res_ahead = false;
+    StampBegin(t.depth ? nullptr : t.ms.get(), t.depth ? t.ms.get() : nullptr, 5);
     Transition(*t.res, kRead);
     if (t.depth) {
         CopyDepthStencil(*t.res, false, *t.ms, msaa_);
+        StampEnd();
         return;
     }
     SetBlitTarget(*t.ms, t.w, t.h);
     float uv[4] = {0, 0, 1, 1};
     Blit(t.res->view, uv, {.alpha = true, .rtv = t.fmt, .samples = msaa_});
+    StampEnd();
 }
 
 // before res is written other than by a draw: whole, nothing drawn to the samples stays; they take res before the next
@@ -3326,12 +3846,26 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth);
     target_used_[slot.data] = frame_;
-    if (slot.sized) return &slot.it->second;
+    if (slot.sized) {
+        // the frame grab made before the game named it, or at another frame size, or made at the frame's size and
+        // no longer the grab (sharp_drone_view turned off): made again (it is drawn whole each time it is read)
+        Target& have = slot.it->second;
+        // standing in while the HUD is drawn again (HudGrab, at the output's size, not the grab's): kept, its saved
+        // image goes back after; made again, hud_saved_ held the freed target (a segfault launching the drone)
+        if (depth || HudGrabbed(have)) return &have;
+        if (!FrameGrab(slot.data)) {
+            if (!have.grab) return &have;
+        } else {
+            const VkExtent2D e = FrameGrabExtent();
+            if (have.w == e.width && have.h == e.height) return &have;
+        }
+    }
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
     Target t;
     t.depth = depth;
     t.gw = slot.gw;
     t.gh = slot.gh;
+    t.data = slot.data;
     if (!CreateTargetResource(t)) return nullptr;
     g_perf.targets++;
     CreateSampledTarget(t);
@@ -3349,7 +3883,7 @@ bool VulkanBackend::BindTargets(const State& s) {
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
     if (!rt && !ds) return false;
-    if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
+    if (rt && !hud_replay_ && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
     // multisampled when every target has samples, else into res
     bool ms = (!rt || rt->ms) && (!ds || ds->ms);
     for (Target* t : {rt, ds}) {
@@ -3416,13 +3950,22 @@ VkPipeline VulkanBackend::EnsureDepthStencilCopyPipeline(bool from_ms, uint32_t 
     return pso;
 }
 
-// src's depth and stencil drawn over the depth attachment dst of the same size; src readable by shaders. No stencil
-// export: the stencil is cleared, then each bit drawn on its own.
+// src's depth and stencil drawn over the depth attachment dst, each dst pixel the nearest src one (scaled when the
+// sizes differ); src readable by shaders. No stencil export: the stencil is cleared, then each bit drawn on its own.
 void VulkanBackend::CopyDepthStencil(Image& src, bool from_ms, Image& dst, uint32_t samples) {
     constexpr int kStencilBits = 8;
     VkPipeline depth = EnsureDepthStencilCopyPipeline(from_ms, samples, -1);
     if (!depth) return;
     std::array<VkImageView, 4> views = {src.depth_view, src.stencil_view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    const float sx = float(src.w) / float(dst.w), sy = float(src.h) / float(dst.h);
+    auto cbuf = [&](int bit) {
+        Alloc cb = Upload(kPassCbBytes);
+        uint32_t c[4] = {uint32_t(bit), 0, 0, 0};
+        std::memcpy(&c[1], &sx, 4);
+        std::memcpy(&c[2], &sy, 4);
+        std::memcpy(cb.cpu, c, sizeof(c));
+        return cb;
+    };
     SetTargets(nullptr, &dst);
     SetFullViewport(dst.w, dst.h);
     EnsureRendering();
@@ -3430,16 +3973,13 @@ void VulkanBackend::CopyDepthStencil(Image& src, bool from_ms, Image& dst, uint3
     ca.clearValue.depthStencil = {1, 0};
     VkClearRect cr{{{0, 0}, {dst.w, dst.h}}, 0, 1};
     vkCmdClearAttachments(cmd_, 1, &ca, 1, &cr);
-    DrawFullScreen(depth, Upload(kPassCbBytes), views);
+    DrawFullScreen(depth, cbuf(0), views);
     ForgetDrawCmd();
     vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
     for (int bit = 0; bit < kStencilBits; bit++) {
         VkPipeline pso = EnsureDepthStencilCopyPipeline(from_ms, samples, bit);
         if (!pso) break;
-        Alloc cb = Upload(kPassCbBytes);
-        uint32_t c[4] = {uint32_t(bit), 0, 0, 0};
-        std::memcpy(cb.cpu, c, sizeof(c));
-        DrawFullScreen(pso, cb, views);
+        DrawFullScreen(pso, cbuf(bit), views);
     }
     bound_rt_ = bound_ds_ = nullptr;
 }
@@ -3482,6 +4022,8 @@ ImageRef VulkanBackend::CreatePixelTexture(const std::vector<uint8_t>& px, uint3
 
 // CPU pixels of a color surface into its host target, scaled
 void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
+    if (hud_copies_) HudLost("the CPU wrote a target after the copy");
+    if (!hud_replay_) hud_unsafe_ = true;
     g_perf.rtups++;
     writes_++;
     TextureDesc d;
@@ -3985,15 +4527,55 @@ void VulkanBackend::StartWarmUp() {
     // a second instance on this PC shares the files: it reads them only
     record_.Open(app::CacheDir(), RecordLayout(), app::Instance() <= 1);
     std::vector<shader_record::Entry> entries = record_.TakeEntries();
-    shader_record::Programs programs = record_.TakePrograms();
+    warm_programs_ = record_.TakePrograms();
     if (!app::Get().shader_warmup) return;
-    // what the disc's records depend on (gpu/shader_gen.h): the frame's targets and what the device can do
+    const shader_gen::Context ctx = WarmContext();
+    warm_stamp_ = shader_gen::Stamp(ctx);
+    warm_.running = true;
+    warm_.thread = std::thread([this, e = std::move(entries), p = warm_programs_, ctx]() mutable {
+        WarmUp(std::move(e), std::move(p), ctx);
+        warm_.running = false;
+    });
+}
+
+// what the disc's records depend on (gpu/shader_gen.h): the frame's targets and what the device can do
+shader_gen::Context VulkanBackend::WarmContext() const {
     shader_gen::Context ctx;
     ctx.samples = msaa_;
     ctx.tess = tess_;
     ctx.vrs = shading_rate_;
-    warm_.thread = std::thread([this, e = std::move(entries), p = std::move(programs), ctx]() mutable {
-        WarmUp(std::move(e), std::move(p), ctx);
+    return ctx;
+}
+
+// the warm-up again once the settings menu has shut on settings that draw with other shaders (MSAA, fog, a shading on
+// or off), so they are made now and not as first drawn. A few frames after, for ApplySettings to have settled; one
+// still running for the old settings is stopped, and waited for over further frames
+void VulkanBackend::CheckWarmUp() {
+    if (shader_record::g_settings_closed.exchange(false)) warm_check_ = 3;
+    if (!warm_check_ || (warm_check_ > 1 && --warm_check_)) return;
+    const shader_gen::Context ctx = WarmContext();
+    const uint64_t stamp = shader_gen::Stamp(ctx);
+    if (!app::Get().shader_warmup || stamp == warm_stamp_) {
+        warm_check_ = 0;
+        return;
+    }
+    if (warm_.running) {
+        warm_.stop = true;
+        warm_stamp_ = 0;
+        return;
+    }
+    if (warm_.thread.joinable()) warm_.thread.join();
+    warm_.stop = false;
+    warm_check_ = 0;
+    warm_stamp_ = stamp;
+    warm_.running = true;
+    LOGR("shaders: the settings changed, warming up again");
+    warm_.thread = std::thread([this, p = warm_programs_, ctx]() mutable {
+        // shaders.rec as it now is, this run's records too (one half written ends the read)
+        std::vector<shader_record::Entry> entries;
+        shader_record::ReadRecords(app::CacheDir() / "shaders.rec", RecordLayout(), entries);
+        WarmUp(std::move(entries), std::move(p), ctx);
+        warm_.running = false;
     });
 }
 
@@ -4006,7 +4588,7 @@ void VulkanBackend::WarmUp(std::vector<shader_record::Entry> entries, shader_rec
     // the disc's records beside the recorded ones: kept from a run before, or made after those are (a first run)
     std::unordered_set<uint64_t> ids;
     for (const auto& e : entries) ids.insert(e.id);
-    AddBaseShaders(entries, ids);
+    AddBaseShaders(entries, ids, ctx.samples);
     std::vector<shader_record::Entry> disc;
     const bool kept = shader_gen::Load(ctx, false, warm_.stop, disc);
     for (auto& e : disc)
@@ -4024,7 +4606,8 @@ void VulkanBackend::WarmUp(std::vector<shader_record::Entry> entries, shader_rec
 
 // app::GameInfo::base_shaders, those not among ids yet. They are recorded at one sample: with multisampling each of
 // their pipelines is also made at the frame's samples, as one of them may draw to the frame
-void VulkanBackend::AddBaseShaders(std::vector<shader_record::Entry>& entries, std::unordered_set<uint64_t>& ids) {
+void VulkanBackend::AddBaseShaders(std::vector<shader_record::Entry>& entries, std::unordered_set<uint64_t>& ids,
+                                   uint32_t samples) {
     std::vector<shader_record::Entry> base;
     if (!app::kGame.base_shaders) return;
     if (!shader_record::ReadRecords(app::kGame.base_shaders, app::kGame.base_shaders_size, kRecordLayout, base)) {
@@ -4033,11 +4616,11 @@ void VulkanBackend::AddBaseShaders(std::vector<shader_record::Entry>& entries, s
     }
     const size_t before = entries.size();
     for (auto& e : base) {
-        if (msaa_ > 1 && e.kind == shader_record::kPipeline && e.bytes.size() == sizeof(PipelineEntry)) {
+        if (samples > 1 && e.kind == shader_record::kPipeline && e.bytes.size() == sizeof(PipelineEntry)) {
             PipelineEntry p;
             std::memcpy(&p, e.bytes.data(), sizeof(p));
             if (p.k.samples == 1) {
-                p.k.samples = msaa_;
+                p.k.samples = samples;
                 const uint64_t id = shader_record::Id(e.kind, &p, sizeof(p));
                 if (ids.insert(id).second) {
                     const auto* b = reinterpret_cast<const uint8_t*>(&p);
@@ -4203,10 +4786,13 @@ Image* VulkanBackend::BindTargetTexture(const State& s, int stage, const Texture
     Target* rt = FindTarget(s.rt, false);
     // half a texel back only for a target read at its own size: a pass resizing it (Conker's depth of field shrinks
     // the frame twice and stretches it back) lines up as drawn, half a texel per pass leaving the blur pixels off
-    stages.exact[stage] = rt && (t.gw != rt->gw || t.gh != rt->gh);
+    // The frame grab (g_frame_grab) is made at the frame's size: the frame shrunk into it is read pixel for pixel, as at
+    // its own size, and not averaged (the glow's 3 console texel box per tap blurred it back to the console's 256x256)
+    const bool into_grab = rt && rt != &t && !rt->depth && rt->w == t.w && rt->h == t.h && FrameGrab(rt->data);
+    stages.exact[stage] = rt && (t.gw != rt->gw || t.gh != rt->gh) && !into_grab;
     // a pass shrinking it averages each tap over a console texel, else upscaled taps skip texels and ghost
     float k = std::max(float(t.w) / t.gw, float(t.h) / t.gh) / stages.k[stage];  // the denser axis
-    if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh)) {
+    if (!t.depth && k > kUpscaledMin && rt && rt != &t && (t.gw > rt->gw || t.gh > rt->gh) && !into_grab) {
         stages.wide[stage] = k;
         info.flags |= kTexWide;
     }
@@ -4214,15 +4800,32 @@ Image* VulkanBackend::BindTargetTexture(const State& s, int stage, const Texture
     if (!t.depth && &t == fur_glow_rt_ && fur_glow_frame_ == frame_) info.flags |= kTexFurGlow;  // kept on stage 0 alone
     // left bound but never read (particles over a pass that read the frame): the same shader, no copy or resolve
     if (!((stages.sampled >> stage) & 1)) return nullptr;
+    // the HUD drawn again: another target as the picture's own draw read it (HudRecordDraw's copy)
+    if (hud_replay_ && hud_skip_ && !t.depth && t.data != hud_skip_->rt)
+        if (Image* snap = HudSnapFor(t)) {
+            stages.view[stage] = snap->view;
+            return snap;
+        }
     // the console reads the pixels it is about to overwrite: give the draw a copy, one for all its stages. A run of
     // draws of one pixel shader reading it, nothing else drawn or written between, shares the first one's: a jet's
     // exhaust ripples (CHAREFFECTS_TYPE_PERTURBATION, ~40 quads an aircraft) each read the frame's alpha, and a copy
     // of the whole upscaled frame apiece, the pass ended and the samples resolved, took the GPU 15-25 ms a frame
     // with two aircraft in view. Each misses only the ripples before it in the run, where they overlap
     if (feedback) {
+        // XBE_FB_NOCOPY=1: no copy, the stage left unbound (the draw reads black), to weigh the copies' GPU time
+        static const bool no_copy = diag::Env("XBE_FB_NOCOPY") != nullptr;
+        if (no_copy) return nullptr;
         uint32_t ps = s.ps ? s.ps->handle : 0;
         if (!t.fb || t.fb_draw != draw_serial_) {
             bool run = t.fb && t.fb_reader + 1 == draw_serial_ && t.fb_writes == writes_ && t.fb_ps == ps;
+            if (diag::Perf()) {
+                if (run) g_perf.fb_shared++;
+                else if (!t.fb) g_perf.fb_first++;
+                else if (t.fb_reader + 1 != draw_serial_) g_perf.fb_gap++;
+                else if (t.fb_writes != writes_) g_perf.fb_writes++;
+                else g_perf.fb_ps++;
+                if (!run && hud_replay_) g_perf.fb_hud++;
+            }
             t.fb_draw = draw_serial_;
             if (!run && !Feedback(t)) return nullptr;
         }
@@ -4244,6 +4847,7 @@ bool VulkanBackend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInf
     if (tx.res) Retire(tx.res);
     if (tx.lm) Retire(tx.lm);
     if (tx.font) Retire(tx.font);
+    if (tx.repl_img) Retire(tx.repl_img);
     tx = Tex{};
     tx.d = d;
     // a DXT texture smaller than a block keeps its size: padded to 4x4, texcoords 0..1 would stretch over the
@@ -4388,6 +4992,7 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
             tx.whole = total > kSigWholeMax ? Hash(p, total) ^ mark : 0;
             tx.sign = sign;
             UploadTexture(tx, d, p, palette.va ? palette.colors : nullptr);
+            tx.repl_checked = false;
             // new bytes: the smoothed copy is of the old ones
             if (tx.lm) Retire(tx.lm);
             tx.lm.reset();
@@ -4396,6 +5001,27 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
     }
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     info.sign = sign;
+    // a picture drawn in its place (a game's redrawn HUD art), once made; the title's texture until then
+    if ((AnyReplacement() || tx.repl >= 0) && !sign && !fi.depth) {
+        if (const uint64_t tags = ReplacementTags(); !tx.repl_checked || tx.repl_tags != tags) {
+            tx.repl_checked = true;
+            tx.repl_tags = tags;
+            const int repl = FindReplacement(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)));
+            if (repl != tx.repl && tx.repl_img) {
+                Retire(tx.repl_img);
+                tx.repl_img.reset();
+            }
+            tx.repl = repl;
+        }
+        if (tx.repl >= 0 && !tx.repl_img)
+            if (const std::shared_ptr<const Replacement> r = ReplacementPicture(tx.repl)) MakeReplacement(tx, *r);
+        if (tx.repl_img) {
+            stages.view[stage] = tx.repl_img->view;
+            stages.levels[stage] = tx.repl_levels;
+            stages.smooth[stage] = true;
+            return tx.repl_img.get();
+        }
+    }
     // a glyph atlas drawn again from the player's font: its picture in the title's place, filtered across our levels
     if (AnyFontAtlas() || tx.font) {
         std::shared_ptr<const FontAtlas> atlas;
@@ -4561,6 +5187,28 @@ void VulkanBackend::MakeFontAtlas(Tex& tx, const TextureDesc& d, const FontAtlas
     Transition(*tx.font, kRead);
 }
 
+// a replacement's picture (Replacement) as the image bound in the texture's place, with its levels
+void VulkanBackend::MakeReplacement(Tex& tx, const Replacement& r) {
+    PerfScope perf_up{g_perf.texup};
+    ImageSpec sp;
+    sp.w = r.w;
+    sp.h = r.h;
+    sp.levels = uint32_t(r.levels.size());
+    tx.repl_img = NewImage(sp);
+    if (!tx.repl_img) {
+        tx.repl = -1;  // the title's texture stays, until its bytes change
+        return;
+    }
+    tx.repl_levels = sp.levels;
+    Transition(*tx.repl_img, kDst);
+    // UploadTextureLevel writes the texture's res: point it at the picture for the while
+    std::swap(tx.res, tx.repl_img);
+    for (uint32_t l = 0; l < sp.levels; l++) UploadTextureLevel(tx, 0, l, r.levels[l], std::max(r.w >> l, 1u) * 4);
+    std::swap(tx.res, tx.repl_img);
+    Transition(*tx.repl_img, kRead);
+    LOGI("textures: %08X drawn as its replacement, %ux%u", tx.d.data, r.w, r.h);
+}
+
 // The lightmap smoother's compute shaders. The first makes the larger picture from PrepareLightmap's field
 // (lightmap.cpp), a thread per texel of it: the lightmap and its structure tensor sampled bilinearly with clamped
 // texels, the direction followed along the edge both ways; the lightmap's B, G, R, A go out as the image's R, G, B, A.
@@ -4645,6 +5293,144 @@ void cs(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+// The lightmap's BC7 encoder, a thread per 4x4 block of a level: mode 6 (one subset, RGBA endpoints of 7 bits and a
+// p-bit each, 16 weights). The endpoints are the block's principal axis through its mean, cut at the texels'
+// furthest projections, then fitted again by least squares to the weights picked, each weight the nearest of the 16
+// to its texel. Texels past a level's edge repeat its last row and column
+constexpr const char* kLightmapBc7Hlsl = R"(
+struct Params { uint w, h, bw, base; };
+[[vk::push_constant]] ConstantBuffer<Params> p;
+[[vk::binding(0)]] [[spv::format_rgba8]] RWTexture2D<float4> src;
+[[vk::binding(1)]] RWStructuredBuffer<uint4> outp;
+static const float kW[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+float Err(float4 d) { return dot(d, d); }
+// an endpoint to 7 bits and the p-bit that suits it best: the decoded value out
+float4 Quant(float4 e, out uint4 q, out uint pb) {
+    float best = 1e30;
+    float4 r = 0;
+    q = 0;
+    pb = 0;
+    for (uint b = 0; b < 2; b++) {
+        uint4 t = uint4(clamp(round((e - float(b)) * 0.5), 0, 127));
+        float4 v = float4(t * 2 + b);
+        float er = Err(v - e);
+        if (er < best) { best = er; r = v; q = t; pb = b; }
+    }
+    return r;
+}
+float4 Lerp(float4 a, float4 b, uint i) { return floor((a * (64 - kW[i]) + b * kW[i] + 32) / 64); }
+// each texel's nearest weight between two decoded endpoints, and the block's error
+float Pick(float4 c[16], float4 a, float4 b, out uint idx[16]) {
+    float total = 0;
+    for (uint t = 0; t < 16; t++) {
+        float best = 1e30;
+        uint bi = 0;
+        for (uint i = 0; i < 16; i++) {
+            float er = Err(c[t] - Lerp(a, b, i));
+            if (er < best) { best = er; bi = i; }
+        }
+        idx[t] = bi;
+        total += best;
+    }
+    return total;
+}
+void Put(inout uint4 o, inout uint pos, uint v, uint n) {
+    uint w = pos >> 5, s = pos & 31;
+    o[w] |= v << s;
+    if (s + n > 32) o[w + 1] |= v >> (32 - s);
+    pos += n;
+}
+[numthreads(8, 8, 1)]
+void cs(uint3 id : SV_DispatchThreadID) {
+    uint bh = (p.h + 3) / 4;
+    if (id.x >= p.bw || id.y >= bh) return;
+    float4 c[16];
+    float4 mean = 0, lo = 255, hi = 0;
+    for (uint t = 0; t < 16; t++) {
+        uint2 xy = min(id.xy * 4 + uint2(t & 3, t >> 2), uint2(p.w - 1, p.h - 1));
+        c[t] = round(saturate(src[xy]) * 255);
+        mean += c[t];
+        lo = min(lo, c[t]);
+        hi = max(hi, c[t]);
+    }
+    mean /= 16;
+    // the principal axis: power iteration on the covariance, from the bounding box's diagonal
+    float4x4 cov = 0;
+    for (uint t = 0; t < 16; t++) {
+        float4 d = c[t] - mean;
+        cov += float4x4(d * d.x, d * d.y, d * d.z, d * d.w);
+    }
+    float4 axis = hi - lo;
+    for (uint k = 0; k < 8; k++) {
+        float4 n = mul(cov, axis);
+        float len = length(n);
+        if (len < 1e-6) break;
+        axis = n / len;
+    }
+    float4 e0 = mean, e1 = mean;
+    float al = dot(axis, axis);
+    if (al > 1e-6) {
+        axis /= sqrt(al);
+        float tmin = 1e30, tmax = -1e30;
+        for (uint t = 0; t < 16; t++) {
+            float pr = dot(c[t] - mean, axis);
+            tmin = min(tmin, pr);
+            tmax = max(tmax, pr);
+        }
+        e0 = clamp(mean + axis * tmin, 0, 255);
+        e1 = clamp(mean + axis * tmax, 0, 255);
+    }
+    uint4 q0, q1;
+    uint p0, p1;
+    float4 a = Quant(e0, q0, p0), b = Quant(e1, q1, p1);
+    uint idx[16];
+    float err = Pick(c, a, b, idx);
+    // least squares endpoints for the weights picked, kept where they do better
+    for (uint it = 0; it < 2 && err > 0; it++) {
+        float A = 0, B = 0, C = 0;
+        float4 X = 0, Y = 0;
+        for (uint t = 0; t < 16; t++) {
+            float w = kW[idx[t]] / 64, v = 1 - w;
+            A += v * v;
+            B += v * w;
+            C += w * w;
+            X += c[t] * v;
+            Y += c[t] * w;
+        }
+        float det = A * C - B * B;
+        if (abs(det) < 1e-6) break;
+        float4 n0 = clamp((X * C - Y * B) / det, 0, 255), n1 = clamp((Y * A - X * B) / det, 0, 255);
+        uint4 r0, r1;
+        uint s0, s1;
+        float4 na = Quant(n0, r0, s0), nb = Quant(n1, r1, s1);
+        uint nidx[16];
+        float nerr = Pick(c, na, nb, nidx);
+        if (nerr >= err) break;
+        err = nerr;
+        q0 = r0; q1 = r1; p0 = s0; p1 = s1;
+        for (uint t = 0; t < 16; t++) idx[t] = nidx[t];
+    }
+    // the first texel's weight has its top bit implied 0: swap the ends where it is set
+    if (idx[0] >= 8) {
+        uint4 tq = q0; q0 = q1; q1 = tq;
+        uint tp = p0; p0 = p1; p1 = tp;
+        for (uint t = 0; t < 16; t++) idx[t] = 15 - idx[t];
+    }
+    uint4 o = 0;
+    uint pos = 0;
+    Put(o, pos, 0x40, 7);
+    for (uint ch = 0; ch < 4; ch++) {
+        Put(o, pos, q0[ch], 7);
+        Put(o, pos, q1[ch], 7);
+    }
+    Put(o, pos, p0, 1);
+    Put(o, pos, p1, 1);
+    Put(o, pos, idx[0], 3);
+    for (uint t = 1; t < 16; t++) Put(o, pos, idx[t], 4);
+    outp[p.base + id.y * p.bw + id.x] = o;
+}
+)";
+
 bool VulkanBackend::InitLightmapSmoother() {
     if (!lms_.queue) {
         LOGI("vulkan: no queue for the lightmap smoother, baked shadows aren't smoothed");
@@ -4705,8 +5491,23 @@ bool VulkanBackend::InitLightmapSmoother() {
     if (!make(kLightmapSmoothHlsl, {kBuf, kBuf, kImg}, 32, lms_.smooth_set, lms_.smooth_layout, lms_.smooth) ||
         !make(kLightmapDownHlsl, {kImg, kImg}, 16, lms_.down_set, lms_.down_layout, lms_.down))
         return false;
+    // BC7 unless XBE_LIGHTMAP_BC7=0 (uncompressed, for an A/B)
+    const char* bc7_env = diag::Env("XBE_LIGHTMAP_BC7");
+    lms_.bc7 = !(bc7_env && bc7_env[0] == '0');
+    if (lms_.bc7) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(phys_, VK_FORMAT_BC7_UNORM_BLOCK, &fp);
+        constexpr VkFormatFeatureFlags kNeed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                               VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((fp.optimalTilingFeatures & kNeed) != kNeed ||
+            !make(kLightmapBc7Hlsl, {kImg, kBuf}, 16, lms_.bc7_set, lms_.bc7_layout, lms_.bc7_pipe)) {
+            LOGI("vulkan: no BC7 for smoothed lightmaps, they stay uncompressed");
+            lms_.bc7 = false;
+        }
+    }
     lms_.ready = true;
-    LOGI("vulkan: lightmaps smoothed on the GPU (queue family %d)", lms_.family);
+    LOGI("vulkan: lightmaps smoothed on the GPU (queue family %d)%s", lms_.family, lms_.bc7 ? ", BC7" : "");
     return true;
 }
 
@@ -4717,12 +5518,20 @@ void VulkanBackend::DestroyLightmapSmoother() {
     if (lms_.queue) vkQueueWaitIdle(lms_.queue);
     lms_.img.reset();
     lms_.tensor.reset();
-    for (VkPipeline p : {lms_.smooth, lms_.down})
+    lms_.blocks.reset();
+    for (VkImageView v : lms_.scratch_views)
+        if (v) vkDestroyImageView(dev_, v, nullptr);
+    lms_.scratch_views.clear();
+    lms_.scratch.reset();
+    for (VkPipeline p : {lms_.smooth, lms_.down, lms_.bc7_pipe})
         if (p) vkDestroyPipeline(dev_, p, nullptr);
-    for (VkPipelineLayout l : {lms_.smooth_layout, lms_.down_layout})
+    for (VkPipelineLayout l : {lms_.smooth_layout, lms_.down_layout, lms_.bc7_layout})
         if (l) vkDestroyPipelineLayout(dev_, l, nullptr);
-    for (VkDescriptorSetLayout l : {lms_.smooth_set, lms_.down_set})
+    for (VkDescriptorSetLayout l : {lms_.smooth_set, lms_.down_set, lms_.bc7_set})
         if (l) vkDestroyDescriptorSetLayout(dev_, l, nullptr);
+    lms_.bc7_pipe = VK_NULL_HANDLE;
+    lms_.bc7_layout = VK_NULL_HANDLE;
+    lms_.bc7_set = VK_NULL_HANDLE;
     if (lms_.fence) vkDestroyFence(dev_, lms_.fence, nullptr);
     if (lms_.pool) vkDestroyCommandPool(dev_, lms_.pool, nullptr);
     lms_.smooth = lms_.down = VK_NULL_HANDLE;
@@ -4752,37 +5561,56 @@ ImageRef VulkanBackend::SmoothLightmapGpu(const LightmapField& f, uint32_t w, ui
     std::memcpy(lms_.img->map, f.img.data(), size_t(in_bytes));
     std::memcpy(lms_.tensor->map, f.tensor.data(), size_t(in_bytes));
 
-    // the image, read by the drawing queue and written by this one
-    auto im = std::make_shared<Image>();
-    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ci.extent = {ow, oh, 1};
-    ci.mipLevels = levels;
-    ci.arrayLayers = 1;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
-    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const bool bc7 = lms_.bc7;
     const uint32_t families[2] = {qfam_, uint32_t(lms_.family)};
-    if (qfam_ != uint32_t(lms_.family)) {
-        ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
-        ci.queueFamilyIndexCount = 2;
-        ci.pQueueFamilyIndices = families;
-    }
-    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VmaAllocationCreateInfo ai{};
-    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (vmaCreateImage(vma_, &ci, &ai, &im->image, &im->alloc, nullptr) != VK_SUCCESS) return nullptr;
-    im->format = ci.format;
-    im->w = ow;
-    im->h = oh;
-    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.image = im->image;
-    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = ci.format;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
-    if (vkCreateImageView(dev_, &vi, nullptr, &im->view) != VK_SUCCESS) return nullptr;
-    std::vector<VkImageView> level_views(levels, VK_NULL_HANDLE);
+    // an image of the lightmap's size and levels, read by the drawing queue and written by this one
+    auto make_image = [&](VkFormat fmt, VkImageUsageFlags usage, uint32_t iw, uint32_t ih, uint32_t mips,
+                          bool shared) -> ImageRef {
+        auto im = std::make_shared<Image>();
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = fmt;
+        ci.extent = {iw, ih, 1};
+        ci.mipLevels = mips;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = usage;
+        if (shared && qfam_ != uint32_t(lms_.family)) {
+            ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            ci.queueFamilyIndexCount = 2;
+            ci.pQueueFamilyIndices = families;
+        }
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VmaAllocationCreateInfo ai{};
+        ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (vmaCreateImage(vma_, &ci, &ai, &im->image, &im->alloc, nullptr) != VK_SUCCESS) return nullptr;
+        im->format = fmt;
+        im->w = iw;
+        im->h = ih;
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = im->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
+        if (vkCreateImageView(dev_, &vi, nullptr, &im->view) != VK_SUCCESS) return nullptr;
+        return im;
+    };
+    // one view a level, for the compute shaders
+    auto level_view = [&](const Image& im, uint32_t l, VkImageView& v) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = im.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = im.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, l, 1, 0, 1};
+        return vkCreateImageView(dev_, &vi, nullptr, &v) == VK_SUCCESS;
+    };
+
+    // where the picture and its levels are made: the lightmap's own image, or with BC7 the scratch image (square,
+    // a power of two, made again larger when a lightmap outgrows it), the picture in its top left corner
+    ImageRef im;
+    Image* work = nullptr;
+    std::vector<VkImageView> own_views;
     struct Views {  // destroyed past the fence
         VkDevice dev;
         std::vector<VkImageView>& v;
@@ -4790,31 +5618,74 @@ ImageRef VulkanBackend::SmoothLightmapGpu(const LightmapField& f, uint32_t w, ui
             for (VkImageView x : v)
                 if (x) vkDestroyImageView(dev, x, nullptr);
         }
-    } views_guard{dev_, level_views};
-    for (uint32_t l = 0; l < levels; l++) {
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, l, 1, 0, 1};
-        if (vkCreateImageView(dev_, &vi, nullptr, &level_views[l]) != VK_SUCCESS) return nullptr;
+    } views_guard{dev_, own_views};
+    const std::vector<VkImageView>* views = nullptr;
+    VkDeviceSize block_bytes = 0;
+    if (bc7) {
+        const uint32_t side = std::bit_ceil(std::max(ow, oh));
+        if (!lms_.scratch || lms_.scratch->w < side) {
+            for (VkImageView v : lms_.scratch_views)
+                if (v) vkDestroyImageView(dev_, v, nullptr);
+            lms_.scratch_views.clear();
+            lms_.scratch.reset();
+            uint32_t sc_levels = 1;
+            while ((side >> sc_levels) > 0) sc_levels++;
+            ImageRef sc = make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, side, side, sc_levels, false);
+            if (!sc) return nullptr;
+            std::vector<VkImageView> sv(sc_levels, VK_NULL_HANDLE);
+            for (uint32_t l = 0; l < sc_levels; l++)
+                if (!level_view(*sc, l, sv[l])) {
+                    for (VkImageView v : sv)
+                        if (v) vkDestroyImageView(dev_, v, nullptr);
+                    return nullptr;
+                }
+            lms_.scratch = std::move(sc);
+            lms_.scratch_views = std::move(sv);
+        }
+        work = lms_.scratch.get();
+        views = &lms_.scratch_views;
+        for (uint32_t l = 0; l < levels; l++)
+            block_bytes += VkDeviceSize((std::max(ow >> l, 1u) + 3) / 4) * ((std::max(oh >> l, 1u) + 3) / 4) * 16;
+        if (!lms_.blocks || lms_.blocks->size < block_bytes) {
+            lms_.blocks = NewBuffer(block_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                    false);
+            if (!lms_.blocks) return nullptr;
+        }
+        im = make_image(VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, ow, oh,
+                        levels, true);
+        if (!im) return nullptr;
+    } else {
+        im = make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, ow, oh, levels,
+                        true);
+        if (!im) return nullptr;
+        own_views.assign(levels, VK_NULL_HANDLE);
+        for (uint32_t l = 0; l < levels; l++)
+            if (!level_view(*im, l, own_views[l])) return nullptr;
+        work = im.get();
+        views = &own_views;
     }
+    const std::vector<VkImageView>& level_views = *views;
 
     VkCommandBuffer cmd = lms_.cmd;
     vkResetCommandBuffer(cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
-    auto barrier = [&](uint32_t level, uint32_t count, VkImageLayout from, VkImageLayout to, VkAccessFlags src,
-                       VkAccessFlags dst, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage) {
+    auto barrier = [&](VkImage image, uint32_t level, uint32_t count, VkImageLayout from, VkImageLayout to,
+                       VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags src_stage,
+                       VkPipelineStageFlags dst_stage) {
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcAccessMask = src;
         b.dstAccessMask = dst;
         b.oldLayout = from;
         b.newLayout = to;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = im->image;
+        b.image = image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, count, 0, 1};
         vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
     };
     constexpr VkPipelineStageFlags kCs = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    barrier(0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
+    barrier(work->image, 0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, kCs);
     // level 0: the larger picture
     {
@@ -4841,7 +5712,7 @@ ImageRef VulkanBackend::SmoothLightmapGpu(const LightmapField& f, uint32_t w, ui
     // each level from the one above
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lms_.down);
     for (uint32_t l = 1; l < levels; l++) {
-        barrier(l - 1, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+        barrier(work->image, l - 1, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_ACCESS_SHADER_READ_BIT, kCs, kCs);
         VkDescriptorImageInfo io[2] = {{VK_NULL_HANDLE, level_views[l - 1], VK_IMAGE_LAYOUT_GENERAL},
                                        {VK_NULL_HANDLE, level_views[l], VK_IMAGE_LAYOUT_GENERAL}};
@@ -4859,9 +5730,56 @@ ImageRef VulkanBackend::SmoothLightmapGpu(const LightmapField& f, uint32_t w, ui
         vkCmdPushConstants(cmd, lms_.down_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vkCmdDispatch(cmd, (pc[2] + 7) / 8, (pc[3] + 7) / 8, 1);
     }
-    // every level ready to sample
-    barrier(0, levels, VK_IMAGE_LAYOUT_GENERAL, kRead, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, 0, kCs,
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    if (bc7) {
+        // every level read by the encoder, its blocks into the buffer level after level, then copied into the image
+        barrier(work->image, 0, levels, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT, kCs, kCs);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lms_.bc7_pipe);
+        std::vector<VkBufferImageCopy> copies(levels);
+        uint32_t base = 0;  // in blocks
+        for (uint32_t l = 0; l < levels; l++) {
+            const uint32_t lw = std::max(ow >> l, 1u), lh = std::max(oh >> l, 1u);
+            const uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
+            VkDescriptorImageInfo in{VK_NULL_HANDLE, level_views[l], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo out{lms_.blocks->buf, 0, block_bytes};
+            VkWriteDescriptorSet wr[2]{};
+            for (uint32_t i = 0; i < 2; i++) {
+                wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                wr[i].dstBinding = i;
+                wr[i].descriptorCount = 1;
+            }
+            wr[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wr[0].pImageInfo = &in;
+            wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr[1].pBufferInfo = &out;
+            vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lms_.bc7_layout, 0, 2, wr);
+            const uint32_t pc[4] = {lw, lh, bw, base};
+            vkCmdPushConstants(cmd, lms_.bc7_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+            vkCmdDispatch(cmd, (bw + 7) / 8, (bh + 7) / 8, 1);
+            VkBufferImageCopy& c = copies[l];
+            c.bufferOffset = VkDeviceSize(base) * 16;
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+            c.imageExtent = {lw, lh, 1};
+            base += bw * bh;
+        }
+        VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        bb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bb.buffer = lms_.blocks->buf;
+        bb.size = VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(cmd, kCs, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
+        barrier(im->image, 0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdCopyBufferToImage(cmd, lms_.blocks->buf, im->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels,
+                               copies.data());
+        barrier(im->image, 0, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kRead, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    } else {
+        // every level ready to sample
+        barrier(im->image, 0, levels, VK_IMAGE_LAYOUT_GENERAL, kRead,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, 0, kCs, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
     vkEndCommandBuffer(cmd);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -5024,6 +5942,7 @@ bool VulkanBackend::BindStageTexturesAndTargets(const State& s, DrawTextures& st
         Target& t = *draw_rt_;
         bool fresh = t.fb && t.fb_draw == draw_serial_;
         if (!fresh) {
+            g_perf.fb_screen++;
             t.fb_draw = draw_serial_;
             fresh = Feedback(t) != nullptr;
         }
@@ -5061,7 +5980,10 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
     shader_src_[sh.vkey] = {sh.vh, sh.vid, reads};
     if (!sh.vs_code) return;
     record_.Add(shader_record::kVertex, &v, sizeof(v));
-    if (sh.prog) record_.AddProgram(s.vs->hash, s.vs->program);
+    if (sh.prog) {
+        record_.AddProgram(s.vs->hash, s.vs->program);
+        warm_programs_.emplace(s.vs->hash, s.vs->program);
+    }
 }
 
 // sets sh.ph, sh.pid and sh.ps_code, compiling the shader on a cache miss
@@ -5404,8 +6326,15 @@ void VulkanBackend::DrawGeometry(const Assembled& a) {
 }
 
 // a list (not a strip, not patches) whose every binding holds the same number of whole vertices, the draw's own
+// A strip joins as the list of its primitives (JoinRun): a shadow's soft blob is blurred into its 32x32 target a column
+// of 66 vertices at a time, 32 draws in one state, 12 characters in view 384 of them a frame (capture 214349).
+// XBE_STRIP_RUNS=0: strips drawn alone, as before, to compare against
 bool VulkanBackend::Mergeable(const Assembled& a) const {
-    if (!a.buffer_count || !a.regs || a.strip || a.topology == Topology::Patches) return false;
+    static const bool strips = [] {
+        const char* e = diag::Env("XBE_STRIP_RUNS");
+        return !(e && *e == '0');
+    }();
+    if (!a.buffer_count || !a.regs || a.topology == Topology::Patches || (a.strip && !strips)) return false;
     uint32_t v = 0;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
@@ -5435,12 +6364,17 @@ bool VulkanBackend::GrowRun(const VertexBuffer& b) {
     return true;
 }
 
-void VulkanBackend::JoinRun(const Assembled& a) {
+// consts: a constants run's pipeline, the draw's registers (s's) going with it
+void VulkanBackend::JoinRun(const Assembled& a, const RunPso* consts, const State* s) {
     constexpr uint32_t kRunVertices = 1u << 18;
     uint32_t v = a.buffers[0].bytes / a.buffers[0].stride;
-    int topo = int(PrimitiveTopology(a));
+    // a strip as its list (Mergeable): the pipeline's topology class is the same
+    int topo = !a.strip                          ? int(PrimitiveTopology(a))
+               : a.topology == Topology::Lines ? int(VK_PRIMITIVE_TOPOLOGY_LINE_LIST)
+                                               : int(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     bool direct = a.buffer_count == 1;
-    bool fits = run_.draws && run_.buffers == a.buffer_count && run_.topo == topo && run_.vertices + v <= kRunVertices;
+    bool fits = run_.draws && run_.buffers == a.buffer_count && run_.topo == topo && run_.vertices + v <= kRunVertices &&
+                run_.consts == consts;
     for (uint32_t i = 0; fits && i < a.buffer_count; i++) fits = run_.strides[i] == a.buffers[i].stride;
     // a direct run the ring moved on from starts again: the same draws, in one more
     if (fits && direct && !GrowRun(a.buffers[0])) fits = false;
@@ -5452,9 +6386,14 @@ void VulkanBackend::JoinRun(const Assembled& a) {
         for (uint32_t i = 0; i < a.buffer_count; i++) run_.strides[i] = a.buffers[i].stride;
         run_.direct = direct;
         run_.bytes = 0;
+        run_.consts = consts;
         if (direct) GrowRun(a.buffers[0]);
     }
     uint32_t base = run_.vertices;
+    if (consts) {
+        for (uint16_t r : consts->regs) run_.regs.push_back(s->vsc.v[r]);
+        run_.draw_of.insert(run_.draw_of.end(), v, run_.draws);
+    }
     for (uint32_t i = 0; !direct && i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
         AppendBytes(run_.data[i], b.src, b.bytes);
@@ -5462,9 +6401,43 @@ void VulkanBackend::JoinRun(const Assembled& a) {
     // written in place, the list grown once: a push_back an index was most of a merged draw's joining
     const uint32_t n = a.index_count ? a.index_count : a.draw_count;
     const size_t at = run_.indices.size();
+    const uint32_t add = uint32_t(a.base_vertex) + base;  // wraps as int64_t(idx) + base_vertex + base did
+    if (a.strip) {
+        // the strip's primitives in Vulkan's order for a strip (primitive i of a triangle strip is i, i+1+i%2,
+        // i+2-i%2): the same facing and provoking vertex as drawn as a strip
+        auto index = [&](uint32_t k) -> uint32_t {
+            if (!a.index_count) return base + k;
+            const uint8_t* src = static_cast<const uint8_t*>(a.index_src);
+            if (a.index16) {
+                uint16_t x;
+                std::memcpy(&x, src + k * 2, 2);
+                return x + add;
+            }
+            uint32_t x;
+            std::memcpy(&x, src + k * 4, 4);
+            return x + add;
+        };
+        const bool lines = a.topology == Topology::Lines;
+        const uint32_t prims = n < (lines ? 2u : 3u) ? 0 : n - (lines ? 1 : 2);
+        run_.indices.resize(at + size_t(prims) * (lines ? 2 : 3));
+        uint32_t* out = run_.indices.data() + at;
+        for (uint32_t i = 0; i < prims; i++) {
+            if (lines) {
+                *out++ = index(i);
+                *out++ = index(i + 1);
+            } else {
+                *out++ = index(i);
+                *out++ = index(i + 1 + (i & 1));
+                *out++ = index(i + 2 - (i & 1));
+            }
+        }
+        run_.vertices += v;
+        run_.draws++;
+        run_.last = pass_serial_;
+        return;
+    }
     run_.indices.resize(at + n);
     uint32_t* out = run_.indices.data() + at;
-    const uint32_t add = uint32_t(a.base_vertex) + base;  // wraps as int64_t(idx) + base_vertex + base did
     if (!a.index_count) {
         for (uint32_t k = 0; k < n; k++) out[k] = base + k;
     } else if (a.index16) {
@@ -5521,8 +6494,34 @@ void VulkanBackend::FlushRun() {
     Alloc ib = Upload(ibytes, 4);
     std::memcpy(ib.cpu, run_.indices.data(), ibytes);
     vkCmdBindIndexBuffer(cmd_, ib.buf, ib.off, VK_INDEX_TYPE_UINT32);
+    const RunPso* consts = std::exchange(run_.consts, nullptr);
+    if (consts) {
+        // the draws' registers and each vertex's draw for the run's vertex shader, then its pipeline: the draws after
+        // bind theirs again (drawn_.pso)
+        const uint64_t rbytes = run_.regs.size() * sizeof(run_.regs[0]), dbytes = run_.draw_of.size() * 4;
+        Alloc ra = Upload(std::max<uint64_t>(rbytes, 16), kCbAlign);
+        std::memcpy(ra.cpu, run_.regs.data(), rbytes);
+        Alloc da = Upload(std::max<uint64_t>(dbytes, 16), kCbAlign);
+        std::memcpy(da.cpu, run_.draw_of.data(), dbytes);
+        VkDescriptorBufferInfo bi[2] = {{ra.buf, ra.off, std::max<uint64_t>(rbytes, 16)},
+                                        {da.buf, da.off, std::max<uint64_t>(dbytes, 16)}};
+        VkWriteDescriptorSet w[2] = {};
+        for (uint32_t i = 0; i < 2; i++) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstBinding = i ? kBindRunDraws : kBindRunRegs;
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[i].pBufferInfo = &bi[i];
+        }
+        vkCmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, w);
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, consts->pso);
+        drawn_.pso = consts->pso;
+        run_.regs.clear();
+        run_.draw_of.clear();
+    }
     vkCmdDrawIndexed(cmd_, uint32_t(run_.indices.size()), 1, 0, 0, 0);
-    if (!replay_) {
+    // a constants run is not drawn again whole (ReuseRun): its draws are no longer alike
+    if (!replay_ && !consts) {
         KeptRun& k = kept_runs_.emplace_back();
         k.first = run_.first;
         k.last = run_.last;
@@ -5549,6 +6548,8 @@ bool VulkanBackend::ReuseRun(const State& s) {
     while (kept_run_next_ < kept_runs_.size() && kept_runs_[kept_run_next_].first < pass_serial_) kept_run_next_++;
     if (kept_run_next_ >= kept_runs_.size() || kept_runs_[kept_run_next_].first != pass_serial_) return false;
     const KeptRun& r = kept_runs_[kept_run_next_];
+    // a run of placed HUD draws: placed a draw at a time (FastDraw), not reused unplaced
+    if (kept_.hud) return false;
     if (bound_rt_ != kept_.rt || bound_ds_ != kept_.ds || bound_ms_ != kept_.ms || (!bound_rt_ && !bound_ds_))
         return false;
     if (!KeptConstants(s, nullptr)) return false;
@@ -5611,6 +6612,10 @@ void VulkanBackend::BindGeometry(const Assembled& a) {
 // stage textures bound again (barriers, a target drawn since). The bloodbath redrew 700 such draws a picture at 5 us
 // each, most of it assembling and uploading vertices it had already. False, nothing drawn, when it can't
 bool VulkanBackend::ReuseDraw(const State& s) {
+    auto lap = PerfClock::now();
+    auto step = [&](int i) {
+        if (diag::Perf()) g_perf.reuse_ms[i] += PerfLap(lap);
+    };
     while (kept_draw_next_ < kept_draws_.size() && kept_draws_[kept_draw_next_].serial < pass_serial_)
         kept_draw_next_++;
     if (kept_draw_next_ >= kept_draws_.size() || kept_draws_[kept_draw_next_].serial != pass_serial_) {
@@ -5624,11 +6629,16 @@ bool VulkanBackend::ReuseDraw(const State& s) {
         return false;
     }
     TrackPost(s, r.flat);
+    FurOcclusion(s, r.sh.shading);
+    // the draw that took the first copy is the HUD's first, as in Draw: unrecorded, the picture's HUD drawn again
+    // ran the glow passes again at the output's size (HudKeepSafe: first record isn't the copy's draw), its dome brighter
+    if (&s != &sprite_ && !hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordDraw(s);
     if (!BindTargets(s) || bound_rt_ != r.kept.rt || bound_ds_ != r.kept.ds || bound_ms_ != r.kept.ms ||
         (!bound_rt_ && !bound_ds_)) {
         g_perf.redraw_refused++;
         return false;
     }
+    step(0);
     DrawTextures stages{};  // zeroed, compared whole
     stages.kept = ShadingStages(r.sh.shading);
     const bool screen = r.sh.shading && g_program_shading[r.sh.shading - 1].screen;
@@ -5654,9 +6664,11 @@ bool VulkanBackend::ReuseDraw(const State& s) {
         FillViewsAndSamplers(s, stages, r.kept.filled.clamp, r.kept.filled.aniso);
         views = &filled_;
     }
+    step(1);
     DrawConstants c{};
     Bindings b;
     UploadConstants(s, r.sh, r.k, stages, r.kept.size, c, b);
+    step(2);
     EnsureRendering();
     if (r.kept.pso != drawn_.pso) {
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, r.kept.pso);
@@ -5693,6 +6705,8 @@ bool VulkanBackend::ReuseDraw(const State& s) {
         kept_.ok = false;
         kept_draw_next_++;
         g_perf.redrawn++;
+        step(3);
+        g_perf.reuse_n++;
         return true;
     }
     const Geometry& g = r.g;
@@ -5709,6 +6723,7 @@ bool VulkanBackend::ReuseDraw(const State& s) {
         vkCmdDraw(cmd_, g.draw_count, 1, 0, 0);
     }
     EndCountedDraw(query);
+    step(3);
     // kept as the frame kept it, with this draw's constants: the draws after it in its state take it up (FastDraw)
     const ViewsAndSamplers filled = *views;  // views may be filled_ itself
     kept_ = r.kept;
@@ -5720,6 +6735,8 @@ bool VulkanBackend::ReuseDraw(const State& s) {
     filled_ = filled;
     kept_draw_next_++;
     g_perf.redrawn++;
+    step(4);
+    g_perf.reuse_n++;
     return true;
 }
 
@@ -5909,8 +6926,8 @@ bool VulkanBackend::PostWanted() const {
     const app::Settings& set = app::Get();
     return set.smaa || set.film_grain || set.chromatic_aberration ||
            (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
-           (set.motion_blur && g_view_constants.camera >= 0) || HdrExpand() ||
-           g_outlines.load(std::memory_order_relaxed) || MotionOn();
+           (set.motion_blur && g_view_constants.camera >= 0) || Keep3d() ||
+           g_outlines.load(std::memory_order_relaxed) || MotionOn() || pause_keep_;
 }
 
 // the draw's program's PositionWSource, kPosWUnknown without one
@@ -5924,16 +6941,35 @@ int VulkanBackend::PosW(const State& s) {
 
 bool VulkanBackend::ScreenSpaceDraw(const State& s, const Assembled& a) { return ScreenSpace(s, a, PosW(s)); }
 
-// stage 0 samples a target: the title's own passes over the frame (bloom, depth of field), which stay under the effects
+// stage 0 samples a target, or any stage a depth buffer through a color format: the title's own passes over the frame
+// (bloom, depth of field), which stay under the effects. The depth of field's haze over a cutscene (a full-screen
+// triangle blending by the depth's bytes, 0417 in capture 194232) read as 2D: the effects and HDR's copy went under it
+// and the HUD kept apart from the upscaler (HudApart) took the whole haze for HUD
 bool VulkanBackend::ReadsTarget(const State& s) {
     TextureDesc d;
-    if (!s.textures[0] || !Describe(s.textures[0], d)) return false;
-    return targets_.count(SizedTargetKey(d.data, Format(d.format).depth, d.width, d.height)) != 0;
+    if (s.textures[0] && Describe(s.textures[0], d) &&
+        targets_.count(SizedTargetKey(d.data, Format(d.format).depth, d.width, d.height)))
+        return true;
+    for (uint32_t tex : s.textures)
+        if (tex && Describe(tex, d) && !Format(d.format).depth &&
+            targets_.count(SizedTargetKey(d.data, true, d.width, d.height)))
+            return true;
+    return false;
 }
 
 // a 3D draw onto the frame-sized target marks it; the first screen space one after that draws the effects under it.
 // The occlusion goes before: at the first screen space draw onto the frame or reading it, under the title's own passes
-void VulkanBackend::TrackPost(const State& s, bool flat) {
+void VulkanBackend::TrackPost(const State& s, bool flat, bool can_copy) {
+    if (hud_replay_) {
+        if (interp::g_run_tag.outlines) OutlinesAgain();
+        return;
+    }
+    struct Tracking {
+        bool& on;
+        explicit Tracking(bool& o) : on(o) { on = true; }
+        ~Tracking() { on = false; }
+    } tracking{tracking_draw_};
+    if (interp::g_run_tag.outlines && post_done_) OutlinesAgain();
     // XBE_POST_TRACE: the outline marks' draws (stencil writing the top two bits a mark, d3d::OutlineMark)
     if (g_outlines.load(std::memory_order_relaxed)) {
         const bool marked = s.rs[kRsStencilEnable] && (SimpleState(s, kMStencilWriteMask) & 0xC0) == 0xC0 &&
@@ -5952,7 +6988,8 @@ void VulkanBackend::TrackPost(const State& s, bool flat) {
     if (post_done_ || !PostWanted()) return;
     PostTrace& pt = post_trace_;
     Target* rt = FindTarget(s.rt, false);
-    if (flat && !occlusion_done_ && post_rt_ && ((rt && rt->data == post_rt_) || ReadsFrame(s))) ApplyOcclusion();
+    if (flat && !occlusion_done_ && post_rt_ && ((rt && rt->data == post_rt_) || (ReadsFrame(s) && !IntoGrab(s.rt.data))))
+        ApplyOcclusion();
     if (!rt) {
         pt.no_target++;
         return;
@@ -5970,6 +7007,7 @@ void VulkanBackend::TrackPost(const State& s, bool flat) {
         pt.solid++;
         post_rt_ = rt->data;
         TrackView(s);
+        if (fsr3_on_) Fsr3Opaque(s, *rt, can_copy);
         if (s.rs[kRsZEnable]) {
             motion_rs_ = s.rt;
             motion_zs_ = s.zs;
@@ -5987,6 +7025,7 @@ void VulkanBackend::TrackPost(const State& s, bool flat) {
     }
     pt.applied = "at a 2D draw";
     ApplyPost(*rt);
+    KeepPause(*rt);
 }
 
 // a 3D draw on the frame that tests depth: its surfaces, and its program's view when g_view_constants' registers hold
@@ -6021,10 +7060,46 @@ void VulkanBackend::TrackView(const State& s) {
     }
     std::copy(vp, vp + 2, view_vp_);
     std::copy(pr, pr + 4, view_pr_);
+    // for FSR 3.1: depth = A + B / distance (as the occlusion takes it), across: ndc = x row . p / distance, so view
+    // x / distance = ndc / x[0] (the rows' offsets left out)
+    if (s.zscale != 0) {
+        ViewCamera& cam = view_cam_[pic_slot_ % kMaxGen];
+        cam.depth_to_view[0] = (vp[1][2] - vp[0][2] * pr[2][2]) / s.zscale;
+        cam.depth_to_view[1] = vp[0][2] * pr[2][3] / s.zscale;
+        cam.depth_to_view[2] = 1.0f / std::fabs(pr[0][0]);
+        cam.depth_to_view[3] = 1.0f / std::fabs(pr[1][1]);
+        cam.frame = presents_ + 1;
+        view_cam_last_ = cam;
+    }
     post_surf_ = s.rt;
     post_zs_ = s.zs;
     post_zscale_ = s.zscale;
     view_ok_ = true;
+}
+
+bool VulkanBackend::IntoGrab(uint32_t data) {
+    const uint32_t tex = g_grab_texture.load(std::memory_order_relaxed);
+    if (!tex) return false;
+    if (tex != grab_any_tex_) {
+        TextureDesc d;
+        grab_any_tex_ = tex;
+        grab_any_data_ = Describe(tex, d) ? d.data : 0;
+    }
+    return grab_any_data_ && mem::VirtualFromPhysical(data) == grab_any_data_;
+}
+
+// the occlusion after all the 3D (f4718cb) came after the fur too, and read the depth its shells leave: in only where
+// a strand is opaque enough (depth_alpha's pass), near and far speckled, dark dots over the coat. Until IntoGrab took
+// the surface's virtual address the occlusion ran at the shrink into the screen grab, before the fur, by chance
+bool VulkanBackend::FurOcclusion(const State& s, uint32_t shading) {
+    if (!shading || occlusion_done_ || post_done_ || hud_replay_ || !post_rt_ || !app::Get().ambient_occlusion)
+        return false;
+    const ProgramShading& ps = g_program_shading[shading - 1];
+    if (ps.depth_alpha <= 0 || (ps.top >= 0 && !(s.vsc[size_t(ps.top)][0] > 0))) return false;
+    Target* rt = FindTarget(s.rt, false);
+    if (!rt || rt->data != post_rt_) return false;
+    ApplyOcclusion();
+    return true;
 }
 
 bool VulkanBackend::ReadsFrame(const State& s) {
@@ -6035,10 +7110,83 @@ bool VulkanBackend::ReadsFrame(const State& s) {
     return false;
 }
 
+// a 3D draw onto the picture under FSR 3.1: one that blends without writing depth, first in the picture or after one
+// that wrote depth, has the picture copied first (the copy before the last such run is the one the mask goes by: the
+// game draws what blends after what doesn't, mostly). More than 16 copies, or one due where it can't be made, and the
+// picture goes without. XBE_FSR_REACTIVE=0 leaves the mask out, for finding what it brings out
+void VulkanBackend::Fsr3Opaque(const State& s, Target& rt, bool can_copy) {
+    static const bool off = [] {
+        const char* v = diag::Env("XBE_FSR_REACTIVE");
+        return v && *v == '0';
+    }();
+    if (off || fsr_gave_up_ || !s.rs[kRsZEnable]) return;
+    PsoKey k;
+    std::memset(&k, 0, sizeof(k));
+    KeyBlend(s, k);
+    const bool zwrite = SimpleState(s, kMZWriteEnable) != 0;
+    if (zwrite || !k.blend) {
+        fsr_solid_since_ = fsr_solid_since_ || zwrite;
+        return;
+    }
+    if (fsr_copies_ && !fsr_solid_since_) return;  // the run's copy taken
+    if (!can_copy || ++fsr_copies_ > 16 || !rt.res || rt.res->samples != VK_SAMPLE_COUNT_1_BIT) {
+        fsr_gave_up_ = true;
+        return;
+    }
+    fsr_solid_since_ = false;
+    ImageRef& im = fsr_opaque_[pic_slot_ % kMaxGen];
+    if (!im || im->w != rt.w || im->h != rt.h || im->format != rt.fmt) {
+        if (im) Retire(im);
+        im = NewImage({.fmt = rt.fmt, .w = rt.w, .h = rt.h,
+                       .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!im) {
+            fsr_gave_up_ = true;
+            return;
+        }
+    }
+    Transition(*rt.res, kSrc);
+    Transition(*im, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {rt.w, rt.h, 1};
+    vkCmdCopyImage(cmd_, rt.res->image, kSrc, im->image, kDst, 1, &r);
+}
+
+// the picture's reactive mask, when it has a copy from before what blends over it and wrote no depth since
+void VulkanBackend::Fsr3Reactive() {
+    const uint32_t slot = pic_slot_ % kMaxGen;
+    const bool usable = fsr_copies_ && !fsr_gave_up_ && !fsr_solid_since_;
+    fsr_copies_ = 0;
+    fsr_solid_since_ = fsr_gave_up_ = false;
+    ImageRef& opaque = fsr_opaque_[slot];
+    Target* t = FindTarget(post_surf_, false);
+    if (!usable || !opaque || !t || t->data != post_rt_ || !t->res || t->w != opaque->w || t->h != opaque->h) return;
+    ImageRef& out = fsr_reactive_[slot];
+    if (!out || out->w != t->w || out->h != t->h) {
+        if (out) Retire(out);
+        out = NewImage({.fmt = VK_FORMAT_R32_SFLOAT, .w = t->w, .h = t->h,
+                        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!out) return;
+    }
+    Transition(*t->res, kRead);
+    Transition(*opaque, kRead);
+    Transition(*out, VK_IMAGE_LAYOUT_GENERAL);
+    Barrier();
+    const XbeDlssImage o{opaque->image, opaque->view, opaque->format, VK_IMAGE_ASPECT_COLOR_BIT, opaque->w, opaque->h};
+    const XbeDlssImage c{t->res->image, t->res->view, t->res->format, VK_IMAGE_ASPECT_COLOR_BIT, t->w, t->h};
+    const XbeDlssImage m{out->image, out->view, out->format, VK_IMAGE_ASPECT_COLOR_BIT, out->w, out->h};
+    const bool ok = fsr3_->Reactive(cmd_, o, c, m);
+    ForgetDrawCmd();
+    if (ok) fsr_reactive_frame_[slot] = presents_ + 1;
+}
+
 // the occlusion's passes over the frame, by the depth buffer its last 3D draw with a view tested
 void VulkanBackend::ApplyOcclusion() {
     occlusion_done_ = true;
     KeepMotionDepth();
+    if (fsr3_on_) Fsr3Reactive();
     const app::Settings& set = app::Get();
     if (!set.ambient_occlusion || !view_ok_ || (light_ && !replay_)) return;
     Target* t = FindTarget(post_surf_, false);
@@ -6148,10 +7296,14 @@ void VulkanBackend::MotionPass(bool on, uint32_t slot) {
     kept_.ok = false;
     bound_rt_ = bound_ds_ = nullptr;
     jitter_ = {};
+    // the 3D's viewport, not the last HUD element's place (g_hud_split): Draw resets it, the motion draws don't go
+    // through Draw. Left as the frame's last draw had it, a wide display's multiplayer HUD narrowed every motion draw
+    // to an element's place, its depth missed: motion only on the sky and a patch of ground (XBE_MOTION_TRACE)
+    hud_.Reset();
     motion_layer_ = 0;
     motion_pass_ = false;
     motion_n_ = 0;
-    if (!on) return;
+    if (!on) return MotionTraceLog();
     slot %= kMaxGen;
     // a frame with no 2D after its 3D: its depth as it left it; one with 3D after the depth was kept, again
     if (slot == pic_slot_ % kMaxGen) KeepMotionDepth(true);
@@ -6194,9 +7346,70 @@ constexpr float kTessMotionSlope = -8;
 // without its tessellation, at or in front of what lies there, a little toward the eye: its whole surface takes its
 // motion, where its depth pass wrote the rippled surface and where that left the floor under it showing (along the
 // tiles' edges), which otherwise drew the floor's motion in lines across the water's none
+// XBE_MOTION_TRACE=1: where the motion passes' draws went, once a second: left out and why, drawn into another
+// target than the slot's depth was kept for, or drawn, with or without constants of the picture before that differ
+// from this one's (none: it can show no motion of its own)
+namespace {
+enum MotionWhy : uint8_t {
+    kMwNoPass, kMwKeptSkip, kMwKeptReuse, kMwPoints, kMwTessFlat, kMwBlended, kMwOtherTarget, kMwScreen, kMwQuad,
+    kMwNoShaders, kMwNoPipeline, kMwMoved, kMwStill, kMwCount
+};
+struct MotionTrace {
+    uint64_t why[kMwCount] = {};
+    uint64_t passes = 0, skips_asked = 0;
+    uint32_t other_rt = 0, other_slot_rt = 0;
+    std::chrono::steady_clock::time_point last{};
+};
+MotionTrace g_motion_trace;
+bool MotionTraceOn() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_MOTION_TRACE");
+        return e && *e == '1';
+    }();
+    return on;
+}
+}  // namespace
+
+// a pass over: once a second, its counts a pass and where the depth it tests against came from
+void VulkanBackend::MotionTraceLog() {
+    if (!MotionTraceOn()) return;
+    MotionTrace& t = g_motion_trace;
+    t.passes++;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - t.last < std::chrono::seconds(1)) return;
+    t.last = now;
+    const double n = double(std::max<uint64_t>(t.passes, 1));
+    const auto w = [&](MotionWhy i) { return double(t.why[i]) / n; };
+    LOGR("motion: %.0f passes; a pass: drawn %.1f (%.1f with constants of the picture before that differ, %.1f with "
+         "none), left out: kept %.1f (and %.1f asked ahead), points %.1f, untested %.1f, blended %.1f, screen space "
+         "%.1f, quads %.1f; another target %.1f (last %08X, the slot's %08X), no shaders %.1f, no pipeline %.1f, kept "
+         "plain %.1f",
+         n, w(kMwMoved) + w(kMwStill), w(kMwMoved), w(kMwStill), w(kMwKeptSkip), double(t.skips_asked) / n,
+         w(kMwPoints), w(kMwTessFlat), w(kMwBlended), w(kMwScreen), w(kMwQuad), w(kMwOtherTarget), t.other_rt,
+         t.other_slot_rt, w(kMwNoShaders), w(kMwNoPipeline), w(kMwKeptReuse));
+    LOGR("motion: depth from %08X (target %08X); slots' targets %08X %08X %08X %08X, taken at %llu %llu %llu %llu, "
+         "picture %llu",
+         motion_zs_.data, motion_rs_.data, motion_[0].rt, motion_[1 % kMaxGen].rt, motion_[2 % kMaxGen].rt,
+         motion_[3 % kMaxGen].rt, (unsigned long long)motion_[0].taken, (unsigned long long)motion_[1 % kMaxGen].taken,
+         (unsigned long long)motion_[2 % kMaxGen].taken, (unsigned long long)motion_[3 % kMaxGen].taken,
+         (unsigned long long)presents_ + 1);
+    t = MotionTrace{};
+    t.last = now;
+}
+
 void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
                                const uint8_t* indices) {
     const uint32_t n = motion_n_++;
+    MotionWhy why = kMwNoPass;
+    struct Count {
+        MotionWhy& w;
+        ~Count() {
+            if (MotionTraceOn()) g_motion_trace.why[w]++;
+        }
+    } count_why{why};
+    // the draw before's setup taken up only when it was worked out to its end and no state came between (MotionSame)
+    const bool same_in = !std::exchange(motion_changed_, true) && motion_same_.ok;
+    motion_same_.ok = false;
     if (!motion_pass_ || !count) return;
     MotionSlot& m = motion_[motion_slot_];
     static const bool perf = diag::Perf();
@@ -6208,9 +7421,11 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     if (MotionKept* kept = MotionEntry(n, false)) {
         if (kept->skip) {
             g_perf.motion_skipped++;
+            why = kMwKeptSkip;
             return;
         }
         if (kept->reuse) {
+            why = kMwKeptReuse;
             Target* rt = FindTarget(s.rt, false);
             if (rt && rt->data == m.rt) DrawMotionKept(s, before, *kept, rt);
             if (perf) g_perf.motion_reused_ms += PerfMs(perf_t);
@@ -6226,6 +7441,7 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         e.reuse = false;
         g_perf.motion_skipped++;
     };
+    why = kMwPoints;
     if (prim == kPrimPoints || FixedSprite(s, prim)) return skip();
     const bool tess = TessellatedDraw(s, prim);
     PsoKey k;
@@ -6233,161 +7449,229 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     KeyBlend(s, k);
     bool zen = s.rs[kRsZEnable] != 0;
     bool zwrite = zen && SimpleState(s, kMZWriteEnable) != 0;
+    why = kMwTessFlat;
     if (tess && !zen) return skip();
+    why = kMwBlended;
     if (!tess && k.blend && !zwrite && !(zen && SurfaceDepth(s, start, count, indices))) return skip();
+    const bool writes_depth = zwrite;  // the title's own z write, before a blended surface's is taken for one
     if (k.blend) zwrite = true;
     Target* rt = FindTarget(s.rt, false);
-    if (!rt || rt->data != m.rt) return;  // the slot's target: another pass's may differ
+    why = kMwOtherTarget;
+    if (!rt || rt->data != m.rt) {  // the slot's target: another pass's may differ
+        if (MotionTraceOn()) {
+            g_motion_trace.other_rt = rt ? rt->data : 0;
+            g_motion_trace.other_slot_rt = m.rt;
+        }
+        return;
+    }
     Assembled& a = asm_;
+    why = kMwScreen;
     if (!AssembleDraw(s, prim, start, count, indices, a, false) || ScreenSpaceDraw(s, a)) return skip();
     // the frame's own draw of it, kept for drawing again: its geometry, stage textures, draw constants and views are
     // this draw's (the motion pass counts the frame's draws as it did)
     const KeptOne* fr = FrameDrawGeometry(n + 1, a);
     DrawShaders sh;
-    ClassifyShaders(s, a, count, sh);
-    if (sh.quad || (!sh.prog && a.pretransformed)) return skip();
-    if (sh.prog) EnsureProgramHash(s);
-    sh.shading = DrawShading(s, sh);
-    g_perf.motion_slow++;
-    step(0);
-
-    uint64_t vkey = VertexKey(s, a, sh) ^ kMotionVertexSalt, hash;
-    auto vit = motion_shaders_.find(vkey);
-    // the shaders and pipelines as shaders.rec keeps them, for the next run to make ahead (WarmUp)
-    auto motion_vs = [&](bool instanced) {
-        MotionVertexEntry mv;
-        std::memset(&mv, 0, sizeof(mv));
-        mv.v = MakeVertexEntry(s, a, sh);
-        mv.instanced = instanced;
-        return mv;
-    };
-    if (vit == motion_shaders_.end()) {
-        const MotionVertexEntry mv = motion_vs(false);
-        std::string src = MotionVertexHlsl(mv.v, DrawProgram(s, sh));
-        if (motion_layer_ok_) src = MotionLayeredHlsl(std::move(src), false);
-        const Spirv* code = Compile(src, "main", "vs_5_0", hash);
-        if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
-        vit = motion_shaders_.emplace(vkey, MotionShader{code, ReadsOf(src)}).first;
-    }
-    sh.vs_code = vit->second.code;
-    ConstReads reads = vit->second.reads;
-    // all the places in one draw: the program's shader made for it, when it can be
-    bool inst = motion_all_ && motion_all_places_ > 1 && motion_inst_ok_ && sh.prog && !sh.fixed_transform &&
-                MotionInstanced();
-    uint64_t ikey = vkey ^ kMotionInstSalt;
-    if (inst) {
-        auto iit = motion_shaders_.find(ikey);
-        if (iit == motion_shaders_.end()) {
-            const MotionVertexEntry mv = motion_vs(true);
-            std::string src = MotionInstancedHlsl(MotionVertexHlsl(mv.v, DrawProgram(s, sh)));
-            if (!src.empty()) src = MotionLayeredHlsl(std::move(src), true);
-            const Spirv* code = src.empty() ? nullptr : Compile(src, "main", "vs_5_0", hash);
-            if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
-            static bool told = false;
-            if (!code && !src.empty() && !std::exchange(told, true))
-                LOGR("vulkan: a motion shader for all the pictures at once didn't compile, its draws go a picture at a "
-                     "time");
-            iit = motion_shaders_.emplace(ikey, MotionShader{code, reads}).first;
-        }
-        inst = iit->second.code != nullptr;
-        if (inst) sh.vs_code = iit->second.code;
-    }
-    step(1);
-
-    // the stages for its alpha tests and discards; the draw's targets are not bound
+    ConstReads reads;
+    bool inst = false;
     DrawTextures stages{};
-    if (fr && FrameDrawSetup()) {
-        stages = fr->kept.stages;
-    } else {
-        draw_rt_ = draw_ds_ = nullptr;
-        stages.sampled = SampledStages(s);
-        stages.kept = ShadingStages(sh.shading);
-        for (int i = 0; i < 4; i++) stages.res[i] = BindTexture(s, i, stages);
-    }
-    step(2);
-    PixelKey pk = MakePixelKey(s, stages.info);
-    pk.shading = sh.shading;
     // a draw tested equal to the depth it wrote needs no discards of its own: the test passes only where it wrote. Its
-    // shading (super fur's strands, worked out a shell at a time) left out, the test can run before the pixel shader
-    const bool plain = zwrite || tess;
-    uint64_t pkey = Hash(&pk, sizeof(pk)) ^ (plain ? kMotionPlainSalt : kMotionPixelSalt);
-    auto pit = motion_shaders_.find(pkey);
-    MotionPixelEntry mp;
-    std::memset(&mp, 0, sizeof(mp));
-    mp.pk = pk;
-    mp.plain = plain;
-    if (pit == motion_shaders_.end()) {
-        std::string src = PixelHlsl(pk, true, !plain);
-        const Spirv* code = Compile(src, "main", "ps_5_0", hash);
-        if (code) record_.Add(shader_record::kMotionPixel, &mp, sizeof(mp));
-        pit = motion_shaders_.emplace(pkey, MotionShader{code, ReadsOf(src)}).first;
-    }
-    sh.ps_code = pit->second.code;
-    reads |= pit->second.reads;
-    if (!sh.vs_code || !sh.ps_code) return;
-    step(3);
-
-    // the pipeline, its shaders by their keys: the velocity as its colour, the depth tested and kept, no blend or
-    // stencil
-    BuildPipelineKey(s, a, inst ? ikey ^ (uint64_t(motion_all_places_) * 0x9E3779B97F4A7C15ull) : vkey, pkey, k);
-    KeyDepthStencil(s, a, k);
-    k.has_rt = k.has_ds = 1;
-    k.rtfmt = DXGI_FORMAT_R16G16_FLOAT;
-    k.samples = 1;
-    k.blend = k.src = k.dst = k.op = 0;
-    k.wmask = 0x3;
-    if (zwrite) k.zfunc = kCmpEqual;
-    if (tess) {
-        k.zen = 1;
-        k.zfunc = kCmpLessEqual;
-        k.zbias = kTessMotionBias;
-        k.zslope = kTessMotionSlope;
-    }
-    k.zwrite = 0;
-    k.sten = k.sfunc = k.smask = k.swmask = k.sfail = k.szfail = k.spass = 0;
-    const PsoKey pk_made = PipelineKey(k);  // k itself sets the dynamic state at the draw
-    auto [pso, fresh] = motion_psos_.try_emplace(Hash(&pk_made, sizeof(pk_made)), VK_NULL_HANDLE);
-    if (fresh) {
-        const uint32_t viewports = inst ? motion_all_places_ : 1;
-        const uint64_t h = Hash(&pk_made, sizeof(pk_made));
-        {
-            std::lock_guard<std::mutex> lock(warm_.lock);
-            auto w = warm_.psos.find(h);
-            if (w != warm_.psos.end()) {
-                pso->second = w->second;
-                warm_.psos.erase(w);
-            }
-        }
-        if (!pso->second) pso->second = CreateDrawPipeline(k, *sh.vs_code, *sh.ps_code, nullptr, nullptr, nullptr, viewports);
-        if (!pso->second) {
-            LOGE("vulkan: motion pipeline creation failed");
-        } else {
-            MotionPipelineEntry me;
-            std::memset(&me, 0, sizeof(me));
-            const MotionVertexEntry mv = motion_vs(inst);
-            me.vs_id = shader_record::Id(shader_record::kMotionVertex, &mv, sizeof(mv));
-            me.ps_id = shader_record::Id(shader_record::kMotionPixel, &mp, sizeof(mp));
-            std::memcpy(&me.k, &pk_made, sizeof(pk_made));
-            me.viewports = viewports;
-            record_.Add(shader_record::kMotionPipeline, &me, sizeof(me));
-        }
-    }
-    if (!pso->second) return;
-    step(4);
-
-    // the constants, then those the picture before had after them (cp), then its fixed function transform (mwvp)
+    // shading (super fur's strands, worked out a shell at a time) left out, the test can run before the pixel shader.
+    // Not a fur shell's (shell, below): its depth pass wrote only where it is nearly opaque
+    bool plain = zwrite || tess;
+    // ProgramShading::depth_alpha's shells (top's x above 0, as the frame's depth pass takes them): their depth went in
+    // only where a strand is at least depth_alpha opaque, so tested equal they drew motion on the strands' cores alone
+    // and the fringe kept the motion of what lies behind. Drawn with their own depth test and alpha test instead, as
+    // their color was
+    bool shell = false;
+    uint32_t shell_coarse = 0;  // its coarse shading bits (kWmaskCoarseWide / Tall)
+    VkPipeline pso_made = VK_NULL_HANDLE;
     GuestExtent size;
-    SurfaceSize(s.rt, size.w, size.h);
     DrawConstants c{};
     Bindings b;
-    // the frame's draw's: of the render states alone, and a shading's (fur) as the frame worked them out, with the
-    // field and screen views they go with; the fixed function's transforms are each picture's own
-    if (fr && FrameDrawSetup() && !sh.fixed_transform && fr->kept.plain == !sh.shading) {
-        b.cb[1] = fr->kept.b.cb[1];
-        b.view[4] = fr->kept.b.view[4];
-        b.view[5] = fr->kept.b.view[5];
+    // in the state of the draw before it, which this pass worked out (MotionChanged: no state between them but
+    // constants and vertex sources): its shaders, stages, pipeline and draw constants. The draws the frame drew in the
+    // state before were worked out again each, some 480 a frame (1.45 ms) at the beach. XBE_MOTION_SAME=0: each worked
+    // out, to compare against
+    static const bool same_on = [] {
+        const char* e = diag::Env("XBE_MOTION_SAME");
+        return !(e && *e == '0');
+    }();
+    MotionSame& ms = motion_same_;
+    const bool quad_now = count <= kQuadVertices && !s.rs[kRsZEnable] && a.topology != Topology::Points;
+    // not a shading's (fur), whose registers pick its passes (as KeptConstants)
+    if (same_on && same_in && !ms.sh.shading && ms.prim == prim && ms.quad == quad_now && ms.rt == rt &&
+        ms.tess == tess && ms.zwrite == zwrite && ms.pretransformed == a.pretransformed) {
+        sh = ms.sh;
+        reads = ms.reads;
+        inst = ms.inst;
+        stages = ms.stages;
+        k = ms.k;
+        pso_made = ms.pso;
+        size = ms.size;
+        if (ms.dc_kept) {
+            b.cb[1] = ms.dc;
+            b.view[4] = ms.view4;
+            b.view[5] = ms.view5;
+        } else {
+            UploadConstants(s, sh, k, stages, size, c, b, false);
+        }
+        g_perf.motion_slow++;  // worked out, the draw before's setup taken (motion_same)
+        g_perf.motion_same++;
     } else {
-        UploadConstants(s, sh, k, stages, size, c, b, false);
+        ClassifyShaders(s, a, count, sh);
+        why = kMwQuad;
+        if (sh.quad || (!sh.prog && a.pretransformed)) return skip();
+        if (sh.prog) EnsureProgramHash(s);
+        sh.shading = DrawShading(s, sh);
+        if (sh.shading && k.blend && writes_depth) {
+            const ProgramShading& ps = g_program_shading[sh.shading - 1];
+            shell = ps.depth_alpha > 0 && (ps.top < 0 || s.vsc[size_t(ps.top)][0] > 0);
+            if (shell) {
+                plain = false;
+                // shaded as its color is: at Adaptive fur shading's rate, and the strands' alpha alone (their light
+                // is no use to a pass that writes only motion), which the pass ran in full (5249569)
+                const uint32_t r = ps.coarse && shading_rate_ ? FurRate() : 0;
+                shell_coarse = r >= 2 ? kWmaskCoarseWide | kWmaskCoarseTall : r ? kWmaskCoarseWide : 0;
+            }
+        }
+        g_perf.motion_slow++;
+        step(0);
+
+        uint64_t vkey = VertexKey(s, a, sh) ^ kMotionVertexSalt, hash;
+        auto vit = motion_shaders_.find(vkey);
+        // the shaders and pipelines as shaders.rec keeps them, for the next run to make ahead (WarmUp)
+        auto motion_vs = [&](bool instanced) {
+            MotionVertexEntry mv;
+            std::memset(&mv, 0, sizeof(mv));
+            mv.v = MakeVertexEntry(s, a, sh);
+            mv.instanced = instanced;
+            return mv;
+        };
+        if (vit == motion_shaders_.end()) {
+            const MotionVertexEntry mv = motion_vs(false);
+            std::string src = MotionVertexHlsl(mv.v, DrawProgram(s, sh));
+            if (motion_layer_ok_) src = MotionLayeredHlsl(std::move(src), false);
+            const Spirv* code = Compile(src, "main", "vs_5_0", hash);
+            if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
+            vit = motion_shaders_.emplace(vkey, MotionShader{code, ReadsOf(src)}).first;
+        }
+        sh.vs_code = vit->second.code;
+        reads = vit->second.reads;
+        // all the places in one draw: the program's shader made for it, when it can be
+        inst = motion_all_ && motion_all_places_ > 1 && motion_inst_ok_ && sh.prog && !sh.fixed_transform &&
+                    MotionInstanced();
+        uint64_t ikey = vkey ^ kMotionInstSalt;
+        if (inst) {
+            auto iit = motion_shaders_.find(ikey);
+            if (iit == motion_shaders_.end()) {
+                const MotionVertexEntry mv = motion_vs(true);
+                std::string src = MotionInstancedHlsl(MotionVertexHlsl(mv.v, DrawProgram(s, sh)));
+                if (!src.empty()) src = MotionLayeredHlsl(std::move(src), true);
+                const Spirv* code = src.empty() ? nullptr : Compile(src, "main", "vs_5_0", hash);
+                if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
+                static bool told = false;
+                if (!code && !src.empty() && !std::exchange(told, true))
+                    LOGR("vulkan: a motion shader for all the pictures at once didn't compile, its draws go a picture at a "
+                         "time");
+                iit = motion_shaders_.emplace(ikey, MotionShader{code, reads}).first;
+            }
+            inst = iit->second.code != nullptr;
+            if (inst) sh.vs_code = iit->second.code;
+        }
+        step(1);
+
+        // the stages for its alpha tests and discards; the draw's targets are not bound
+        if (fr && FrameDrawSetup()) {
+            stages = fr->kept.stages;
+        } else {
+            draw_rt_ = draw_ds_ = nullptr;
+            stages.sampled = SampledStages(s);
+            stages.kept = ShadingStages(sh.shading);
+            for (int i = 0; i < 4; i++) stages.res[i] = BindTexture(s, i, stages);
+        }
+        step(2);
+        PixelKey pk = MakePixelKey(s, stages.info);
+        pk.shading = sh.shading;
+        if (shell) pk.depth_pass = kDepthPassAlphaOnly;
+        uint64_t pkey = Hash(&pk, sizeof(pk)) ^ (plain ? kMotionPlainSalt : kMotionPixelSalt);
+        auto pit = motion_shaders_.find(pkey);
+        MotionPixelEntry mp;
+        std::memset(&mp, 0, sizeof(mp));
+        mp.pk = pk;
+        mp.plain = plain;
+        if (pit == motion_shaders_.end()) {
+            std::string src = PixelHlsl(pk, true, !plain);
+            const Spirv* code = Compile(src, "main", "ps_5_0", hash);
+            if (code) record_.Add(shader_record::kMotionPixel, &mp, sizeof(mp));
+            pit = motion_shaders_.emplace(pkey, MotionShader{code, ReadsOf(src)}).first;
+        }
+        sh.ps_code = pit->second.code;
+        reads |= pit->second.reads;
+        why = kMwNoShaders;
+        if (!sh.vs_code || !sh.ps_code) return;
+        step(3);
+
+        // the pipeline, its shaders by their keys: the velocity as its colour, the depth tested and kept, no blend or
+        // stencil
+        BuildPipelineKey(s, a, inst ? ikey ^ (uint64_t(motion_all_places_) * 0x9E3779B97F4A7C15ull) : vkey, pkey, k);
+        KeyDepthStencil(s, a, k);
+        k.has_rt = k.has_ds = 1;
+        k.rtfmt = DXGI_FORMAT_R16G16_FLOAT;
+        k.samples = 1;
+        k.blend = k.src = k.dst = k.op = 0;
+        k.wmask = 0x3 | shell_coarse;
+        if (zwrite && !shell) k.zfunc = kCmpEqual;
+        if (tess) {
+            k.zen = 1;
+            k.zfunc = kCmpLessEqual;
+            k.zbias = kTessMotionBias;
+            k.zslope = kTessMotionSlope;
+        }
+        k.zwrite = 0;
+        k.sten = k.sfunc = k.smask = k.swmask = k.sfail = k.szfail = k.spass = 0;
+        const PsoKey pk_made = PipelineKey(k);  // k itself sets the dynamic state at the draw
+        auto [pso, fresh] = motion_psos_.try_emplace(Hash(&pk_made, sizeof(pk_made)), VK_NULL_HANDLE);
+        if (fresh) {
+            const uint32_t viewports = inst ? motion_all_places_ : 1;
+            const uint64_t h = Hash(&pk_made, sizeof(pk_made));
+            {
+                std::lock_guard<std::mutex> lock(warm_.lock);
+                auto w = warm_.psos.find(h);
+                if (w != warm_.psos.end()) {
+                    pso->second = w->second;
+                    warm_.psos.erase(w);
+                }
+            }
+            if (!pso->second) pso->second = CreateDrawPipeline(k, *sh.vs_code, *sh.ps_code, nullptr, nullptr, nullptr, viewports);
+            if (!pso->second) {
+                LOGE("vulkan: motion pipeline creation failed");
+            } else {
+                MotionPipelineEntry me;
+                std::memset(&me, 0, sizeof(me));
+                const MotionVertexEntry mv = motion_vs(inst);
+                me.vs_id = shader_record::Id(shader_record::kMotionVertex, &mv, sizeof(mv));
+                me.ps_id = shader_record::Id(shader_record::kMotionPixel, &mp, sizeof(mp));
+                std::memcpy(&me.k, &pk_made, sizeof(pk_made));
+                me.viewports = viewports;
+                record_.Add(shader_record::kMotionPipeline, &me, sizeof(me));
+            }
+        }
+        why = kMwNoPipeline;
+        if (!pso->second) return;
+        pso_made = pso->second;
+        step(4);
+
+        // the constants, then those the picture before had after them (cp), then its fixed function transform (mwvp)
+        SurfaceSize(s.rt, size.w, size.h);
+        // the frame's draw's: of the render states alone, and a shading's (fur) as the frame worked them out, with the
+        // field and screen views they go with; the fixed function's transforms are each picture's own
+        if (fr && FrameDrawSetup() && !sh.fixed_transform && fr->kept.plain == !sh.shading) {
+            b.cb[1] = fr->kept.b.cb[1];
+            b.view[4] = fr->kept.b.view[4];
+            b.view[5] = fr->kept.b.view[5];
+        } else {
+            UploadConstants(s, sh, k, stages, size, c, b, false);
+        }
     }
     step(5);
     if (inst) {
@@ -6409,9 +7693,9 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     bound_rt_ = rt;  // the viewport's size, the velocity's
     bound_ds_ = nullptr;
     EnsureRendering();
-    if (pso->second != drawn_.pso) {
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pso->second);
-        drawn_.pso = pso->second;
+    if (pso_made != drawn_.pso) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pso_made);
+        drawn_.pso = pso_made;
     }
     SetDynamic(k);
     SetTextureViewsAndSamplers(s, a, stages, b, fr && FrameDrawSetup() ? &fr->kept.filled : nullptr);
@@ -6433,12 +7717,34 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     }
     step(7);
     if (perf) g_perf.motion_slow_ms += PerfMs(perf_t);
+    why = before.vsc.empty() && before.xf.empty() ? kMwStill : kMwMoved;
+    {
+        MotionSame& next = motion_same_;
+        next.ok = true;
+        next.prim = prim;
+        next.quad = quad_now;
+        next.rt = rt;
+        next.tess = tess;
+        next.zwrite = zwrite;
+        next.pretransformed = a.pretransformed;
+        next.sh = sh;
+        next.reads = reads;
+        next.inst = inst;
+        next.stages = stages;
+        next.k = k;
+        next.pso = pso_made;
+        next.size = size;
+        next.dc_kept = !sh.fixed_transform && !sh.shading && DrawConstantsKept();
+        next.dc = b.cb[1];
+        next.view4 = b.view[4];
+        next.view5 = b.view[5];
+    }
 
     // MotionAll's other pictures: this one's setup, their constants their own
     if (motion_all_) {
         MotionCur& mc = motion_cur_;
         mc.ok = true;
-        mc.pso = pso->second;
+        mc.pso = pso_made;
         mc.sh = sh;
         mc.k = k;
         mc.stages = stages;
@@ -6457,7 +7763,7 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     e.reuse = plain;
     if (!plain) return;
     e.ring = ring_gen_;
-    e.pso = pso->second;
+    e.pso = pso_made;
     e.sh = sh;
     e.k = k;
     e.stages = stages;
@@ -6535,10 +7841,12 @@ void VulkanBackend::MotionPasses(bool on, const uint32_t* slots, uint32_t n) {
     kept_.ok = false;
     bound_rt_ = bound_ds_ = nullptr;
     jitter_ = {};
+    hud_.Reset();  // the 3D's viewport, as MotionPass
     motion_pass_ = false;
     motion_n_ = 0;
     motion_cur_.ok = false;
     if (!on) {
+        MotionTraceLog();
         if (!motion_all_) return;
         motion_all_ = false;
         // each picture's velocity out to its slot's, where Upscale and the motion view take it
@@ -6713,6 +8021,7 @@ bool VulkanBackend::MotionSkips() {
     if (!e || !e->skip) return false;
     motion_n_++;
     g_perf.motion_skipped++;
+    if (MotionTraceOn()) g_motion_trace.skips_asked++;
     return true;
 }
 
@@ -6951,6 +8260,7 @@ void VulkanBackend::AddDlssInstanceExtensions(std::vector<const char*>& exts) {
 void VulkanBackend::AddDlssDeviceExtensions(std::vector<const char*>& exts) {
     // the module's absence only matters on an NVIDIA GPU: elsewhere DLSS isn't there either way
     g_dlss_state = dlss_missing_ && props_.vendorID == 0x10DE ? 3 : 0;
+    g_dlss_transformer_fits = props_.vendorID == 0x10DE && props_.deviceID >= 0x2680;
     if (!dlss_) return;
     uint32_t n = 0;
     const char* const* names = nullptr;
@@ -6965,20 +8275,28 @@ void VulkanBackend::AddDlssDeviceExtensions(std::vector<const char*>& exts) {
     g_dlss_state = 1;
 }
 
-// whether the frame to come is upscaled: DLSS asked for and there, NGX started the first time; the LOD bias and the
-// jitter's cycle for the sizes it takes
+// whether the frame to come is upscaled, and by which: DLSS asked for and there, NGX started the first time, or FSR
+// 3.1 asked for and its shaders compiled the first time; the LOD bias and the jitter's cycle for the sizes it takes
 void VulkanBackend::UpdateUpscaler() {
-    bool want = app::Get().upscaler == "dlss" && dlss_ && dlss_device_ && dlss_init_ >= 0 && !minimised_;
+    const std::string& asked = app::Get().upscaler;
+    bool want = asked == "dlss" && dlss_ && dlss_device_ && dlss_init_ >= 0 && !minimised_;
     if (want && !dlss_init_) {
         dlss_init_ = dlss_->init(inst_, phys_, dev_, vkGetInstanceProcAddr, vkGetDeviceProcAddr) ? 1 : -1;
         if (dlss_init_ < 0) g_dlss_state = 2;
         else LOGI("dlss: NGX started");
         want = dlss_init_ > 0;
     }
-    if (want != upscale_) {
+    bool fsr3 = false;
+    if (!want && asked == "fsr3" && fsr3_ && !minimised_) {
+        fsr3 = fsr3_->Prepare();
+        if (!fsr3) g_fsr3_state = 2;
+        want = fsr3;
+    }
+    if (want != upscale_ || fsr3 != fsr3_on_) {
         upscale_ = want;
+        fsr3_on_ = fsr3;
         dlss_reset_ = true;
-        LOGI("dlss: %s", want ? "upscaling" : "off");
+        LOGI("upscaler: %s", !want ? "off" : fsr3 ? "FSR 3.1" : "DLSS");
     }
 }
 
@@ -6990,9 +8308,20 @@ app::Scale VulkanBackend::UpscaleScale() {
     if (!upscale_ || !guest_w_ || !guest_h_) return {0, 0};
     VkExtent2D out = PictureExtent();
     uint32_t w = 0, h = 0;
-    if (out.width < 32 || out.height < 32 ||
-        !dlss_->render_size(out.width, out.height, int(app::Get().upscaler_quality), &w, &h) || !w || !h)
+    if (out.width < 32 || out.height < 32) return {0, 0};
+    // Custom (quality 5): the render size the setting's share of the output's each way, past the modes' too (DLSS's
+    // own end at 33%: it takes less)
+    const app::Settings& set = app::Get();
+    if (set.upscaler_quality == kUpscaleCustom) {
+        const uint32_t percent = std::clamp<uint32_t>(set.upscaler_percent, 10, 100);
+        w = std::max(out.width * percent / 100, 1u);
+        h = std::max(out.height * percent / 100, 1u);
+    } else if (fsr3_on_) {
+        fsr3::RenderSize(out.width, out.height, app::Get().upscaler_quality, w, h);
+    } else if (!dlss_->render_size(out.width, out.height, int(app::Get().upscaler_quality), &w, &h)) {
         return {0, 0};
+    }
+    if (!w || !h) return {0, 0};
     const app::Scale scale{float(w) / float(guest_w_), float(h) / float(guest_h_)};
     const float ratio = float(out.height) / float(h);
     // NVIDIA's advice: textures as sharp as at the output's size, and 8 jitter phases per output pixel a render pixel
@@ -7002,37 +8331,93 @@ app::Scale VulkanBackend::UpscaleScale() {
         const char* e = diag::Env("XBE_LOD_BIAS");
         return e && *e == '0';
     }();
-    lod_bias_ = no_bias ? 0.0f : -std::log2(std::max(ratio, 1.0f));
+    // AMD's for FSR: a step sharper again (log2(render / display) - 1, -1.58 at Quality)
+    lod_bias_ = no_bias ? 0.0f : -std::log2(std::max(ratio, 1.0f)) - (fsr3_on_ ? 1.0f : 0.0f);
     jitter_phases_ = std::clamp(uint32_t(std::lround(8 * ratio * ratio)), 8u, 72u);
     return scale;
 }
 
 // the upscaler made for these sizes, made again (the device idle) when they change; false when it can't be
 bool VulkanBackend::EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) {
-    const uint32_t quality = app::Get().upscaler_quality, model = app::Get().dlss_model;
-    std::array<uint32_t, 6> want{w, h, out_w, out_h, quality + 1, model};
+    const uint32_t quality = DlssQuality(), model = fsr3_on_ || !DlssCnn(app::Get().dlss_network) ? 0u : uint32_t(XBE_DLSS_MODEL_CNN);
+    std::array<uint32_t, 7> want{w, h, out_w, out_h, quality + 1, model, fsr3_on_ ? 2u : 1u};
     if (want == dlss_made_) return true;
     if (dlss_made_[4]) {
         Flush();
         vkDeviceWaitIdle(dev_);
-        dlss_->release();
+        if (dlss_made_[6] == 2) fsr3_->Release();
+        else dlss_->release();
     }
     dlss_made_ = {};
     EndRendering();
-    if (!dlss_->create(cmd_, w, h, out_w, out_h, int(quality), int(model))) return false;
+    const bool made = fsr3_on_ ? fsr3_->Create(cmd_, w, h, out_w, out_h)
+                               : dlss_->create(cmd_, w, h, out_w, out_h, int(quality), int(model));
+    if (!made) {
+        // a size past what the upscaler takes (XBE_UPSCALE_PERCENT) is refused here, told once a size
+        static std::array<uint32_t, 7> told{};
+        if (told != want) LOGR("upscaler: %s refused %ux%u to %ux%u", fsr3_on_ ? "FSR 3.1" : "DLSS", w, h, out_w, out_h);
+        told = want;
+        return false;
+    }
     ForgetDrawCmd();
     dlss_made_ = want;
     dlss_reset_ = true;
     return true;
 }
 
-// each picture through DLSS at the picture's size, in the order they are shown: its own depth and motion when its
-// motion pass drew them, else (no 3D) none, and no history either
+// FSR 3.1's camera, which turns depth into the view for weighing disocclusions: the picture's own, as its 3D draws'
+// programs had it (TrackView), else the latest any picture had, else a stand-in (planes 1 and 10000, 60 degrees
+// high). The game's units are centimetres (g_view_constants' games: 600 units are 6 m). XBE_FSR_CAMERA=0 keeps the
+// stand-in, for finding what the game's brings out
+void VulkanBackend::Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const {
+    static const bool stand_in = [] {
+        const char* v = diag::Env("XBE_FSR_CAMERA");
+        return v && *v == '0';
+    }();
+    const ViewCamera* cam = nullptr;
+    const ViewCamera& own = view_cam_[slot % kMaxGen];
+    if (own.frame == presents_ + 1) cam = &own;
+    else if (view_cam_last_.frame) cam = &view_cam_last_;
+    // XBE_FSR_TRACE=1: the camera every 2 s, with where depths 0.5 and 0.99 lie (m) and the view's width at 1 m
+    static const bool trace = [] {
+        const char* v = diag::Env("XBE_FSR_TRACE");
+        return v && *v == '1';
+    }();
+    static auto last = std::chrono::steady_clock::now();
+    if (trace && std::chrono::steady_clock::now() - last > std::chrono::seconds(2)) {
+        last = std::chrono::steady_clock::now();
+        const float* d = cam ? cam->depth_to_view : nullptr;
+        if (d)
+            LOGR("fsr3 camera: %s, A %.6f B %.6f, x %.4f y %.4f; depth 0.5 at %.2f m, 0.99 at %.2f m, 1 m is %.2f m wide",
+                 cam == &own ? "the picture's" : "an earlier picture's", d[0], d[1], d[2], d[3],
+                 0.01f * d[1] / (0.5f - d[0]), 0.01f * d[1] / (0.99f - d[0]), 2 * d[2]);
+        else
+            LOGR("fsr3 camera: none seen, the stand-in");
+    }
+    if (cam && !stand_in) {
+        std::copy_n(cam->depth_to_view, 4, e.depth_to_view);
+        e.meters_per_unit = 0.01f;
+        return;
+    }
+    fsr3::DepthToView(1.0f, 10000.0f, 60.0f * 3.14159265f / 180.0f, float(e.color.width) / float(e.color.height),
+                      e.depth_to_view);
+    e.meters_per_unit = 0.01f;
+}
+
+// each picture through DLSS or FSR 3.1 at the picture's size, in the order they are shown: its own depth and motion
+// when its motion pass drew them, else (no 3D) none, and no history either. With the HUD kept apart (HudApart) a picture
+// with its 3D copy and mask hands them the copy, and its 2D goes over their result after
 void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*>& sources,
+                            const std::vector<Image*>& copies, const std::vector<Image*>& masks,
                             const std::vector<uint32_t>& slots, ImageRef& last) {
     VkExtent2D out = PictureExtent();
     Image& first = *sources[0];
     if (!EnsureDlss(first.w, first.h, out.width, out.height)) return;
+    // FSR's frame time: since the pictures before, shared among these
+    const auto now = std::chrono::steady_clock::now();
+    float picture_ms = std::chrono::duration<float, std::milli>(now - fsr3_last_).count() / float(sources.size());
+    if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
+    fsr3_last_ = now;
     // depth 1 and no motion, for pictures without 3D
     if (!dlss_still_depth_ || dlss_still_depth_->w != first.w || dlss_still_depth_->h != first.h) {
         for (ImageRef* r : {&dlss_still_depth_, &dlss_still_motion_})
@@ -7059,15 +8444,43 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         }();
         Image& depth = moved && !no_depth ? *m.depth : *dlss_still_depth_;
         Image& motion = moved ? *m.velocity : *dlss_still_motion_;
-        ImageRef& dst = dlss_out_[i % kMaxGen];
-        if (!dst || dst->w != out.width || dst->h != out.height) {
-            if (dst) Retire(dst);
-            dst = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = out.width, .h = out.height,
-                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
-            if (!dst) return;
+        Image* copy = i < copies.size() ? copies[i] : nullptr;
+        Image* mask = i < masks.size() ? masks[i] : nullptr;
+        const bool copied = HudApart() && copy && mask && copy->w == color.w && copy->h == color.h &&
+                            mask->w == color.w && mask->h == color.h;
+        // HudNative: what came after the picture's first copy (all of a picture without 3D) drawn again over the
+        // upscaled 3D, into an image of the frame target's format (the draws' pipelines are made for it)
+        const HudAt& hud = hud_at_[slots[i] % kMaxGen];
+        bool native = HudNative() && hud.ok && (hud.whole || copied);
+        VkFormat dst_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        if (native) {
+            auto it = targets_.find(SizedTargetKey(hud.rt, false, 0, 0));
+            native = it != targets_.end() && it->second.res && !it->second.depth;
+            if (native) dst_fmt = it->second.fmt;
         }
-        for (Image* im : {&color, &depth, &motion}) Transition(*im, kRead);
-        Transition(*dst, VK_IMAGE_LAYOUT_GENERAL);
+        // a first copy (what came after it left out) is the upscaler's only with that drawn again; else the picture
+        const bool split = copied && !hud.whole && (native || !hud.first);
+        const bool via_raw = split || native;  // the upscaler's into raw, then into dst
+        Image& input = split ? *copy : color;
+        HudTrace(slots[i], split, native, hud);
+        ImageRef& dst = dlss_out_[i % kMaxGen];
+        ImageRef& raw = dlss_raw_[i % kMaxGen];
+        for (ImageRef* r : {&dst, &raw}) {
+            if (r == &raw && !via_raw) continue;
+            ImageRef& im = *r;
+            // the upscaler writes RGBA8 as storage; HudNative's dst, of the frame's format, is only drawn into
+            const VkFormat fmt = r == &dst ? dst_fmt : VK_FORMAT_R8G8B8A8_UNORM;
+            const bool storage = fmt == VK_FORMAT_R8G8B8A8_UNORM;
+            if (im && im->w == out.width && im->h == out.height && im->format == fmt) continue;
+            if (im) Retire(im);
+            im = NewImage({.fmt = fmt, .w = out.width, .h = out.height,
+                           .usage = (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u) | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
+            if (!im) return;
+        }
+        Image& made = via_raw ? *raw : *dst;  // what the upscaler writes
+        for (Image* im : {&input, &depth, &motion}) Transition(*im, kRead);
+        Transition(made, VK_IMAGE_LAYOUT_GENERAL);
         Barrier();
         // XBE_DLSS_JITTER=-1 hands DLSS the jitter the other way round, for finding which way it takes it
         static const float sign = diag::Env("XBE_DLSS_JITTER") && std::atoi(diag::Env("XBE_DLSS_JITTER")) < 0 ? -1 : 1;
@@ -7075,24 +8488,462 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         jitter[0] *= sign;
         jitter[1] *= sign;
         XbeDlssEvaluate e{};
-        e.color = {color.image, color.view, color.format, VK_IMAGE_ASPECT_COLOR_BIT, color.w, color.h};
+        e.color = {input.image, input.view, input.format, VK_IMAGE_ASPECT_COLOR_BIT, input.w, input.h};
         e.depth = {depth.image, depth.Sampled(), depth.format, VK_IMAGE_ASPECT_DEPTH_BIT, depth.w, depth.h};
         e.motion = {motion.image, motion.view, motion.format, VK_IMAGE_ASPECT_COLOR_BIT, motion.w, motion.h};
-        e.output = {dst->image, dst->view, dst->format, VK_IMAGE_ASPECT_COLOR_BIT, dst->w, dst->h};
+        e.output = {made.image, made.view, made.format, VK_IMAGE_ASPECT_COLOR_BIT, made.w, made.h};
         e.jitter[0] = jitter[0];
         e.jitter[1] = jitter[1];
         e.motion_scale[0] = float(color.w);
         e.motion_scale[1] = float(color.h);
         e.reset = dlss_reset_ || !moved;
-        bool ok = dlss_->evaluate(cmd_, &e);
-        ForgetDrawCmd();  // NGX bound its own pipeline and descriptors
+        bool ok;
+        if (fsr3_on_) {
+            fsr3::Evaluate f;
+            f.color = e.color;
+            f.depth = e.depth;
+            f.motion = e.motion;
+            f.output = e.output;
+            std::copy_n(e.jitter, 2, f.jitter);
+            std::copy_n(e.motion_scale, 2, f.motion_scale);
+            f.reset = e.reset;
+            f.frame_ms = picture_ms;
+            const uint32_t rs = slots[i] % kMaxGen;
+            if (moved && fsr_reactive_frame_[rs] == presents_ + 1 && fsr_reactive_[rs] &&
+                fsr_reactive_[rs]->w == color.w && fsr_reactive_[rs]->h == color.h) {
+                Image& r = *fsr_reactive_[rs];
+                Transition(r, VK_IMAGE_LAYOUT_GENERAL);
+                f.reactive = {r.image, r.view, r.format, VK_IMAGE_ASPECT_COLOR_BIT, r.w, r.h};
+            }
+            Fsr3Camera(f, slots[i]);
+            EndRendering();
+            ok = fsr3_->Run(cmd_, f);
+        } else {
+            ok = dlss_->evaluate(cmd_, &e);
+        }
+        ForgetDrawCmd();  // NGX or FSR bound its own pipeline and descriptors
         if (!ok) continue;
         dlss_reset_ = false;
+        if (via_raw) {
+            // XBE_HUD_SPLIT_VIEW=1 tints what came from the picture itself, the 2D and what it covers
+            static const float view = diag::Env("XBE_HUD_SPLIT_VIEW") ? 1.0f : 0.0f;
+            for (Image* im : {&made, &color}) Transition(*im, kRead);
+            if (split) Transition(*mask, kRead);
+            const VkImageView views[3] = {made.view, color.Sampled(), split ? mask->view : made.view};
+            float p[8] = {1.0f / float(out.width), 1.0f / float(out.height), float(color.w), float(color.h),
+                          view, native ? 1.0f : 0.0f};
+            Pass(kHudApartHlsl, "hudmix", dst->format, *dst, dst->w, dst->h, views, p, -1);
+            // what came after the copy drawn again at the output's size; when that drew nothing (the frame's draws
+            // counted otherwise), laid over as HudApart's, or the picture itself scaled up where the upscaler had
+            // only its first copy (what came after it isn't in it) or no copy
+            if (native) {
+                bool drawn = false;
+                if (BeginHud(hud, slots[i], dst)) {
+                    drawn = hud_draw_(hud_self_, slots[i], hud.from, hud.total, hud.whole);
+                    EndHud();
+                }
+                if (!drawn) {
+                    p[5] = 0;
+                    p[6] = split && !hud.first ? 0.0f : 1.0f;
+                    Transition(made, kRead);
+                    Pass(kHudApartHlsl, "hudmix", dst->format, *dst, dst->w, dst->h, views, p, -1);
+                }
+            }
+        }
         Transition(*dst, kRead);
         shows[i] = dst.get();
         dlss_src_[i % kMaxGen] = &color;
         if (i + 1 == sources.size()) last = dst;
     }
+}
+
+// HudNative: a target standing in at the output's size, image in its place, while the picture's draws are drawn again;
+// sv keeps what it had, HudPutBack puts it back
+void VulkanBackend::HudStandIn(HudSavedTarget& sv, Target& t, ImageRef image) {
+    sv.t = &t;
+    sv.w = std::exchange(t.w, image->w);
+    sv.h = std::exchange(t.h, image->h);
+    sv.res = std::exchange(t.res, std::move(image));
+    sv.ms = std::exchange(t.ms, nullptr);
+    sv.fb = std::exchange(t.fb, nullptr);
+    sv.zb = std::exchange(t.zb, nullptr);
+    sv.ms_ahead = std::exchange(t.ms_ahead, false);
+    sv.res_ahead = std::exchange(t.res_ahead, false);
+}
+
+// what the draws made at the output's size (a copy read while drawing to it, a depth's bytes) retired, the GPU may
+// still read them
+void VulkanBackend::HudPutBack(HudSavedTarget& sv) {
+    if (!sv.t) return;
+    Target& t = *sv.t;
+    for (ImageRef* made : {&t.fb, &t.zb})
+        if (*made) Retire(std::exchange(*made, nullptr));
+    t.res = std::move(sv.res);
+    t.ms = std::move(sv.ms);
+    t.fb = std::move(sv.fb);
+    t.zb = std::move(sv.zb);
+    t.w = sv.w;
+    t.h = sv.h;
+    t.ms_ahead = sv.ms_ahead;
+    t.res_ahead = sv.res_ahead;
+    sv = {};
+}
+
+// HudNative: the frame's target (at.rt) standing in at the output's size, out its image, and the 3D's depth (at.zs)
+// with it, scaled up from the depth as the first copy was taken (hud_z_[slot]); false, nothing changed, when the
+// frame's target is gone or of another format than out. Without a depth kept, draws testing it go without
+bool VulkanBackend::BeginHud(const HudAt& at, uint32_t slot, ImageRef& out) {
+    auto it = targets_.find(SizedTargetKey(at.rt, false, 0, 0));
+    if (it == targets_.end() || !it->second.res || it->second.depth || it->second.fmt != out->format) return false;
+    Target& t = it->second;
+    FlushRun();
+    EndRendering();
+    HudSaved& sv = hud_saved_;
+    // the depth at the output's size: cleared, then the kept one drawn in, scaled up
+    const ImageRef& kept = hud_z_[slot % kMaxGen];
+    auto zit = at.zs ? targets_.find(SizedTargetKey(at.zs, true, guest_w_, guest_h_)) : targets_.end();
+    if (zit != targets_.end() && zit->second.res && kept && kept->format == zit->second.res->format) {
+        Image& zsrc = *zit->second.res;
+        if (!hud_zout_ || hud_zout_->w != out->w || hud_zout_->h != out->h || hud_zout_->format != zsrc.format) {
+            if (hud_zout_) Retire(std::exchange(hud_zout_, nullptr));
+            hud_zout_ = NewImage({.fmt = zsrc.format, .w = out->w, .h = out->h,
+                                  .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        }
+        // the stencil too: the title's glow gather reads it in the depth's bytes (its glow levels), and the 2D's
+        // stencil tests read it; cleared, a player's marker drawn before the glow passes took the sky's glow away
+        VkPipeline pso = EnsureDepthCopyPipeline();
+        if (hud_zout_ && kept->stencil_view) {
+            Transition(*kept, kRead);
+            CopyDepthStencil(*kept, false, *hud_zout_, 1);
+            EndRendering();
+            HudStandIn(sv.zs, zit->second, hud_zout_);
+        } else if (hud_zout_ && pso) {
+            Transition(*kept, kRead);
+            SetTargets(nullptr, hud_zout_.get());
+            SetFullViewport(out->w, out->h);
+            EnsureRendering();
+            VkClearAttachment ca{hud_zout_->aspect};
+            ca.clearValue.depthStencil = {1, 0};
+            VkClearRect cr{{{0, 0}, {out->w, out->h}}, 0, 1};
+            vkCmdClearAttachments(cmd_, 1, &ca, 1, &cr);
+            DrawFullScreen(pso, Upload(kPassCbBytes), {kept->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE});
+            EndRendering();
+            HudStandIn(sv.zs, zit->second, hud_zout_);
+        }
+    }
+    HudStandIn(sv.rt, t, out);
+    // the draws into targets other than the frame's left out, those kept reading the picture's copies (HudKeepSafe)
+    hud_skip_ = hud_keep_[slot % kMaxGen].ok ? &hud_keep_[slot % kMaxGen] : nullptr;
+    hud_draw_at_ = at.from;
+    if (g_frame_grab.load(std::memory_order_relaxed))
+        GrabTrace(7, "HUD drawn again at %ux%u from draw %u of %u, %s", out->w, out->h, at.from, at.total,
+                  hud_skip_ ? "other targets left out" : "every draw");
+    if (cap_) fprintf(cap_, "     note the HUD drawn again at %ux%u over the upscaled picture\n", out->w, out->h);
+    sv.cap = std::exchange(cap_, nullptr);  // the capture is the frame's own drawing
+    bound_rt_ = bound_ds_ = nullptr;
+    kept_.ok = false;
+    same_state_ = false;
+    post_done_ = true;  // the effects drawn: 2D takes the fast way as after them
+    hud_replay_ = true;
+    return true;
+}
+
+void VulkanBackend::EndHud() {
+    FlushRun();
+    EndRendering();
+    HudSaved& sv = hud_saved_;
+    HudPutBack(sv.rt);
+    HudPutBack(sv.zs);
+    for (HudSavedTarget& g : sv.grabs) {
+        ImageRef made = g.t->res;  // the stand-in, back to the pool once the target has its own again
+        HudPutBack(g);
+        if (made) hud_grab_pool_.push_back(std::move(made));
+    }
+    sv.grabs.clear();
+    while (hud_grab_pool_.size() > 4) {
+        Retire(std::move(hud_grab_pool_.front()));
+        hud_grab_pool_.erase(hud_grab_pool_.begin());
+    }
+    hud_skip_ = nullptr;
+    cap_ = sv.cap;
+    sv.cap = nullptr;
+    bound_rt_ = bound_ds_ = nullptr;
+    kept_.ok = false;
+    same_state_ = false;
+    post_done_ = false;
+    hud_replay_ = false;
+}
+
+// the targets a draw writes: its color target, and its depth when depth or stencil is written and of the color's size
+// (as BindTargets binds it); null for none
+uint32_t VulkanBackend::HudWrites(const State& s, Target** w) {
+    uint32_t n = 0;
+    Target* rt = s.rt.header ? FindTarget(s.rt, false) : nullptr;
+    if (rt) w[n++] = rt;
+    const bool zwrite = (s.rs[kRsZEnable] && SimpleState(s, kMZWriteEnable)) || s.rs[kRsStencilEnable];
+    Target* ds = zwrite && s.zs.header ? FindTarget(s.zs, true) : nullptr;
+    if (ds && (!rt || (rt->w == ds->w && rt->h == ds->h))) w[n++] = ds;
+    return n;
+}
+
+// a draw from the HUD's first on: what it writes; when the HUD drawn again keeps it (it writes the frame or a depth),
+// a copy of each other target it reads as it is now, unless one since that target's last write is kept already
+void VulkanBackend::HudRecordDraw(const State& s) {
+    const uint32_t idx = 2 * (pass_serial_ ? pass_serial_ - 1 : 0) + 1;
+    if (hud_rec_last_ == idx) return;
+    hud_rec_last_ = idx;
+    if (!hud_rec_n_++) hud_rec_first_ = idx;
+    Target* w[2];
+    const uint32_t nw = HudWrites(s, w);
+    bool kept = nw == 0;
+    for (uint32_t i = 0; i < nw; i++) kept |= w[i]->depth || w[i]->data == hud_pic_.rt;
+    if (kept && !hud_snap_failed_) {
+        for (uint32_t tex : s.textures) {
+            TextureDesc d;
+            if (!tex || !Describe(tex, d) || Format(d.format).depth) continue;
+            auto it = targets_.find(SizedTargetKey(d.data, false, d.width, d.height));
+            if (it == targets_.end() || !it->second.res) continue;
+            Target& t = it->second;
+            if (t.depth || t.data == hud_pic_.rt) continue;
+            auto wit = hud_writes_.find(&t);
+            const uint32_t ver = wit != hud_writes_.end() ? wit->second : ~0u;
+            bool have = false;
+            for (auto sit = hud_snaps_.rbegin(); sit != hud_snaps_.rend() && !have; ++sit)
+                have = sit->t == &t && sit->ver == ver;
+            if (have) continue;
+            ImageRef image;
+            for (auto pit = hud_pool_.begin(); pit != hud_pool_.end(); ++pit)
+                if ((*pit)->w == t.w && (*pit)->h == t.h && (*pit)->format == t.res->format) {
+                    image = std::move(*pit);
+                    hud_pool_.erase(pit);
+                    break;
+                }
+            if (!image) image = NewImage({.fmt = t.res->format, .w = t.w, .h = t.h});
+            if (!image) {
+                hud_snap_failed_ = true;
+                break;
+            }
+            ResolveSamples(t);
+            Transition(*t.res, kSrc);
+            Transition(*image, kDst);
+            Barrier();
+            VkImageCopy c{};
+            c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.extent = {t.w, t.h, 1};
+            vkCmdCopyImage(cmd_, t.res->image, kSrc, image->image, kDst, 1, &c);
+            Transition(*image, kRead);
+            hud_snaps_.push_back({&t, idx, ver, std::move(image)});
+        }
+    }
+    for (uint32_t i = 0; i < nw; i++) hud_writes_[w[i]] = idx;
+}
+
+void VulkanBackend::HudRecordClear(const State& s, uint32_t flags) {
+    const uint32_t idx = 2 * pass_serial_;
+    if ((flags & kClearTarget) && s.rt.header)
+        if (Target* t = FindTarget(s.rt, false)) hud_writes_[t] = idx;
+    if ((flags & (kClearZ | kClearStencil)) && s.zs.header)
+        if (Target* t = FindTarget(s.zs, true)) hud_writes_[t] = idx;
+}
+
+// drawn again at the output's size: a draw writing only color targets other than the frame's is left out, unless it
+// writes one standing in (HudGrab) or reads the frame (HudGrab stands its target in)
+bool VulkanBackend::HudSkips(const State& s) {
+    Target* w[2];
+    const uint32_t n = HudWrites(s, w);
+    if (!n) return false;
+    for (uint32_t i = 0; i < n; i++)
+        if (w[i]->depth || w[i]->data == hud_skip_->rt || HudGrabbed(*w[i])) return false;
+    return !(n == 1 && HudGrab(s, *w[0]));
+}
+
+bool VulkanBackend::HudSkipsClear(const State& s, uint32_t flags) {
+    if (flags & (kClearZ | kClearStencil)) return false;  // a depth is never left out
+    Target* t = (flags & kClearTarget) && s.rt.header ? FindTarget(s.rt, false) : nullptr;
+    return t && !t->depth && t->data != hud_skip_->rt && !HudGrabbed(*t);
+}
+
+bool VulkanBackend::HudGrabbed(const Target& t) const {
+    for (const HudSavedTarget& g : hud_saved_.grabs)
+        if (g.t == &t) return true;
+    return false;
+}
+
+// drawn again at the output's size: a draw shrinking the frame into another target (the MP Sneeker drone's screen,
+// the frame into the 256x256 grab 0x3EB67B draws, then laid over the whole frame wobbling by 0x1D732C) drawn again
+// from the upscaled frame, into an image standing in for that target, what it held as the draw read it first. Left
+// out, the draw laying the grab over read the picture's copy of it, shrunk from the frame before the upscaler: the
+// whole screen at the render size, stretched. False when the draw doesn't read the frame or no image came
+bool VulkanBackend::HudGrab(const State& s, Target& t) {
+    if (t.depth || !t.res) return false;
+    // only the frame grab (the drone's, g_frame_grab): another target (the heat haze's 512x384, the glow's) keeps the
+    // picture's copy, shrunk from the render size frame. Shrunk again from the output's, its 3 console texel box reads
+    // 2560x1440 for each pixel: 0.25 ms a draw, and the passes after it into that target drawn again too (2.3 ms of
+    // the GPU's frame at 3 pictures, log 16:24). XBE_HUD_GRAB_ALL=1 shrinks them all again, as before
+    static const bool all = diag::Env("XBE_HUD_GRAB_ALL") != nullptr;
+    if (!all && !FrameGrab(t.data)) return false;
+    // only for a target a draw kept reads after this one (its copy taken then): the glow's first pass shrinks the
+    // frame too, into a target only its own left-out passes read
+    const uint32_t idx = 2 * hud_draw_at_ + 1;
+    bool later = false;
+    for (const HudSnap& sn : hud_skip_->snaps) later |= sn.t == &t && sn.idx > idx;
+    const bool grab = FrameGrab(t.data);
+    if (!later) {
+        if (grab) GrabTrace(2, "draw %u into the grab left out: no draw kept reads it after (%zu copies)", hud_draw_at_,
+                            hud_skip_->snaps.size());
+        return false;
+    }
+    bool reads = false;
+    uint32_t fw = 0, fh = 0;  // the frame's size as it stands in, the output's
+    for (uint32_t tex : s.textures) {
+        TextureDesc d;
+        if (!tex || !Describe(tex, d) || Format(d.format).depth) continue;
+        auto it = targets_.find(SizedTargetKey(d.data, false, d.width, d.height));
+        if (it == targets_.end() || it->second.data != hud_skip_->rt) continue;
+        reads = true;
+        fw = it->second.w;
+        fh = it->second.h;
+    }
+    if (!reads) {
+        if (grab) GrabTrace(2, "draw %u into the grab left out: it doesn't read the frame %08X", hud_draw_at_,
+                            hud_skip_->rt);
+        return false;
+    }
+    // the grab at the frame's size, the output's: at its own (the render size) the frame read from the output's was
+    // shrunk through the glow's 3 console texel box (into_grab wants the two the same), three copies of the view
+    // side by side a console texel apart. Other targets keep theirs
+    const uint32_t iw = grab && fw ? fw : t.w, ih = grab && fh ? fh : t.h;
+    ImageRef image;
+    for (auto pit = hud_grab_pool_.begin(); pit != hud_grab_pool_.end(); ++pit)
+        if ((*pit)->w == iw && (*pit)->h == ih && (*pit)->format == t.res->format) {
+            image = std::move(*pit);
+            hud_grab_pool_.erase(pit);
+            break;
+        }
+    if (!image)
+        image = NewImage({.fmt = t.res->format, .w = iw, .h = ih,
+                          .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+    if (!image) return false;
+    FlushRun();
+    EndRendering();
+    Image* from = HudSnapFor(t);
+    if (!from) {
+        ResolveSamples(t);
+        from = t.res.get();
+    }
+    Transition(*from, kSrc);
+    Transition(*image, kDst);
+    Barrier();
+    if (from->w == iw && from->h == ih) {
+        VkImageCopy c{};
+        c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.extent = {iw, ih, 1};
+        vkCmdCopyImage(cmd_, from->image, kSrc, image->image, kDst, 1, &c);
+    } else {  // what it held, stretched: the draw covers it all anyway
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {int32_t(from->w), int32_t(from->h), 1};
+        b.dstOffsets[1] = {int32_t(iw), int32_t(ih), 1};
+        vkCmdBlitImage(cmd_, from->image, kSrc, image->image, kDst, 1, &b, VK_FILTER_LINEAR);
+    }
+    Transition(*from, kRead);
+    hud_saved_.grabs.emplace_back();
+    HudStandIn(hud_saved_.grabs.back(), t, std::move(image));
+    GrabTrace(grab ? 3 : 4, "draw %u: the frame shrunk again into %08X%s, %ux%u", hud_draw_at_, t.data,
+              grab ? " (the grab)" : "", t.w, t.h);
+    bound_rt_ = bound_ds_ = nullptr;
+    kept_.ok = false;
+    same_state_ = false;
+    return true;
+}
+
+// drawn again at the output's size: the copy of t its picture's draw of this number read, null for none (or t
+// standing in, HudGrab: the draws read what was drawn into it again)
+Image* VulkanBackend::HudSnapFor(const Target& t) {
+    if (HudGrabbed(t)) {
+        if (FrameGrab(t.data)) GrabTrace(5, "draw %u reads the grab drawn again, %ux%u", hud_draw_at_, t.w, t.h);
+        return nullptr;
+    }
+    if (FrameGrab(t.data)) GrabTrace(6, "draw %u reads the picture's copy of the grab, %ux%u", hud_draw_at_, t.w, t.h);
+    const uint32_t idx = 2 * hud_draw_at_ + 1;
+    const HudSnap* best = nullptr;
+    for (const HudSnap& sn : hud_skip_->snaps)
+        if (sn.t == &t && sn.idx <= idx && (!best || sn.idx > best->idx)) best = &sn;
+    return best ? best->image.get() : nullptr;
+}
+
+// the picture done: its copies to its slot, the slot's last ones free again. The HUD leaves its draws out when the
+// draws from its first on were all seen (the first, the one the copy came in, among them) and every copy was made.
+// XBE_HUD_REUSE=0: all drawn again, as before
+void VulkanBackend::HudKeepSafe(const HudAt& at, size_t slot) {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_HUD_REUSE");
+        return !(e && *e == '0');
+    }();
+    HudKeep& keep = hud_keep_[slot % kMaxGen];
+    for (HudSnap& sn : keep.snaps) hud_pool_.push_back(std::move(sn.image));
+    keep.snaps = std::move(hud_snaps_);
+    hud_snaps_.clear();
+    keep.rt = at.rt;
+    const char* why = !on                                ? "off"
+                      : !at.ok                           ? "HUD not drawn again"
+                      : at.whole                         ? "whole picture"
+                      : !hud_rec_n_                      ? "no records"
+                      : hud_rec_first_ != 2 * at.from + 1 ? "first record isn't the copy's draw"
+                      : hud_snap_failed_                 ? "a copy failed"
+                                                         : nullptr;
+    keep.ok = !why;
+    if (!keep.ok) {
+        for (HudSnap& sn : keep.snaps) hud_pool_.push_back(std::move(sn.image));
+        keep.snaps.clear();
+    }
+    while (hud_pool_.size() > 32) {
+        Retire(std::move(hud_pool_.front()));
+        hud_pool_.erase(hud_pool_.begin());
+    }
+    // XBE_HUD_REUSE_TRACE=1: per picture slot, at most twice a second, the copies or why none
+    static const bool trace = diag::Env("XBE_HUD_REUSE_TRACE") != nullptr;
+    static std::chrono::steady_clock::time_point last_t[kMaxGen];
+    static uint32_t lines = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (!trace || lines >= 2000 || now - last_t[slot % kMaxGen] < std::chrono::milliseconds(500)) return;
+    last_t[slot % kMaxGen] = now;
+    lines++;
+    std::string l;
+    for (const HudSnap& sn : keep.snaps) {
+        char b[96];
+        snprintf(b, sizeof(b), " [%ux%u at draw %u]", sn.image->w, sn.image->h, sn.idx / 2);
+        l += b;
+    }
+    LOGR("hud reuse slot %zu: from %u of %u, %u draws seen: %s%s", slot % kMaxGen, at.from, at.total, hud_rec_n_,
+         why ? why : "others left out, copies", l.c_str());
+}
+
+// the picture being drawn's 2D can't be drawn again at the output's size, why
+void VulkanBackend::HudLost(const char* why) {
+    if (!hud_pic_.ok) return;
+    hud_pic_.ok = false;
+    hud_pic_.lost = why;
+}
+
+// XBE_HUD_NATIVE_TRACE=1: each picture slot's way with the HUD (drawn again at the output's size, HudApart's, or
+// neither) and why, logged when it changes
+void VulkanBackend::HudTrace(uint32_t slot, bool split, bool native, const HudAt& at) {
+    static const bool on = diag::Env("XBE_HUD_NATIVE_TRACE") != nullptr;
+    if (!on) return;
+    static std::string last[kMaxGen];
+    char b[256];
+    snprintf(b, sizeof(b), "%s%s%s, copy before draw %u of %u", native ? "drawn again at the output's size" : split ? "laid over (HudApart)" : "upscaled whole",
+             !native && at.lost ? ": " : "", !native && at.lost ? at.lost : "", at.from, at.total);
+    std::string& l = last[slot % kMaxGen];
+    if (l == b) return;
+    l = b;
+    LOGR("hud native: picture %llu slot %u %s", (unsigned long long)presents_, slot, b);
 }
 
 // SMAA's lookups as BGRA textures, made the first time SMAA runs
@@ -7251,13 +9102,16 @@ void VulkanBackend::ApplyPost(Target& t) {
 
 // HDR's highlights: the 3D picture, effects and all, as the 2D comes to draw over it
 void VulkanBackend::KeepHdr3d(Target& t) {
-    if (!HdrExpand()) return;
+    if (!Keep3d()) return;
+    // HudNative: the first copy kept for the upscaler, the ones after into another image
+    if (hud_copies_ == 1 && hud_pic_.ok && HudNativeWanted()) std::swap(hdr_3d_, hud_first_);
     if (!hdr_3d_ || hdr_3d_->w != t.w || hdr_3d_->h != t.h || hdr_3d_->format != t.fmt) {
         if (hdr_3d_) Retire(std::exchange(hdr_3d_, nullptr));
         hdr_3d_ = NewImage({.fmt = t.fmt, .w = t.w, .h = t.h,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
         if (!hdr_3d_) return;
     }
+    g_perf.hdr_copies++;
     ResolveSamples(t);
     Transition(*t.res, kSrc);
     Transition(*hdr_3d_, kDst);
@@ -7268,19 +9122,164 @@ void VulkanBackend::KeepHdr3d(Target& t) {
     r.extent = {t.w, t.h, 1};
     vkCmdCopyImage(cmd_, t.res->image, kSrc, hdr_3d_->image, kDst, 1, &r);
     hdr_3d_rt_ = t.data;
+    if (hud_copies_++ == 0) {
+        hud_pic_ = {.from = tracking_draw_ && pass_serial_ ? pass_serial_ - 1 : kHudAtEnd, .rt = t.data, .ok = true};
+        if (HudNativeWanted()) KeepHudDepth(t);
+    }
     if (cap_) fprintf(cap_, "     note HDR highlights' copy of the 3D picture of %08X\n", t.data);
 }
 
+// d3d::OutlinesAgain (a draw's tag): the outlines drawn over the frame again by the marks its depth's stencil holds,
+// as ApplyPost draws them: the MP Sneeker drone's overlay lays its grey grab over the whole view after the effects,
+// the outlines under it. In the HUD drawn again at the output's size the frame and its depth stand in at that size,
+// the stencil scaled up with the depth (BeginHud), and the outlines are drawn at it
+void VulkanBackend::OutlinesAgain() {
+    if (!g_outlines.load(std::memory_order_relaxed) || !post_rt_) return;
+    Target* t = FindTarget(post_surf_, false);
+    Target* marks = FindTarget(post_zs_, true);
+    if (!t || !t->res || t->data != post_rt_ || !marks || !marks->res || !marks->res->stencil_view ||
+        marks->w != t->w || marks->h != t->h)
+        return;
+    if (!outline_tmp_ || outline_tmp_->w != t->w || outline_tmp_->h != t->h || outline_tmp_->format != t->fmt) {
+        if (outline_tmp_) Retire(std::exchange(outline_tmp_, nullptr));
+        outline_tmp_ = NewImage({.fmt = t->fmt, .w = t->w, .h = t->h,
+                                 .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!outline_tmp_) return;
+    }
+    FlushRun();
+    EndRendering();
+    if (cap_) fprintf(cap_, "     note outlines over %08X again by the stencil of %08X\n", t->data, marks->data);
+    ResolveSamples(*t);
+    ResolveSamples(*marks);
+    Transition(*t->res, kSrc);
+    Transition(*outline_tmp_, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {t->w, t->h, 1};
+    vkCmdCopyImage(cmd_, t->res->image, kSrc, outline_tmp_->image, kDst, 1, &r);
+    WriteRes(*t, true);
+    t->drawn = true;
+    Transition(*outline_tmp_, kRead);
+    Transition(*marks->res, kRead);
+    const float width = std::max(1.0f, float(t->w) / float(std::max<uint32_t>(t->gw, 1)));
+    const auto &vs = view_vp_[0], &vo = view_vp_[1], &vz = view_pr_[2];
+    const bool known = view_ok_ && post_zscale_ != 0 && marks->res->depth_view;
+    const float op[8] = {1.0f / t->w, 1.0f / t->h, width, 600.0f,
+                         known ? (vo[2] - vs[2] * vz[2]) / post_zscale_ : 0.0f,
+                         known ? vs[2] * vz[3] / post_zscale_ : 0.0f, known ? 1.0f : 0.0f,
+                         float(g_team_colors.load(std::memory_order_relaxed))};
+    const VkImageView views[3] = {outline_tmp_->view, marks->res->stencil_view,
+                                  marks->res->depth_view ? marks->res->depth_view : outline_tmp_->view};
+    Pass(kOutlineHlsl, "outline", t->fmt, *t->res, t->w, t->h, views, op, -1);
+    bound_rt_ = bound_ds_ = nullptr;
+    kept_.ok = false;
+    same_state_ = false;
+}
+
+// PausePicture(true): the frame target's picture as the 2D comes to draw over it, once, into pause_pic_
+void VulkanBackend::KeepPause(Target& t) {
+    if (!pause_keep_ || !t.res) return;
+    pause_keep_ = false;
+    if (!pause_pic_ || pause_pic_->w != t.w || pause_pic_->h != t.h || pause_pic_->format != t.fmt) {
+        if (pause_pic_) Retire(std::exchange(pause_pic_, nullptr));
+        pause_pic_ = NewImage({.fmt = t.fmt, .w = t.w, .h = t.h,
+                               .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!pause_pic_) return;
+    }
+    ResolveSamples(t);
+    Transition(*t.res, kSrc);
+    Transition(*pause_pic_, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {t.w, t.h, 1};
+    vkCmdCopyImage(cmd_, t.res->image, kSrc, pause_pic_->image, kDst, 1, &r);
+    if (cap_) fprintf(cap_, "     note pause picture kept from %08X (%ux%u)\n", t.data, t.w, t.h);
+}
+
+// keep: KeepPause at this frame's 2D (PostWanted holds till then); else the kept picture written over target, the
+// back buffer now, whole, as a surface copy would (the HUD drawn again at the output's size steps aside for the
+// frame). shown: it is the frame's 3D as it shows, the effects in it. The title's buffers take turns as the back buffer: the one the picture came from is the front every
+// other frame, and writing there showed the pause screen one frame in two
+void VulkanBackend::PausePicture(bool keep, const Surface& target, bool shown) {
+    if (keep) {
+        pause_keep_ = true;
+        if (pause_pic_) Retire(std::exchange(pause_pic_, nullptr));  // never the picture of an earlier pause
+        return;
+    }
+    FlushRun();
+    Target* t = pause_pic_ ? FindTarget(target, false) : nullptr;
+    if (!pause_pic_ || !t || !t->res || t->w != pause_pic_->w || t->h != pause_pic_->h || t->fmt != pause_pic_->format) {
+        LOG_FIRST(4, "vulkan: pause picture not written back (%s)", !pause_pic_ ? "none kept" : "its target changed");
+        return;
+    }
+    if (hud_copies_) HudLost("the pause picture after the copy");
+    hud_unsafe_ = true;
+    writes_++;
+    WriteRes(*t, true);
+    Transition(*pause_pic_, kSrc);
+    Transition(*t->res, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {t->w, t->h, 1};
+    vkCmdCopyImage(cmd_, pause_pic_->image, kSrc, t->res->image, kDst, 1, &r);
+    t->drawn = true;
+    bound_rt_ = bound_ds_ = nullptr;
+    if (cap_) fprintf(cap_, "%04u pause picture written back to %08X\n", cap_i_++, t->data);
+    if (shown) {  // the picture is the frame's finished 3D: copied for HDR and the upscaler, no effects over it again
+        occlusion_done_ = post_done_ = true;
+        const bool first = !hud_copies_;
+        KeepHdr3d(*t);
+        if (first && hud_copies_) hud_pic_.from = pass_serial_;  // taken between draws: the next on is the HUD's
+    }
+}
+
+// HudNative: the 3D's depth as the first copy is taken (hud_z_pic_), for what comes after to be hidden by it when
+// drawn again at the output's size; none (zs 0) without a depth of the frame's size
+void VulkanBackend::KeepHudDepth(Target& t) {
+    Target* z = FindTarget(post_zs_, true);
+    if (!z || !z->res || z->w != t.w || z->h != t.h) return;
+    Image& src = *z->res;
+    if (!hud_z_pic_ || hud_z_pic_->w != src.w || hud_z_pic_->h != src.h || hud_z_pic_->format != src.format) {
+        if (hud_z_pic_) Retire(std::exchange(hud_z_pic_, nullptr));
+        hud_z_pic_ = NewImage({.fmt = src.format, .w = src.w, .h = src.h,
+                               .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!hud_z_pic_) return;
+    }
+    ResolveSamples(*z);
+    Transition(src, kSrc);
+    Transition(*hud_z_pic_, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = {src.aspect, 0, 0, 1};
+    r.dstSubresource = {src.aspect, 0, 0, 1};
+    r.extent = {src.w, src.h, 1};
+    vkCmdCopyImage(cmd_, src.image, kSrc, hud_z_pic_->image, kDst, 1, &r);
+    hud_pic_.zs = z->data;
+}
+
 // where the finished picture is still its 3D one, the highlights' mask; null when it has no 3D
-void VulkanBackend::MakeHdrMask(Target& t, ImageRef& mask) {
-    const bool have = HdrExpand() && hdr_3d_rt_ == t.data && hdr_3d_ && hdr_3d_->w == t.w && hdr_3d_->h == t.h;
+// copy, when set, takes the copy itself for HudApart (the picture's own till Present), null with the mask
+void VulkanBackend::MakeHdrMask(Target& t, ImageRef& mask, ImageRef* copy) {
+    const bool have = Keep3d() && hdr_3d_rt_ == t.data && hdr_3d_ && hdr_3d_->w == t.w && hdr_3d_->h == t.h;
     if (!have) {
         if (mask) Retire(std::exchange(mask, nullptr));
+        if (copy && *copy) Retire(std::exchange(*copy, nullptr));
         return;
     }
     if (hdr_stale_) KeepHdr3d(t);  // the title's passes or 3D since the last 2D: all of it in the copy
     hdr_stale_ = false;
-    HdrCompare(t, mask);
+    const bool made = HdrCompare(t, mask);
+    if (!copy) return;
+    // the next picture's copy into the one this frame's had; HudNative's first when there were more
+    if (made && HudApart()) std::swap(*copy, hud_copies_ >= 2 && hud_first_ && hud_pic_.ok ? hud_first_ : hdr_3d_);
+    else if (*copy) Retire(std::exchange(*copy, nullptr));
 }
 
 // where the picture is still the copy, and was in the mask so far, into dst
@@ -7307,7 +9306,7 @@ bool VulkanBackend::HdrCompare(Target& t, ImageRef& dst) {
 // after the copy: a draw onto the frame that isn't the 2D (the title's own pass over the frame, reading a target, or
 // 3D) folds the mask so far before it draws; the next 2D draw, the copy taken again under it
 void VulkanBackend::HdrTrack(const State& s, bool flat) {
-    if (!HdrExpand()) return;
+    if (!Keep3d()) return;
     Target* rt = FindTarget(s.rt, false);
     if (!rt || rt->data != hdr_3d_rt_ || !hdr_3d_ || hdr_3d_->w != rt->w || hdr_3d_->h != rt->h) return;
     const bool late = !flat || ReadsTarget(s) || ReadsFrame(s);
@@ -7347,6 +9346,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const bool uncounted = std::exchange(uncounted_, false);
     if (&s != &sprite_ && !uncounted) pass_serial_++;
     const bool as_drawn = std::exchange(as_drawn_, false) && !uncounted;
+    if (&s != &sprite_ && !uncounted && !hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordDraw(s);
+    if (hud_replay_ && hud_skip_ && &s != &sprite_ && HudSkips(s)) {
+        FlushRun();
+        kept_.ok = false;  // the next draw takes the whole way, not this one's state
+        return;
+    }
     if (replay_ && !uncounted && pass_serial_ <= skip_to_) return;  // drawn with the run it was in
     if (uncounted) same_state_ = false;  // the whole way: no run, no draw of the frame's kept
     hud_.Reset();
@@ -7355,7 +9360,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         SpriteStage(sprite_);
         return Draw(sprite_, prim, start, count, indices);
     }
-    if (!replay_) WatchDraw(s, start, count, indices);
+    if (!replay_ && !hud_replay_) WatchDraw(s, start, count, indices);
     PerfScope perf_draw{g_perf.draw};
     // XBE_PERF: the draw's time and path under its program (g_perf_programs), the frame's own draws only
     struct ProgramScope {
@@ -7388,7 +9393,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             d.counted = counted;
         }
     } prog_scope;
-    if (diag::Perf() && !replay_) {
+    if (diag::Perf() && !replay_ && !hud_replay_) {
         bool prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
         prog_scope.prog = prog ? s.vs->hash : s.vs_handle;
         prog_scope.pp = &g_perf_programs[prog_scope.prog];
@@ -7401,6 +9406,19 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     g_perf.draws++;
     frame_draws_++;
     draw_serial_++;
+    // XBE_PERF's 'gpu passes': the pass's first draw names it
+    struct InDraw {
+        bool& on;
+        ~InDraw() { on = false; }
+    } in_draw{in_draw_};
+    if (diag::Perf()) {
+        in_draw_ = true;
+        draw_prog_ = (s.vs_handle & 1) && s.vs && !s.vs->program.empty() ? s.vs->hash : s.vs_handle;
+        if (pass_open_ && !pass_prog_set_) {
+            pass_prog_set_ = true;
+            pass_keys_[pass_slot_].back().prog = draw_prog_;
+        }
+    }
     if (!s.simple[kMBlendEnable >> 2]) frame_opaque_++;
     if (cap_) {
         CapStep(s.rt);
@@ -7414,6 +9432,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         !(kept_.surface && SurfaceDepth(s, start, count, indices)) &&
         ((replay_ && ReuseRun(s)) || FastDraw(s, prim, start, count, indices, patches))) {
         g_perf.fast++;
+        // in the state of the draw before: when that one read its target's copy, this one read it too and keeps
+        // Feedback's run going, so the next ripple taking the whole way shares the copy (the ripples' runs of fast
+        // draws broke it, a copy of the whole frame for each ripple taking the whole way after them)
+        if (bound_rt_ && bound_rt_->fb_reader + 1 == draw_serial_) bound_rt_->fb_reader = draw_serial_;
         prog_scope.why = fast_why_ == ProgramPerf::kConsts ? ProgramPerf::kConsts : ProgramPerf::kFast;
         return;
     }
@@ -7437,12 +9459,14 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     bool flat = (cap_ || PostWanted()) && ScreenSpaceDraw(s, a);
     prog_scope.flat = flat;
     TrackPost(s, flat);
+    // the draw that took the first copy is the HUD's first: recorded too (its copy came during it)
+    if (&s != &sprite_ && !hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordDraw(s);
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (!BindTargets(s)) return CountedSkip(s, "targets");
     // a 2D draw g_hud_split places isn't kept: a draw in the same state may lie in another group
     const bool hud = bound_rt_ && hud_.Place(s, a, start, count, indices, PosW(s), bound_rt_->gw, bound_rt_->gh,
-                                             guest_w_, guest_h_, replay_);
+                                             guest_w_, guest_h_, replay_ || hud_replay_);
     jitter_ = DrawJitter(flat);
     g_perf.d_setup += PerfLap(lap);
 
@@ -7452,6 +9476,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (sh.prog) EnsureProgramHash(s);
     sh.shading = DrawShading(s, sh);
     prog_scope.shading = sh.shading;
+    if (FurOcclusion(s, sh.shading) && !BindTargets(s)) return CountedSkip(s, "targets");  // its passes unbound them
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
     g_perf.d_vs += PerfLap(lap);
@@ -7685,15 +9710,26 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         kk = o;
         p = op;
     };
-    if ((!sh.shading || g_program_shading[sh.shading - 1].plain) && !zpso && &s != &sprite_ && !hud) {
+    // a HUD draw g_hud_split placed is kept too: the draws after it in its state are placed in FastDraw, an element
+    // placed elsewhere ending the run with its viewport (SetViewportScissor). Text was a draw a letter the whole way,
+    // the frame's and each picture's HUD drawn again: a kill feed and a scrolling message 214 a frame (capture 220604).
+    // Not one with bars (cleared after it) nor for the frame's drawing again, whose kept draws aren't placed.
+    // XBE_HUD_KEEP=0: placed draws go the whole way, to compare against
+    static const bool keep_hud = [] {
+        const char* e = diag::Env("XBE_HUD_KEEP");
+        return !(e && *e == '0');
+    }();
+    if ((!sh.shading || g_program_shading[sh.shading - 1].plain) && !zpso && &s != &sprite_ &&
+        (!hud || (keep_hud && !hud_.bars))) {
         KeepDraw(a, sh, stages, pso, b, size);
         kept_.k = k;
         kept_.surface = k.blend && k.zen && !k.zwrite;
         kept_.solid = !flat;
+        kept_.hud = hud;
         kept_.jitter = jitter_;
         // for the frame's drawing again (ReuseDraw): a draw kept (a plain shading's too: per-pixel lighting, the
         // bloodbath's soldiers), its geometry bound as DrawGeometry left it
-        if (!replay_ && !bound && !cap_ && Pictures() > 1) {
+        if (!replay_ && !hud_replay_ && !bound && !cap_ && Pictures() > 1 && !hud) {
             KeptOne& one = kept_draws_.emplace_back();
             one.serial = pass_serial_;
             one.flat = flat;
@@ -7703,7 +9739,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             one.sh = sh;
             one.g = geom_;
         }
-    } else if (&s != &sprite_ && !hud && !replay_ && !cap_ && Pictures() > 1 && FurReuse()) {
+    } else if (&s != &sprite_ && !hud && !replay_ && !hud_replay_ && !cap_ && Pictures() > 1 && FurReuse()) {
         // drawn again whole (ReuseDraw), its shells and depth pass with it
         KeptOne& one = kept_draws_.emplace_back();
         one.serial = pass_serial_;
@@ -7747,6 +9783,8 @@ void VulkanBackend::FillKept(KeptDraw& k, const Assembled& a, const DrawShaders&
     k.pretransformed = a.pretransformed;
     k.elements = a.elements;
     k.plain = !sh.shading;
+    k.choice = sh;
+    k.ps_code = sh.ps_code;
 }
 
 // a draw whose state is the kept draw's but for its vertices and constants: false, nothing recorded, when anything it
@@ -7761,6 +9799,79 @@ static bool KeptConstantsOn() {
         return !(e && *e == '0');
     }();
     return on;
+}
+
+// XBE_RUN_CONSTANTS=0: draws differing in their registers alone each drawn on their own, as before
+static bool RunConstantsOn() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_RUN_CONSTANTS");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+
+// the bindings a SPIR-V module's resources take (OpDecorate Binding)
+static std::vector<uint32_t> SpirvBindings(const Spirv& m) {
+    std::vector<uint32_t> out;
+    for (size_t i = 5; i < m.size();) {
+        const uint32_t op = m[i] & 0xFFFF, n = m[i] >> 16;
+        if (!n) break;
+        if (op == 71 && n >= 4 && m[i + 2] == 33) out.push_back(m[i + 3]);  // OpDecorate id Binding n
+        i += n;
+    }
+    return out;
+}
+
+// The kept draw's constants run pipeline, made the first time: the vertex shader made again of the kept draw's
+// choice (s and a are in its state), its reads of c from the run's registers (RunConstantsHlsl), the pixel shader
+// and the rest of the pipeline the kept draw's
+const VulkanBackend::RunPso* VulkanBackend::EnsureRunPso(const State& s, const Assembled& a) {
+    auto [it, made] = run_psos_.try_emplace(kept_.pso);
+    RunPso& r = it->second;
+    if (!made) return r.pso ? &r : nullptr;
+    if (!kept_.ps_code || !kept_.choice.prog) return nullptr;
+    auto pit = shader_src_.find(kept_.choice.pkey ^ kPixelKeySalt);
+    if (pit == shader_src_.end()) return nullptr;
+    const auto t = std::chrono::steady_clock::now();
+    const std::string vs = VertexHlsl(MakeVertexEntry(s, a, kept_.choice), DrawProgram(s, kept_.choice));
+    if (SourceHash(vs, "main", "vs_5_0") != kept_.choice.vh) return nullptr;  // not the kept draw's shader after all
+    const ConstReads reads = ReadsOf(vs);
+    for (size_t i = 0; i < kConstRegs; i++)
+        if (reads[i]) r.regs.push_back(uint16_t(i));
+    if (r.regs.empty() || r.regs.size() == kConstRegs) return nullptr;  // none to vary, or c indexed
+    const std::string run = RunConstantsHlsl(vs, r.regs, kBindRunRegs - kBindTex, kBindRunDraws - kBindTex);  // CompileSpirv's shift
+    if (run.empty()) return nullptr;
+    uint64_t h;
+    const Spirv* code = Compile(run, "main", "vs_5_0", h);
+    if (!code) return nullptr;
+    // the run's buffers where FlushRun pushes them, b0 and b1 where they are for every shader
+    for (uint32_t b : SpirvBindings(*code)) {
+        if (b != kBindCb && b != kBindCb + 1 && b != kBindRunRegs && b != kBindRunDraws) {
+            LOG_FIRST(4, "vulkan: constants run shader with binding %u, not drawn as runs", b);
+            return nullptr;
+        }
+    }
+    r.ps_reads = pit->second.reads;
+    r.pso = CreateDrawPipeline(PipelineKey(kept_.k), *code, *kept_.ps_code, nullptr);
+    if (diag::Perf())
+        LOGR("vulkan: constants run pipeline for vertex shader %016llX, %zu registers, %.1f ms%s",
+             (unsigned long long)kept_.choice.vh, r.regs.size(), SinceMs(t), r.pso ? "" : ", failed");
+    return r.pso ? &r : nullptr;
+}
+
+// a draw in the kept draw's state whose registers differ joins a constants run (FastDraw's JoinRun) instead of having
+// them bound: a list or strip in a run, 3D or 2D without points or patches, of a vertex program reading c only by
+// number, whose pixel shader reads the same registers as bound. The smoke a sonic grenade leaves (APD_FLOATSPRITE_
+// DRAWN_LAST, 2F4A85DC: 4 vertices, a draw's place and size in three registers) was some 500 draws a frame, each its
+// own run with its registers pushed: 13 ms of the render thread's draws and frame generation's 9 drawing them again
+bool VulkanBackend::RunConstants(const State& s, const Assembled& a) {
+    if (!RunConstantsOn() || a.topology == Topology::Points || a.topology == Topology::Patches || !Mergeable(a) ||
+        (s.simple[kMCountEnable >> 2] && !replay_))
+        return false;
+    const RunPso* r = EnsureRunPso(s, a);
+    if (!r || !r->ps_reads.Same(s.vsc.data(), last_vsc_.data())) return false;
+    run_pick_ = r;
+    return true;
 }
 
 // The constants for a draw in the kept draw's state (FastDraw, ReuseRun): the kept draw's, still in the ring, when the
@@ -7786,7 +9897,14 @@ bool VulkanBackend::KeptConstants(const State& s, const Assembled* a) {
     if (!kept_.plain || !KeptConstantsOn()) return false;
     if (PostWanted() && !post_done_) {
         if (!a || !kept_.solid || ScreenSpaceDraw(s, *a)) return false;
-        TrackPost(s, false);
+        TrackPost(s, false, false);  // the draw before's state: no copy for FSR's reactive mask can fall due here
+    }
+    // its registers with it into a constants run; the bound ones stay as they are (last_vsc_)
+    if (a && RunConstants(s, *a)) {
+        g_perf.own_constants++;
+        g_perf.run_constants++;
+        fast_why_ = ProgramPerf::kConsts;
+        return true;
     }
     last_vc_ = Upload(sizeof(s.vsc.v));
     std::memcpy(last_vc_.cpu, s.vsc.data(), sizeof(s.vsc.v));
@@ -7820,7 +9938,24 @@ bool VulkanBackend::FastDraw(const State& s, uint32_t prim, uint32_t start, uint
     fast_why_ = ProgramPerf::kTargets;
     if (bound_rt_ != kept_.rt || bound_ds_ != kept_.ds || bound_ms_ != kept_.ms || (!bound_rt_ && !bound_ds_))
         return false;
+    // placed as the whole way would place it (its element's box grown with it), the place in its viewport: a HUD draw
+    // like an unplaced kept one, or the other way round, or one with bars, goes the whole way (which places it again,
+    // its box the same)
+    fast_why_ = ProgramPerf::kGated;
+    const bool hud = bound_rt_ && hud_.Place(s, a, start, count, indices, PosW(s), bound_rt_->gw, bound_rt_->gh,
+                                             guest_w_, guest_h_, replay_ || hud_replay_);
+    if (hud != kept_.hud || hud_.bars) {
+        hud_.Reset();
+        return false;
+    }
+    run_pick_ = nullptr;
     if (!KeptConstants(s, &a)) return false;
+    // a constants run open in this state takes a draw with the bound registers too, its own copy of them
+    const RunPso* consts = std::exchange(run_pick_, nullptr);
+    if (!consts && run_.draws && run_.consts && fast_why_ == ProgramPerf::kFast && RunConstantsOn()) {
+        auto it = run_psos_.find(kept_.pso);
+        if (it != run_psos_.end() && &it->second == run_.consts) consts = run_.consts;
+    }
     const DrawTextures& stages = kept_.stages;
     g_perf.d_setup += PerfLap(lap);
 
@@ -7838,7 +9973,9 @@ bool VulkanBackend::FastDraw(const State& s, uint32_t prim, uint32_t start, uint
     SetBlendFactorStencilRef(s);
     // in the state the draws before it set: its geometry joins theirs, drawn with them later (a ground drawn a quad at
     // a time is thousands of these)
-    if (!(s.simple[kMCountEnable >> 2] && !replay_) && Mergeable(a)) {
+    if (consts) {
+        JoinRun(a, consts, &s);
+    } else if (!(s.simple[kMCountEnable >> 2] && !replay_) && Mergeable(a)) {
         JoinRun(a);
     } else {
         FlushRun();
@@ -7875,7 +10012,7 @@ void VulkanBackend::ClearTarget(Target& t, const State& s, const ClearArgs& c, s
         PushScaledRect(t, int(v.x), int(v.y), int(v.x + v.w), int(v.y + v.h), rs);
     }
     // pixels the CPU wrote before this clear go in first, a later upload would paint over the clear
-    if (!t.depth && LatchCpuWrite(t)) UploadTarget(t, s.rt);
+    if (!t.depth && !hud_replay_ && LatchCpuWrite(t)) UploadTarget(t, s.rt);
     // a multisampled target clears its samples, as a draw would
     if (t.ms) {
         SpreadSamples(t);
@@ -7910,12 +10047,30 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f stencil %02X\n", cap_i_++, s.rt.data,
                 s.zs.data, flags, color, z, stencil & 0xFF);
     }
+    // HudNative: a clear after the HUD's first draw recorded (HudRecordClear); one the HUD drawn again leaves out
+    if (!hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordClear(s, flags);
+    if (hud_replay_ && hud_skip_ && HudSkipsClear(s, flags)) return;
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     // the motion pass's depth kept this picture, then cleared: what is drawn after is not the world's (KeepMotionDepth)
+    // Unless it clears the frame's color with it, the whole of it: the picture starts over, the depth kept before it
+    // (and the occlusion worked out by it) were a pass's that's gone. The multiplayer menu draws a lone 3D quad, 2D
+    // reading the frame into a small target (which kept the depth), then clears the frame and draws the menu's whole
+    // scene: blocked, every motion draw tested equal against the quad's cleared depth and none passed
     if ((flags & kClearZ) && motion_z_ && s.zs.data == motion_zs_.data &&
-        motion_[pic_slot_ % kMaxGen].taken == presents_ + 1)
-        motion_blocked_ = true;
+        motion_[pic_slot_ % kMaxGen].taken == presents_ + 1) {
+        const auto& v = s.viewport;
+        const bool whole = rt && (flags & kClearTarget) && s.rt.data == motion_rs_.data && !(count && rects) &&
+                           v.x == 0 && v.y == 0 && v.w >= rt->gw && v.h >= rt->gh;
+        if (whole) {
+            motion_[pic_slot_ % kMaxGen].taken = 0;
+            motion_late_ = motion_blocked_ = false;
+            occlusion_done_ = false;
+            if (cap_) fprintf(cap_, "     note the frame cleared whole: motion depth taken again\n");
+        } else {
+            motion_blocked_ = true;
+        }
+    }
     std::vector<VkClearRect> rs;
     ClearArgs c{.count = count, .rects = rects, .flags = flags, .color = color, .z = z, .stencil = stencil};
     for (Target* t : {rt, ds}) {
@@ -8007,6 +10162,8 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
                          uint32_t dst_points) {
     FlushRun();
     PerfScope perf_copy{g_perf.copy};
+    if (hud_copies_) HudLost("a surface copy after the copy");
+    hud_unsafe_ = true;
     Target* src_t = FindTarget(src, false);
     if (cap_) {
         const char* from = "memory";
@@ -8418,21 +10575,47 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
 
 // the front buffer's picture done: the effects under the 2D, when no 2D came to draw them, samples resolved, readable;
 // the next picture's effects start afresh
-void VulkanBackend::FinishFront(Target& t, ImageRef* mask) {
+void VulkanBackend::FinishFront(Target& t, ImageRef* mask, ImageRef* copy, int slot) {
     if (!post_done_ && post_rt_ == t.data && PostWanted()) {
         post_trace_.applied = "at the front buffer";
         ApplyPost(t);
+        KeepPause(t);
+    }
+    if (pause_keep_) {  // no 3D on the frame target this picture: nothing kept, the pause writes nothing back
+        pause_keep_ = false;
+        if (cap_) fprintf(cap_, "     note pause picture not kept: no 3D on the frame\n");
     }
     PostTraceEnd(t);
     ResolveSamples(t);
     Transition(*t.res, kRead);
-    if (mask) MakeHdrMask(t, *mask);
+    const bool firsts = hud_copies_ >= 2 && hud_pic_.ok && hud_first_;  // MakeHdrMask hands over the first
+    if (mask) MakeHdrMask(t, *mask, copy);
+    if (slot >= 0) {
+        const size_t i = size_t(slot) % kMaxGen;
+        HudAt& at = hud_at_[i];
+        at = hud_pic_;
+        // a picture drawn again comes here after Replaying(false), its count started over
+        at.total = replay_ || pass_serial_ ? pass_serial_ : replay_draws_;
+        if (hud_copies_ == 0) {
+            // no 3D: all its draws drawn again, unless it copied surfaces or the CPU wrote one
+            at = {.rt = t.data, .total = at.total, .ok = HudNativeWanted() && !hud_unsafe_, .whole = true,
+                  .lost = hud_unsafe_ ? "no 3D, a surface copy or CPU upload" : nullptr};
+        } else {
+            if (at.from == kHudAtEnd) at.from = at.total;
+            at.first = firsts;
+            if (!copy || !*copy) at.ok = false, at.lost = at.lost ? at.lost : "no 3D copy kept";
+            if (at.zs) std::swap(hud_z_[i], hud_z_pic_);
+        }
+        HudKeepSafe(at, i);
+    }
     EndPicture();
 }
 
 // what one picture's effects kept, forgotten for the next: the frame's pictures each have their own (a picture drawn
 // again after its frame's own, not shown, kept the effects marked done, and showed without ambient occlusion)
 void VulkanBackend::EndPicture() {
+    fsr_copies_ = 0;
+    fsr_solid_since_ = fsr_gave_up_ = false;
     post_rt_ = 0;
     post_done_ = false;
     occlusion_done_ = view_ok_ = many_views_ = false;
@@ -8441,6 +10624,15 @@ void VulkanBackend::EndPicture() {
     hdr_3d_rt_ = 0;
     hdr_part_n_ = -1;
     hdr_stale_ = false;
+    hud_pic_ = {};
+    hud_copies_ = 0;
+    hud_unsafe_ = false;
+    for (HudSnap& sn : hud_snaps_) hud_pool_.push_back(std::move(sn.image));
+    hud_snaps_.clear();
+    hud_writes_.clear();
+    hud_rec_n_ = hud_rec_first_ = 0;
+    hud_rec_last_ = ~0u;
+    hud_snap_failed_ = false;
 }
 
 // XBE_POST_TRACE: the picture's effects, where they were drawn or why not, logged when that changes from the picture
@@ -8482,7 +10674,8 @@ bool VulkanBackend::KeepPicture(const Surface& front, uint32_t slot) {
     Target* t = EnsureTarget(front, false);
     if (!t || slot >= gen_pics_.size()) return false;
     ResizeRetiring(gen_masks_, gen_pics_.size());
-    FinishFront(*t, &gen_masks_[slot]);
+    ResizeRetiring(gen_3d_, gen_pics_.size());
+    FinishFront(*t, &gen_masks_[slot], &gen_3d_[slot], int(slot));
     uint32_t w = t->res->w, h = t->res->h;
     ImageRef& keep = gen_pics_[slot];
     if (!keep || keep->w != w || keep->h != h) {
@@ -8715,13 +10908,24 @@ void VulkanBackend::ReleaseOldTextures() {
     constexpr uint64_t kSweepEvery = 60;    // presents between sweeps
     constexpr size_t kTexturesKept = 2048;  // no sweep below this many
     constexpr uint64_t kIdleFrames = 600;
+    if (presents_ % kSweepEvery != 0) return;
+    // smoothed lightmaps unused for ten seconds go whatever the count: up to 22 MB each, they piled up over a session
+    // until the card's memory ran out (Windows then pages them over the bus, under 1 FPS). One drawn again is made
+    // again on the worker, the title's lightmap drawn until it's ready
+    for (auto& [k, t] : textures_)
+        if ((t.lm || t.lm_job) && t.frame + kIdleFrames < presents_) {
+            if (t.lm) Retire(t.lm);
+            t.lm.reset();
+            t.lm_job.reset();
+        }
     // textures unused for ten seconds go, levels stream theirs in and out
-    if (presents_ % kSweepEvery != 0 || textures_.size() <= kTexturesKept) return;
+    if (textures_.size() <= kTexturesKept) return;
     for (auto it = textures_.begin(); it != textures_.end();) {
         if (it->second.frame + kIdleFrames < presents_) {
             Retire(it->second.res);
             if (it->second.lm) Retire(it->second.lm);
             if (it->second.font) Retire(it->second.font);
+            if (it->second.repl_img) Retire(it->second.repl_img);
             it = textures_.erase(it);
         } else {
             ++it;
@@ -8851,6 +11055,7 @@ void VulkanBackend::GpuFrameDone() {
         frame_ms_smooth_ = frame_ms_smooth_ > 0 ? frame_ms_smooth_ + (frame_ms_ - frame_ms_smooth_) * 0.2 : frame_ms_;
     }
     frame_done_t_ = now;
+    if (diag::Perf()) PassFrameDone(uint32_t(frame_ % kFrames));
     if (gpu_open_) return;  // the frame's command buffer began without its stamp being closed: none to read
     const uint32_t slot = uint32_t(frame_ % kFrames);
     uint32_t& n = gpu_stamps_[slot];
@@ -8870,6 +11075,26 @@ void VulkanBackend::GpuFrameDone() {
         if (t[2 * i + 1] > t[2 * i]) ticks += t[2 * i + 1] - t[2 * i];
     gpu_ms_ = double(ticks) * gpu_ns_per_tick_ / 1e6;
     gpu_ms_smooth_ = gpu_ms_smooth_ > 0 ? gpu_ms_smooth_ + (gpu_ms_ - gpu_ms_smooth_) * 0.2 : gpu_ms_;
+    // XBE_PERF: the GPU's time a frame (its command buffers', the pictures' included) against the frame's, once a second
+    if (diag::Perf() || diag::Bench()) {
+        static double sum_gpu = 0, sum_frame = 0, most = 0, most_frame = 0;
+        static uint32_t frames = 0;
+        static auto since = now;
+        sum_gpu += gpu_ms_;
+        sum_frame += frame_ms_;
+        most = std::max(most, gpu_ms_);
+        most_frame = std::max(most_frame, frame_ms_);
+        frames++;
+        if (now - since >= std::chrono::seconds(1)) {
+            LOGR("perf: gpu %.2f ms a frame (most %.2f), the frame %.2f ms (most %.2f, %.1f fps): busy %.0f%%",
+                 sum_gpu / frames, most, sum_frame / frames, most_frame,
+                 frames / std::chrono::duration<double>(now - since).count(),
+                 sum_frame > 0 ? sum_gpu / sum_frame * 100 : 0.0);
+            sum_gpu = sum_frame = most = most_frame = 0;
+            frames = 0;
+            since = now;
+        }
+    }
 }
 
 namespace {
@@ -8955,7 +11180,7 @@ constexpr double kInterpRenderBound = 0.9;  // the render thread busy past this 
 }  // namespace
 
 bool VulkanBackend::InterpAdapting() const {
-    return app::Get().adaptive_interp && swap_gen_ > 1 && !cap_ && swap_ && !minimised_;
+    return app::kAdaptiveInterp && app::Get().adaptive_interp && swap_gen_ > 1 && !cap_ && swap_ && !minimised_;
 }
 
 // Adaptive frame interpolation (app::Settings::adaptive_interp). The pictures drawn between the game's frames cost
@@ -9240,6 +11465,7 @@ void VulkanBackend::Present(const Surface& front) {
     std::vector<Image*> sources;
     std::vector<std::string> notes;
     std::vector<Image*> masks;  // each source's highlights mask (MakeHdrMask), null without
+    std::vector<Image*> copies;  // each source's 3D copy for HudApart, null without
     ImageRef last, last_mask;
     std::vector<uint32_t> slots;
     double spacing = 1.0;  // the time between two of the frame's pictures, in frames
@@ -9251,6 +11477,7 @@ void VulkanBackend::Present(const Surface& front) {
             sources.push_back(gen_pics_[i].get());
             last_mask = i < gen_masks_.size() ? gen_masks_[i] : nullptr;
             masks.push_back(last_mask.get());
+            copies.push_back(i < gen_3d_.size() ? gen_3d_[i].get() : nullptr);
             slots.push_back(uint32_t(i));
             notes.push_back(i + 1 < gen_pics_.size() || !gen_own_ ? interp::Note(uint32_t(i)) : "the frame's own");
             last = gen_pics_[i];
@@ -9261,10 +11488,11 @@ void VulkanBackend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (pictures.empty() && t) {
         if (LatchCpuWrite(*t)) UploadTarget(*t, front);
-        FinishFront(*t, &front_mask_);
+        FinishFront(*t, &front_mask_, &front_3d_, int(pic_slot_));
         pictures.push_back(t->res->view);
         sources.push_back(t->res.get());
         masks.push_back(front_mask_.get());
+        copies.push_back(front_3d_.get());
         last_mask = front_mask_;
         slots.push_back(pic_slot_);
         notes.push_back("the frame's own, alone");
@@ -9273,7 +11501,7 @@ void VulkanBackend::Present(const Surface& front) {
     // what each picture's DrawFrame shows: its source, or what DLSS or the motion view made of it
     std::vector<Image*> shows = sources;
     perf_t = PerfClock::now();
-    if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, sources, slots, last);
+    if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, sources, copies, masks, slots, last);
     g_perf.p_dlss += PerfLap(perf_t);
     // kept past a remade target or frame generation's pictures going, for Redisplay; the one before goes with this
     // frame's garbage, once the GPU is done with it
@@ -9285,7 +11513,10 @@ void VulkanBackend::Present(const Surface& front) {
     hdr_part_n_ = -1;
     hdr_stale_ = false;
     occlusion_done_ = view_ok_ = many_views_ = false;
-    if (t && interp::Recording()) RecordPictures(sources, notes, t->gw, t->gh);
+    fsr_copies_ = 0;
+    fsr_solid_since_ = fsr_gave_up_ = false;
+    // what each picture showed: the upscaler's result with the HUD drawn again over it, else its source
+    if (t && interp::Recording()) RecordPictures(shows, notes, t->gw, t->gh);
     if (MotionView() && !sources.empty()) ShowMotion(shows, sources, slots);
     if (pictures.empty()) pictures.push_back(VK_NULL_HANDLE);
     // the frame's pictures share out the time to the next frame, the first shown now; the time between frames is
@@ -9337,7 +11568,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (AcquireTrace())
         LOGR("acquire trace: present %llu: %zu pictures, pictures a frame %u, %zu held after, %s; submitted %llu (main "
              "%llu), GPU done %llu, images %s",
-             (unsigned long long)presents_, pictures.size(), Pictures(), held_.size(), upscale_ ? "DLSS" : "no DLSS",
+             (unsigned long long)presents_, pictures.size(), Pictures(), held_.size(), upscale_ ? (fsr3_on_ ? "FSR 3.1" : "DLSS") : "no upscaler",
              (unsigned long long)fence_value_, (unsigned long long)trace_main_, (unsigned long long)Completed(),
              trace_images_.c_str());
     DeliverReports();
@@ -9442,12 +11673,13 @@ void VulkanBackend::Redisplay(bool blur) {
 
 // every target made again at the scale and samples, keeping its picture: a texture the title drew once (an
 // environment map) is read from its target for the rest of the level, and guest memory never had it
-void VulkanBackend::RemakeTargets(app::Scale scale, uint32_t samples) {
+void VulkanBackend::RemakeTargets(app::Scale scale, app::Scale aside, uint32_t samples) {
     std::unordered_map<uint64_t, Target> old;
     old.swap(targets_);
     bound_rt_ = bound_ds_ = nullptr;
     for (auto& [key, o] : old) ResolveSamples(o);
     scale_ = scale;
+    aside_ = aside;
     msaa_ = samples;
     VkPipeline depth_pso = EnsureDepthCopyPipeline();
     for (auto& [key, o] : old) {
@@ -9459,6 +11691,7 @@ void VulkanBackend::RemakeTargets(app::Scale scale, uint32_t samples) {
         t.gw = o.gw;
         t.gh = o.gh;
         t.fmt = o.fmt;
+        t.data = o.data;
         if (!CreateTargetResource(t)) continue;
         CreateSampledTarget(t);
         if (t.depth) {
@@ -9480,19 +11713,22 @@ void VulkanBackend::RemakeTargets(app::Scale scale, uint32_t samples) {
         targets_[key] = std::move(t);
     }
     bound_rt_ = bound_ds_ = nullptr;
-    LOGI("vulkan: %zu targets made again at render scale %.3f x %.3f, %ux msaa", targets_.size(), scale_.x, scale_.y,
-         msaa_);
+    LOGI("vulkan: %zu targets made again at render scale %.3f x %.3f (others %.3f x %.3f), %ux msaa", targets_.size(),
+         scale_.x, scale_.y, aside_.x, aside_.y, msaa_);
 }
 
 void VulkanBackend::ApplySettings() {
     UpdateUpscaler();
     const app::Scale upscaled = UpscaleScale();
     const app::Scale want = upscaled.x > 0 ? upscaled : app::RenderScale(guest_w_, guest_h_);
+    const app::Scale aside = AsideScale(want);
     uint32_t samples = WantSamples();
-    if (std::fabs(want.x - scale_.x) > 1e-4f || std::fabs(want.y - scale_.y) > 1e-4f || samples != msaa_) {
+    if (std::fabs(want.x - scale_.x) > 1e-4f || std::fabs(want.y - scale_.y) > 1e-4f ||
+        std::fabs(aside.x - aside_.x) > 1e-4f || std::fabs(aside.y - aside_.y) > 1e-4f || samples != msaa_) {
         Flush();
-        RemakeTargets(want, samples);
+        RemakeTargets(want, aside, samples);
     }
+    CheckWarmUp();
 }
 
 // the target resolved, then shrunk with o when it is not guest sized BGRA; res null on failure

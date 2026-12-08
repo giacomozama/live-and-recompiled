@@ -346,6 +346,19 @@ at = 0x64468   # camera projection: its aspect widened to the display's (Hor+)
 call = "ConkerCameraAspect"
 
 [[hook]]
+at = 0x2A3FFF  # the frame's drawing: paused, the picture kept before the pause instead of the game drawn again (pause_picture.cpp)
+call = "ConkerPauseFrame"
+on_true = 0x2A435C
+
+[[hook]]
+at = 0x2A4497  # its call to the pause menu: the kept picture into the back buffer first (pause_picture.cpp)
+call = "ConkerPausePicture"
+
+[[hook]]
+at = 0x202B6B  # the frontend picture frame's camera: its fixed 4:3 aspect widened to the display's
+call = "ConkerFrontendFrameAspect"
+
+[[hook]]
 at = 0x64471   # its tail jump to 0x645C0: the vertical field of view scaled by the fov setting, in play only
 call = "ConkerCameraFov"
 
@@ -455,7 +468,7 @@ at = 0x8643D   # a level change, its frontend packages released: those asked for
 call = "ConkerMenuReset"
 
 [[hook]]
-at = 0x1310EF  # a player's refresh pacing: a whole share each frame (characters::g_max_lod)
+at = 0x1310EF  # a player's refresh pacing: a whole share each frame (characters::g_smooth_animation)
 call = "ConkerCharacterPace"
 
 [[hook]]
@@ -611,6 +624,11 @@ call = "ConkerTriggerIconR"
 [[hook]]
 at = 0x20C860  # drawn
 call = "ConkerTriggerIconDone"
+
+# 0x15D280's screen quad, DrawVerticesUP: redrawn HUD art drawn larger (hud_art.cpp)
+[[hook]]
+at = 0x15D59D
+call = "ConkerScreenQuadDraw"
 
 # kSpriteDraws: the sprite routines' DrawVerticesUP calls, single player's pause prompts' icons among them, for the mouse
 [[hook]]
@@ -781,3 +799,8 @@ call = "ConkerBotReverseFlameJeep"
 [[hook]]
 at = 0x2A52FA  # 0x0D9950 returned, [esp+4] the view
 call = "ConkerMedBeams"
+
+# the screen grab's shrink (0x3EAFB0): its 4 taps' offsets 0 with the grab at the frame's size (display.cpp ConkerGrabTaps)
+[[hook]]
+at = 0x3EB365  # c0 [esp+0x44] and c1 [esp+0x34] made, before 0x536AA0 sets them
+call = "ConkerGrabTaps"

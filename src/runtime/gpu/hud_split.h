@@ -65,11 +65,14 @@ struct HudSplit {
     // the target it is drawn on, guest_w by guest_h the frame's), and if so the remap it is drawn with, by its scope's
     // HudMode (interp::g_run_tag):
     // - kHudEdge: the element's edge (the one its box keeps nearest to, held kHudTurnFrames: Roll), the frame's shape there
+    // - kHudLeftEdge: kHudEdge, always the left edge
     // - kHudInPlace: the frame's shape about the middle of the element's box, its box of the frame before moved as its
     //   first draw moved since (a crosshair carried to a target); in its first frame, its first draw's box
     // - kHudInPlaceBars: kHudInPlace, and a draw covering the frame's width gets black down the sides it leaves
     // - kHudInPlaceEach: the frame's shape about the middle of each draw's own box
     // - kHudStretched: as the frame has it
+    // - kHudCentred: every draw (2D and models alike) in the frame's shape about the screen's middle, so a 4:3 frame's
+    //   screen of 2D sits unstretched there; with g_hud_split off too
     // A draw not in screen space (a model) is drawn with its element's place but adds nothing to its box. replay: the
     // frame drawn again (its own boxes are last already, Roll)
     bool Place(const State& s, const Assembled& a, uint32_t start, uint32_t count, const uint8_t* indices, int pos_w,

@@ -1,29 +1,87 @@
 package org.liveandrecompiled.app
 
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.system.Os
+import android.util.Log
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import org.libsdl.app.SDLActivity
+import java.io.File
 
-// SDL's activity, running the game in libmain.so (SDL_main, src/runtime/app/main_sdl.cpp), over the whole screen
+// SDL's activity, running the game in libmain.so (SDL_main, src/runtime/app/main_sdl.cpp), over the whole screen.
+//
+// Two switches, files in the app's external files folder (/sdcard/Android/data/<package>/files), made with adb:
+//   bench  the game logs its frame and GPU times once a second (XBE_BENCH), and this activity the battery's draw,
+//          temperature and the device's thermal state (tag LRBench), for adb logcat
+//   eco    Android's performance hints and sleeping pacing (XBE_ECO, app::Pace)
 class GameActivity : SDLActivity() {
+    private var sampler: Thread? = null
+
     // SDL is linked into libmain.so, there is no libSDL3.so
     override fun getLibraries(): Array<String> = arrayOf("main")
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // before SDL's onCreate loads libmain.so and starts the game, which reads them once
+        val dir = getExternalFilesDir(null)
+        val bench = dir != null && File(dir, "bench").exists()
+        val eco = dir != null && File(dir, "eco").exists()
+        if (bench) Os.setenv("XBE_BENCH", "1", true)
+        if (eco) Os.setenv("XBE_ECO", "1", true)
+        Log.i(TAG, "bench ${if (bench) "on" else "off"}, eco ${if (eco) "on" else "off"}")
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         hideBars()
+        if (bench) startSampler()
+    }
+
+    override fun onDestroy() {
+        sampler?.interrupt()
+        sampler = null
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideBars()
+    }
+
+    // once a second: the battery's draw in watts (unplugged, or it is the charger's), its temperature, and the
+    // device's thermal status (0 none to 6 shutdown) and headroom (1.0 is throttling) where Android has them
+    private fun startSampler() {
+        val battery = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+        sampler = Thread {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                    val mv = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0
+                    val temp = (sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+                    val plugged = (sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+                    var ua = battery.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                    if (ua == Long.MIN_VALUE) ua = 0
+                    // some devices report mA: anything under 20 A in mA terms is taken as such
+                    if (kotlin.math.abs(ua) in 1 until 20_000) ua *= 1000
+                    val watts = kotlin.math.abs(ua) / 1e6 * (mv / 1e3)
+                    val status = if (Build.VERSION.SDK_INT >= 29) power.currentThermalStatus else -1
+                    val headroom = if (Build.VERSION.SDK_INT >= 30) power.getThermalHeadroom(0) else Float.NaN
+                    Log.i(TAG, String.format(
+                        "power %.2f W, battery %.1f C, thermal %d, headroom %.2f%s",
+                        watts, temp, status, headroom, if (plugged) " (plugged in)" else ""))
+                    Thread.sleep(1000)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply { name = "bench"; isDaemon = true; start() }
     }
 
     // the status and navigation bars away until swiped in
@@ -34,5 +92,9 @@ class GameActivity : SDLActivity() {
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
         }
+    }
+
+    private companion object {
+        const val TAG = "LRBench"
     }
 }

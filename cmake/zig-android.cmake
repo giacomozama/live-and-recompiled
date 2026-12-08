@@ -24,11 +24,16 @@ if(NOT XBE_ANDROID_SYSROOT)
     set(ndk "")
     foreach(var ANDROID_NDK_HOME ANDROID_NDK_ROOT)
         if(NOT ndk AND DEFINED ENV{${var}} AND EXISTS "$ENV{${var}}")
-            set(ndk "$ENV{${var}}")
+            file(TO_CMAKE_PATH "$ENV{${var}}" ndk)
         endif()
     endforeach()
     if(NOT ndk)
-        set(sdks "$ENV{ANDROID_HOME}" "$ENV{ANDROID_SDK_ROOT}" "$ENV{HOME}/Android/Sdk")
+        # Windows' paths have backslashes, which file(GLOB) takes as escapes: each made a CMake path first
+        set(sdks "")
+        foreach(sdk "$ENV{ANDROID_HOME}" "$ENV{ANDROID_SDK_ROOT}" "$ENV{HOME}/Android/Sdk" "$ENV{LOCALAPPDATA}/Android/Sdk")
+            file(TO_CMAKE_PATH "${sdk}" sdk)
+            list(APPEND sdks "${sdk}")
+        endforeach()
         foreach(sdk ${sdks})
             if(NOT ndk AND sdk AND IS_DIRECTORY "${sdk}/ndk")
                 file(GLOB versions LIST_DIRECTORIES TRUE "${sdk}/ndk/*")
@@ -50,9 +55,14 @@ endif()
 # Zig reads where libc is from a file named by ZIG_LIBC; the compiler and the linker are started through `cmake -E env`
 # with it set, so a plain ninja run has it too (and CMake's own checks, which read this file again)
 set(XBE_ANDROID_LIBC ${CMAKE_BINARY_DIR}/zig-android-libc.txt)
-file(WRITE ${XBE_ANDROID_LIBC} "include_dir=${XBE_ANDROID_SYSROOT}/usr/include
-sys_include_dir=${XBE_ANDROID_SYSROOT}/usr/include/aarch64-linux-android
-crt_dir=${XBE_ANDROID_SYSROOT}/usr/lib/aarch64-linux-android/${XBE_ANDROID_API}
+# with Unix line ends: file(WRITE) on Windows writes text mode, \r\n, and Zig took each \r as the end of its path, so
+# it looked for crtbegin_dynamic.o in a folder whose name ended in one ("cannot open ...\crtbegin_dynamic.o: Invalid
+# argument", and -lc, -lm, -ldl not found)
+set(libc_dir ${XBE_ANDROID_SYSROOT}/usr/lib/aarch64-linux-android/${XBE_ANDROID_API})
+file(CONFIGURE OUTPUT ${XBE_ANDROID_LIBC} @ONLY NEWLINE_STYLE UNIX CONTENT
+"include_dir=@XBE_ANDROID_SYSROOT@/usr/include
+sys_include_dir=@XBE_ANDROID_SYSROOT@/usr/include/aarch64-linux-android
+crt_dir=@libc_dir@
 msvc_lib_dir=
 kernel32_lib_dir=
 gcc_dir=
@@ -75,6 +85,9 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# no precompiled headers (SDL's): zig cc on a Windows host doesn't take CMake's -Xclang -emit-pch line for this
+# target, it links the header's object instead ("ld.lld: ... cmake_pch.h.o: unknown file type")
+set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON)
 
 # ARMv8.2: every phone with Vulkan 1.3 has it, and it brings the atomics without the outline calls; -fPIC on the compile
 # line itself, as the player kit's compile of the game code (add_xbe_android_kit) takes these flags as they are

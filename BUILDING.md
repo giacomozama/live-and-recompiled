@@ -22,7 +22,7 @@ How to build the port from a checkout and how to package a release. For playing,
 
 ### What you need
 
-- **Your copy of the game**, the supported release (USA disc, SHA-1 `2232a1b3874d67b4bb4cf53a940420d2dab59535`, see the [README](README.md#installation)), as a disc image (`.iso`), extracted files
+- **Your copy of the game**, a supported release (USA or European disc, or the digital release, see the [README](README.md#installation)), as a disc image (`.iso`), extracted files
   (`default.xbe` with `dvddata/` and `media/` beside it), or the digital release's package (`DefaultPackage` and its
   `DefaultPackage.data` folder), which Setup's unpacker (`setup-linux --unpack`) unpacks (a Microsoft Store install keeps it in
   `C:\XboxGames\Conker- Live and Reloaded\Content\Game`; see the README's Installation).
@@ -30,6 +30,8 @@ How to build the port from a checkout and how to package a release. For playing,
   to build from a disc image, and Wine or Proton to run `Game.exe`. The native port (`--linux`) also needs the X11 and
   Wayland development headers SDL builds against (SDL loads the libraries themselves at run time), and a Vulkan 1.3
   driver to run. `ndisasm` is only for `tools/xbe_disasm.py`.
+- **Python 3** with `numpy` and `Pillow`, and `resvg` on the PATH: the build rasterizes the redrawn HUD art from its
+  SVGs (`tools/hud_art.py`, into the build folder; only the SVGs are in the repository). A release has them built in.
 - **Windows:** CMake (3.25 or newer), Ninja and Git. `tools\build.bat` offers to install whichever is missing with
   `winget`. No Visual Studio: the compiler is the pinned Zig, as on Linux and in releases.
 
@@ -52,8 +54,8 @@ changed.
 
 `Game.exe` finds `assets/` by walking up from its own folder. It keeps `settings.toml`, its logs, shader records
 and saves beside itself, and so does the native `Game`. The native port is the same game in an SDL3 window, drawn
-with Vulkan and played through SDL3's audio; it has everything `Game.exe` has but the boot splash
-and the window kept up across a relaunch. Every build, the native one and the harness
+with Vulkan and played through SDL3's audio; it has everything `Game.exe` has but the window
+kept up across a relaunch. Every build, the native one and the harness
 included, uses the pinned Zig against glibc 2.31 with Zig's libc++, as a release's native `Game` does (see
 [Building a release](#building-a-release)), so what is measured in one holds for what players run. `tools/build.sh --harness` also
 builds `out/harness/conker`, a headless Linux build with no window or GPU, for testing.
@@ -107,7 +109,7 @@ the generated code includes, and the pinned compiler's address and SHA-256. It c
 
 ### On Linux
 
-Put the supported release in `assets/` (any `tools/build.sh` above does that), then:
+Put a supported release in `assets/` (any `tools/build.sh` above does that), then:
 
 ```bash
 tools/package.sh                         # writes out/release/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
@@ -124,12 +126,13 @@ a Linux player would: the packaged `setup-linux` builds the native `Game` from t
 `assets/`, and the test fails unless it comes out. `--no-test` skips the test. The Zig archive for each host goes inside its
 Setup (downloaded once into `toolchain/archives/`), so players download nothing.
 
-The kit only accepts the exact XBE it was packaged from, so package from the supported release.
+The kit accepts the XBE it was packaged from and those of the supported releases (`XBE_ALSO_SHA1` in `CMakeLists.txt`),
+so package from a supported release.
 
 ### On Windows
 
 You need the same CMake, Ninja and Git as for building (running `tools\build.bat` once sets them up). Packaging
-builds with the pinned Zig, which it downloads into `toolchain\`. Put the supported release in
+builds with the pinned Zig, which it downloads into `toolchain\`. Put a supported release in
 `assets\`, then:
 
 ```bat
@@ -164,8 +167,9 @@ The digital, backwards compatible release is a small `DefaultPackage` file and a
 `Data0000`, `Data0001`, ... It's an Xbox 360 Games-on-Demand package: the disc's file system cut into 4 KiB blocks
 with a table of hashes after every 204 of them. Nothing in it is encrypted, so Setup only needs to
 leave the hash tables out and find where the files start. `src/setup/store.cpp` has the layout. It writes the same 881
-files as extracting the disc does, and Setup still compares the XBE's SHA-1: the disc's, or the Microsoft Store
-`default.xbe`'s, which has the same code and data and only a different header (`XBE_ALSO_SHA1` in `CMakeLists.txt`).
+files as extracting the disc does, and Setup still compares the XBE's SHA-1: the USA disc's, or the European disc's,
+which the Microsoft Store has too, with the same code and data and only a different header (`XBE_ALSO_SHA1` in
+`CMakeLists.txt`).
 
 ```bash
 setup-linux                              # the window: the game (package, image or files), working and game folder
