@@ -174,6 +174,81 @@ constexpr const char* kFlareHidePost = R"(
     }
 )";
 
+// The mud a shell throws up from wet sand (War Beach): the particle simulator's sprites of the point sprite program
+// with an unnamed speckle (General\Singleplayer, 128x128) on stage 2 and a swirl normal map on stage 1 (capture
+// 160345_0, draws 0222 and 0273). The game lights each sprite by its corners' colours (v0) and the normal map's dot
+// with its light (r1), then multiplies by the speckle, four times over: sparse bright grains that read as white
+// static. In its place a lump of wet sand: a body ragged by noise, darker clods in and round it and fine spatter thrown
+// out at the rim, coloured by the speckle's own mean (its smallest mip) under the game's light, the sprite's own
+// alpha (its age's fade) kept. Being taken by texture, not program, these draws miss the flares' hiding entry, so the
+// post hides as that does too: the strongly coloured while a flare burns (xc.x, g_hide_flares) and what lies in a
+// burning flare's reach
+constexpr uint64_t kMudKey = 0x64d4349410cbb636ull;
+constexpr const char* kMudFunctions = R"(
+// value noise: the four corners of its cell hashed at once, in arithmetic only (no sin, a quarter rate instruction),
+// as Dave Hoskins's hash12 laid across a float4
+float MudNoise(float2 p) {
+    float2 c = floor(p), f = frac(p);
+    float4 hx = frac((c.x + float4(0, 1, 0, 1)) * 0.1031), hy = frac((c.y + float4(0, 0, 1, 1)) * 0.1031);
+    float4 d = hx * (hy + 33.33) + hy * (hx + 33.33) + hx * (hx + 33.33);
+    float4 h = frac((hx + hy + 2 * d) * (hx + d));
+    f = f * f * (3 - 2 * f);
+    float2 e = lerp(h.xz, h.yw, f.x);
+    return lerp(e.x, e.y, f.y);
+}
+// turned a little between octaves, so the lattice's rows don't line up into blocks
+float2 MudTurn(float2 p) { return float2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8); }
+float MudFbm(float2 p) {
+    return MudNoise(p) * 0.5 + MudNoise(MudTurn(p) * 2.03 + 5.2) * 0.3 + MudNoise(MudTurn(MudTurn(p)) * 4.1 + 9.7) * 0.2;
+}
+)";
+// cheapest tests first: a sprite faded under the game's alpha test (16 of 255, the most coverage being 1) and the
+// quad's corners past the torn edge's furthest reach (1 - 1.25 r + 0.6 > 0) are left at once, before the flares'
+// zones and any noise; the clods are worked out only inside the lump and the spatter only in its band
+constexpr const char* kMudPost = R"(
+    {
+        float2 uv = tc2.xy;
+        float2 p = uv * 2 - 1;
+        float r2 = dot(p, p);
+        if (v0.a < 0.06 || r2 > 1.64) discard;
+        float3 fsv = saturate(v0.rgb);
+        bool gone = xc.x > 0 && max(fsv.r, max(fsv.g, fsv.b)) - min(fsv.r, min(fsv.g, fsv.b)) > 0.2;
+        for (int k = 0; k < 20 && !gone; k++) {
+            if (xs[k].w <= 0) break;
+            float3 d = i.x0.xyz - xs[k].xyz;
+            float3 dc = d - float3(0, xs[k].w * 1.38, 0);  // kFlareRise
+            gone = dot(d, d) < xs[k].w * xs[k].w * 0.64 || dot(dc, dc) < xs[k].w * xs[k].w * 2.25;
+        }
+        if (gone) discard;
+        float r = sqrt(r2);
+        float n = MudFbm(p * 2.3 + 7.1);
+        // the lump: round, its edge torn by the noise, denser inward
+        float body = saturate((1 - r * 1.25 + (n - 0.5) * 1.2) * 2.0);
+        // clods of wet sand, solid, in the lump and just past it
+        float clod = 0;
+        [branch] if (r < 1) {
+            float2 q = MudTurn(p) * 7 + 3.3;
+            float cn = MudNoise(q) * 0.6 + MudNoise(q * 2.1 + 1.7) * 0.4;
+            clod = smoothstep(0.66, 0.72, cn) * saturate((1.0 - r) * 4);
+        }
+        // spatter: fine drops flung out round the rim
+        float drop = 0;
+        [branch] if (r > 0.3 && r < 0.98) {
+            float sn = MudNoise(MudTurn(MudTurn(p)) * 18 + 11.0);
+            drop = smoothstep(0.8, 0.86, sn) * saturate((r - 0.3) * 3) * saturate((0.98 - r) * 6);
+        }
+        float a = saturate(body * 0.8 + clod * 0.9 + drop * 0.8);
+        if (v0.a * a < 0.06) discard;
+        // the game's light before its speckle: corner colours and the normal map's shading
+        float3 lit = max(dot(r1.rgb, 2 * t1.rgb - 1), 0) * pc[6].rgb + v0.rgb;
+        float3 sand = tex2.SampleLevel(smp2, uv, 6).rgb;
+        // wet: darker than the dry speckle, the dense middle and the clods darkest, the thin rim dustier
+        float shade = lerp(0.5, 0.85, n) * lerp(0.8, 1.1, saturate(r)) * (1 - 0.35 * clod) * 0.6;
+        outc.rgb = saturate(lit * sand * 4 * shade);
+        outc.a = saturate(v0.a * a);
+    }
+)";
+
 struct Quad {
     float c[3];
     float half;
@@ -2087,6 +2162,9 @@ void explosions::Init() {
                                       .texture_stage = 1});
     gpu::g_program_shading.push_back({.on = &g_hide_puffs, .post = kHidePost, .texture_key = kPuffKey});
     gpu::g_program_shading.push_back({.on = &g_on, .surface_alpha = 0.5f, .texture_key = kWireKey, .texture_stage = 1});
+    gpu::g_program_shading.push_back({.on = &g_on, .vs = kFlareHideVs, .fill = FlareZones, .functions = kMudFunctions,
+                                      .post = kMudPost, .flag = &g_hide_flares, .texture_key = kMudKey,
+                                      .texture_stage = 2});
     // the smoke flares' sprites, told from the program's others by their strong colour
     gpu::g_program_shading.push_back({.match = kSpriteMatch, .on = &g_hide_flares, .vs = kFlareHideVs,
                                      .fill = FlareZones, .post = kFlareHidePost});
