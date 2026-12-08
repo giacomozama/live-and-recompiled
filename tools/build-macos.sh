@@ -169,8 +169,12 @@ for m in "$(brew --prefix molten-vk 2>/dev/null || true)/lib/libMoltenVK.dylib" 
     if [ -f "$m" ]; then MOLTEN="$m"; break; fi
 done
 if [ -n "$MOLTEN" ]; then
-    cp -L "$MOLTEN" "$BUILD/libMoltenVK.dylib"
-    cp -L "$MOLTEN" "$APP/Contents/MacOS/libMoltenVK.dylib"
+    # Homebrew's copy is read only, and so is the one a build before made: replaced, not written over
+    for to in "$BUILD/libMoltenVK.dylib" "$APP/Contents/MacOS/libMoltenVK.dylib"; do
+        rm -f "$to"
+        cp -L "$MOLTEN" "$to"
+        chmod u+w "$to"
+    done
     echo "      MoltenVK: $MOLTEN (Vulkan available under Graphics, Display)"
 else
     echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): OpenGL alone"
