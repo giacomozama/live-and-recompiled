@@ -237,19 +237,22 @@ inline std::vector<TextureWatch> g_texture_watch;  // filled before the title bo
 // onto the frame, or the frame's end), while *on holds and fill has something for it (Vulkan only, render thread,
 // each picture shown, frame interpolation's too). Two full screen passes of hlsl, its vertex shader "vs" (as
 // kOcclusionHlsl's) for both (no function of it may be called main, the name the compiler gives the entry): pixel
-// shader "volume" at half the frame's size into a float target (RGBA16F), then "effect" at its size, writing the
-// frame in full (its alpha kept as the copy's), which reads the volume's result as t2. Both read the frame as it was
+// shader "volume" at half the frame's size into a float target (RGBA16F; at a quarter of it for an in-between
+// picture, in the target's corner: px.zw says), then "effect" at its size, writing the frame (its alpha kept as the
+// copy's), which reads the volume's result as t2. Both are drawn only within the box fill gives (the frame's pixels
+// outside it are left as they were, the volume's are stale). Both read the frame as it was
 // (t0, linear and clamped s0) and the depth buffer (t1, point s1). b1 holds the view's 20 floats as kOcclusionHlsl's
 // (px, frame, vp, pr, pr2; px.zw the volume's size), the camera's three rows (the level's space to view space,
 // ViewConstants::camera), then (the clock: ShadingClock's, a picture's own under frame interpolation; 0, 0, 0), then
 // fill's floats: fill writes up
 // to kWorldEffectFloats into p, given the camera rows and the 36 floats of b1 before its own (the view, to place
-// things on screen as the passes do), and returns how many, 0 for nothing this picture.
-constexpr uint32_t kWorldEffectFloats = 988;
+// things on screen as the passes do), and returns how many, 0 for nothing this picture; it narrows rect (target
+// pixels x0, y0, x1, y1, the whole target as given) to the box outside which it changes nothing.
+constexpr uint32_t kWorldEffectFloats = 1500;
 struct WorldEffect {
     const bool* on = nullptr;
     const char* hlsl = "";
-    uint32_t (*fill)(float* p, const float (*camera)[4], const float* view) = nullptr;
+    uint32_t (*fill)(float* p, const float (*camera)[4], const float* view, float rect[4]) = nullptr;
     // when set, both passes read it as Texture3D t3 with a linear sampler repeating on every axis (s3): noise_size
     // texels a side, one byte each (0..1), x fastest
     const uint8_t* noise = nullptr;

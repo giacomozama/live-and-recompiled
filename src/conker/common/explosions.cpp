@@ -367,6 +367,15 @@ constexpr int kArcSteps = 6;        // the segments of an arc
 constexpr int kGlitter = 36;        // a stun's
 constexpr int kMaxStreaks = 96;     // the pass's: two float4 each
 constexpr uint32_t kStreakAt = 4 + kMaxBlasts * 12;  // the first streak's float, past the count and the blasts
+// the streaks sorted into a grid of tiles over the box that holds them all, so a pixel goes through only those that
+// may cross its tile: the grid's corner and its tiles' sizes' inverses, then each tile's streaks as a mask of
+// kMaxStreaks bits (three words, read as uints)
+constexpr int kTilesX = 12, kTilesY = 8;
+constexpr uint32_t kMaskWords = (kMaxStreaks + 31) / 32;
+constexpr uint32_t kGridAt = kStreakAt + kMaxStreaks * 8;
+constexpr uint32_t kMasksAt = kGridAt + 4;
+constexpr uint32_t kFloats = kMasksAt + kTilesX * kTilesY * kMaskWords;
+static_assert(kFloats <= gpu::kWorldEffectFloats && kMasksAt % 4 == 0);
 
 // streaks placed on screen (target pixels, as the pass's ScreenOf), the pass only drawing each over the pixels it
 // crosses: a fire blast's sparks, a napalm fire's embers, an EMP's arcs
@@ -409,8 +418,14 @@ struct Streaks {
         float* q = out + n * 8;
         q[0] = sx[0], q[1] = sy[0], q[2] = sx[1], q[3] = sy[1];
         q[4] = -a[2] - margin, q[5] = -b[2] - margin, q[6] = size, q[7] = heat;
+        // the pixels the pass may light for it (Sparks' test)
+        const float sp = size * (heat >= 4 ? 14 : 3);
+        float* bx = box[n];
+        bx[0] = std::min(sx[0], sx[1]) - sp, bx[1] = std::min(sy[0], sy[1]) - sp;
+        bx[2] = std::max(sx[0], sx[1]) + sp, bx[3] = std::max(sy[0], sy[1]) + sp;
         n++;
     }
+    float box[kMaxStreaks][4];
 };
 
 // a fire blast's sparks: hot flecks thrown out on paths of their own, slowed by the air and pulled down, each the
@@ -532,7 +547,77 @@ void AddGlitter(Streaks& st, const float c[3], float R, float t, float seed) {
 // its blast wave's reach in ball radii, 0 for the plain ring), nearest
 // first, then from kStreakAt per streak (its ends on screen), (their distances, less a margin, its
 // width in pixels, its heat)
-uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
+// how far round a light of size R lit with strength s (Lit's) it still shows: past it under a 1024th of the picture
+float LitReach(float R, float s) {
+    const auto lit = [&](float d) {
+        const float e = d / (1.3f * R);
+        return s * std::max(1 - d / (7 * R), 0.0f) / (1 + e * e);
+    };
+    constexpr float kFaint = 1.0f / 1024;
+    if (lit(0) <= kFaint) return 0;
+    float lo = 0, hi = 7 * R;
+    for (int i = 0; i < 16; i++) {
+        const float m = 0.5f * (lo + hi);
+        (lit(m) > kFaint ? lo : hi) = m;
+    }
+    return hi;
+}
+
+// a blast wave's reach at age t (Wave's): its front and the lens and dust band round it; 0 once it is gone
+float WaveReach(float R, float rmax, float rate, float dur, float t) {
+    if (t >= dur * 1.4f) return 0;
+    const float rs = R * 0.3f + (rmax - R * 0.3f) * (1 - std::exp(-t * rate));
+    const float wl = 0.05f * R + 0.06f * rs, wd = 0.025f * R + 0.01f * rs;
+    return rs + std::max(3 * wl, 3.2f * wd);
+}
+
+// how far round its middle (view space) a blast's passes change anything at its age, each part to where it fades
+// past seeing (the effect's terms past three of their widths, its lights past LitReach), its parts' heights over its
+// middle added in; whole when it covers the view (the stun's pop)
+float ReachOf(int kind, float R, float t, float shock, float ex, float ez, bool& whole) {
+    switch (kind) {
+    case kFire: {
+        const float rb = R * (0.4f + 0.6f * (1 - std::exp(-t * 7.0f))) + R * 0.12f * t;
+        const float rise = R * 0.5f * t * t / (0.7f + t);
+        // the volume (1.7 of its ball), the haze (1.4 round a point 0.6 up) and the glare (past 1.74 of its 1.9)
+        float r = rise + 3.4f * rb;
+        if (shock > 0) r = std::max(r, WaveReach(R, shock, 3.5f, 1.0f, t));
+        else if (t < 0.7f) r = std::max(r, R * (0.4f + t * 10.0f) + 1.35f * R);  // the ring's lens
+        return std::max(r, LitReach(R, 3.0f * std::exp(-t * 3.0f)));
+    }
+    case kSonic: {
+        if (t < 0.7f && std::exp(-t * 9.0f) > 0.002f) whole = true;  // the pop: its streak, its rays, the veil
+        const float unit = R * (0.3f + 0.45f * (1 - std::exp(-t * 2.5f)));
+        float r = std::max(1.1f * R, unit * 2.1f);  // the glare, the haze
+        r = std::max(r, WaveReach(R, R * 2.4f, 2.6f, 1.2f, t));
+        for (int s = 0; s < 3; s++) {
+            const float ts = t - 0.11f * float(s);
+            if (ts <= 0 || std::exp(-ts * 2.0f) * (1 - 0.25f * float(s)) < 0.01f) continue;
+            const float rs = R * 2.4f * (1 - std::exp(-ts * 2.6f));
+            r = std::max(r, rs + 3 * (0.12f * R + 0.1f * rs));
+        }
+        return std::max(r, LitReach(R, 4.0f * std::exp(-t * 7.0f)));
+    }
+    case kEmp: return std::max(R * (1 - std::exp(-t * 5.0f)) + 0.45f * R, LitReach(R, 1.0f));
+    case kGas:
+    case kSmoke: {
+        // the volume's ball (its jet within) over its middle, the canister, the outline on the floor
+        const float unit = R * (0.1f + 0.9f * (1 - std::exp(-t * (kind == kSmoke ? 0.8f : 0.65f))));
+        return std::max(unit * 1.8f, 110.0f) + unit * 0.45f + 30.0f;
+    }
+    case kNapalm: {
+        const float rp = ex > 0 ? std::max(ex, ez) : R * (0.5f + 0.5f * (1 - std::exp(-t * 4.0f)));
+        const float unit = 90.0f * (0.6f + 0.4f * (1 - std::exp(-t * 3.0f)));
+        float r = std::sqrt(rp * rp + unit * unit * 3.2f) * 1.05f + 1.4f * unit;  // the flames and their smoke
+        r = std::max(r, 120.0f + 1.3f * rp);                                     // the heat shimmer
+        return std::max(r, 60.0f + LitReach(std::max(rp, R) * 0.8f, 0.8f));      // its flicker's light
+    }
+    }
+    whole = true;
+    return 0;
+}
+
+uint32_t Fill(float* p, const float (*cam)[4], const float* view, float rect[4]) {
     if (g_blasts.empty()) return 0;
     const float now = gpu::ShadingClock();
     struct Seen {
@@ -571,7 +656,60 @@ uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
         if (b.kind == kSonic) AddGlitter(st, b.v, b.radius, b.age, b.seed);
     }
     p[1] = float(st.n);
-    return kStreakAt + uint32_t(st.n) * 8;
+
+    // the box the passes change: each blast's reach round its middle on screen (its bounding cube's corners), the
+    // streaks' boxes; the whole picture for a blast whose reach comes within a unit of the eye's plane
+    float box[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    const auto grow = [&](const float* b) {
+        box[0] = std::min(box[0], b[0]), box[1] = std::min(box[1], b[1]);
+        box[2] = std::max(box[2], b[2]), box[3] = std::max(box[3], b[3]);
+    };
+    bool whole = false;
+    for (const Seen& b : seen) {
+        const float r = ReachOf(b.kind, b.radius, b.age, b.shock, b.ex, b.ez, whole);
+        if (whole) break;
+        if (r <= 0) continue;
+        if (-b.v[2] - r < 1) {
+            whole = true;
+            break;
+        }
+        for (int k = 0; k < 8; k++) {
+            const float v[3] = {b.v[0] + (k & 1 ? r : -r), b.v[1] + (k & 2 ? r : -r), b.v[2] + (k & 4 ? r : -r)};
+            float sx, sy;
+            st.Screen(v, sx, sy);
+            const float pt[4] = {sx, sy, sx, sy};
+            grow(pt);
+        }
+    }
+    for (int i = 0; i < st.n; i++) grow(st.box[i]);
+    if (!whole) {
+        rect[0] = std::max(rect[0], box[0]), rect[1] = std::max(rect[1], box[1]);
+        rect[2] = std::min(rect[2], box[2]), rect[3] = std::min(rect[3], box[3]);
+    }
+    if (!st.n) return kStreakAt;
+
+    // the streaks into the tiles of a grid over theirs
+    float sb[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < st.n; i++) {
+        sb[0] = std::min(sb[0], st.box[i][0]), sb[1] = std::min(sb[1], st.box[i][1]);
+        sb[2] = std::max(sb[2], st.box[i][2]), sb[3] = std::max(sb[3], st.box[i][3]);
+    }
+    const float tw = std::max((sb[2] - sb[0]) / kTilesX, 1.0f), th = std::max((sb[3] - sb[1]) / kTilesY, 1.0f);
+    float* g = p + kGridAt;
+    g[0] = sb[0], g[1] = sb[1], g[2] = 1 / tw, g[3] = 1 / th;
+    uint32_t* masks = reinterpret_cast<uint32_t*>(p + kMasksAt);
+    std::fill(masks, masks + kTilesX * kTilesY * kMaskWords, 0u);
+    for (int i = 0; i < st.n; i++) {
+        const float* b = st.box[i];
+        const int tx0 = std::clamp(int(std::floor((b[0] - sb[0]) / tw)), 0, kTilesX - 1);
+        const int ty0 = std::clamp(int(std::floor((b[1] - sb[1]) / th)), 0, kTilesY - 1);
+        const int tx1 = std::clamp(int(std::floor((b[2] - sb[0]) / tw)), 0, kTilesX - 1);
+        const int ty1 = std::clamp(int(std::floor((b[3] - sb[1]) / th)), 0, kTilesY - 1);
+        for (int ty = ty0; ty <= ty1; ty++)
+            for (int tx = tx0; tx <= tx1; tx++)
+                masks[(ty * kTilesX + tx) * kMaskWords + uint32_t(i) / 32] |= 1u << (i % 32);
+    }
+    return kFloats;
 }
 
 constexpr const char* kPass = R"(
@@ -582,7 +720,11 @@ cbuffer B : register(b1) {
     float4 head;
     float4 bl[36];
     float4 sp[192];
+    float4 grid;      // the streaks' tiles: the grid's corner (pixels), its tiles' sizes' inverses
+    uint4 tm[72];     // each tile's streaks, TILES_X by TILES_Y tiles of three words
 };
+#define TILES_X 12
+#define TILES_Y 8
 Texture2D a : register(t0);
 Texture2D b : register(t1);
 SamplerState ls : register(s0);
@@ -1037,8 +1179,16 @@ float4 Upsample(float2 uv, float w) {
 // the sparks over the pixel (light): their streaks placed by Fill, each hidden behind a nearer surface
 float3 Sparks(float2 pix, float w) {
     float3 light = 0;
-    int n = (int)head.y;
-    for (int s = 0; s < n; s++) {
+    if (head.y < 0.5) return light;
+    int2 tc = (int2)floor((pix - grid.xy) * grid.zw);
+    if (any(tc < 0) || any(tc >= int2(TILES_X, TILES_Y))) return light;
+    int ti = (tc.y * TILES_X + tc.x) * 3;
+    for (int j = 0; j < 3; j++) {
+    int wi = ti + j;
+    uint bits = tm[wi >> 2][wi & 3];
+    while (bits != 0) {
+        int s = j * 32 + (int)firstbitlow(bits);
+        bits &= bits - 1;
         float4 e = sp[s * 2], m = sp[s * 2 + 1];
         float pad = m.z * (m.w >= 4 ? 14 : 3);
         if (any(pix < min(e.xy, e.zw) - pad) || any(pix > max(e.xy, e.zw) + pad)) continue;
@@ -1059,6 +1209,7 @@ float3 Sparks(float2 pix, float w) {
         } else {
             light += glow(0.45 + 0.6 * m.w) * exp(-d * d / (m.z * m.z)) * m.w * (0.6 + f * 0.8);
         }
+    }
     }
     return light;
 }

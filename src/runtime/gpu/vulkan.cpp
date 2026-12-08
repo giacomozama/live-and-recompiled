@@ -1133,12 +1133,13 @@ private:
     uint64_t Completed() const;
     void Blit(VkImageView src, const float uvrect[4], const BlitOptions& o);
     // smp3: stage 3's sampler in place of blit_[3] (a repeating one for a tiling texture)
-    void DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3 = VK_NULL_HANDLE);
+    void DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3 = VK_NULL_HANDLE,
+                        uint64_t cb_bytes = kPassCbBytes);
     Image* Feedback(Target& t);
     Image* DepthBytes(Target& z, uint32_t format, Target* furred);
     void Pass(const char* hlsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
               const VkImageView src[3], const float* p, float blend, uint32_t floats = 8,
-              VkImageView src3 = VK_NULL_HANDLE, VkSampler smp3 = VK_NULL_HANDLE);
+              VkImageView src3 = VK_NULL_HANDLE, VkSampler smp3 = VK_NULL_HANDLE, const VkRect2D* box = nullptr);
     VkPipeline EnsurePassPipeline(const char* hlsl, const char* entry, VkFormat rtv, float blend);
     // the effects over the 3D picture (kPostHlsl): once a frame, at the first screen space draw onto the frame-sized
     // target after a 3D one, else at Present
@@ -4105,13 +4106,14 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 }
 
 // the full screen triangle: cb at b0 and b1, views at t0 to t3 (a 2D dummy for none), the blit samplers
-void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3) {
+void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3,
+                                   uint64_t cb_bytes) {
     if (!pso) return;
     EnsureRendering();
     ForgetDrawCmd();
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pso);
     Bindings b;
-    b.cb[0] = b.cb[1] = {cb.buf, cb.off, kPassCbBytes};
+    b.cb[0] = b.cb[1] = {cb.buf, cb.off, cb_bytes};
     for (int i = 0; i < 4; i++) {
         b.view[i] = views[size_t(i)] ? views[size_t(i)] : dummy_2d_->view;
         b.smp[i] = blit_[i];
@@ -4301,20 +4303,25 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const char* hlsl, const char* entry
 // a full screen pass into target: src are t0 to t2, p's floats (8 unless said) are b1, blend >= 0 blends by that factor
 void VulkanBackend::Pass(const char* hlsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
                          const VkImageView src[3], const float* p, float blend, uint32_t floats, VkImageView src3,
-                         VkSampler smp3) {
+                         VkSampler smp3, const VkRect2D* box) {
     writes_++;
     VkPipeline pso = EnsurePassPipeline(hlsl, entry, rtv, blend);
     if (!pso) return;
-    Alloc cb = Upload(kPassCbBytes);
+    // past kPassCbBytes only for constants that need it (g_world_effect's)
+    const uint64_t bytes = std::max<uint64_t>(kPassCbBytes, (uint64_t(floats) * sizeof(float) + 255) & ~uint64_t(255));
+    Alloc cb = Upload(bytes);
     std::memcpy(cb.cpu, p, floats * sizeof(float));
     SetTargets(&target, nullptr);
     SetFullViewport(w, h);
+    if (box)
+        SetScissor(box->offset.x, box->offset.y, box->offset.x + int32_t(box->extent.width),
+                   box->offset.y + int32_t(box->extent.height));
     if (blend >= 0) {
         float f[4] = {blend, blend, blend, blend};
         ForgetDrawCmd();
         vkCmdSetBlendConstants(cmd_, f);
     }
-    DrawFullScreen(pso, cb, {src[0], src[1], src[2], src3}, smp3);
+    DrawFullScreen(pso, cb, {src[0], src[1], src[2], src3}, smp3, bytes);
     bound_rt_ = bound_ds_ = nullptr;
 }
 
@@ -7488,19 +7495,30 @@ void VulkanBackend::ApplyWorldEffect() {
     if (!t || t->data != post_rt_ || !t->res) return skip("the frame's target not found");
     if (!z || !z->res || !z->res->depth_view || z->w != t->w || z->h != t->h)
         return skip("no depth buffer of the frame's size");
+    // a frame drawn light isn't shown: its pictures drawn again draw their own
+    if (light_ && !replay_) return skip("the frame drawn light");
     constexpr uint32_t kHead = 36;
     float p[kHead + kWorldEffectFloats] = {};
-    static_assert((kHead + kWorldEffectFloats) * 4 <= kPassCbBytes);
+    static_assert((kHead + kWorldEffectFloats) * 4 <= 16384);  // Vulkan's least maxUniformBufferRange
     // the view as the occlusion takes it (kOcclusionHlsl's px, frame, vp, pr, pr2), the camera, the clock
     const auto &s = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1], &zr = view_pr_[2];
-    const uint32_t hw = (t->w + 1) / 2, hh = (t->h + 1) / 2;
+    // the volume at half the frame's size; an in-between picture's at a quarter (XBE_WORLD_LIGHT=0: half too), drawn
+    // into the corner of the same image. Its softness hides the coarser steps, and it is shown for half as long
+    static const bool light_between = [] {
+        const char* v = diag::Env("XBE_WORLD_LIGHT");
+        return !(v && *v == '0');
+    }();
+    const uint32_t vw = (t->w + 1) / 2, vh = (t->h + 1) / 2;
+    const bool quarter = replay_ && light_between;
+    const uint32_t hw = quarter ? (t->w + 3) / 4 : vw, hh = quarter ? (t->h + 3) / 4 : vh;
     const float head[20] = {1.0f / t->w, 1.0f / t->h, float(hw), float(hh), float(t->gw), float(t->gh),
                             (o[2] - s[2] * zr[2]) / post_zscale_, s[2] * zr[3] / post_zscale_,
                             s[0], s[1], o[0], o[1], x[0], x[2], x[3], 0, y[1], y[2], y[3], 0};
     std::copy(std::begin(head), std::end(head), p);
     for (int i = 0; i < 3; i++) std::copy(cam_[i].begin(), cam_[i].end(), p + 20 + i * 4);
     p[32] = ShadingClock();
-    const uint32_t n = std::min(e.fill(p + kHead, reinterpret_cast<const float (*)[4]>(cam_[0].data()), p),
+    float rect[4] = {0, 0, float(t->w), float(t->h)};
+    const uint32_t n = std::min(e.fill(p + kHead, reinterpret_cast<const float (*)[4]>(cam_[0].data()), p, rect),
                                 kWorldEffectFloats);
     // the passes' pipelines made on the first picture they could be drawn over, not on the first blast's: a compile
     // there stalls the frame it goes off on and skips the start of its short animation
@@ -7511,7 +7529,18 @@ void VulkanBackend::ApplyWorldEffect() {
         EnsurePassPipeline(e.hlsl, "effect", t->fmt, -1);
     }
     if (!n) return skip("nothing to draw");
+    // the box the passes are drawn in, whole pixels and two more round it; the volume's the texels under it, two more
+    // round them (the effect's Upsample reads each pixel's four nearest)
+    const auto clampi = [](float v, uint32_t hi) { return int32_t(std::clamp(v, 0.0f, float(hi))); };
+    const int32_t bx0 = clampi(std::floor(rect[0]) - 2, t->w), by0 = clampi(std::floor(rect[1]) - 2, t->h);
+    const int32_t bx1 = clampi(std::ceil(rect[2]) + 2, t->w), by1 = clampi(std::ceil(rect[3]) + 2, t->h);
+    if (bx1 <= bx0 || by1 <= by0) return skip("off the screen");
     skip("drawn");
+    const VkRect2D box{{bx0, by0}, {uint32_t(bx1 - bx0), uint32_t(by1 - by0)}};
+    const float sx = float(hw) / float(t->w), sy = float(hh) / float(t->h);
+    const int32_t vx0 = clampi(std::floor(bx0 * sx) - 2, hw), vy0 = clampi(std::floor(by0 * sy) - 2, hh);
+    const int32_t vx1 = clampi(std::ceil(bx1 * sx) + 2, hw), vy1 = clampi(std::ceil(by1 * sy) + 2, hh);
+    const VkRect2D vbox{{vx0, vy0}, {uint32_t(vx1 - vx0), uint32_t(vy1 - vy0)}};
     if (!world_tmp_ || world_tmp_->w != t->w || world_tmp_->h != t->h || world_tmp_->format != t->fmt) {
         if (world_tmp_) Retire(world_tmp_);
         world_tmp_ = NewImage({.fmt = t->fmt, .w = t->w, .h = t->h,
@@ -7524,17 +7553,23 @@ void VulkanBackend::ApplyWorldEffect() {
     Transition(*t->res, kSrc);
     Transition(*world_tmp_, kDst);
     Barrier();
+    // the frame as it was, within the box and an eighth of the frame round it: what the shockwaves and the heat bend
+    // in from beside it
+    const int32_t mx = int32_t(t->w / 8), my = int32_t(t->h / 8);
+    const int32_t cx0 = std::max(bx0 - mx, 0), cy0 = std::max(by0 - my, 0);
+    const int32_t cx1 = std::min(bx1 + mx, int32_t(t->w)), cy1 = std::min(by1 + my, int32_t(t->h));
     VkImageCopy r{};
     r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    r.extent = {t->w, t->h, 1};
+    r.srcOffset = r.dstOffset = {cx0, cy0, 0};
+    r.extent = {uint32_t(cx1 - cx0), uint32_t(cy1 - cy0), 1};
     vkCmdCopyImage(cmd_, t->res->image, kSrc, world_tmp_->image, kDst, 1, &r);
     WriteRes(*t, true);
     t->drawn = true;
     // the volume at half the size (float, for the light past 1), then the frame drawn with it
-    if (!world_vol_ || world_vol_->w != hw || world_vol_->h != hh) {
+    if (!world_vol_ || world_vol_->w != vw || world_vol_->h != vh) {
         if (world_vol_) Retire(world_vol_);
-        world_vol_ = NewImage({.fmt = kVolume, .w = hw, .h = hh,
+        world_vol_ = NewImage({.fmt = kVolume, .w = vw, .h = vh,
                                .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!world_vol_) return;
     }
@@ -7557,11 +7592,14 @@ void VulkanBackend::ApplyWorldEffect() {
     Transition(*world_tmp_, kRead);
     Transition(*z->res, kRead);
     const VkImageView depth_only[3] = {world_tmp_->Sampled(), z->res->Sampled(), VK_NULL_HANDLE};
-    Pass(e.hlsl, "volume", kVolume, *world_vol_, hw, hh, depth_only, p, -1, kHead + n, noise, wrap_3d_);
+    // the constants all sent, whatever n: the passes' cbuffer is declared at its full size
+    Pass(e.hlsl, "volume", kVolume, *world_vol_, hw, hh, depth_only, p, -1, kHead + kWorldEffectFloats, noise, wrap_3d_,
+         &vbox);
     Transition(*world_vol_, kRead);
     Transition(*z->res, kRead);
     const VkImageView views[3] = {world_tmp_->Sampled(), z->res->Sampled(), world_vol_->Sampled()};
-    Pass(e.hlsl, "effect", t->fmt, *t->res, t->w, t->h, views, p, -1, kHead + n, noise, wrap_3d_);
+    Pass(e.hlsl, "effect", t->fmt, *t->res, t->w, t->h, views, p, -1, kHead + kWorldEffectFloats, noise, wrap_3d_,
+         &box);
 }
 
 namespace {
