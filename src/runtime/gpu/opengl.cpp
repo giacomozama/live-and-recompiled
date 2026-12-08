@@ -333,7 +333,7 @@ constexpr uint64_t kShaderCacheMagic = 0x3145484341434C47ull;  // GLCACHE1: a st
 // a stage's or program's key apart when it does glClipControl's work
 constexpr uint64_t kFlipKey = 0x9E3779B97F4A7C15ull;
 // bump when HlslToGlsl makes other GLSL of the same source
-constexpr uint64_t kGlslRevision = 2;
+constexpr uint64_t kGlslRevision = 3;
 constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurHlsl's
 
 // a buffer written a piece at a time behind the GPU (D3D11's NO_OVERWRITE maps), started over, orphaned, when full
