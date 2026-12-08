@@ -209,6 +209,9 @@ uint64_t StageKey(const State& s, uint32_t stage) {
     if (!p) return 0;
     const uint32_t size = LevelSize(d, 0);
     if (size < 32) return 0;
+    // its bytes in memory that is there: the shader records' walk (shader_gen.cpp) has only its block in memory, and
+    // a texture of a block can lie past it
+    if (!mem::IsCommitted(d.data) || !mem::IsCommitted(d.data + size - 1)) return 0;
     struct Kept {
         uint64_t epoch, sample, key;
         uint32_t format, w, h;
