@@ -4,6 +4,7 @@
 // are the ones that drive the hardware directly (the per-frame buffer clear, which reads the miniport).
 //
 // A strong X86_FUNC replaces the recompiled function at that address.
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -614,6 +615,93 @@ void ConkerBerriFaceHold(X86Context& ctx, uint8_t* base) {
 void ConkerCharacterLod(X86Context& ctx, uint8_t* base) {
     (void)base;
     if (characters::g_max_lod) ctx.ebx = 0;
+}
+
+// A weapon's locators (0x1A81B0: eax the player, ebx the place out, the locator's index in the names at 0x6B8CF8:
+// the barrel, its base, the cartridge, its base, the laser sight) are its model's nodes placed by the weapon's bone
+// matrices in the level's space ([[weapon+0xC4]]+0xC, 64 bytes a bone, rows x y z then the place; v' = v M), the
+// weapon being the player's attachment [esp+0xC] (0x1A8720). With the far model ([player+0x3A8] 2 or more) the
+// weapon isn't posed, so the game leaves them out ([esp+0x18] 0) and puts the locator by the player's own matrix (its
+// record's first 64 bytes, at its feet): the sniper's laser started from the ground. While a player is drawn nearer,
+// its weapon's matrices are kept here relative to the player's (M_bone inverse(M_player)); drawn far, they are made
+// again from the player's matrix now and handed to the game in their place. A player never seen near with this
+// weapon takes the last pose seen of its model on anyone; one never seen at all keeps the game's way.
+namespace {
+using Mat = std::array<float, 16>;
+Mat ReadMat(uint32_t va) {
+    Mat m;
+    std::memcpy(m.data(), kernel::HostPtr(va), 64);
+    return m;
+}
+Mat MulMat(const Mat& a, const Mat& b) {
+    Mat r{};
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            for (int k = 0; k < 4; k++) r[i * 4 + j] += a[i * 4 + k] * b[k * 4 + j];
+    return r;
+}
+// inverse of an affine matrix in this layout (rows x y z, then the place; last column 0 0 0 1); false if singular
+bool InvertAffine(const Mat& m, Mat& r) {
+    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    const float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    const float det = a * A + b * B + c * C;
+    if (std::fabs(det) < 1e-12f) return false;
+    const float k = 1.0f / det;
+    r = {A * k, -(b * i - c * h) * k, (b * f - c * e) * k, 0,
+         B * k, (a * i - c * g) * k, -(a * f - c * d) * k, 0,
+         C * k, -(a * h - b * g) * k, (a * e - b * d) * k, 0,
+         0, 0, 0, 1};
+    const float tx = m[12], ty = m[13], tz = m[14];
+    for (int j = 0; j < 3; j++) r[12 + j] = -(tx * r[j] + ty * r[4 + j] + tz * r[8 + j]);
+    return true;
+}
+struct HeldWeapon {
+    uint32_t weapon = 0, model = 0, bones = 0;
+    std::vector<Mat> rel;  // each bone's matrix over the player's
+};
+std::unordered_map<uint32_t, HeldWeapon> g_held_weapons;  // by player record
+std::unordered_map<uint32_t, HeldWeapon> g_held_models;   // by the weapon's model, whoever held it last
+constexpr uint32_t kMaxWeaponBones = 32;
+}  // namespace
+
+// [[hook]] at 0x1A826A, the weapon's model ([esp+0x10]), bone matrices ([esp+0x18]) and skeleton (eax the node, 0
+// none: [node+0x30] bones) found; edi the player
+void ConkerFarWeaponLocator(X86Context& ctx, uint8_t* base) {
+    (void)base;
+    const uint32_t player = ctx.edi, weapon = kernel::R32(ctx.esp + 0xC), node = ctx.eax;
+    if (!player || !weapon || !node || !kernel::R32(player + 0x3C8)) return;
+    const uint32_t model = kernel::R32(ctx.esp + 0x10), bones = std::min(kernel::R32(node + 0x30), kMaxWeaponBones);
+    const uint32_t mats = kernel::R32(ctx.esp + 0x18);
+    if (!bones) return;
+    const uint8_t lod = kernel::G<uint8_t>(player + 0x3A8);
+    const Mat pm = ReadMat(player);
+    if (lod < 2) {
+        Mat inv;
+        if (!mats || !mem::IsCommitted(mats) || !mem::IsCommitted(mats + bones * 64 - 1) || !InvertAffine(pm, inv))
+            return;
+        HeldWeapon& h = g_held_weapons[player];
+        h.weapon = weapon, h.model = model, h.bones = bones;
+        h.rel.resize(bones);
+        for (uint32_t b = 0; b < bones; b++) h.rel[b] = MulMat(ReadMat(mats + b * 64), inv);
+        g_held_models[model] = h;
+        return;
+    }
+    if (mats) return;
+    const HeldWeapon* held = nullptr;
+    if (const auto it = g_held_weapons.find(player);
+        it != g_held_weapons.end() && it->second.weapon == weapon && it->second.model == model && it->second.bones == bones)
+        held = &it->second;
+    else if (const auto m = g_held_models.find(model); m != g_held_models.end() && m->second.bones == bones)
+        held = &m->second;
+    if (!held) return;
+    static uint32_t buffer = 0;
+    if (!buffer) buffer = mem::AllocHostSystem(kMaxWeaponBones * 64, 64);
+    if (!buffer) return;
+    for (uint32_t b = 0; b < bones; b++) {
+        const Mat m = MulMat(held->rel[b], pm);
+        std::memcpy(kernel::HostPtr(buffer + b * 64), m.data(), 64);
+    }
+    kernel::W32(ctx.esp + 0x18, buffer);
 }
 
 // The multiplayer classes' models, by id: four a class, registered by the frontend as it lists the classes (0x234840,

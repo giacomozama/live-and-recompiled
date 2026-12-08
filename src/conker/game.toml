@@ -424,6 +424,10 @@ at = 0x7F452   # a player's model: the full one however far (characters::g_max_l
 call = "ConkerCharacterLod"
 
 [[hook]]
+at = 0x1A826A  # a weapon locator's place (0x1A81B0): the far model's weapon placed as last seen in the hand
+call = "ConkerFarWeaponLocator"
+
+[[hook]]
 at = 0x2B3368  # a player's setup, its animation handed to its models: a class's menu model in slot 0 (characters::g_menu_models)
 call = "ConkerMenuSkeleton"
 
