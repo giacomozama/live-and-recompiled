@@ -18,4 +18,8 @@ void Init();
 // for the kinds that have one (the stun, the EMP, the gas, the napalm, the smoke). Game thread
 void GrenadeWentOff(uint32_t model, const float pos[3]);
 
+// the particle simulator made a system (particle_emitters.cpp): its name and where it is placed (its matrix's place,
+// as the level gives it). Game thread
+void ParticleSystemMade(const char* name, const float pos[3]);
+
 }  // namespace explosions
