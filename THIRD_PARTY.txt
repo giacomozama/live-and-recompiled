@@ -184,7 +184,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-AMD FidelityFX SDK 1.1.4 (https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), FSR 3.1's upscaler shaders
+AMD FidelityFX SDK 1.1.4 (https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), FSR 3.1's upscaler and frame generation (frame interpolation, optical flow) shaders
 (src/runtime/gpu/ffx), compiled by the renderer
 
 Copyright (C) 2024 Advanced Micro Devices, Inc.

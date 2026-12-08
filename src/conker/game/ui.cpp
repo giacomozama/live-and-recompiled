@@ -2648,6 +2648,29 @@ void Draw(double fps) {
                         Check("v_sync", &s.vsync);
                         Hint("hint_waits_for_the_display_to", true);
                     }
+                    // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
+                    // again, FSR 3's frame generation, or DLSS's (not built: greyed). Only with a rate past the game's
+                    // own; FSR 3 needs the Vulkan renderer
+                    if (app::Get().frame_generation > 1) {
+                        // FSR 3 makes one picture between frames (120 FPS): at the higher rates it is greyed and the
+                        // game's own drawing chosen
+                        if (app::Get().frame_generation != 2 && s.frame_generator == "fsr3") s.frame_generator = "game";
+                        int gen = s.frame_generator == "dlss" ? 2 : s.frame_generator == "fsr3" ? 1 : 0;
+                        // FSR 3 makes one picture between the game's frames: the rate twice the game's, and only the
+                        // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
+                        // kept, the game's drawing again meanwhile)
+                        const int fg_state = gpu::g_fsr3_fg_state.load();
+                        const bool fsr_twice = app::Get().frame_generation == 2;
+                        const bool fsr_runs = fg_state == 1 && !D3d11() && fsr_twice;
+                        const uint32_t greyed = 4u | (!fsr_runs && (gen != 1 || !fsr_twice) ? 2u : 0u);
+                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", "generator_dlss"}, greyed))
+                            s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
+                        Hint(gen == 2   ? "hint_generator_dlss"
+                             : gen == 1 ? (D3d11()           ? NoVulkan()
+                                           : fg_state == 2   ? "hint_generator_fsr3_failed"
+                                                             : "hint_generator_fsr3")
+                                        : !fsr_twice ? "hint_generator_fsr3_twice" : "hint_generator_game", true);
+                    }
                     // past the monitor's refresh rate with vsync the pictures go one a refresh (VulkanBackend::InStep)
                     // (vsync forced on there)
                     const app::Settings& now = app::Get();

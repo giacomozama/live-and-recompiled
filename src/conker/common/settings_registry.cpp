@@ -70,6 +70,7 @@ std::span<const app::Setting> Registry() {
         {"fps_cap", &s.fps_cap, 60, kNo},
         {"vsync", &s.vsync, true, kNo},
         {"picture_timing_exact", &s.picture_timing_exact, false, kNo},
+        {"frame_generator", &s.frame_generator, "game", {"game", "game", "game", "game"}},
         {"adaptive_interp", &s.adaptive_interp, true, kNo},
         {"fps_overlay", &ui::g_fps_overlay, false, kNo},
 

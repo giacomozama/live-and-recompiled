@@ -26,6 +26,7 @@
 #include "gpu/dlss.h"
 #include "gpu/dxgi_formats.h"
 #include "gpu/fsr3.h"
+#include "gpu/fsr3_fg.h"
 
 #include <algorithm>
 #include <array>
@@ -994,7 +995,11 @@ public:
     }
     void Show() override;
     // adaptive frame interpolation (AutoInterp) may show fewer than the swap chain was made for
-    uint32_t Pictures() override { return cap_ || !swap_ || minimised_ ? 1 : std::clamp(interp_pics_, 1u, swap_gen_); }
+    // the pictures the frame's draws are drawn again for: one with FSR 3's frame generation (fg_on_), which makes the
+    // picture between from the frame's own and the one before (FrameGenerate)
+    uint32_t Pictures() override {
+        return cap_ || !swap_ || minimised_ || fg_on_ ? 1 : std::clamp(interp_pics_, 1u, swap_gen_);
+    }
     uint32_t PictureTimes(float* t, float& step) override;
     double InStep();
     bool Light() const override { return light_; }
@@ -1154,7 +1159,7 @@ private:
             const char* e = diag::Env("XBE_HUD_SPLIT");
             return e && *e == '0';
         }();
-        return upscale_ && !off && !MotionView();
+        return (upscale_ || fg_on_) && !off && !MotionView();
     }
     // the 3D copy and the masks made: for the highlights or HudApart
     bool Keep3d() const { return HdrExpand() || HudApart(); }
@@ -1188,6 +1193,7 @@ private:
     void SendHdrMetadata();
     int PosW(const State& s);
     bool ScreenSpaceDraw(const State& s, const Assembled& a);
+    bool TextDraw(const State& s);
     bool ReadsTarget(const State& s);
     void TrackPost(const State& s, bool flat, bool can_copy = true);
     // FSR 3.1's reactive mask: the picture copied before the 3D that blends over it without writing depth (taken again
@@ -1227,7 +1233,7 @@ private:
             const char* e = diag::Env("XBE_MOTION");
             return e && *e == '0';
         }();
-        return !off && (MotionWanted() || upscale_);
+        return !off && (MotionWanted() || upscale_ || fg_on_);
     }
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
@@ -2247,6 +2253,20 @@ private:
     // whether it is the upscaler of the frame's pictures rather than DLSS, and when the last pictures were upscaled
     std::unique_ptr<fsr3::Upscaler> fsr3_;
     bool fsr3_on_ = false;
+    // FSR 3's frame generation (app::Settings::frame_generator "fsr3", frame_generation 2): on for the frames to come
+    // (UpdateFrameGen), its pictures the frame's own and the one before (fg_prev_, a copy of what the frame before
+    // showed), the picture between in fg_out_; fg_made_ the sizes it was made for (render, display) and fg_reset_ no
+    // picture before this one
+    std::unique_ptr<fsr3::FrameGenerator> fg_;
+    bool fg_on_ = false, fg_ready_ = false, fg_reset_ = true, fg_failed_ = false;
+    ImageRef fg_prev_, fg_out_, fg_mix_;
+    Image* fg_raw_ = nullptr;  // this Present's upscaled 3D without the HUD (Upscale), when it made one
+    std::chrono::steady_clock::time_point fg_last_{};
+    std::array<uint32_t, 4> fg_made_{};
+    void UpdateFrameGen();
+    bool EnsureFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
+    bool FrameGenerate(std::vector<Image*>& shows, std::vector<Image*>& masks, const std::vector<Image*>& copies,
+                       const std::vector<Image*>& sources, const std::vector<uint32_t>& slots);
     std::chrono::steady_clock::time_point fsr3_last_{};
     // VK_KHR_fragment_shading_rate's pipelineFragmentShadingRate (ProgramShading::coarse), and the most samples a
     // coarse pixel may cover (its size times the target's samples)
@@ -2445,6 +2465,7 @@ VulkanBackend::~VulkanBackend() {
     if (dev_) vkDeviceWaitIdle(dev_);
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
     fsr3_.reset();
+    fg_.reset();
     if (ui_) ImGui_ImplVulkan_Shutdown();
     if (cap_) fclose(cap_);
     // every image and buffer before the allocator
@@ -2953,6 +2974,8 @@ bool VulkanBackend::CreateDevice() {
     g_vk = {dev_, vma_};
     fsr3_ = fsr3::Upscaler::Make(phys_, dev_, vma_);
     g_fsr3_state = fsr3_ ? 1 : 0;
+    fg_ = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
+    g_fsr3_fg_state = fg_ ? 1 : 0;
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
@@ -7200,6 +7223,15 @@ int VulkanBackend::PosW(const State& s) {
 
 bool VulkanBackend::ScreenSpaceDraw(const State& s, const Assembled& a) { return ScreenSpace(s, a, PosW(s)); }
 
+// a glyph of the title's text: stage 0 samples a glyph atlas. The frontend's menus draw it with a transform that isn't
+// screen space, so it read as 3D, and the 2D cutoff (the effects, the HUD kept apart) fell after it: frame generation
+// took the text for part of the picture and it ghosted
+bool VulkanBackend::TextDraw(const State& s) {
+    TextureDesc d;
+    return AnyFontAtlas() && s.textures[0] && Describe(s.textures[0], d) && !d.cube && d.depth == 1 &&
+           FontAtlasFor(d.data) != nullptr;
+}
+
 // stage 0 samples a target, or any stage a depth buffer through a color format: the title's own passes over the frame
 // (bloom, depth of field), which stay under the effects. The depth of field's haze over a cutscene (a full-screen
 // triangle blending by the depth's bytes, 0417 in capture 194232) read as 2D: the effects and HDR's copy went under it
@@ -9073,9 +9105,202 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         }
         Transition(*dst, kRead);
         shows[i] = dst.get();
+        if (split && via_raw && i == 0) fg_raw_ = raw.get();
         dlss_src_[i % kMaxGen] = &color;
         if (i + 1 == sources.size()) last = dst;
     }
+}
+
+// whether the frames to come have FSR 3 make the picture between: asked for, with the setting at two pictures a frame
+// (it makes the one between: 120 FPS from the game's 60), its shaders compiled the first time
+void VulkanBackend::UpdateFrameGen() {
+    const app::Settings& set = app::Get();
+    bool want = set.frame_generator == "fsr3" && set.frame_generation == 2 && fg_ && swap_ && !minimised_ && !cap_ &&
+                !fg_failed_;
+    if (want && !fg_ready_) {
+        fg_ready_ = fg_->Prepare();
+        if (!fg_ready_) {
+            fg_failed_ = true;
+            g_fsr3_fg_state = 2;
+            want = false;
+        }
+    }
+    if (want != fg_on_) {
+        fg_on_ = want;
+        fg_reset_ = true;  // no picture before the first
+        LOGI("frame generation: %s", want ? "FSR 3" : "the game's");
+    }
+}
+
+// the generator made for these sizes, made again (the device idle) when they change; false when it can't be
+bool VulkanBackend::EnsureFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
+    const std::array<uint32_t, 4> want{rw, rh, dw, dh};
+    if (want == fg_made_) return true;
+    if (fg_made_[0]) {
+        Flush();
+        vkDeviceWaitIdle(dev_);
+        fg_->Release();
+    }
+    fg_made_ = {};
+    EndRendering();
+    if (!fg_->Create(cmd_, rw, rh, dw, dh)) {
+        static std::array<uint32_t, 4> told{};
+        if (told != want) LOGR("frame generation: FSR 3 refused %ux%u to %ux%u", rw, rh, dw, dh);
+        told = want;
+        return false;
+    }
+    ForgetDrawCmd();
+    fg_made_ = want;
+    fg_reset_ = true;
+    return true;
+}
+
+// FSR 3's picture between the frame before and this one: made from what the frame before showed (fg_prev_) and what
+// this frame shows (shows[0]), with this frame's depth and motion, and put first in shows (shown now, the frame's own
+// half a frame later). A frame with no 3D, or the first after one, shows its own picture twice instead. Afterwards
+// the frame's picture is kept as fg_prev_
+bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*>& masks,
+                                  const std::vector<Image*>& copies, const std::vector<Image*>& sources,
+                                  const std::vector<uint32_t>& slots) {
+    if (shows.size() != 1 || slots.empty() || !shows[0]) return false;
+    Image& cur = *shows[0];
+    const MotionSlot& m = motion_[slots[0] % kMaxGen];
+    const bool moved = m.drawn == presents_ + 1 && m.velocity && m.depth && m.velocity->w == m.depth->w &&
+                       m.velocity->h == m.depth->h && m.depth->w <= cur.w && m.depth->h <= cur.h;
+    // the HUD kept apart: the picture made from the 3D alone (the upscaler's, else the 3D copy) and the frame's own 2D
+    // laid over what it makes (hudmix, as Upscale's), else the whole picture, whose HUD ghosts
+    Image* mask = masks.empty() ? nullptr : masks[0];
+    Image* copy = copies.empty() ? nullptr : copies[0];
+    Image* color = sources.empty() ? nullptr : sources[0];
+    Image* base = &cur;
+    if (mask && color && fg_raw_ && fg_raw_->w == cur.w && fg_raw_->h == cur.h) {
+        base = fg_raw_;
+    } else if (mask && color && !upscale_ && HudApart() && copy && copy->w == cur.w && copy->h == cur.h &&
+               mask->w == cur.w && mask->h == cur.h) {
+        base = copy;
+    }
+    const bool mix = base != &cur;
+    // what the frame before showed, the same size
+    const bool had = fg_prev_ && fg_prev_->w == cur.w && fg_prev_->h == cur.h;
+    if (!had) {
+        if (fg_prev_) Retire(fg_prev_);
+        fg_prev_ = NewImage({.w = cur.w, .h = cur.h, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!fg_prev_) return false;
+        fg_reset_ = true;
+    }
+    if (!fg_out_ || fg_out_->w != cur.w || fg_out_->h != cur.h) {
+        if (fg_out_) Retire(fg_out_);
+        fg_out_ = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = cur.w, .h = cur.h,
+                            .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
+        if (!fg_out_) return false;
+    }
+    bool made = false;
+    if (moved && EnsureFrameGen(m.depth->w, m.depth->h, cur.w, cur.h)) {
+        const auto now = std::chrono::steady_clock::now();
+        float picture_ms = std::chrono::duration<float, std::milli>(now - fg_last_).count();
+        if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
+        fg_last_ = now;
+        Image& depth = *m.depth;
+        Image& motion = *m.velocity;
+        for (Image* im : {base, fg_prev_.get(), &depth, &motion}) Transition(*im, kRead);
+        Transition(*fg_out_, VK_IMAGE_LAYOUT_GENERAL);
+        Barrier();
+        auto image = [](Image& im, VkImageAspectFlags aspect, VkImageView view) {
+            return XbeDlssImage{im.image, view, im.format, aspect, im.w, im.h};
+        };
+        fsr3::Generate g;
+        g.previous = image(*fg_prev_, VK_IMAGE_ASPECT_COLOR_BIT, fg_prev_->view);
+        g.current = image(*base, VK_IMAGE_ASPECT_COLOR_BIT, base->view);
+        g.depth = image(depth, VK_IMAGE_ASPECT_DEPTH_BIT, depth.Sampled());
+        g.motion = image(motion, VK_IMAGE_ASPECT_COLOR_BIT, motion.view);
+        g.output = image(*fg_out_, VK_IMAGE_ASPECT_COLOR_BIT, fg_out_->view);
+        const std::array<float, 2> jitter = Jitter(slots[0]);
+        g.jitter[0] = jitter[0];
+        g.jitter[1] = jitter[1];
+        g.motion_scale[0] = float(depth.w);
+        g.motion_scale[1] = float(depth.h);
+        g.frame_ms = picture_ms;
+        g.reset = fg_reset_;
+        fsr3::Evaluate cam;  // Fsr3Camera's: the picture's own camera
+        cam.color = g.depth;
+        Fsr3Camera(cam, slots[0]);
+        std::copy_n(cam.depth_to_view, 4, g.depth_to_view);
+        g.meters_per_unit = cam.meters_per_unit;
+        EndRendering();
+        made = fg_->Run(cmd_, g);
+        ForgetDrawCmd();  // FSR bound its own pipeline and descriptors
+    }
+    // the frame's picture kept for the next, whether or not this one made a picture (a blit, as KeepPicture's)
+    Transition(*base, kRead);
+    SetBlitTarget(*fg_prev_, cur.w, cur.h);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(base->view, uv, {.alpha = true});
+    Transition(*fg_prev_, kRead);
+    fg_reset_ = !made;  // after a frame with nothing made, the next has no picture before
+    // the HUD drawn again over the picture made (HudNative, as Upscale's): all of a picture with no 3D (the frontend's
+    // menus), what came after the first copy otherwise; its text would ghost made from
+    const HudAt& hud = hud_at_[slots[0] % kMaxGen];
+    VkFormat mix_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    bool native = made && color && HudNative() && hud.ok;
+    if (native) {
+        auto it = targets_.find(SizedTargetKey(hud.rt, false, 0, 0));
+        native = it != targets_.end() && it->second.res && !it->second.depth;
+        if (native) mix_fmt = it->second.fmt;
+    }
+    {
+        static const bool on = diag::Env("XBE_HUD_NATIVE_TRACE") != nullptr;
+        static std::string last;
+        char b[256];
+        snprintf(b, sizeof(b), "made %d, mix %d (mask %d, copy %d, raw %d, upscaler %d), native %d (hud %d, ok %d, whole %d, first %d, from %u of %u): %s",
+                 made, mix, mask != nullptr, copy != nullptr, fg_raw_ != nullptr, upscale_, native, HudNative(), hud.ok, hud.whole,
+                 hud.first, hud.from, hud.total, hud.lost ? hud.lost : "");
+        if (on && last != b) {
+            last = b;
+            LOGR("frame generation: %s", b);
+        }
+    }
+    if (made && color && (mix || native)) {
+        const bool split = mix && !hud.whole;
+        if (!fg_mix_ || fg_mix_->w != cur.w || fg_mix_->h != cur.h || fg_mix_->format != mix_fmt) {
+            if (fg_mix_) Retire(fg_mix_);
+            fg_mix_ = NewImage({.fmt = mix_fmt, .w = cur.w, .h = cur.h,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
+        }
+        if (fg_mix_) {
+            for (Image* im : {fg_out_.get(), color}) Transition(*im, kRead);
+            if (split) Transition(*mask, kRead);
+            const VkImageView views[3] = {fg_out_->view, color->Sampled(), split ? mask->view : fg_out_->view};
+            float p[8] = {1.0f / float(cur.w), 1.0f / float(cur.h), float(color->w), float(color->h), 0,
+                          native ? 1.0f : 0.0f};
+            Pass(kHudApartHlsl, "hudmix", fg_mix_->format, *fg_mix_, fg_mix_->w, fg_mix_->h, views, p, -1);
+            if (native) {
+                bool drawn = false;
+                if (BeginHud(hud, slots[0], fg_mix_)) {
+                    drawn = hud_draw_(hud_self_, slots[0], hud.from, hud.total, hud.whole);
+                    EndHud();
+                }
+                if (!drawn) {
+                    p[5] = 0;
+                    p[6] = split && !hud.first ? 0.0f : 1.0f;
+                    Transition(*fg_out_, kRead);
+                    Pass(kHudApartHlsl, "hudmix", fg_mix_->format, *fg_mix_, fg_mix_->w, fg_mix_->h, views, p, -1);
+                }
+            }
+            Transition(*fg_mix_, kRead);
+            shows.insert(shows.begin(), fg_mix_.get());
+        } else {
+            made = false;
+        }
+    } else if (made) {
+        Transition(*fg_out_, kRead);
+        shows.insert(shows.begin(), fg_out_.get());
+    }
+    if (!made) {
+        shows.insert(shows.begin(), &cur);  // its own again
+    }
+    masks.insert(masks.begin(), masks.empty() ? nullptr : masks[0]);
+    return true;
 }
 
 // HudNative: a target standing in at the output's size, image in its place, while the picture's draws are drawn again;
@@ -10032,7 +10257,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     g_perf.d_setup += PerfLap(lap);
     if (!AssembleDraw(s, prim, start, count, indices, a, patches)) return CountedSkip(s, "assemble");
     lap = PerfClock::now();
-    bool flat = (cap_ || PostWanted()) && ScreenSpaceDraw(s, a);
+    bool flat = (cap_ || PostWanted()) && (ScreenSpaceDraw(s, a) || TextDraw(s));
     prog_scope.flat = flat;
     TrackPost(s, flat);
     // the draw that took the first copy is the HUD's first: recorded too (its copy came during it)
@@ -12062,7 +12287,19 @@ void VulkanBackend::Present(const Surface& front) {
     // what each picture's DrawFrame shows: its source, or what DLSS or the motion view made of it
     std::vector<Image*> shows = sources;
     perf_t = PerfClock::now();
+    fg_raw_ = nullptr;
     if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, sources, copies, masks, slots, last);
+    g_perf.p_dlss += PerfLap(perf_t);
+    // FSR 3's frame generation: the picture between the frame before and this one, shown first
+    perf_t = PerfClock::now();
+    bool fg_made = false;
+    if (fg_on_ && !MotionView() && sources.size() == 1) fg_made = FrameGenerate(shows, masks, copies, sources, slots);
+    if (fg_made) {
+        pictures.insert(pictures.begin(), VK_NULL_HANDLE);
+        notes.insert(notes.begin(), "FSR 3's picture between");
+        spacing = 0.5;
+        gen_step_ = 0.5;
+    }
     g_perf.p_dlss += PerfLap(perf_t);
     // kept past a remade target or frame generation's pictures going, for Redisplay; the one before goes with this
     // frame's garbage, once the GPU is done with it
@@ -12166,6 +12403,7 @@ void VulkanBackend::Present(const Surface& front) {
     dlss_src_ = {};  // the pictures they point at are this Present's
     if (diag::Perf()) LogPerf();
     ApplySettings();
+    pic_slot_ = Pictures() - 1;  // frame generation by FSR 3 may have changed the count
     light_ = LightAhead();
 }
 
@@ -12287,6 +12525,7 @@ void VulkanBackend::RemakeTargets(app::Scale scale, app::Scale aside, uint32_t s
 
 void VulkanBackend::ApplySettings() {
     UpdateUpscaler();
+    UpdateFrameGen();
     const app::Scale upscaled = UpscaleScale();
     const app::Scale want = upscaled.x > 0 ? upscaled : app::RenderScale(guest_w_, guest_h_);
     const app::Scale aside = AsideScale(want);
