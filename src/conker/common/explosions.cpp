@@ -45,14 +45,16 @@
 // - the gas (MPgas): a wide low churning cloud of sickly yellow green, lit by the sun through its own shadow,
 //   swelling from its middle; in it a painted can lying on its side where the grenade went off, spun round on the
 //   floor by the short jet its glowing nozzle hisses out sideways (bending up into the air, its top trailing behind
-//   the turn), until some 5 s before the cloud is gone, when the spin runs down;
+//   the turn), for the 5 s the game's cloud lasts, when the spin runs down and the cloud thins away;
 // - the napalm (MPNapalm): a glowing pool of red and orange molten blobs heaving over the floors, and a low
 //   sheet of flame over the ground the game's own flames cover (85-odd billboards of Level\Multiplayer\flames on
 //   stage 1, watched for their middles: the ellipse of their spread), dark smoke above, embers rising, heat shimmer
 //   and a flickering light round it, for as long as the game's flames burn (its first blast is the fire's, found by
 //   its quads);
 // - the smoke (MPSmoke): a tall thick grey cloud swelling from its middle over a few seconds, its can the same,
-//   lingering (the game's own puffs, the explosionSmoke quads, are left undrawn with the rest).
+//   for the same 5 s (the game's own puffs, the explosionSmoke quads, are left undrawn with the rest).
+// The gas's and the smoke's clouds last as long as the game's (0x175270, 0x175160: 300 ticks, 5 s, then its last
+// puffs, 100 to 160 ticks each, fade): 5 s full, gone 2.5 s later.
 // The gas's, the smoke's and the napalm's areas are outlined on the floor: a crisp line and a soft tint just inside
 // it (the clouds' edges as they fill, the napalm fire's ellipse), seen faintly through the clouds.
 // While ours stand in, the game's napalm flames and its gas and smoke puffs (dusty_inta) are left undrawn; its other
@@ -171,9 +173,9 @@ constexpr KindOf kKinds[] = {
     {0x1B, kFire, 200, kLife},    // MPGrenade: its fire quads' blast made bigger, with a blast wave
     {0xC7, kSonic, 320, 4.0f},    // MPStun: its haze and glitter linger
     {0xE3, kEmp, 300, 2.4f},      // MPMag
-    {0xE5, kGas, 650, 12.0f},     // MPgas
+    {0xE5, kGas, 650, 7.5f},      // MPgas
     {0xC9, kNapalm, 200, 4.0f},   // MPNapalm: kept up while its flames are drawn
-    {0xC8, kSmoke, 420, 18.0f},   // MPSmoke
+    {0xC8, kSmoke, 420, 7.5f},    // MPSmoke
 };
 
 bool Tracing() {
@@ -718,7 +720,7 @@ Med CloudAt(float3 q, float t, float seed, bool smoke, bool haze, float fade, fl
 // how far it has turned by age t, of a cloud lasting life (and how fast): spinning up fast, held while it pours, then
 // running down
 float SpinOf(float t, float life, out float rate) {
-    float te = max(life - 5.75, 0.5);
+    float te = max(life - 2.75, 0.5);
     float tt = min(t, te);
     float s = tt - (1 - exp(-tt * 4.0)) / 4.0;
     rate = 1 - exp(-tt * 4.0);
@@ -791,9 +793,9 @@ float3 AoeRing(float3 sl, float2 cxz, float fy, float2 u, float2 en, float pxs, 
     float pulse = 0.85 + 0.15 * sin(clk.x * 3.0);
     return col * (edge + band) * pulse * fade * (1 - smoothstep(40.0, 70.0, hy));
 }
-// how long a canister keeps pouring out its gas or smoke, of a cloud lasting life: from its start to some 5 s before
-// the cloud is gone
-float PourOf(float t, float life) { return smoothstep(0.0, 0.1, t) * (1 - smoothstep(life - 7.0, life - 4.5, t)); }
+// how long a canister keeps pouring out its gas or smoke, of a cloud lasting life: from its start until the cloud
+// starts to thin, 2.5 s before it is gone
+float PourOf(float t, float life) { return smoothstep(0.0, 0.1, t) * (1 - smoothstep(life - 3.0, life - 2.5, t)); }
 // a canister's jet, for show (the cloud swells by itself): lw the point in level units from its nozzle, jl the way
 // the nozzle faces, spin how fast the can turns (its higher part trails behind the turn): a short hissing jet shot out sideways along the floor, bending up as it slows and widening, torn
 // by turbulence racing along it, gone into the air a few tens of units up; densest at the nozzle, a faint burning
@@ -912,7 +914,7 @@ float4 volume(O i) : SV_Target {
             cb = qc = c + up * unit * (smoke ? 0.45 : 0.15);
             rbound = max(unit * 1.8, 110.0);  // its canister's jet within
             ext = (smoke ? 6.5 : 2.4) / unit;
-            fade = smoothstep(0.0, 0.3, t) * (1 - smoothstep(life - 3.0, life, t));
+            fade = smoothstep(0.0, 0.3, t) * (1 - smoothstep(life - 2.5, life, t));
             squash = float3(1, smoke ? 1.2 : 2.2, 1);
         }
         float3 oc = o - cb;
@@ -1332,7 +1334,7 @@ float4 effect(O i) : SV_Target {
             {
                 bool smk = kind == 5;
                 float3 lc = ToLevel(c - camT);
-                float fade = smoothstep(0.0, 0.5, t) * (1 - smoothstep(life - 3.0, life, t));
+                float fade = smoothstep(0.0, 0.5, t) * (1 - smoothstep(life - 2.5, life, t));
                 float ru = CloudUnit(R, t, smk);
                 if (!far) add += AoeRing(sl, lc.xz, lc.y, float2(1, 0), ru, pxs,
                                          smk ? float3(0.85, 0.87, 0.9) : float3(0.7, 0.95, 0.15), fade);
