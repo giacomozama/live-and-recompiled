@@ -41,14 +41,19 @@
 //   and fluttering down twinkling (streaks), and a thin lavender haze lit from within at first, lingering;
 // - the EMP (MPMag): a shell of charge swelling and holding, a flickering blue rim and light, a crackle where it meets
 //   the surfaces, and jagged arcs struck again 15 times a second (streaks, as the sparks);
-// - the gas (MPgas): a wide low churning cloud of sickly yellow green, lit by the sun through its own shadow;
+// - the gas (MPgas): a wide low churning cloud of sickly yellow green, lit by the sun through its own shadow,
+//   swelling from its middle; in it a painted can lying on its side where the grenade went off, spun round on the
+//   floor by the short jet its glowing nozzle hisses out sideways (bending up into the air, its top trailing behind
+//   the turn), until some 5 s before the cloud is gone, when the spin runs down;
 // - the napalm (MPNapalm): a shallow boil of molten fire on the floors and a low sheet of flame over the ground the
 //   game's own flames cover (85-odd
 //   billboards of Level\Multiplayer\flames on stage 1, watched for their middles: the ellipse of their spread),
 //   dark smoke above, embers rising, heat shimmer and a flickering light round it, for as long as the game's flames
 //   burn (its first blast is the fire's, found by its quads);
-// - the smoke (MPSmoke): a tall thick grey cloud swelling over two seconds and lingering (the game's own puffs, the
-//   explosionSmoke quads, are left undrawn with the rest).
+// - the smoke (MPSmoke): a tall thick grey cloud swelling from its middle over a few seconds, its can the same,
+//   lingering (the game's own puffs, the explosionSmoke quads, are left undrawn with the rest).
+// The gas's, the smoke's and the napalm's areas are outlined on the floor: a crisp line and a soft tint just inside
+// it (the clouds' edges as they fill, the napalm fire's ellipse), seen faintly through the clouds.
 // While ours stand in, the game's napalm flames and its gas and smoke puffs (dusty_inta) are left undrawn; its other
 // particles for these (the purple stars, the bolts) are still drawn.
 #include "common/explosions.h"
@@ -583,6 +588,7 @@ O vs(uint id : SV_VertexID) {
 #define STEPS 34
 #define CLOUD_STEPS 16
 #define FLAME_STEPS 20  // the napalm's, through the slab its fire and smoke lie in
+#define PLUME_STEPS 14  // a gas or smoke canister's jet, over the part of the ray near it
 #define MAGMA_STEPS 10  // the molten pool's march through its slab (then five halvings)
 // value noise, one lattice cell a unit: read from the tiling noise volume (kNoiseCells cells across it)
 Texture3D nz : register(t3);
@@ -694,6 +700,124 @@ Med CloudAt(float3 q, float t, float seed, bool smoke, bool haze, float fade, fl
     return m;
 }
 
+// a gas or smoke grenade's canister, lying on its side on the floor where it went off (c, view space), spun round
+// its middle by the jet hissing out of its nozzle (a hole in its side near one end, NozzleOf) backward against its
+// turn: its axis's ends in view space at age t, its axis's way in the level (axl), the way its nozzle faces (jl), and
+// how fast it turns then (spin, radians a second, signed by its way); its size in level units
+#define CAN_R 7.0
+#define CAN_H 15.0
+#define CAN_SPIN 9.0  // radians a second, at full pour
+// how far it has turned by age t, of a cloud lasting life (and how fast): spinning up fast, held while it pours, then
+// running down
+float SpinOf(float t, float life, out float rate) {
+    float te = max(life - 5.75, 0.5);
+    float tt = min(t, te);
+    float s = tt - (1 - exp(-tt * 4.0)) / 4.0;
+    rate = 1 - exp(-tt * 4.0);
+    if (t > te) {
+        s += (1 - exp(-(t - te) * 1.5)) / 1.5;
+        rate = exp(-(t - te) * 1.5);
+    }
+    rate *= CAN_SPIN;
+    return s * CAN_SPIN;
+}
+void CanisterOf(float3 c, float seed, float t, float life, float3 up, out float3 pa, out float3 pb, out float3 axl,
+                out float3 jl, out float spin) {
+    float turn = frac(seed * 3.71) < 0.5 ? 1 : -1, rate;
+    float a = frac(seed * 7.13) * 6.2832 + turn * SpinOf(t, life, rate);
+    spin = turn * rate;
+    axl = float3(cos(a), 0, sin(a));
+    jl = -turn * float3(-axl.z, 0, axl.x);
+    float3 ax = ToView(axl);
+    float3 m = c + up * CAN_R;
+    pa = m - ax * CAN_H;
+    pb = m + ax * CAN_H;
+}
+// the nozzle's middle, in level units from the can's middle
+float3 NozzleOf(float3 axl, float3 jl) { return axl * CAN_H * 0.72 + jl * CAN_R; }
+// the ray's (o + rd w, rd normalized) nearest hit of a capped cylinder from pa to pb, -1 for none: its normal and its
+// place along the axis, 0 at pa, 1 at pb
+float CylHit(float3 ro, float3 rd, float3 pa, float3 pb, float ra, out float3 nrm, out float along) {
+    nrm = 0;
+    along = 0;
+    float3 ba = pb - pa, oc = ro - pa;
+    float baba = dot(ba, ba), bard = dot(ba, rd), baoc = dot(ba, oc);
+    float k2 = baba - bard * bard;
+    float k1 = baba * dot(oc, rd) - baoc * bard;
+    float k0 = baba * dot(oc, oc) - baoc * baoc - ra * ra * baba;
+    float h = k1 * k1 - k2 * k0;
+    if (h < 0) return -1;
+    h = sqrt(h);
+    float w = (-k1 - h) / k2;
+    float y = baoc + w * bard;
+    if (y > 0 && y < baba) {
+        nrm = (oc + w * rd - ba * y / baba) / ra;
+        along = y / baba;
+        return w;
+    }
+    w = ((y < 0 ? 0 : baba) - baoc) / bard;
+    if (abs(k1 + k2 * w) < h) {
+        nrm = ba * sign(y) / sqrt(baba);
+        along = y < 0 ? 0 : 1;
+        return w;
+    }
+    return -1;
+}
+// a gas or smoke cloud's radius at age t (level units): swelling from its middle over a few seconds
+float CloudUnit(float R, float t, bool smoke) { return R * (0.1 + 0.9 * (1 - exp(-t * (smoke ? 0.8 : 0.65)))); }
+// an area's outline on the floor round it (for the gas, the smoke and the napalm): sl the surface's point in the
+// level, cxz the area's middle, fy its floor's height, an ellipse of half lengths en along u and across (a circle:
+// both its radius), pxs a pixel's size there; a crisp line, a soft band of tint just inside it, on the surfaces
+// within some height of the floor
+float3 AoeRing(float3 sl, float2 cxz, float fy, float2 u, float2 en, float pxs, float3 col, float fade) {
+    float hy = abs(sl.y - fy);
+    if (hy > 70.0 || fade <= 0.001) return 0;
+    float2 dxz = sl.xz - cxz;
+    float2 e = float2(dot(dxz, u), dot(dxz, float2(-u.y, u.x))) / max(en, 1);
+    float le = length(e);
+    float2 g = float2(e.x / en.x, e.y / en.y) / max(le, 1e-4);  // the slope of le over the floor
+    float d = (le - 1) / max(length(g), 1e-6);  // level units out from the outline
+    float lw = 2.5 + pxs * 0.75;
+    float edge = saturate(1 - abs(d) / lw) * 0.9;
+    float band = d < 0 ? exp(d / 22.0) * 0.18 : 0;
+    float pulse = 0.85 + 0.15 * sin(clk.x * 3.0);
+    return col * (edge + band) * pulse * fade * (1 - smoothstep(40.0, 70.0, hy));
+}
+// how long a canister keeps pouring out its gas or smoke, of a cloud lasting life: from its start to some 5 s before
+// the cloud is gone
+float PourOf(float t, float life) { return smoothstep(0.0, 0.1, t) * (1 - smoothstep(life - 7.0, life - 4.5, t)); }
+// a canister's jet, for show (the cloud swells by itself): lw the point in level units from its nozzle, jl the way
+// the nozzle faces, spin how fast the can turns (its higher part trails behind the turn): a short hissing jet shot out sideways along the floor, bending up as it slows and widening, torn
+// by turbulence racing along it, gone into the air a few tens of units up; densest at the nozzle, a faint burning
+// glow in the smoke's
+#define JET_J 38.0  // how far it throws sideways
+#define JET_H 70.0  // how high it lasts
+Med JetAt(float3 lw, float3 jl, float spin, float t, float seed, float pour, bool smoke, float3 ql) {
+    Med m = (Med)0;
+    if (pour <= 0.001 || lw.y > JET_H || lw.y < -CAN_R * 1.3) return m;
+    float y = max(lw.y, 0);
+    float d = JET_J * (1 - exp(-y / 12.0));
+    // as the can turns, what left it earlier (higher up) left facing where the nozzle faced then: it trails behind
+    float lag = -spin * y / 120.0, cl = cos(lag), sl = sin(lag);
+    float2 jw = float2(jl.x * cl - jl.z * sl, jl.x * sl + jl.z * cl);
+    float2 hd = lw.xz - jw * d;
+    float r = 2.5 + y * 0.35;
+    float dr = length(hd) / r;
+    if (dr > 1.7) return m;
+    float n = fbm(float3(hd.x * 0.07, y * 0.05 - t * 5.0, hd.y * 0.07) + seed * 1.7, 3);
+    float dens = saturate((1 - dr + (n - 0.5) * 1.2) * 2.2) * (1 - smoothstep(JET_H * 0.35, JET_H, y))
+                 * saturate(1 + lw.y / (CAN_R * 1.2)) * pour;
+    if (dens < 0.002) return m;
+    float fresh = exp(-y / 20.0);
+    m.sigma = dens * (smoke ? 2.0 : 1.3) / r;
+    float side = length(hd) > 1e-3 ? dot(hd / length(hd), normalize(ql.xz + 1e-4)) * 0.5 + 0.5 : 0.5;
+    float lit = 0.55 + 0.45 * side * saturate(1.2 - dr);
+    float3 albedo = smoke ? float3(0.66, 0.66, 0.68) : lerp(float3(0.5, 0.62, 0.16), float3(0.75, 0.8, 0.2), fresh);
+    m.scatter = albedo * (float3(0.32, 0.34, 0.38) + float3(1.0, 0.96, 0.88) * lit * 0.8);
+    m.emit = (smoke ? float3(1.0, 0.45, 0.12) * 0.03 : float3(0.12, 0.2, 0.0) * 0.04) * exp(-y / 4.0) * m.sigma;
+    return m;
+}
+
 // a napalm fire's, q in units of its flames' height (unit level units) from where it burns, lw the point in the level:
 // a low sheet of flame over the ellipse its flames cover (u its first axis in the level's x, z, en its half lengths in
 // the same units), its height wandering slowly over the ground, broken by noise stretched upright so it rises in
@@ -774,10 +898,11 @@ float4 volume(O i) : SV_Target {
             fade = smoothstep(0.0, 0.08, t) * (1 - smoothstep(life - 2.4, life, t));
             squash = float3(1, 1.3, 1);
         } else {
+            // swelling from its middle
             bool smoke = kind == 5;
-            unit = R * (0.35 + 0.65 * (1 - exp(-t * (smoke ? 0.9 : 0.7))));
+            unit = CloudUnit(R, t, smoke);
             cb = qc = c + up * unit * (smoke ? 0.45 : 0.15);
-            rbound = unit * 1.8;
+            rbound = max(unit * 1.8, 110.0);  // its canister's jet within
             ext = (smoke ? 6.5 : 2.4) / unit;
             fade = smoothstep(0.0, 0.3, t) * (1 - smoothstep(life - 3.0, life, t));
             squash = float3(1, smoke ? 1.2 : 2.2, 1);
@@ -799,12 +924,46 @@ float4 volume(O i) : SV_Target {
                 t1 = min(t1, max(ta, tb));
             }
         }
+        // a gas or smoke grenade's canister: hides what lies behind it, its jet (thin beside its cloud) marched on
+        // steps of its own over the part of the ray near it
+        bool can = kind == 3 || kind == 5;
+        float3 pa, pb, axl, jl, nozzle = 0;
+        float pour = 0, spin = 0;
+        float sa[3] = {t0, 0, 0}, sb[3] = {t1, 0, 0};
+        int sn[3] = {0, 0, 0}, segs = 1;
+        if (can) {
+            CanisterOf(c, seed, t, life, up, pa, pb, axl, jl, spin);
+            float3 cn;
+            float ca;
+            float th = CylHit(o, dir, pa, pb, CAN_R, cn, ca);
+            if (th > 0) t1 = min(t1, th);
+            nozzle = c + up * CAN_R + ToView(NozzleOf(axl, jl));
+            pour = PourOf(t, life);
+            float3 pcen = nozzle + ToView(jl) * JET_J * 0.6 + up * JET_H * 0.45;
+            float prad = sqrt(JET_J * JET_J + JET_H * JET_H) * 0.75 + 2.5 + JET_H * 0.37;  // its curl too
+            float3 po = o - pcen;
+            float pbq = dot(po, dir), pdisc = pbq * pbq - (dot(po, po) - prad * prad);
+            if (pour > 0.001 && pdisc > 0) {
+                float pq = sqrt(pdisc);
+                float p0 = clamp(-pbq - pq, t0, t1), p1 = clamp(-pbq + pq, t0, t1);
+                if (p1 > p0) {
+                    sa[0] = t0, sb[0] = p0, sa[1] = p0, sb[1] = p1, sa[2] = p1, sb[2] = t1;
+                    sn[1] = PLUME_STEPS;
+                    segs = 3;
+                }
+            }
+            sb[segs == 3 ? 2 : 0] = t1;
+        }
         if (t1 <= t0) continue;
         // a cloud's steps fewer, as it fills the view from inside (the dither hides the coarser steps)
-        int steps = kind == 1 || kind == 3 || kind == 5 ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : STEPS;
-        float dz = (t1 - t0) / steps;
-        for (int st = 0; st < steps; st++) {
-            float3 x = o + dir * (t0 + (st + dither) * dz);
+        int steps = kind == 1 || can ? CLOUD_STEPS : kind == 4 ? FLAME_STEPS : STEPS;
+        if (segs == 1) sn[0] = steps;
+        else sn[0] = sn[2] = steps / 2;
+        for (int sg = 0; sg < segs; sg++) {
+        if (sb[sg] <= sa[sg]) continue;
+        float dz = (sb[sg] - sa[sg]) / sn[sg];
+        for (int st = 0; st < sn[sg]; st++) {
+            float3 x = o + dir * (sa[sg] + (st + dither) * dz);
             float3 q = ToLevel(x - qc) / unit;
             Med m;
             if (kind == 0) m = FireAt(q, sh, t, seed, ext, ql);
@@ -815,12 +974,23 @@ float4 volume(O i) : SV_Target {
                 float3 lw = ToLevel(x - float3(cam[0].w, cam[1].w, cam[2].w));
                 m = NapalmAt(q, lw, t, seed, fade, unit, u, en);
             }
-            else m = CloudAt(q * squash, t, seed, kind == 5, kind == 1, fade, ext, ql);
+            else {
+                m = CloudAt(q * squash, t, seed, kind == 5, kind == 1, fade, ext, ql);
+                if (can) {
+                    Med pm = JetAt(ToLevel(x - nozzle), jl, spin, t, seed, pour, kind == 5, ql);
+                    float sum = m.sigma + pm.sigma;
+                    if (sum > 0) m.scatter = (m.scatter * m.sigma + pm.scatter * pm.sigma) / sum;
+                    m.sigma = sum;
+                    m.emit += pm.emit;
+                }
+            }
             if (m.sigma <= 0 && !any(m.emit > 0)) continue;
             float al = 1 - exp(-m.sigma * dz);
             light += trans * (m.scatter * al + m.emit * dz);
             trans *= 1 - al;
             if (trans < 0.01) break;
+        }
+        if (trans < 0.01) break;
         }
         if (trans < 0.01) break;
     }
@@ -985,9 +1155,13 @@ float4 effect(O i) : SV_Target {
     // what lies behind, bent by the shockwaves and the heat, lit by the flashes
     float2 off = 0, ca = 0;  // ca: a split of the colours, red one way and blue the other
     float3 flash = 0, add = 0, lava = 0, lava_crust = 0;
-    float lava_cover = 0, cover_best = 0;
+    float lava_cover = 0, cover_best = 0, can_cover = 0, can_t = 1e9;
+    float3 can_col = 0;  // a gas or smoke grenade's canister, where it is in front of the scene
     float2 pix = uv / px.xy;
     float3 nrm = normalize(cross(ddy(scene), ddx(scene)) + float3(0, 0, 1e-6));
+    float3 camT = float3(cam[0].w, cam[1].w, cam[2].w);
+    float3 sl = ToLevel(scene - camT);  // the surface's point in the level, for the areas' outlines
+    float pxs = length(ddx(sl)) + length(ddy(sl));
     if (dot(nrm, scene) > 0) nrm = -nrm;
     for (int k = 0; k < n; k++) {
         float3 c = bl[k * 3].xyz;
@@ -1131,6 +1305,55 @@ float4 effect(O i) : SV_Target {
                 add += float3(0.6, 0.8, 1.0) * exp(-ds * ds) * fil * 1.5 * fade * flick * Seen(c, cuv, rs);
                 flash += float3(0.35, 0.55, 1.0) * fade * flick * 1.0 * Lit(scene, nrm, c, R);
             }
+        } else if (kind == 3 || kind == 5) {
+            // a gas or smoke grenade's canister lying where it went off, spinning on the floor, its nozzle hissing
+            // out a jet sideways (the volume pass): a dull painted can, a band round its middle (yellow for the gas, white for the smoke),
+            // lit by the sun as dimly as the floor under it is lit; a glow in its nozzle while it pours
+            {
+                bool smk = kind == 5;
+                float3 lc = ToLevel(c - camT);
+                float fade = smoothstep(0.0, 0.5, t) * (1 - smoothstep(life - 3.0, life, t));
+                float ru = CloudUnit(R, t, smk);
+                if (!far) add += AoeRing(sl, lc.xz, lc.y, float2(1, 0), ru, pxs,
+                                         smk ? float3(0.85, 0.87, 0.9) : float3(0.7, 0.95, 0.15), fade);
+            }
+            float3 pa, pb, axl, cn;
+            float3 jl;
+            float spin;
+            CanisterOf(c, seed, t, life, up, pa, pb, axl, jl, spin);
+            float along;
+            float th = CylHit(o, dir, pa, pb, CAN_R, cn, along);
+            if (th > 0 && th < min(tmax, can_t) && t < life) {
+                bool smoke = kind == 5;
+                float3 nl = normalize(ToLevel(cn));
+                float3 vl = normalize(ToLevel(dir));
+                float3 hit = ToLevel(o + dir * th - (c + up * CAN_R));  // from its middle
+                float3 loc = float3(dot(hit, axl), dot(hit, jl), hit.y);  // turning with it
+                float3 paint = smoke ? float3(0.24, 0.26, 0.23) : float3(0.2, 0.25, 0.1);
+                float band = smoothstep(0.03, 0.0, abs(along - 0.45) - 0.07);
+                paint = lerp(paint, smoke ? float3(0.75, 0.75, 0.72) : float3(0.75, 0.62, 0.12), band);
+                float cap = abs(dot(nl, axl));
+                paint = lerp(paint, float3(0.32, 0.32, 0.33), step(0.9, cap));  // bare metal ends
+                paint *= 0.8 + 0.35 * vnoise(loc * 0.6 + seed);
+                float3 sunl = normalize(float3(0.35, 1.0, 0.25));
+                float diff = saturate(dot(nl, sunl));
+                float spec = pow(saturate(dot(reflect(vl, nl), sunl)), 18) * (0.25 + 0.5 * step(0.9, cap));
+                float3 under = a.SampleLevel(ls, ScreenOf(c), 0).rgb;
+                float env = clamp(dot(under, 0.333) * 1.8, 0.25, 1.3);
+                float3 col = (paint * (0.35 + 0.85 * diff) + spec) * env;
+                // the nozzle: a hole in its side near one end, glowing while it pours
+                float nd = length(hit - NozzleOf(axl, jl)) / (CAN_R * 0.45);
+                if (nd < 1.2) {
+                    float pour = PourOf(t, life);
+                    float flick = 0.7 + 0.3 * vnoise(float3(t * 20.0, seed, 3.0));
+                    float3 hole = smoke ? float3(1.0, 0.45, 0.12) : float3(0.6, 0.85, 0.15);
+                    col = lerp(col, float3(0.03, 0.03, 0.03), smoothstep(1.15, 0.95, nd));  // its rim
+                    col = lerp(col, hole * pour * flick * 1.4 + 0.02, smoothstep(0.8, 0.6, nd));
+                }
+                can_col = col;
+                can_cover = 1;
+                can_t = th;
+            }
         } else if (kind == 4) {
             // the napalm: heat shimmering over the pool and its flicker lighting what is round it
             float fade = smoothstep(0.0, 0.15, t) * (1 - smoothstep(life - 1.5, life, t));
@@ -1143,6 +1366,11 @@ float4 effect(O i) : SV_Target {
                 off += (float2(vnoise(hn), vnoise(hn + 31.7)) - 0.5) * saturate(1 - hd) * fade * 0.006;
             }
             float flick = 0.75 + 0.25 * vnoise(float3(t * 11.0, k * 3.0, seed));
+            if (!far) {
+                float3 lc = ToLevel(c - camT);
+                add += AoeRing(sl, lc.xz, lc.y - 5, ax.z > 0 ? ax.xy : float2(1, 0), ax.z > 0 ? ax.zw : rp, pxs,
+                               float3(1.0, 0.45, 0.1), fade);
+            }
             if (!far) flash += float3(1.0, 0.5, 0.18) * fade * flick * 0.8 * Lit(scene, nrm, c + up * 60.0, max(rp, R) * 0.8);
             // the ground it burns on: a pool of molten fire within its ellipse, a height field over the floor
             // (MagmaH) that each ray is marched through: where it meets the surface before the scene the lava is
@@ -1217,6 +1445,7 @@ float4 effect(O i) : SV_Target {
     }
     bg.rgb += bg.rgb * flash;
     bg.rgb = lerp(bg.rgb, lava_crust, lava_cover) + lava;
+    bg.rgb = lerp(bg.rgb, can_col, can_cover);
     float4 v = Upsample(uv, w);
     return float4(bg.rgb * v.a + v.rgb + add * (0.4 + 0.6 * v.a), bg.a);
 }
