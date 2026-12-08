@@ -869,8 +869,27 @@ void* VulkanLoaderProc() {
 }
 
 bool VulkanSurface(void* instance, void* surface) {
+#ifdef __APPLE__
+    // macOS: the surface is a Metal view SDL adds to the window, which AppKit shows only when added on the main
+    // thread; the renderer starts on the title's, so the view is made on the window thread, waited for
+    struct Make {
+        VkInstance instance;
+        VkSurfaceKHR* surface;
+        bool ok;
+    } make{static_cast<VkInstance>(instance), static_cast<VkSurfaceKHR*>(surface), false};
+    if (!g_window) return false;
+    const bool ran = SDL_RunOnMainThread(
+        [](void* p) {
+            auto* m = static_cast<Make*>(p);
+            m->ok = SDL_Vulkan_CreateSurface(g_window, m->instance, nullptr, m->surface);
+        },
+        &make, true);
+    if (!ran) LOGE("SDL: the Vulkan surface could not be made on the main thread: %s", SDL_GetError());
+    return ran && make.ok;
+#else
     return g_window && SDL_Vulkan_CreateSurface(g_window, static_cast<VkInstance>(instance), nullptr,
                                                 static_cast<VkSurfaceKHR*>(surface));
+#endif
 }
 
 void PixelSize(uint32_t& w, uint32_t& h) {
