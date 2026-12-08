@@ -884,6 +884,14 @@ float3 MagmaColor(float hot) {
     return lerp(c, float3(1.0, 0.8, 0.35), smoothstep(0.7, 1.0, hot));
 }
 
+// whether a blast at c (view space, on screen at cuv) is in sight, not behind a wall: the depth buffer there reaches
+// to within r of it, or it is off the screen (taken as seen); for the rings and crackles it draws on the surfaces it
+// passes through, which would otherwise show on the surfaces of rooms beyond a wall
+float Seen(float3 c, float2 cuv, float r) {
+    if (any(cuv < 0) || any(cuv > 1) || c.z > -1) return 1;
+    return DistAt(cuv) > -c.z - r ? 1 : 0;
+}
+
 // how much a light at c of size R reaches a surface at scene facing nrm
 float Lit(float3 scene, float3 nrm, float3 c, float R) {
     float3 to = c - scene;
@@ -951,12 +959,13 @@ float4 effect(O i) : SV_Target {
                 float rs = R * 2.4 * (1 - exp(-ts * 2.6));
                 float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
                 float b1 = (dclose - rs) / (0.1 * R + 0.08 * rs);
-                off += away / al * b1 * exp(-b1 * b1) * amp * 0.025 * nearby;
+                if (tmax > tc - 0.15 * rs) off += away / al * b1 * exp(-b1 * b1) * amp * 0.025 * nearby;
                 if (!far) {
                     float ds = (length(scene - c) - rs) / (0.06 * R + 0.04 * rs);
                     float ring = exp(-ds * ds) * amp;
-                    add += float3(0.55, 0.45, 1.0) * ring * 0.35;
-                    off += away / al * ring * 0.003;
+                    float vis = Seen(c, cuv, rs);
+                    add += float3(0.55, 0.45, 1.0) * ring * 0.35 * vis;
+                    off += away / al * ring * 0.003 * vis;
                 }
             }
             if (!far) flash += float3(0.75, 0.65, 1.0) * exp(-t * 7.0) * smoothstep(0.0, 0.02, t) * 4.0 * Lit(scene, nrm, c, R);
@@ -972,9 +981,11 @@ float4 effect(O i) : SV_Target {
             float fade = 1 - smoothstep(life - 0.6, life, t);
             float flick = 0.6 + 0.4 * vnoise(float3(t * 28.0, k * 5.0, seed));
             float shell = exp(-t * 1.5) * 0.7 + 0.3;
-            if (rs > 1 && dclose < rs && tmax > tc - rs) {
-                float x = dclose / rs;
-                float zf = sqrt(1 - x * x);
+            float xr = rs > 1 ? dclose / rs : 2;
+            float zr = sqrt(saturate(1 - xr * xr));
+            if (xr < 1 && tmax > tc - zr * rs) {  // the bubble's front along this ray in front of the scene
+                float x = xr;
+                float zf = zr;
                 float edge = x * x * x * x / max(zf, 0.08);  // the shell's thickness along the ray
                 float3 pf = (o + dir * (tc - zf * rs) - c) / rs;  // the front of the bubble, in its radii
                 float fil = pow(1 - abs(vnoise(ToLevel(pf) * 3.0 + float3(0, t * 4.0, seed)) * 2 - 1), 10);
@@ -985,7 +996,7 @@ float4 effect(O i) : SV_Target {
                 float ds = (length(scene - c) - rs) / (0.15 * R);
                 float3 sl = ToLevel(scene - c) / R * 4.0;
                 float fil = pow(1 - abs(vnoise(sl + float3(t * 6.0, 0, seed)) * 2 - 1), 12);
-                add += float3(0.6, 0.8, 1.0) * exp(-ds * ds) * fil * 1.5 * fade * flick;
+                add += float3(0.6, 0.8, 1.0) * exp(-ds * ds) * fil * 1.5 * fade * flick * Seen(c, cuv, rs);
                 flash += float3(0.35, 0.55, 1.0) * fade * flick * 1.0 * Lit(scene, nrm, c, R);
             }
         } else if (kind == 4) {
