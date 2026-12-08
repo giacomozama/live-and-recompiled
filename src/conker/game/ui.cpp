@@ -2638,13 +2638,7 @@ void Draw(double fps) {
                                   "hint_rates_past_the_monitor_s", true);
                     // forced on with frame generation and past the monitor's refresh (app::VsyncForced): shown on and
                     // greyed, the setting kept
-                    if (app::g_dlssg_running.load()) {
-                        bool on = false;
-                        ImGui::BeginDisabled();
-                        Check("v_sync", &on);
-                        ImGui::EndDisabled();
-                        Hint("hint_off_while_dlss_frame", true);
-                    } else if (app::VsyncForced(app::Get())) {
+                    if (app::VsyncForced(app::Get())) {
                         bool on = true;
                         ImGui::BeginDisabled();
                         Check("v_sync", &on);
@@ -2655,13 +2649,12 @@ void Draw(double fps) {
                         Hint("hint_waits_for_the_display_to", true);
                     }
                     // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
-                    // again, FSR 3's frame generation, or DLSS's (not built: greyed). Only with a rate past the game's
-                    // own; FSR 3 needs the Vulkan renderer
+                    // again, FSR 3's frame generation, or DLSS's. Only with a rate past the game's own; both need the
+                    // Vulkan renderer
                     if (app::Get().frame_generation > 1) {
                         // FSR 3 makes one picture between frames (120 FPS): at the higher rates it is greyed and the
                         // game's own drawing chosen
-                        if (app::Get().frame_generation != 2 && (s.frame_generator == "fsr3" || s.frame_generator == "dlss"))
-                            s.frame_generator = "game";
+                        if (app::Get().frame_generation != 2 && s.frame_generator != "game") s.frame_generator = "game";
                         int gen = s.frame_generator == "dlss" ? 2 : s.frame_generator == "fsr3" ? 1 : 0;
                         // FSR 3 makes one picture between the game's frames: the rate twice the game's, and only the
                         // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
@@ -2669,24 +2662,21 @@ void Draw(double fps) {
                         const int fg_state = gpu::g_fsr3_fg_state.load();
                         const bool fsr_twice = app::Get().frame_generation == 2;
                         const bool fsr_runs = fg_state == 1 && !D3d11() && fsr_twice;
-                        // DLSS's (Streamline, a Windows build) the same, and chosen it takes a restart: Streamline is
-                        // the Vulkan loader, so it is loaded at the start or not at all (g_dlssg_state 3)
+                        // DLSS's is NGX's, in the DLSS module (an NVIDIA GPU with the module beside the game)
                         const int dg_state = gpu::g_dlssg_state.load();
-                        const bool dlss_runs = (dg_state == 1 || dg_state == 3) && !D3d11() && fsr_twice;
-                        const uint32_t greyed = (!fsr_runs && (gen != 1 || !fsr_twice) ? 2u : 0u) |
-                                                (!dlss_runs && (gen != 2 || !fsr_twice) ? 4u : 0u);
+                        const bool dlss_runs = dg_state == 1 && !D3d11() && fsr_twice;
+                        const uint32_t greyed = (!dlss_runs && (gen != 2 || !fsr_twice) ? 4u : 0u) |
+                                                (!fsr_runs && (gen != 1 || !fsr_twice) ? 2u : 0u);
                         if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", "generator_dlss"}, greyed))
                             s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
-                        Hint(gen == 2   ? (D3d11()         ? NoVulkan()
-                                           : dg_state == 2 ? "hint_generator_dlss_failed"
-                                           : !fsr_twice    ? "hint_generator_dlss_twice"
-                                                           : "hint_generator_dlss")
+                        Hint(gen == 2   ? (D3d11()           ? NoVulkan()
+                                           : !fsr_twice      ? "hint_generator_dlss_twice"
+                                           : dg_state == 1   ? "hint_generator_dlss"
+                                                             : "hint_generator_dlss_failed")
                              : gen == 1 ? (D3d11()           ? NoVulkan()
                                            : fg_state == 2   ? "hint_generator_fsr3_failed"
                                                              : "hint_generator_fsr3")
                                         : !fsr_twice ? "hint_generator_fsr3_twice" : "hint_generator_game", true);
-                        // chosen, but the game started without Streamline as its Vulkan loader
-                        if (gen == 2 && dg_state == 3 && !D3d11() && fsr_twice) WarningCard("warning_dlss_loader_restart");
                     }
                     // past the monitor's refresh rate with vsync the pictures go one a refresh (VulkanBackend::InStep)
                     // (vsync forced on there)

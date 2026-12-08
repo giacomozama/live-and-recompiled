@@ -46,7 +46,6 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/shader_gen.h"
-#include "gpu/streamline.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 #include "xdk/dsound.h"
@@ -853,31 +852,6 @@ std::vector<const char*> VulkanExtensions() {
 }
 
 bool VulkanSurface(void* instance, void* surface) {
-#ifdef _WIN32
-    // Streamline (the Vulkan loader then, gpu/streamline.h) finds the swap chain's window from the surface made through
-    // it: SDL makes its own through the system's loader, which Streamline doesn't see ("Could not find a window")
-    if (g_window && gpu::streamline::Started()) {
-        HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window),
-                                                              SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-        auto create = reinterpret_cast<PFN_vkVoidFunction (*)(VkInstance, const char*)>(gpu::streamline::InstanceProcAddr());
-        struct Win32SurfaceInfo {  // VkWin32SurfaceCreateInfoKHR (vulkan_win32.h is not included here)
-            VkStructureType sType;
-            const void* pNext;
-            VkFlags flags;
-            HINSTANCE hinstance;
-            HWND hwnd;
-        };
-        using Create = VkResult (*)(VkInstance, const Win32SurfaceInfo*, const VkAllocationCallbacks*, VkSurfaceKHR*);
-        auto fn = hwnd && create ? reinterpret_cast<Create>(create(static_cast<VkInstance>(instance), "vkCreateWin32SurfaceKHR"))
-                                 : nullptr;
-        if (fn) {
-            Win32SurfaceInfo ci{VkStructureType(1000009000), nullptr, 0, GetModuleHandleW(nullptr), hwnd};
-            if (fn(static_cast<VkInstance>(instance), &ci, nullptr, static_cast<VkSurfaceKHR*>(surface)) == VK_SUCCESS)
-                return true;
-            LOGW("vulkan: the surface through Streamline failed, SDL's");
-        }
-    }
-#endif
     return g_window && SDL_Vulkan_CreateSurface(g_window, static_cast<VkInstance>(instance), nullptr,
                                                 static_cast<VkSurfaceKHR*>(surface));
 }
