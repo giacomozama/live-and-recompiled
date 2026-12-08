@@ -33,6 +33,8 @@
 //
 // The grenades with effects of their own are told by the game itself (grenade_alert.cpp's hook on the thrown record's
 // tick reports the tick one goes off, its model and where), each kind drawn for a time of its own (kKinds):
+// - the frag (MPGrenade): its fire quads' blast grown half as big again, and a blast wave racing out as far as the
+//   grenade warning's range: a lens round its outline, faintly pale edge on, a band of lit dust where it sweeps the surfaces;
 // - the stun (MPStun): three shells of sound racing out, bending what lies behind their outlines and sweeping pale
 //   violet rings over the surfaces they pass, after a violet white flash;
 // - the EMP (MPMag): a shell of charge swelling and holding, a flickering blue rim and light, a crackle where it meets
@@ -71,6 +73,9 @@ constexpr uint64_t kFlamesKey = 0xb347ea7d32eeff62ull; // Level\Multiplayer\flam
 constexpr uint64_t kPuffKey = 0x222ae2770b26e443ull;   // globaleffects/dusty_inta, the gas's and smoke's puffs
 constexpr float kGridX = 4, kGridY = 8;
 constexpr float kLife = 3.4f;       // seconds a blast is drawn
+// a frag grenade's blast wave's reach, in level units: grenade_alert.cpp's kNear, the range its warning shows at (the
+// game's bot warning radius)
+constexpr float kFragShock = 900.0f;
 constexpr float kGameFire = 1.07f;  // seconds the game's 32 frames take (at 30 frames a second)
 constexpr uint32_t kMaxBlasts = 12;
 // the pass's noise: a volume of kNoiseSize texels a side tiling kNoiseCells cells of smooth value noise, each texel
@@ -127,6 +132,8 @@ struct Blast {
     // (level x, z) and its half lengths along it and across
     float axis[2] = {1, 0};
     float ex = 0, ez = 0;
+    // a frag grenade's fire: how far its blast wave reaches, in level units (0: the plain ring of the others)
+    float shock = 0;
 };
 // the game's napalm flames seen this frame, their middles in the level's space
 std::vector<std::array<float, 3>> g_flames;
@@ -138,20 +145,21 @@ std::vector<Blast> g_blasts;
 
 // the grenades gone off since the last present, from the game thread
 struct WentOff {
-    int kind;
+    size_t k;  // in kKinds
     float c[3];
 };
 std::mutex g_went_lock;
 std::vector<WentOff> g_went;
 
-// a grenade model's effect: its kind, its size and how long it lasts (the stun, the EMP, the gas, the napalm, the
-// smoke; the others' blasts are found by their fire quads)
+// a grenade model's effect: its kind, its size and how long it lasts (the frag, the stun, the EMP, the gas, the
+// napalm, the smoke; the others' blasts are found by their fire quads alone)
 struct KindOf {
     uint32_t model;
     int kind;
     float radius, life;
 };
 constexpr KindOf kKinds[] = {
+    {0x1B, kFire, 200, kLife},    // MPGrenade: its fire quads' blast made bigger, with a blast wave
     {0xC7, kSonic, 320, 1.6f},    // MPStun
     {0xE3, kEmp, 300, 2.4f},      // MPMag
     {0xE5, kGas, 650, 12.0f},     // MPgas
@@ -260,17 +268,28 @@ void Frame() {
     {
         std::lock_guard lock(g_went_lock);
         for (const WentOff& w : g_went) {
-            for (const KindOf& k : kKinds)
-                if (k.kind == w.kind) {
-                    Blast b{};
-                    std::copy(w.c, w.c + 3, b.c);
-                    b.radius = k.radius;
-                    b.start = b.last = now;
-                    b.seed = std::fmod(std::fabs(b.c[0] * 0.0137f + b.c[2] * 0.0071f + b.c[1] * 0.0031f), 97.0f);
-                    b.kind = k.kind;
-                    b.life = k.life;
-                    add(b);
+            const KindOf& k = kKinds[w.k];
+            if (k.kind == kFire) {
+                // the frag: its fire quads may have been seen first and made its blast already; that one grows
+                Blast* had = nullptr;
+                for (Blast& b : g_blasts)
+                    if (b.kind == kFire && b.shock == 0 && now - b.start < 0.6f && Dist(b.c, w.c) < 400) had = &b;
+                if (had) {
+                    if (Tracing()) LOGR("world effect: frag blast of radius %.0f grown", had->radius);
+                    had->radius = std::max(had->radius * 1.5f, k.radius);
+                    had->shock = kFragShock;
+                    continue;
                 }
+            }
+            Blast b{};
+            std::copy(w.c, w.c + 3, b.c);
+            b.radius = k.radius;
+            b.start = b.last = now;
+            b.seed = std::fmod(std::fabs(b.c[0] * 0.0137f + b.c[2] * 0.0071f + b.c[1] * 0.0031f), 97.0f);
+            b.kind = k.kind;
+            b.life = k.life;
+            if (k.kind == kFire) b.shock = kFragShock;
+            add(b);
         }
         g_went.clear();
     }
@@ -461,7 +480,8 @@ void AddArcs(Streaks& st, const float c[3], float R, float t, float seed, float 
 }
 
 // the pass's floats: (blasts, streaks, 0, 0), then per blast (its middle in view space, radius), (age, seed, kind,
-// life), (a napalm fire's ellipse: its axis's level x and z, its half lengths, 0 before its flames are seen), nearest
+// life), (a napalm fire's ellipse: its axis's level x and z, its half lengths, 0 before its flames are seen; a fire's:
+// its blast wave's reach in ball radii, 0 for the plain ring), nearest
 // first, then from kStreakAt per streak (its ends on screen), (their distances, less a margin, its
 // width in pixels, its heat)
 uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
@@ -470,7 +490,7 @@ uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
     struct Seen {
         float v[3], radius, age, seed, dist, life;
         int kind;
-        float axis[2], ex, ez;
+        float axis[2], ex, ez, shock;
     };
     std::vector<Seen> seen;
     for (const Blast& b : g_blasts) {
@@ -482,7 +502,7 @@ uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
         s.dist = std::sqrt(s.v[0] * s.v[0] + s.v[1] * s.v[1] + s.v[2] * s.v[2]);
         s.kind = b.kind;
         s.life = b.life;
-        s.axis[0] = b.axis[0], s.axis[1] = b.axis[1], s.ex = b.ex, s.ez = b.ez;
+        s.axis[0] = b.axis[0], s.axis[1] = b.axis[1], s.ex = b.ex, s.ez = b.ez, s.shock = b.shock;
         if (s.age < b.life) seen.push_back(s);
     }
     if (seen.empty()) return 0;
@@ -493,6 +513,7 @@ uint32_t Fill(float* p, const float (*cam)[4], const float* view) {
         q[0] = seen[i].v[0], q[1] = seen[i].v[1], q[2] = seen[i].v[2], q[3] = seen[i].radius;
         q[4] = seen[i].age, q[5] = seen[i].seed, q[6] = float(seen[i].kind), q[7] = seen[i].life;
         q[8] = seen[i].axis[0], q[9] = seen[i].axis[1], q[10] = seen[i].ex, q[11] = seen[i].ez;
+        if (seen[i].kind == kFire) q[8] = seen[i].shock / seen[i].radius, q[9] = 0;
     }
     Streaks st(p + kStreakAt, cam, view);
     for (const Seen& b : seen) {
@@ -931,11 +952,50 @@ float4 effect(O i) : SV_Target {
         float nearby = saturate(R * 3 / max(tc, 1));
         if (kind == 0) {
             Shape sh = ShapeOf(R, t, life);
+            float big = bl[k * 3 + 2].x;
+            if (big > 0) {
+                // a frag's blast wave: a shell of shocked air racing out far past the fire, slowing as it goes, a
+                // strong lens round its outline, faintly pale where it is seen edge on, and a band of dust kicked up
+                // and lit where it sweeps over the surfaces
+                float rmax = R * big;
+                float rs = lerp(R * 0.3, rmax, 1 - exp(-t * 3.5));
+                float amp = exp(-t * 1.2) * smoothstep(0.0, 0.02, t) * (1 - smoothstep(1.0, 1.4, t));
+                float wd = 0.025 * R + 0.01 * rs;
+                float reach = saturate(rmax * 1.5 / max(tc, 1));
+                // a sharp front: the air piled up in a thin skin ahead, thinned out in a longer wake behind
+                // the lens is wider than the skin, so it bends a band of what lies behind, not a line of it
+                float b1 = (dclose - rs) / wd;
+                float wl = 0.05 * R + 0.06 * rs;
+                float bl = (dclose - rs) / wl;
+                float lens = bl > 0 ? bl * exp(-bl * bl * 2.0) * 1.6 : bl * exp(-bl * bl * 0.3) * 0.6;
+                if (tmax > tc - 0.15 * rs) {
+                    off += away / al * lens * amp * 0.035 * reach;
+                    add += float3(0.95, 0.95, 0.92) * exp(-b1 * b1 * 3.0) * amp * 0.05 * reach;  // its rim catching light
+                }
+                float xr = dclose / max(rs, 1);
+                float zr = sqrt(saturate(1 - xr * xr));
+                if (xr < 1 && length(c - o) > rs && tmax > tc - zr * rs) {  // its front in front of the scene
+                    float edge = xr * xr * xr * xr / max(zr, 0.08);
+                    add += float3(0.85, 0.84, 0.82) * min(edge, 8.0) * 0.02 * amp;
+                    off += away / al * min(edge, 8.0) * 0.012 * amp * reach;
+                }
+                if (!far) {
+                    float ds = (length(scene - c) - rs) / (wd * 1.6);
+                    float vis = amp * Seen(c, cuv, rs);
+                    float band = (ds > 0 ? exp(-ds * ds * 3.0) : exp(-ds * ds * 0.15)) * vis;  // sharp ahead, a trail
+                    float grit = 0.6 + 0.8 * vnoise(ToLevel(scene - c) / R * 3.0 + seed);
+                    add += float3(1.0, 0.82, 0.6) * band * grit * 0.3;
+                    float dg = (length(scene - c) - rs) / wl;
+                    off += away / al * dg * exp(-dg * dg) * vis * 0.03;
+                }
+            }
             if (tmax > tc - R) {
-                float rs = R * (0.4 + t * 10.0);
-                float band = (dclose - rs) / (0.45 * R);
-                float shock = exp(-band * band) * exp(-t * 4.0) * step(t, 0.7) * nearby;
-                off += away / al * band * shock * 0.02;  // a lens round the ring: in ahead of it, out behind
+                if (big <= 0) {
+                    float rs = R * (0.4 + t * 10.0);
+                    float band = (dclose - rs) / (0.45 * R);
+                    float shock = exp(-band * band) * exp(-t * 4.0) * step(t, 0.7) * nearby;
+                    off += away / al * band * shock * 0.02;  // a lens round the ring: in ahead of it, out behind
+                }
                 float3 hc = c + up * (sh.rise + sh.rb * 0.6);
                 float hd = length(hc - o - dir * dot(hc - o, dir)) / (sh.rb * 1.4);
                 float haze = saturate(1 - hd) * smoothstep(0.0, 0.1, t) * exp(-t * 0.6) * sh.fade;
@@ -958,14 +1018,15 @@ float4 effect(O i) : SV_Target {
                 if (ts <= 0) continue;
                 float rs = R * 2.4 * (1 - exp(-ts * 2.6));
                 float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
-                float b1 = (dclose - rs) / (0.1 * R + 0.08 * rs);
-                if (tmax > tc - 0.15 * rs) off += away / al * b1 * exp(-b1 * b1) * amp * 0.025 * nearby;
+                float b1 = (dclose - rs) / (0.12 * R + 0.1 * rs);
+                if (tmax > tc - 0.15 * rs) off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
                 if (!far) {
                     float ds = (length(scene - c) - rs) / (0.06 * R + 0.04 * rs);
                     float ring = exp(-ds * ds) * amp;
                     float vis = Seen(c, cuv, rs);
-                    add += float3(0.55, 0.45, 1.0) * ring * 0.35 * vis;
-                    off += away / al * ring * 0.003 * vis;
+                    add += float3(0.55, 0.45, 1.0) * ring * 0.1 * vis;
+                    float dg = (length(scene - c) - rs) / (0.12 * R + 0.1 * rs);
+                    off += away / al * dg * exp(-dg * dg) * amp * 0.02 * vis;
                 }
             }
             if (!far) flash += float3(0.75, 0.65, 1.0) * exp(-t * 7.0) * smoothstep(0.0, 0.02, t) * 4.0 * Lit(scene, nrm, c, R);
@@ -1095,7 +1156,7 @@ void explosions::GrenadeWentOff(uint32_t model, const float pos[3]) {
                 LOGR("world effect: grenade %#x went off at (%.0f %.0f %.0f), kind %d for %.1f s", model, pos[0], pos[1],
                      pos[2], k.kind, k.life);
             std::lock_guard lock(g_went_lock);
-            if (g_went.size() < 16) g_went.push_back({k.kind, {pos[0], pos[1], pos[2]}});
+            if (g_went.size() < 16) g_went.push_back({size_t(&k - kKinds), {pos[0], pos[1], pos[2]}});
         }
 }
 

@@ -1947,6 +1947,7 @@ private:
     ImageRef world_tmp_;  // g_world_effect's copy of the frame
     ImageRef world_vol_;  // its volume pass's result, half the frame's size
     ImageRef world_noise_;  // its noise (WorldEffect::noise), made once
+    VkFormat world_warm_fmt_ = VK_FORMAT_UNDEFINED;  // the frame format its pipelines were made for ahead of a blast
     ImageRef dof_tmp_[5];  // SmoothDepthOfField's: the frame's copy, the half size picture, near h and v, the gather
     FieldImage dof_table_;  // and FocusField's table
     // XBE_POST_TRACE: what the picture's draws did to the effects, logged in FinishFront when it changes
@@ -7501,6 +7502,14 @@ void VulkanBackend::ApplyWorldEffect() {
     p[32] = ShadingClock();
     const uint32_t n = std::min(e.fill(p + kHead, reinterpret_cast<const float (*)[4]>(cam_[0].data()), p),
                                 kWorldEffectFloats);
+    // the passes' pipelines made on the first picture they could be drawn over, not on the first blast's: a compile
+    // there stalls the frame it goes off on and skips the start of its short animation
+    constexpr VkFormat kVolume = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (world_warm_fmt_ != t->fmt) {
+        world_warm_fmt_ = t->fmt;
+        EnsurePassPipeline(e.hlsl, "volume", kVolume, -1);
+        EnsurePassPipeline(e.hlsl, "effect", t->fmt, -1);
+    }
     if (!n) return skip("nothing to draw");
     skip("drawn");
     if (!world_tmp_ || world_tmp_->w != t->w || world_tmp_->h != t->h || world_tmp_->format != t->fmt) {
@@ -7523,7 +7532,6 @@ void VulkanBackend::ApplyWorldEffect() {
     WriteRes(*t, true);
     t->drawn = true;
     // the volume at half the size (float, for the light past 1), then the frame drawn with it
-    constexpr VkFormat kVolume = VK_FORMAT_R16G16B16A16_SFLOAT;
     if (!world_vol_ || world_vol_->w != hw || world_vol_->h != hh) {
         if (world_vol_) Retire(world_vol_);
         world_vol_ = NewImage({.fmt = kVolume, .w = hw, .h = hh,
