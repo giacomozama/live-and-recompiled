@@ -174,6 +174,8 @@ std::unique_ptr<Backend> CreateVulkanBackend();
 std::unique_ptr<Backend> CreateOpenGLBackend();
 // the renderer to draw with: XBE_RENDERER, else the settings' (app::Settings::renderer); the window is made for it
 std::string RendererName();
+// the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK)
+void ForceRenderer(const std::string& name);
 #ifdef _WIN32
 std::unique_ptr<Backend> CreateD3D11Backend();
 #endif

@@ -860,6 +860,14 @@ std::vector<const char*> VulkanExtensions() {
     return names ? std::vector<const char*>(names, names + n) : std::vector<const char*>{};
 }
 
+void* VulkanLoaderProc() {
+#ifdef __APPLE__
+    return reinterpret_cast<void*>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+#else
+    return nullptr;
+#endif
+}
+
 bool VulkanSurface(void* instance, void* surface) {
     return g_window && SDL_Vulkan_CreateSurface(g_window, static_cast<VkInstance>(instance), nullptr,
                                                 static_cast<VkSurfaceKHR*>(surface));
@@ -995,6 +1003,21 @@ int Run(int argc, char** argv) {
     std::wstring title = app::kGame.title;
     if (app::Instance()) title += L" [" + std::to_wstring(app::Instance()) + L"]";
     const SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef __APPLE__
+    // Vulkan on macOS is MoltenVK: the copy beside the game (tools/build-macos.sh puts it there), else wherever the
+    // system finds one; without it the window is made for OpenGL
+    if (gpu::RendererName() == "vulkan") {
+        const std::filesystem::path molten = app::ExeDir() / "libMoltenVK.dylib";
+        std::error_code ec;
+        const bool beside = std::filesystem::exists(molten, ec);
+        if (!SDL_Vulkan_LoadLibrary(beside ? molten.string().c_str() : nullptr)) {
+            LOGW("SDL: no Vulkan library (%s): drawing with OpenGL", SDL_GetError());
+            gpu::ForceRenderer("opengl");
+        } else {
+            LOGR("Vulkan: %s", beside ? molten.string().c_str() : "the system's library");
+        }
+    }
+#endif
     // the OpenGL renderer's window is an OpenGL one (a window is made for one API): a GL 4.0 core context's
     // framebuffer, double buffered, no depth of its own (gpu/opengl.cpp draws into its own targets)
     if (gpu::RendererName() == "opengl") {

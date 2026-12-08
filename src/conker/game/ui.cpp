@@ -2479,10 +2479,13 @@ void Draw(double fps) {
                             Hint("hint_the_graphics_card_the_game");
                         }
                     }
-#ifndef __APPLE__  // macOS draws with OpenGL alone (gpu::RendererName)
                     {
                         // read once at launch (gpu::CreateBackend, the window made for it); D3D11 on Windows alone
-#if defined(_WIN32)
+#if defined(__APPLE__)
+                        // macOS: OpenGL, or Vulkan through MoltenVK ("moltenvk", gpu::RendererName)
+                        static const char* const kRenderers[] = {"opengl", "moltenvk"};
+                        constexpr const char* kRendererHint = nullptr;
+#elif defined(_WIN32)
                         static const char* const kRenderers[] = {"vulkan", "d3d11", "opengl"};
                         constexpr const char* kRendererHint = "hint_vulkan_is_the_default_direct3d_opengl";
 #else
@@ -2492,17 +2495,18 @@ void Draw(double fps) {
                         int renderer = 0;
                         for (int i = 0; i < int(std::size(kRenderers)); i++)
                             if (s.renderer == kRenderers[i]) renderer = i;
-#if defined(_WIN32)
+#if defined(__APPLE__)
+                        if (Segmented("renderer", &renderer, {"OpenGL", "Vulkan (MoltenVK)"}))
+#elif defined(_WIN32)
                         if (Segmented("renderer", &renderer, {"Vulkan", "Direct3D 11", "OpenGL"}))
 #else
                         if (Segmented("renderer", &renderer, {"Vulkan", "OpenGL"}))
 #endif
                             s.renderer = kRenderers[renderer];
-                        Hint(kRendererHint);
+                        if (kRendererHint) Hint(kRendererHint);
                         static const std::string start_renderer = s.renderer;
                         if (s.renderer != start_renderer) WarningCard("hint_restart_the_game_for_this");
                     }
-#endif
 
                 }
 

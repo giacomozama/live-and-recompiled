@@ -19,13 +19,17 @@ static std::atomic<bool> g_hdr_available{false};
 bool HdrAvailable() { return g_hdr_available.load(std::memory_order_relaxed); }
 void SetHdrAvailable(bool on) { g_hdr_available.store(on, std::memory_order_relaxed); }
 
+static std::string g_forced;
+void ForceRenderer(const std::string& name) { g_forced = name; }
+
 std::string RendererName() {
+    if (!g_forced.empty()) return g_forced;
     const char* override_name = diag::Env("XBE_RENDERER");
 #ifdef __APPLE__
-    // macOS: OpenGL 4.1. Vulkan there is MoltenVK, which has no geometry shaders (the Vulkan renderer needs them);
-    // XBE_RENDERER=vulkan still asks for it
+    // macOS: OpenGL 4.1 unless the settings pick Vulkan through MoltenVK ("moltenvk": the settings' default "vulkan"
+    // stays OpenGL here); XBE_RENDERER names either
     if (override_name && *override_name) return override_name;
-    return "opengl";
+    return app::Get().renderer == "moltenvk" ? "vulkan" : "opengl";
 #else
     return override_name && *override_name ? override_name : app::Get().renderer;
 #endif
