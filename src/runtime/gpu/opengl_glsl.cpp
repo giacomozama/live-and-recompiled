@@ -82,6 +82,19 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         c.set_common_options(o);
         const std::string suffix = std::string("_") + profile[0];
         const auto resources = c.get_shader_resources();
+        // what one stage hands the next named by its location, the same on both sides: a driver that links stages by
+        // name rather than by location (macOS's) otherwise finds the vertex stage's _entryPointOutput_uv apart from
+        // the pixel stage's i_uv. The vertex inputs and the pixel outputs keep theirs
+        auto by_location = [&](const spirv_cross::SmallVector<spirv_cross::Resource>& list) {
+            for (const auto& r : list)
+                if (c.has_decoration(r.id, spv::DecorationLocation) && !c.has_decoration(r.id, spv::DecorationPatch))
+                    c.set_name(r.id, "xbe_io" + std::to_string(c.get_decoration(r.id, spv::DecorationLocation)) +
+                                         (c.has_decoration(r.id, spv::DecorationComponent)
+                                              ? "_" + std::to_string(c.get_decoration(r.id, spv::DecorationComponent))
+                                              : std::string()));
+        };
+        if (stage != EShLangVertex) by_location(resources.stage_inputs);
+        if (stage != EShLangFragment) by_location(resources.stage_outputs);
         for (const auto& ub : resources.uniform_buffers) {
             std::string name = c.get_name(ub.base_type_id) + suffix;
             if (!pack420) name = "B" + std::to_string(c.get_decoration(ub.id, spv::DecorationBinding)) + "_" + name;
