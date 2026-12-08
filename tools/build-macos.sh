@@ -52,7 +52,9 @@ if [ ${#missing[@]} -gt 0 ]; then
     echo "missing: ${missing[*]} (brew install ${missing[*]})" >&2
     exit 1
 fi
-python3 -c 'import numpy, PIL' 2>/dev/null || {
+# the python3 that has numpy and Pillow is the one the build runs (CMake would take the newest it finds)
+PYTHON="$(command -v python3)"
+"$PYTHON" -c 'import numpy, PIL' 2>/dev/null || {
     echo "python3 lacks numpy or Pillow: python3 -m pip install --user numpy Pillow" >&2
     exit 1
 }
@@ -90,6 +92,7 @@ configure() {
         -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
         -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 ${SDK:+-DCMAKE_OSX_SYSROOT="$SDK"} \
         -DCMAKE_EXE_LINKER_FLAGS="$LLVM_LDFLAGS" \
+        -DPython3_EXECUTABLE="$PYTHON" \
         -DXBE_HOST_CHECK="$([ "$CHECK" = 1 ] && echo ON || echo OFF)" \
         -DXBE_DEBUG_FEATURES="$([ "$DEBUG" = 1 ] && echo ON || echo OFF)" >/dev/null
 }
