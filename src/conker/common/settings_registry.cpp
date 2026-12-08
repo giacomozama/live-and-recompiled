@@ -25,6 +25,7 @@
 #include "common/presets.h"
 #include "common/prompts.h"
 #include "common/explosions.h"
+#include "common/lasers.h"
 #include "common/reflection.h"
 #include "common/rope.h"
 #include "common/subtitles.h"
@@ -133,6 +134,7 @@ std::span<const app::Setting> Registry() {
         {"grass_fade", &grass::g_fade, false, {true, false, false, false}},  // distant grass fades out, else solid however far (hooks.cpp)
         {"dynamic_water", &water::g_dynamic, false, {false, true, true, true}},  // flowing, rippling water (water.cpp)
         {"modern_explosions", &explosions::g_on, false, kNo},  // blasts drawn by the runtime (explosions.cpp)
+        {"solid_lasers", &lasers::g_on, true, kNo},  // laser sights drawn as solid beams (lasers.cpp)
         {"floor_depth", &reflection::g_floor_depth, true, {false, true, true, true}},  // floors over reflections blur by their own depth (reflection.cpp)
         {"redrawn_hud", &hud_art::g_on, true, kNo},  // HUD art drawn from vector pictures (hud_art.cpp)
         {"texture_pack", &s.texture_pack, true, kNo},  // a texture pack's pictures drawn, where one is installed (gpu/texture_pack.h)

@@ -55,6 +55,7 @@
 #include "common/presets.h"
 #include "common/prompts.h"
 #include "common/explosions.h"
+#include "common/lasers.h"
 #include "common/reflection.h"
 #include "common/rope.h"
 #include "common/glow.h"
@@ -2991,6 +2992,8 @@ void Draw(double fps) {
                     Check("modern_explosions", &explosions::g_on);
                     ImGui::EndDisabled();
                     Hint(D3d11() ? NoVulkan() : "hint_explosions_drawn_as_fire", true);
+                    Check("solid_lasers", &lasers::g_on);
+                    Hint("hint_solid_lasers", true);
                     Check("floor_depth_of", &reflection::g_floor_depth);
                     Hint("hint_fixes_the_blur_on_shiny", true);
                     // the redrawn pictures are bound by the Vulkan renderer alone (gpu::Replacement)

@@ -8,6 +8,7 @@
 #include "common/gamepad.h"
 #include "common/grass.h"
 #include "common/keyboard.h"
+#include "common/lasers.h"
 #include "common/lighting.h"
 #include "common/link.h"
 #include "common/loading.h"
@@ -48,7 +49,8 @@ void Init() {
     reflection::Init();
     hud_art::Init();
     conker_colors::Apply();  // Conker's colours as the settings have them
-    explosions::Init();      // last: its entries go after those the shipped shader records name
+    explosions::Init();      // last two: their entries go after those the shipped shader records name
+    lasers::Init();
 }
 
 // the settings file's tables: each player's ([playerN]) and the models' fur looks ([fur_models])
