@@ -45,11 +45,11 @@
 //   swelling from its middle; in it a painted can lying on its side where the grenade went off, spun round on the
 //   floor by the short jet its glowing nozzle hisses out sideways (bending up into the air, its top trailing behind
 //   the turn), until some 5 s before the cloud is gone, when the spin runs down;
-// - the napalm (MPNapalm): a shallow boil of molten fire on the floors and a low sheet of flame over the ground the
-//   game's own flames cover (85-odd
-//   billboards of Level\Multiplayer\flames on stage 1, watched for their middles: the ellipse of their spread),
-//   dark smoke above, embers rising, heat shimmer and a flickering light round it, for as long as the game's flames
-//   burn (its first blast is the fire's, found by its quads);
+// - the napalm (MPNapalm): a glowing pool of red and orange molten blobs heaving over the floors, and a low
+//   sheet of flame over the ground the game's own flames cover (85-odd billboards of Level\Multiplayer\flames on
+//   stage 1, watched for their middles: the ellipse of their spread), dark smoke above, embers rising, heat shimmer
+//   and a flickering light round it, for as long as the game's flames burn (its first blast is the fire's, found by
+//   its quads);
 // - the smoke (MPSmoke): a tall thick grey cloud swelling from its middle over a few seconds, its can the same,
 //   lingering (the game's own puffs, the explosionSmoke quads, are left undrawn with the rest).
 // The gas's, the smoke's and the napalm's areas are outlined on the floor: a crisp line and a soft tint just inside
@@ -139,6 +139,7 @@ struct Blast {
     // (level x, z) and its half lengths along it and across
     float axis[2] = {1, 0};
     float ex = 0, ez = 0;
+    int fits = 0;  // frames its flames have been fitted, for the mean of its height
     // a frag grenade's fire: how far its blast wave reaches, in level units (0: the plain ring of the others)
     float shock = 0;
 };
@@ -211,7 +212,8 @@ void SeenFlames(const gpu::WatchedDraw& d) {
 }
 
 // a napalm fire's area from the flames round it: their middle and the ellipse that holds them (their spread's main
-// axes), eased in so it doesn't jump from frame to frame; its life held 1.5 s past the last frame they were seen
+// axes), eased in so it doesn't jump from frame to frame, its height a mean over the frames; its life held 1.5 s past
+// the last frame they were seen
 void ShapeNapalm(Blast& b, float now) {
     float m[3] = {}, lo = 1e9f;
     int n = 0;
@@ -247,12 +249,17 @@ void ShapeNapalm(Blast& b, float now) {
     if (b.ex <= 0) {
         std::copy(target, target + 3, b.c);
         b.ex = ex, b.ez = ez, b.axis[0] = u[0], b.axis[1] = u[1];
+        b.fits = 0;
     } else {
         // the axis's sign is free: keep the one nearer the last
         float v[2] = {u[0], u[1]};
         if (v[0] * b.axis[0] + v[1] * b.axis[1] < 0) v[0] = -v[0], v[1] = -v[1];
         constexpr float k = 0.15f;
-        for (int i = 0; i < 3; i++) b.c[i] += (target[i] - b.c[i]) * k;
+        b.c[0] += (target[0] - b.c[0]) * k, b.c[2] += (target[2] - b.c[2]) * k;
+        // the height a mean over the frames (the last two seconds' or so): the flames bob, and the pool's level,
+        // which stands on it, followed them up and down
+        b.fits = std::min(b.fits + 1, 120);
+        b.c[1] += (target[1] - b.c[1]) / float(b.fits + 1);
         b.ex += (ex - b.ex) * k, b.ez += (ez - b.ez) * k;
         b.axis[0] += (v[0] - b.axis[0]) * k, b.axis[1] += (v[1] - b.axis[1]) * k;
         const float l = std::hypot(b.axis[0], b.axis[1]);
@@ -589,7 +596,7 @@ O vs(uint id : SV_VertexID) {
 #define CLOUD_STEPS 16
 #define FLAME_STEPS 20  // the napalm's, through the slab its fire and smoke lie in
 #define PLUME_STEPS 14  // a gas or smoke canister's jet, over the part of the ray near it
-#define MAGMA_STEPS 10  // the molten pool's march through its slab (then five halvings)
+#define MAGMA_STEPS 6  // the molten pool's march through its slab, on its coarse surface (then four halvings)
 // value noise, one lattice cell a unit: read from the tiling noise volume (kNoiseCells cells across it)
 Texture3D nz : register(t3);
 SamplerState ws : register(s3);
@@ -1053,77 +1060,72 @@ float3 Sparks(float2 pix, float w) {
     return light;
 }
 
-float hash2(float2 c) { return frac(sin(dot(c, float2(127.1, 311.7))) * 43758.5453); }
-
-// three hash values of a cell, cheap (no sines): Dave Hoskins' hash32
-float3 hash32(float2 p) {
-    float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yxz + 33.33);
-    return frac((p3.xxy + p3.yzz) * p3.zyx);
+// 2D Perlin (gradient) noise: at each lattice corner two random gradients from one cheap sineless hash (Dave
+// Hoskins' hash42; the first normalized), blended by the quintic fade. Perlin2 gives two noises from the one lookup
+// (the pool's warp), Perlin one, its gradients turned by rot (as the time goes, so the noise churns in place)
+float4 Grad4(float2 c) {
+    float4 p4 = frac(c.xyxy * float4(0.1031, 0.1030, 0.0973, 0.1099));
+    p4 += dot(p4, p4.wzxy + 33.33);
+    float4 g = frac((p4.xxyz + p4.yzzw) * p4.zywx) * 2 - 1;
+    return float4(g.xy * rsqrt(dot(g.xy, g.xy) + 1e-4), g.zw);
+}
+float2 Perlin2(float2 p) {
+    float2 i = floor(p), f = p - i;
+    float2 u = f * f * f * (f * (f * 6 - 15) + 10);
+    float4 ga = Grad4(i), gb = Grad4(i + float2(1, 0)), gc = Grad4(i + float2(0, 1)), gd = Grad4(i + 1);
+    float2 fb = f - float2(1, 0), fc = f - float2(0, 1), fd = f - 1;
+    // each noise a gradient's and a value's at each corner (the second's gradient the first's turned a right angle),
+    // so the two are not both naught at the corners, which pinched the warp on a grid
+    float2 a = float2(dot(ga.xy, f), dot(float2(-ga.y, ga.x), f)) + ga.zw * 0.5;
+    float2 b = float2(dot(gb.xy, fb), dot(float2(-gb.y, gb.x), fb)) + gb.zw * 0.5;
+    float2 c = float2(dot(gc.xy, fc), dot(float2(-gc.y, gc.x), fc)) + gc.zw * 0.5;
+    float2 d = float2(dot(gd.xy, fd), dot(float2(-gd.y, gd.x), fd)) + gd.zw * 0.5;
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+float Perlin(float2 p, float2x2 rot) {
+    float2 i = floor(p), f = p - i;
+    float2 u = f * f * f * (f * (f * 6 - 15) + 10);
+    float a = dot(mul(rot, Grad4(i).xy), f), b = dot(mul(rot, Grad4(i + float2(1, 0)).xy), f - float2(1, 0));
+    float c = dot(mul(rot, Grad4(i + float2(0, 1)).xy), f - float2(0, 1)), d = dot(mul(rot, Grad4(i + 1).xy), f - 1);
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
 }
 
-// a layer of the napalm's bubbles, one to a cell of size S: each swells as a dome (its height in level units, about
-// as tall as it is wide) over its period and bursts, leaving a ring that spreads and fades and a little crater, then again
-void Bubbles(float2 p, float t, float seed, float S, float pmin, float pspan, float rmin, float rspan,
-             inout float dome, inout float burst) {
-    float2 c0 = floor(p / S - 0.5);
-    for (int k = 0; k < 4; k++) {
-        float2 cell = c0 + float2(k & 1, k >> 1);
-        float3 a = hash32(cell + seed), j = hash32(cell + seed + 17.3);
-        float period = pmin + pspan * a.x;
-        float ph = frac(t / period + a.y);
-        float2 ctr = (cell + 0.5 + (j.xy - 0.5) * 0.4) * S;
-        float rmax = rmin + rspan * a.z;
-        float d = length(p - ctr);
-        if (ph < 0.8) {
-            float r = rmax * sqrt(ph / 0.8);
-            float x = d / max(r, 0.5);
-            if (x < 1) dome = max(dome, pow(1 - x * x, 1.2) * r * 0.95);  // a blister, its foot easing into the rest
-        } else {
-            float pb = (ph - 0.8) / 0.2;
-            burst = max(burst, exp(-pow((d - rmax * (1 + pb * 0.5)) / 0.9, 2)) * (1 - pb) * (1 - pb));
-        }
-    }
-}
-
-// the napalm's molten ground at p (level x, z): its height over the floor in level units and how hot it glows:
-// molten rock heaving in slow swells (the boil's noise, through time), thin darker skins cooling on it here and there,
-// and bubbles everywhere, two layers of them (small and quick, large and slower) doming up and bursting
-// (shade: work out hot too, which the march leaves for the point it hits)
-// (coarse: the swells and the large bubbles alone, for the march to find where the ray nears the surface)
+// the napalm's molten pool at p (level x, z): its height over the floor in level units, its mean level held, and
+// how hot it glows (0 red, 1 orange). Big soft blobs of Perlin noise heaving up and down: the pool's coordinates
+// warped by a pair of noises drifting, the blobs' own noise's gradients turning as time goes, so they swell, sink,
+// stretch and merge in place rather than slide; a second, smaller octave for lumps on them, left out for the march
+// (coarse). Hot follows height (shade: work out hot too)
+#define MAGMA_LEVEL 12.0
+#define MAGMA_AMP 8.0
+#define MAGMA_FLOW 10.0  // how fast its blobs churn
 float MagmaH(float2 p, float t, float seed, bool shade, bool coarse, out float hot) {
-    float b1 = vnoise(float3(p * 0.03, t * 0.7) + seed);
-    float b2 = vnoise(float3(p * 0.07, t * 1.4) + seed + 5.0);
-    float dome = 0, burst = 0;
-    if (!coarse) Bubbles(p, t, seed, 13.0, 0.5, 0.8, 2.0, 2.5, dome, burst);
-    Bubbles(p, t, seed + 21.0, 31.0, 1.0, 1.4, 4.0, 5.5, dome, burst);
+    t *= MAGMA_FLOW;
+    float2 q = p * 0.011 + seed;
+    float2 qw = q + Perlin2(q * 0.7 + float2(t * 0.08, t * 0.06)) * 1.6;
+    float sa, ca;
+    sincos(t * 0.12, sa, ca);
+    float2x2 rot = float2x2(ca, -sa, sa, ca);
+    float h = Perlin(qw + float2(-t * 0.03, t * 0.02), rot) * 0.75;
+    if (!coarse) h += Perlin(qw * 2.3 + float2(t * 0.07, -t * 0.06) + 9.1, transpose(rot)) * 0.25;
     hot = 0;
-    if (shade) {
-        float skin = smoothstep(0.58, 0.78, vnoise(float3(p * 0.04, t * 0.25) + seed + 9.0)) * 0.55;
-        hot = saturate(0.55 + (b1 - 0.5) * 0.5 + (b2 - 0.5) * 0.3 - skin * saturate(1 - dome * 0.3) + dome * 0.03
-                       + burst * 0.3);
-    }
-    return max(9.0 + (b1 - 0.5) * 10.0 + (b2 - 0.5) * 4.0 + dome - burst * 1.5, 0);
+    if (shade) hot = smoothstep(-0.2, 0.3, h);
+    return max(MAGMA_LEVEL + h * 2.0 * MAGMA_AMP, 1.0);
 }
 
-// the pool's surface height (level y) at p: the molten ground over the floor within its ellipse, sinking to the floor
-// toward the rim (w, 1 inside, 0 past the rim) and as the fire dies
-float MagmaSurf(float2 p, float2 mid, float2 u, float2 en, float base, float fade, float t, float seed, bool shade,
-                bool coarse, out float hot, out float w) {
+// the pool's surface height (level y) at p: over the floor (base) within its ellipse, rounding down to the floor at
+// its rim (w, 1 inside, 0 past the rim); never below the floor
+float MagmaSurf(float2 p, float2 mid, float2 u, float2 en, float base, float t, float seed, bool shade, bool coarse,
+                out float hot, out float w) {
     float2 d2 = p - mid;
     float rim = 1 - length(float2(dot(d2, u), dot(d2, float2(-u.y, u.x))) / en);
-    w = saturate(rim * 9) * fade;
+    w = saturate(rim * 9);
     hot = 0;
-    if (w <= 0) return base - 3;
-    return base - 3 * (1 - w) + MagmaH(p, t, seed, shade, coarse, hot) * w;
+    if (w <= 0) return base - 1e4;
+    return base + MagmaH(p, t, seed, shade, coarse, hot) * sqrt(w);
 }
 
-// molten rock's colour by heat: a dull red skin, deep orange, orange, gold
-float3 MagmaColor(float hot) {
-    float3 c = lerp(float3(0.38, 0.08, 0.02), float3(0.95, 0.28, 0.03), smoothstep(0.0, 0.45, hot));
-    c = lerp(c, float3(1.0, 0.52, 0.08), smoothstep(0.4, 0.7, hot));
-    return lerp(c, float3(1.0, 0.8, 0.35), smoothstep(0.7, 1.0, hot));
-}
+// molten rock's glow by heat: red, orange
+float3 MagmaColor(float hot) { return lerp(float3(0.7, 0.06, 0.01), float3(1.0, 0.45, 0.04), hot); }
 
 // whether a blast at c (view space, on screen at cuv) is in sight, not behind a wall: the depth buffer there reaches
 // to within r of it, or it is off the screen (taken as seen); for the rings and crackles it draws on the surfaces it
@@ -1372,10 +1374,11 @@ float4 effect(O i) : SV_Target {
                                float3(1.0, 0.45, 0.1), fade);
             }
             if (!far) flash += float3(1.0, 0.5, 0.18) * fade * flick * 0.8 * Lit(scene, nrm, c + up * 60.0, max(rp, R) * 0.8);
-            // the ground it burns on: a pool of molten fire within its ellipse, a height field over the floor
-            // (MagmaH) that each ray is marched through: where it meets the surface before the scene the lava is
-            // drawn there, standing up in swells and domes, hiding what lies behind and swallowing the feet of
-            // whatever stands in it, shaded by its own slopes, a molten sheen where it mirrors the glow above
+            // the ground it burns on: a glowing pool of molten fire within its ellipse, a height field standing over
+            // the floor (MagmaSurf) that each ray is marched through: where it meets the surface before the scene the
+            // pool is drawn there, hiding what lies behind and swallowing the feet of whatever stands in it, its
+            // ripples shading it, a molten sheen where they mirror the glow above; where the floor stands higher than
+            // the pool's surface, the pool is drawn on the floor itself, so it is never lost under it
             {
                 float3 T = float3(cam[0].w, cam[1].w, cam[2].w);
                 float3 lc = ToLevel(c - T);
@@ -1385,22 +1388,24 @@ float4 effect(O i) : SV_Target {
                 float3 Ol = ToLevel(o - T), dl = normalize(ToLevel(dir));
                 if (abs(dl.y) < 1e-4) dl.y = -1e-4;
                 float tsc = far ? 1e9 : dot(ToLevel(scene - T) - Ol, dl);
-                const float A = 25.0;  // the slab the surface lies in, over the floor (MagmaH tops out near 25)
-                float ta = (base + A - Ol.y) / dl.y, tb = (base - 3 - Ol.y) / dl.y;
+                const float A = MAGMA_LEVEL + MAGMA_AMP + 1.0;  // the slab the surface lies in, over the floor
+                float ta = (base + A - Ol.y) / dl.y, tb = (base - 1 - Ol.y) / dl.y;
                 float t0 = max(min(ta, tb), 0), t1 = min(max(ta, tb), tsc);
                 // the ray's nearest pass by the pool's middle, to leave out the rays that miss it
                 float tm = clamp(dot(lc.xz - Ol.xz, dl.xz) / max(dot(dl.xz, dl.xz), 1e-6), t0, t1);
                 float2 dm = Ol.xz + dl.xz * tm - lc.xz;
                 float reach = max(en.x, en.y) + length(dl.xz) * (t1 - t0);
+                float hot = 0, wr = 0;
+                bool hit = false;
+                float3 P = 0;
                 if (t1 > t0 && dot(dm, dm) < reach * reach) {
                     float dt = (t1 - t0) / MAGMA_STEPS;
                     float dith = frac(52.9829189 * frac(dot(i.p.xy, float2(0.06711056, 0.00583715))));
-                    float lo = t0, hi = t1, hot = 0, wr = 0;
-                    bool hit = false;
+                    float lo = t0, hi = t1;
                     for (int st = 0; st <= MAGMA_STEPS; st++) {
                         float tt = min(t0 + (st + (st < MAGMA_STEPS ? dith : 0)) * dt, t1);
-                        float3 P = Ol + dl * tt;
-                        if (P.y < MagmaSurf(P.xz, lc.xz, u, en, base, fade, t, seed, false, true, hot, wr)) {
+                        float3 Q = Ol + dl * tt;
+                        if (Q.y < MagmaSurf(Q.xz, lc.xz, u, en, base, t, seed, false, true, hot, wr)) {
                             hi = tt;
                             hit = true;
                             break;
@@ -1408,30 +1413,37 @@ float4 effect(O i) : SV_Target {
                         lo = tt;
                     }
                     if (hit) {
-                        // the coarse surface crossed between lo and hi; the small bubbles may stand above it a step
-                        // earlier: refine over the step before too
+                        // the coarse surface crossed between lo and hi; the lumps may stand above it a step earlier
                         lo = max(lo - dt, t0);
-                        for (int r = 0; r < 5; r++) {
+                        for (int r = 0; r < 4; r++) {
                             float tt = (lo + hi) * 0.5;
-                            float3 P = Ol + dl * tt;
-                            if (P.y < MagmaSurf(P.xz, lc.xz, u, en, base, fade, t, seed, false, false, hot, wr)) hi = tt;
+                            float3 Q = Ol + dl * tt;
+                            if (Q.y < MagmaSurf(Q.xz, lc.xz, u, en, base, t, seed, false, false, hot, wr)) hi = tt;
                             else lo = tt;
                         }
-                        float3 P = Ol + dl * hi;
-                        float h0 = MagmaSurf(P.xz, lc.xz, u, en, base, fade, t, seed, true, false, hot, wr), hx, wx;
-                        float sx = MagmaSurf(P.xz + float2(1.5, 0), lc.xz, u, en, base, fade, t, seed, false, false, hx, wx);
-                        float sz = MagmaSurf(P.xz + float2(0, 1.5), lc.xz, u, en, base, fade, t, seed, false, false, hx, wx);
-                        float3 nm = normalize(float3(-(sx - h0) / 1.5, 1, -(sz - h0) / 1.5));
-                        float diff = saturate(dot(nm, normalize(float3(0.3, 1.0, 0.2))));
-                        float sheen = pow(saturate(dot(reflect(dl, nm), float3(0, 1, 0))), 24);
-                        float hollow = saturate(0.55 + (h0 - base) / A * 0.9);  // darker down in the hollows
-                        hot *= 0.9 + 0.1 * flick;
-                        float cover = saturate(wr * 1.5);
-                        if (cover > lava_cover) {
-                            lava_cover = cover;
-                            lava_crust = MagmaColor(hot) * (0.55 + 0.3 * hot) * (0.6 + 0.5 * diff) * lerp(1.0, hollow, 0.5)
-                                         + float3(1.0, 0.75, 0.4) * sheen * 0.3;
-                        }
+                        P = Ol + dl * hi;
+                    }
+                }
+                if (!hit && !far) {
+                    // the floor above the pool's surface: drawn on it
+                    float3 S = ToLevel(scene - T);
+                    float hs = MagmaSurf(S.xz, lc.xz, u, en, base, t, seed, false, false, hot, wr);
+                    if (wr > 0 && S.y >= hs - 0.5 && S.y < base + 40.0) {
+                        hit = true;
+                        P = float3(S.x, hs, S.z);
+                    }
+                }
+                if (hit) {
+                    float h0 = MagmaSurf(P.xz, lc.xz, u, en, base, t, seed, true, false, hot, wr), hx, wx;
+                    float sx = MagmaSurf(P.xz + float2(1.5, 0), lc.xz, u, en, base, t, seed, false, false, hx, wx);
+                    float sz = MagmaSurf(P.xz + float2(0, 1.5), lc.xz, u, en, base, t, seed, false, false, hx, wx);
+                    float3 nm = normalize(float3(-(sx - h0) / 1.5, 1, -(sz - h0) / 1.5));
+                    float diff = saturate(dot(nm, normalize(float3(0.3, 1.0, 0.2))));
+                    float sheen = pow(saturate(dot(reflect(dl, nm), float3(0, 1, 0))), 16);
+                    float cover = saturate(wr * 1.5) * fade;
+                    if (cover > lava_cover) {
+                        lava_cover = cover;
+                        lava_crust = MagmaColor(hot) * (0.75 + 0.35 * diff) + float3(1.0, 0.6, 0.2) * sheen * 0.2;
                     }
                 }
             }
