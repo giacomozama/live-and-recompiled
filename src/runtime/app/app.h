@@ -473,7 +473,14 @@ inline bool PastRefresh(const Settings& s) {
 // vsync forced on: with frame generation (120 FPS and up), whose pictures without it went up unevenly or not at all
 // depending on the driver and compositor (Wayland: one in two passed over, immediate or mailbox, tearing or not), and
 // past the monitor's refresh; Vsync, the swap chain's: the setting or that
-inline bool VsyncForced(const Settings& s) { return s.frame_generation > 1 || PastRefresh(s); }
-inline bool Vsync(const Settings& s) { return s.vsync || VsyncForced(s); }
+// DLSS frame generation is on (VulkanBackend::UpdateFrameGen): Streamline presents its own pictures and, on Vulkan, only
+// does without V-Sync, so the swap chain has none then, whatever the setting
+inline std::atomic<bool> g_dlssg_running{false};
+inline bool VsyncForced(const Settings& s) {
+    return !g_dlssg_running.load(std::memory_order_relaxed) && (s.frame_generation > 1 || PastRefresh(s));
+}
+inline bool Vsync(const Settings& s) {
+    return !g_dlssg_running.load(std::memory_order_relaxed) && (s.vsync || VsyncForced(s));
+}
 
 }  // namespace app

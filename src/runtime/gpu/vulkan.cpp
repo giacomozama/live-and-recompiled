@@ -24,6 +24,7 @@
 #include <glslang/Public/ShaderLang.h>
 
 #include "gpu/dlss.h"
+#include "gpu/streamline.h"
 #include "gpu/dxgi_formats.h"
 #include "gpu/fsr3.h"
 #include "gpu/fsr3_fg.h"
@@ -996,9 +997,10 @@ public:
     void Show() override;
     // adaptive frame interpolation (AutoInterp) may show fewer than the swap chain was made for
     // the pictures the frame's draws are drawn again for: one with FSR 3's frame generation (fg_on_), which makes the
-    // picture between from the frame's own and the one before (FrameGenerate)
+    // picture between from the frame's own and the one before (FrameGenerate), and with DLSS's (dg_on_), which Streamline
+    // does at the present
     uint32_t Pictures() override {
-        return cap_ || !swap_ || minimised_ || fg_on_ ? 1 : std::clamp(interp_pics_, 1u, swap_gen_);
+        return cap_ || !swap_ || minimised_ || fg_on_ || dg_on_ ? 1 : std::clamp(interp_pics_, 1u, swap_gen_);
     }
     uint32_t PictureTimes(float* t, float& step) override;
     double InStep();
@@ -1233,7 +1235,7 @@ private:
             const char* e = diag::Env("XBE_MOTION");
             return e && *e == '0';
         }();
-        return !off && (MotionWanted() || upscale_ || fg_on_);
+        return !off && (MotionWanted() || upscale_ || fg_on_ || dg_on_);
     }
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
@@ -1405,7 +1407,7 @@ private:
     void CountShown(uint32_t queued) {
         const uint32_t n = PresentCounted() ? pw_.shown.exchange(0) : queued;
         pics_seen_ += n;
-        CountFps(n);
+        CountFps(dg_gen_ ? n * 2 : n);  // DLSS-G shows a second picture for each of the game's
     }
     // the pictures queued to the window (Show, ShowHeld, Redisplay) and those seen (CountShown: on time, or with vsync
     // the display's), for adaptive fur shading: frame generation's pictures missing the screen are frames missed too
@@ -2257,6 +2259,13 @@ private:
     // (UpdateFrameGen), its pictures the frame's own and the one before (fg_prev_, a copy of what the frame before
     // showed), the picture between in fg_out_; fg_made_ the sizes it was made for (render, display) and fg_reset_ no
     // picture before this one
+    // DLSS's frame generation (Streamline, gpu/streamline.h; app::Settings::frame_generator "dlss", frame_generation 2):
+    // Streamline loaded when the game started (it is the Vulkan loader), the frames it takes tagged with their depth and
+    // motion (DlssgFrame) and presented once, two shown for each; dg_reset_: no frame before this one to work from
+    bool dg_started_ = false, dg_on_ = false, dg_reset_ = true, dg_failed_ = false;
+    bool dg_gen_ = false;  // the frame being shown had DLSS-G make a picture between (the FPS counter counts both)
+    uint32_t dg_frames_ = 0, dg_worked_ = 0, dg_bad_ = 0;  // since the last check: frames, those DLSS-G was given, checks failed in a row
+    void DlssgFrame(const std::vector<uint32_t>& slots);
     std::unique_ptr<fsr3::FrameGenerator> fg_;
     bool fg_on_ = false, fg_ready_ = false, fg_reset_ = true, fg_failed_ = false;
     ImageRef fg_prev_, fg_out_, fg_mix_;
@@ -2466,6 +2475,8 @@ VulkanBackend::~VulkanBackend() {
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
     fsr3_.reset();
     fg_.reset();
+    app::g_dlssg_running = false;
+    streamline::Shutdown();  // before the device and instance go
     if (ui_) ImGui_ImplVulkan_Shutdown();
     if (cap_) fclose(cap_);
     // every image and buffer before the allocator
@@ -2533,7 +2544,17 @@ VulkanBackend::~VulkanBackend() {
 
 // XBE_VULKAN_DEBUG: the validation layer, its messages in the log
 bool VulkanBackend::CreateInstance() {
-    if (volkInitialize() != VK_SUCCESS) {
+    // DLSS frame generation chosen: Streamline is the Vulkan loader, through which it sees the instance, device and
+    // swap chain (a restart takes it up or lets it go). Without it, the system's
+    if (app::Get().frame_generator == "dlss" && streamline::Available()) {
+        std::error_code ec;
+        const std::filesystem::path data = app::StateDir() / "streamline";
+        std::filesystem::create_directories(data, ec);
+        dg_started_ = streamline::Start(app::ExeDir(), data, [](const char* line) { LOGR("%s", line); });
+    }
+    if (dg_started_) {
+        volkInitializeCustom(streamline::InstanceProcAddr());
+    } else if (volkInitialize() != VK_SUCCESS) {
         LOGE("vulkan: no Vulkan loader");
         return false;
     }
@@ -2904,6 +2925,8 @@ bool VulkanBackend::CreateDevice() {
             present_wait_ = id_have.presentId && wait_have.presentWait && !(e && *e == '0');
         }
     }
+    // Streamline presents for the game, with present ids it doesn't pass on
+    if (present_wait_ && streamline::Started()) present_wait_ = false;
     if (present_wait_) {
         pid.presentId = VK_TRUE;
         pwait.presentWait = VK_TRUE;
@@ -2976,6 +2999,8 @@ bool VulkanBackend::CreateDevice() {
     g_fsr3_state = fsr3_ ? 1 : 0;
     fg_ = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
     g_fsr3_fg_state = fg_ ? 1 : 0;
+    // DLSS's frame generation: the GPU must run it; without Streamline loaded the menu says a restart does it
+    g_dlssg_state = streamline::Started() ? (streamline::Attach(inst_, phys_, dev_) ? 1 : 2) : streamline::Available() ? 3 : 0;
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
@@ -9130,6 +9155,84 @@ void VulkanBackend::UpdateFrameGen() {
         fg_reset_ = true;  // no picture before the first
         LOGI("frame generation: %s", want ? "FSR 3" : "the game's");
     }
+    // DLSS's: Streamline took the device, and the swap chain is made without V-Sync once it runs (app::Vsync)
+    const bool dlss_g = set.frame_generator == "dlss" && set.frame_generation == 2 && streamline::Ready() && swap_ &&
+                        !minimised_ && !cap_ && !dg_failed_;
+    if (dlss_g != dg_on_) {
+        dg_on_ = dlss_g;
+        if (!dlss_g) dg_gen_ = false;
+        dg_reset_ = true;
+        app::g_dlssg_running = dlss_g;
+        if (!dlss_g) streamline::Disable();
+        else {
+            const streamline::Info info = streamline::Describe();
+            LOGR("frame generation: DLSS (driver %s, up to %u pictures between, V-Sync off%s)", info.driver, info.max_generated,
+                 info.vsync_off_required ? " as it asks" : "");
+        }
+        if (dlss_g) LOGR("frame generation: the swap chain is made again without V-Sync");
+    }
+}
+
+// DLSS-G's inputs for this frame, tagged into the frame's commands: the picture's depth and motion at the render size
+// and the camera (Fsr3Camera's: the game's projection), and whether it works on this frame at all. A frame with no 3D
+// (the frontend's menus, a load) is shown alone, and the next one starts afresh
+void VulkanBackend::DlssgFrame(const std::vector<uint32_t>& slots) {
+    if (slots.empty()) return;
+    const MotionSlot& m = motion_[slots[0] % kMaxGen];
+    const bool moved = m.drawn == presents_ + 1 && m.velocity && m.depth && m.velocity->w == m.depth->w &&
+                       m.velocity->h == m.depth->h;
+    streamline::Image depth, motion;
+    streamline::Constants c;
+    if (moved) {
+        Transition(*m.depth, kRead);
+        Transition(*m.velocity, kRead);
+        Barrier();
+        auto fill = [&](streamline::Image& out, Image& im, VkImageView view, VkImageUsageFlags usage) {
+            VmaAllocationInfo info{};
+            if (im.alloc) vmaGetAllocationInfo(vma_, im.alloc, &info);
+            out.image = im.image;
+            out.memory = info.deviceMemory;
+            out.view = view;
+            out.format = im.format;
+            out.usage = usage;
+            out.layout = kRead;
+            out.width = im.w;
+            out.height = im.h;
+        };
+        fill(depth, *m.depth, m.depth->Sampled(),
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        fill(motion, *m.velocity, m.velocity->view,
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        // the game's projection (Fsr3Camera): depth = A + B / w, a view's half width and height at w = 1 are x and y
+        fsr3::Evaluate cam;
+        cam.color = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_FORMAT_UNDEFINED, VK_IMAGE_ASPECT_COLOR_BIT, m.depth->w, m.depth->h};
+        Fsr3Camera(cam, slots[0]);
+        const float A = cam.depth_to_view[0], B = cam.depth_to_view[1], x = cam.depth_to_view[2], y = cam.depth_to_view[3];
+        float n = 1.0f, f = 10000.0f;
+        if (std::fabs(A) > 1e-9f && A < 1.0f && B != 0) {
+            n = std::fabs(-B / A);        // depth 0
+            f = std::fabs(B / (1.0f - A));  // depth 1
+            if (!(f > n * 1.01f)) f = n * 1000.0f;
+        }
+        const float a = 1.0f / std::max(x, 1e-6f), b = 1.0f / std::max(y, 1e-6f);
+        const float cz = f / (f - n), d = -n * f / (f - n);
+        const float proj[16] = {a, 0, 0, 0, 0, b, 0, 0, 0, 0, cz, 1, 0, 0, d, 0};
+        const float inv[16] = {1 / a, 0, 0, 0, 0, 1 / b, 0, 0, 0, 0, 0, 1 / d, 0, 0, 1, -cz / d};
+        std::copy_n(proj, 16, c.view_to_clip);
+        std::copy_n(inv, 16, c.clip_to_view);
+        c.near_plane = n;
+        c.far_plane = f;
+        c.fov_y = 2.0f * std::atan(y);
+        c.aspect = x / std::max(y, 1e-6f);
+        c.reset = dg_reset_;
+        EndRendering();
+    }
+    const bool ok = streamline::Frame(cmd_, moved, depth, motion, c);
+    ForgetDrawCmd();
+    dg_reset_ = !(moved && ok);  // after a frame DLSS-G didn't work on, the next has none before it
+    dg_gen_ = moved && ok;
+    if (dg_gen_) dg_worked_++;
 }
 
 // the generator made for these sizes, made again (the device idle) when they change; false when it can't be
@@ -11019,6 +11122,7 @@ void VulkanBackend::ResizeSwap() {
                     : app::Get().hdr != swap_hdr_want_          ? "HDR setting"
                                                                 : "vsync or frame generation";
     }
+    if (dg_on_) streamline::Disable();  // DLSS-G off before the swap chain goes (a resize with it on can deadlock)
     Flush();
     vkDeviceWaitIdle(dev_);
     if (!CreateSwapChain()) LOG_FIRST(4, "vulkan: the swap chain could not be made again");
@@ -11672,7 +11776,11 @@ void VulkanBackend::QueuePresent(uint32_t bi) {
         id.pPresentIds = &next;
         pi.pNext = &id;
     }
+    // Streamline's markers around the present, which it makes twice
+    const bool marks = dg_on_;
+    if (marks) streamline::PresentStart();
     VkResult r = vkQueuePresentKHR(queue_, &pi);
+    if (marks) streamline::PresentEnd();
     if (next) {
         {
             std::lock_guard<std::mutex> g(pw_.lock);
@@ -12247,6 +12355,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (g_record_dump.exchange(false)) SaveRecorded();
     // frame generation: the pictures Keep and Between took, in turn, its own last; else the front buffer alone. With
     // their notes for XBE_INTERP_RECORD
+    if (dg_on_) streamline::BeginFrame(presents_);  // its token, Reflex's sleep and markers
     std::vector<VkImageView> pictures;
     std::vector<Image*> sources;
     std::vector<std::string> notes;
@@ -12294,6 +12403,7 @@ void VulkanBackend::Present(const Surface& front) {
     perf_t = PerfClock::now();
     bool fg_made = false;
     if (fg_on_ && !MotionView() && sources.size() == 1) fg_made = FrameGenerate(shows, masks, copies, sources, slots);
+    if (dg_on_ && !MotionView() && sources.size() == 1) DlssgFrame(slots);
     if (fg_made) {
         pictures.insert(pictures.begin(), VK_NULL_HANDLE);
         notes.insert(notes.begin(), "FSR 3's picture between");
@@ -12328,6 +12438,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (ramp_dirty_) UploadGammaRamp();
     perf_t = PerfClock::now();
     Submit(false);
+    if (dg_on_) streamline::RenderSubmitted();
     trace_main_ = fence_value_;
     trace_images_.clear();
     g_perf.p_submit += PerfLap(perf_t);
@@ -12383,6 +12494,28 @@ void VulkanBackend::Present(const Surface& front) {
         g_perf.swap += PerfMs(perf_swap);
     }
 
+    // DLSS-G's own account every two seconds or so: the pictures it showed against the frames it was given. Three
+    // checks in a row with a single picture (its feature failed to make, or its kernels did), it is given up for the run and the
+    // game's own drawing takes over, instead of 60 FPS with nothing between
+    if (dg_on_ && ++dg_frames_ >= 120) {
+        const streamline::State st = streamline::Poll();
+        static uint32_t told = ~0u;
+        if (st.ok && (st.status != 0 || told != st.status))
+            LOGR("DLSS frame generation: status %u (%s), its last present showed %u picture(s), %u frames since the check (%u given to it)", st.status,
+                 st.status == 0 ? "working" : "see the Streamline log beside the saves", st.presented, dg_frames_, dg_worked_);
+        told = st.ok ? st.status : told;
+        // (what it reports is the pictures its last present showed: 2 for a frame it made one between for, else 1)
+        const bool short_of = st.ok && dg_worked_ >= 90 && st.presented < 2;
+        dg_bad_ = short_of ? dg_bad_ + 1 : 0;
+        if (dg_bad_ >= 3) {
+            dg_failed_ = true;
+            g_dlssg_state = 2;
+            LOGR("DLSS frame generation: its last present showed %u picture(s) three checks in a row, it isn't making the "
+                 "ones between (the Streamline log has why): back to the game's own drawing",
+                 st.presented);
+        }
+        dg_frames_ = dg_worked_ = 0;
+    }
     presents_++;
     presents_seen_.store(presents_);
     frame_++;

@@ -80,6 +80,7 @@ execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgu
 # the DLSS module, a library of its own beside the game (Zig builds)
 if(XBE_ZIG_TARGET)
     include(${CMAKE_CURRENT_LIST_DIR}/Dlss.cmake)
+    include(${CMAKE_CURRENT_LIST_DIR}/Streamline.cmake)  # Windows only: DLSS frame generation
 endif()
 
 # Codegen runs on the host. By default it is this build's own xbe_recomp, which works when the target runs here
@@ -317,12 +318,21 @@ extern const size_t kSourceCount = sizeof(kSources) / sizeof(kSources[0]);
 list(APPEND XBE_RUNTIME_SOURCES ${XBE_FFX_SOURCES})
 # SDL's headers go to the code that uses it alone (it is linked LINK_ONLY), so the generated sources' compile line stays
 # the same
-set_source_files_properties(${XBE_SDL_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+# (and Vulkan's: the window surface through Streamline, gpu/streamline.h)
+set_source_files_properties(${XBE_SDL_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include;${vulkan_headers_SOURCE_DIR}/include")
 # Vulkan's and glslang's the same way, to the renderer and ImGui's backend for it; ENABLE_HLSL is glslang's own define
 set(XBE_VULKAN_INCLUDES ${vulkan_headers_SOURCE_DIR}/include ${volk_SOURCE_DIR})
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_DEFINITIONS "ENABLE_HLSL;IMGUI_IMPL_VULKAN_USE_VOLK" COMPILE_OPTIONS -Wno-nullability-completeness)
+# Streamline's headers (cmake/Streamline.cmake), where the build has them
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/streamline.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}")
+if(DEFINED XBE_STREAMLINE_DIR AND EXISTS ${XBE_STREAMLINE_DIR}/include/sl.h)
+    set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/streamline.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${XBE_STREAMLINE_DIR}/include"
+        COMPILE_DEFINITIONS XBE_STREAMLINE=1 COMPILE_OPTIONS -Wno-nullability-completeness)
+endif()
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_OPTIONS -Wno-nullability-completeness)
@@ -450,6 +460,9 @@ function(add_xbe_image target xbe config partitions game_dir)
     if(TARGET xbe_dlss)
         add_dependencies(${target} xbe_dlss)  # built with the game, beside it
     endif()
+    if(TARGET xbe_streamline)
+        add_dependencies(${target} xbe_streamline)
+    endif()
     target_include_directories(${target} PRIVATE ${XBE_ROOT_DIR}/src/runtime ${GEN})
     # whole: an archive member is otherwise only taken for a symbol nothing defines yet, and every function the host
     # replaces already has the recompiled weak definition, so the replacements would be left out
@@ -548,6 +561,20 @@ function(add_xbe_player_kit target title)
         set(copy_files COMMAND ${CMAKE_COMMAND} -E make_directory ${kit}/files/${os}
             COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:xbe_dlss> ${XBE_DLSS_RUNTIME} ${kit}/files/${os}/
             COMMAND ${CMAKE_COMMAND} -E copy ${XBE_DLSS_DIR}/LICENSE.txt ${pkg}/NVIDIA_RTX_SDKS_LICENSE.txt)
+    endif()
+    # and Streamline's (Windows): the interposer the renderer loads as its Vulkan loader, its plugins and DLSS-G's model
+    if(TARGET xbe_streamline)
+        if(NOT copy_files)
+            set(copy_files COMMAND ${CMAKE_COMMAND} -E make_directory ${kit}/files/${os})
+        endif()
+        foreach(f ${XBE_STREAMLINE_FILES})
+            get_filename_component(n ${f} NAME)
+            list(APPEND files files/${os}/${n})
+            list(APPEND copy_files COMMAND ${CMAKE_COMMAND} -E copy ${XBE_STREAMLINE_DIR}/${f} ${kit}/files/${os}/)
+        endforeach()
+        list(APPEND copy_files COMMAND ${CMAKE_COMMAND} -E copy ${XBE_STREAMLINE_DIR}/license.txt ${pkg}/STREAMLINE_LICENSE.txt
+            COMMAND ${CMAKE_COMMAND} -E copy ${XBE_STREAMLINE_DIR}/bin/x64/nvngx_dlss.license.txt ${pkg}/NVIDIA_DLSS_LICENSE.txt
+            COMMAND ${CMAKE_COMMAND} -E copy ${XBE_STREAMLINE_DIR}/bin/x64/reflex.license.txt ${pkg}/NVIDIA_REFLEX_LICENSE.txt)
     endif()
     set(toml "# written by add_xbe_player_kit; Setup reads it\n")
     # the sha1 is filled in at build time, from the game in assets/ then (xbe_sha1.cmake)

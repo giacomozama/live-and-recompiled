@@ -208,6 +208,10 @@ inline bool DlssCnn(uint32_t network) {
 inline std::atomic<int> g_fsr3_state{0};
 // FSR 3's frame generation likewise (the Vulkan renderer's gpu/fsr3_fg.cpp), for the menu
 inline std::atomic<int> g_fsr3_fg_state{0};
+// DLSS frame generation (Streamline, gpu/streamline.cpp) for the menu: 0 not there (not a Windows build with the SDK, a
+// renderer without it, or this GPU can't), 1 running or ready, 2 there but failed to start (the log says why), 3 chosen
+// but Streamline wasn't loaded when the game started: it takes a restart (it must be the Vulkan loader)
+inline std::atomic<int> g_dlssg_state{0};
 // the D3D11 renderer draws: the menu greys out what only Vulkan's draws (adaptive fur shading, picture timing, the
 // colour vision simulation, the calibration's patterns)
 inline std::atomic<bool> g_d3d11{false};
