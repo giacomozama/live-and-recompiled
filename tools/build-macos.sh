@@ -56,21 +56,40 @@ python3 -c 'import numpy, PIL' 2>/dev/null || {
     echo "python3 lacks numpy or Pillow: python3 -m pip install --user numpy Pillow" >&2
     exit 1
 }
-CC=clang CXX=clang++
-for llvm in "$(brew --prefix llvm 2>/dev/null || true)" /opt/homebrew/opt/llvm /usr/local/opt/llvm; do
-    if [ -n "$llvm" ] && [ -x "$llvm/bin/clang++" ]; then CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"; break; fi
-done
-# #embed (src/conker/game/game_fonts.cpp) came with LLVM 19: Apple's clang 17 (Xcode 26) has it
-if ! printf '#embed "/dev/null"\nint x;\n' | "$CXX" -x c++ -std=c++20 -Wno-c23-extensions -fsyntax-only - 2>/dev/null; then
-    echo "$CXX has no #embed: install Xcode 26 or Homebrew's llvm (brew install llvm)" >&2
-    exit 1
+# #embed (src/conker/game/game_fonts.cpp) came with LLVM 19: Apple's clang has it from Xcode 26, else Homebrew's llvm
+EMBED_TEST="$(mktemp -d)"
+printf 'x' > "$EMBED_TEST/data.bin"
+printf 'const unsigned char d[] = {\n#embed "data.bin"\n};\nint main() { return d[0] != 120; }\n' > "$EMBED_TEST/t.cpp"
+has_embed() { "$1" -x c++ -std=c++20 -Wno-c23-extensions -fsyntax-only "$EMBED_TEST/t.cpp" 2>>"$EMBED_TEST/err"; }
+SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+LLVM_LDFLAGS=""
+if has_embed /usr/bin/clang++; then
+    CC=/usr/bin/clang CXX=/usr/bin/clang++
+else
+    CC="" CXX=""
+    for llvm in "$(brew --prefix llvm 2>/dev/null || true)" /opt/homebrew/opt/llvm /usr/local/opt/llvm; do
+        if [ -n "$llvm" ] && [ -x "$llvm/bin/clang++" ] && has_embed "$llvm/bin/clang++"; then
+            CC="$llvm/bin/clang" CXX="$llvm/bin/clang++"
+            # Homebrew's clang compiles against its own libc++: linked with it too (brew info llvm)
+            LLVM_LDFLAGS="-L$llvm/lib/c++ -L$llvm/lib/unwind -lunwind -Wl,-rpath,$llvm/lib/c++"
+            break
+        fi
+    done
+    if [ -z "$CXX" ]; then
+        cat "$EMBED_TEST/err" >&2
+        rm -rf "$EMBED_TEST"
+        echo "no clang with #embed: install Xcode 26 or Homebrew's llvm (brew install llvm)" >&2
+        exit 1
+    fi
 fi
+rm -rf "$EMBED_TEST"
 echo "      $("$CXX" --version | head -1)"
 
 configure() {
     cmake -S "$ROOT" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-        -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 ${SDK:+-DCMAKE_OSX_SYSROOT="$SDK"} \
+        -DCMAKE_EXE_LINKER_FLAGS="$LLVM_LDFLAGS" \
         -DXBE_HOST_CHECK="$([ "$CHECK" = 1 ] && echo ON || echo OFF)" \
         -DXBE_DEBUG_FEATURES="$([ "$DEBUG" = 1 ] && echo ON || echo OFF)" >/dev/null
 }
