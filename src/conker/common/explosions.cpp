@@ -1194,13 +1194,13 @@ float4 effect(O i) : SV_Target {
                 float wl = 0.05 * R + 0.06 * rs;
                 float bl = (dclose - rs) / wl;
                 float lens = bl > 0 ? bl * exp(-bl * bl * 2.0) * 1.6 : bl * exp(-bl * bl * 0.3) * 0.6;
-                if (tmax > tc - 0.15 * rs) {
+                if (tc > 0 && tmax > tc - 0.15 * rs) {  // its outline lies at its middle's depth: none behind the eye
                     off += away / al * lens * amp * 0.035 * reach;
                     add += float3(0.95, 0.95, 0.92) * exp(-b1 * b1 * 3.0) * amp * 0.05 * reach;  // its rim catching light
                 }
                 float xr = dclose / max(rs, 1);
                 float zr = sqrt(saturate(1 - xr * xr));
-                if (xr < 1 && length(c - o) > rs && tmax > tc - zr * rs) {  // its front in front of the scene
+                if (xr < 1 && tc > 0 && length(c - o) > rs && tmax > tc - zr * rs) {  // its front in front of the scene
                     float edge = xr * xr * xr * xr / max(zr, 0.08);
                     add += float3(0.85, 0.84, 0.82) * min(edge, 8.0) * 0.02 * amp;
                     off += away / al * min(edge, 8.0) * 0.012 * amp * reach;
@@ -1215,7 +1215,7 @@ float4 effect(O i) : SV_Target {
                     off += away / al * dg * exp(-dg * dg) * vis * 0.03;
                 }
             }
-            if (tmax > tc - R) {
+            if (tc > 0 && tmax > tc - R) {  // round its middle, which is in front of the eye
                 if (big <= 0) {
                     float rs = R * (0.4 + t * 10.0);
                     float band = (dclose - rs) / (0.45 * R);
@@ -1245,7 +1245,7 @@ float4 effect(O i) : SV_Target {
                 float rs = R * 2.4 * (1 - exp(-ts * 2.6));
                 float amp = exp(-ts * 2.0) * (1 - 0.25 * s);
                 float b1 = (dclose - rs) / (0.12 * R + 0.1 * rs);
-                if (tmax > tc - 0.15 * rs) {
+                if (tc > 0 && tmax > tc - 0.15 * rs) {
                     off += away / al * b1 * exp(-b1 * b1) * amp * 0.06 * nearby;
                     ca += away / al * exp(-b1 * b1) * amp * 0.006 * nearby;
                 }
@@ -1260,7 +1260,7 @@ float4 effect(O i) : SV_Target {
             }
             float pop = exp(-t * 9.0) * smoothstep(0.0, 0.015, t);
             if (!far) flash += float3(0.75, 0.65, 1.0) * exp(-t * 7.0) * smoothstep(0.0, 0.02, t) * 4.0 * Lit(scene, nrm, c, R);
-            if (tmax > tc - R) {
+            if (tc > 0 && tmax > tc - R) {
                 float bd = dclose / (R * 0.6);
                 add += float3(0.8, 0.75, 1.0) * exp(-bd * bd * 2.0) * exp(-t * 6.0) * 0.8;
             }
@@ -1291,14 +1291,18 @@ float4 effect(O i) : SV_Target {
             float shell = exp(-t * 1.5) * 0.7 + 0.3;
             float xr = rs > 1 ? dclose / rs : 2;
             float zr = sqrt(saturate(1 - xr * xr));
-            if (xr < 1 && tmax > tc - zr * rs) {  // the bubble's front along this ray in front of the scene
+            // the shell where this ray meets it nearest in front of the eye: its front, or from inside it its back
+            // (dclose is from the ray's whole line, so a bubble behind the eye would otherwise show mirrored in front)
+            float tf = tc - zr * rs, tb = tc + zr * rs;
+            float th = tf > 0 ? tf : tb;
+            if (xr < 1 && th > 0 && tmax > th) {
                 float x = xr;
                 float zf = zr;
                 float edge = x * x * x * x / max(zf, 0.08);  // the shell's thickness along the ray
-                float3 pf = (o + dir * (tc - zf * rs) - c) / rs;  // the front of the bubble, in its radii
+                float3 pf = (o + dir * th - c) / rs;  // that point of the bubble, in its radii
                 float fil = pow(1 - abs(vnoise(ToLevel(pf) * 3.0 + float3(0, t * 4.0, seed)) * 2 - 1), 10);
                 add += float3(0.4, 0.65, 1.0) * (edge * 0.1 + fil * 0.45 * x) * shell * fade * flick;
-                off += away / al * edge * 0.0015 * fade;
+                if (tf > 0) off += away / al * edge * 0.0015 * fade;  // the lens round its outline, seen from outside
             }
             if (!far) {
                 float ds = (length(scene - c) - rs) / (0.15 * R);
