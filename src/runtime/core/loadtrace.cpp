@@ -5,7 +5,9 @@
 #include <psapi.h>
 #else
 #include <dirent.h>
+#if defined(__GLIBC__)
 #include <malloc.h>
+#endif
 #include <time.h>
 #endif
 

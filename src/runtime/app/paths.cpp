@@ -1,7 +1,8 @@
 // Where the game keeps what it writes. Windows: settings and the hard disk in %APPDATA%, logs, crash dumps, captures
 // and the shader records in %LOCALAPPDATA%. Elsewhere the XDG folders: $XDG_CONFIG_HOME, $XDG_DATA_HOME,
 // $XDG_STATE_HOME and $XDG_CACHE_HOME, each defaulting under $HOME as the spec says. A portable.txt beside the exe
-// keeps everything in the exe's folder, as before.
+// keeps everything in the exe's folder, as before. macOS: ~/Library/Application Support, ~/Library/Logs and
+// ~/Library/Caches.
 #include <cstdlib>
 #include <system_error>
 
@@ -29,7 +30,7 @@ fs::path Known(REFKNOWNFOLDERID id) {
     CoTaskMemFree(p);
     return dir;
 }
-#else
+#elif !defined(__APPLE__)
 // $var when it is an absolute path (the spec ignores a relative one), else $HOME/fallback
 fs::path Xdg(const char* var, const char* fallback) {
     const char* v = std::getenv(var);
@@ -48,6 +49,12 @@ fs::path Dir(int kind) {
     if (portable) return ExeDir();
 #ifdef _WIN32
     fs::path base = Known(kind < 2 ? FOLDERID_RoamingAppData : FOLDERID_LocalAppData);
+#elif defined(__APPLE__)
+    // macOS: settings and saves in Application Support, logs in Logs, caches in Caches (all under ~/Library)
+    static const char* const kLibrary[] = {"Library/Application Support", "Library/Application Support", "Library/Logs",
+                                           "Library/Caches"};
+    const char* home = std::getenv("HOME");
+    fs::path base = home && *home ? fs::path(home) / kLibrary[kind] : fs::path();
 #else
     static const char* const kVars[][2] = {{"XDG_CONFIG_HOME", ".config"},
                                            {"XDG_DATA_HOME", ".local/share"},

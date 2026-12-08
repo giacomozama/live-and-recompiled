@@ -32,7 +32,13 @@ void GlslInit();
 // at its Unit (binds: what the stage reads); uniform blocks and samplers are named after the stage, so two stages'
 // views of one cbuffer needn't match to link. err: why not, on false
 bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
-                std::vector<Bind>& binds, std::string& err, bool flip = false);
+                std::vector<Bind>& binds, std::string& err, bool flip = false, bool pack420 = true);
+// pack420 false: for a driver without GLSL 4.20's binding layouts (ARB_shading_language_420pack; macOS's OpenGL 4.1).
+// The GLSL then names the bindings instead: a uniform block bN is called B<N>_..., a sampler at unit U u<U>_..., and
+// the program sets them after linking (GlslBindingOf)
+// what a uniform's or block's name above says to bind it to: 'u' a sampler's texture unit, 'B' a block's binding;
+// -1 for another name
+int GlslBindingOf(const char* name, char kind);
 // flip: for a context without glClipControl, the last vertex stage ('v', 'd' or 'g') mirrors the position's y and
 // takes depth 0 to 1 to GL's -1 to 1 itself (the front face to be swapped with it)
 // kDepthBytesHlsl multisampled as GL reads it: the stencil texture's value in red, and the depth's size from the pass

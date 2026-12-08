@@ -91,6 +91,7 @@ option(XBE_PDB "Windows builds: write <target>.pdb (slower builds, bigger object
 # the debug features (src/runtime/core/diag.h): the XBE_* environment variables, the F3 to F8 keys and the settings
 # menu's Debug tab. On, the game links <target>_host_debug instead of <target>_host; run-linux.sh and run-proton.sh turn
 # it on. A player kit carries both hosts, and Setup links the debug one when asked (--debug-features)
+option(XBE_HOST_CHECK "Without the game in assets/: compile the host anyway (<target>_host_check)" OFF)
 option(XBE_DEBUG_FEATURES "Build the game with the debug features (XBE_* variables, F3-F8 keys, the Debug tab)" OFF)
 set(XBE_KIT_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
 # zig's -g0 wins over a -g after it: the toolchain's goes, for the targets from here on (the dependencies above keep it)
@@ -141,8 +142,17 @@ if(WIN32)
     endfunction()
 endif()
 
+# macOS (tools/build-macos.sh): no Setup or player kit, the build is from a checkout. xbe_unpack puts the game's files
+# in assets/ from a disc image or the digital release's package, as Setup's unpacker does
+if(APPLE)
+    add_executable(xbe_unpack ${XBE_ROOT_DIR}/src/macos/unpack.cpp ${XBE_ROOT_DIR}/src/setup/store.cpp
+        ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp)
+    target_include_directories(xbe_unpack PRIVATE ${XBE_ROOT_DIR}/src/runtime)
+endif()
+
 # Setup, the player-side build: finds the game, recompiles it and links it with a prebuilt host (add_xbe_player_kit),
 # from a window or the command line
+if(NOT APPLE)
 add_executable(setup ${XBE_ROOT_DIR}/src/setup/main.cpp
     ${XBE_ROOT_DIR}/src/setup/store.cpp
     ${XBE_ROOT_DIR}/src/setup/shortcut.cpp
@@ -231,6 +241,7 @@ else()
     add_dependencies(setup setup_gui_x11 setup_gui_wayland)
     target_link_libraries(setup PRIVATE ${CMAKE_DL_LIBS})
 endif()
+endif()  # NOT APPLE
 
 set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -343,12 +354,20 @@ set(XBE_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-glsl sp
 
 # a whole archive as --whole-archive ... --no-whole-archive, the way a player kit's link line has it. CMake's own
 # WHOLE_ARCHIVE wraps it in --push-state and --pop-state when lld takes them, which zig c++ rejects
-set(CMAKE_LINK_LIBRARY_USING_XBE_WHOLE_ARCHIVE "LINKER:--whole-archive" "<LINK_ITEM>" "LINKER:--no-whole-archive")
+if(APPLE)
+    set(CMAKE_LINK_LIBRARY_USING_XBE_WHOLE_ARCHIVE "LINKER:-force_load,<LIB_ITEM>")
+else()
+    set(CMAKE_LINK_LIBRARY_USING_XBE_WHOLE_ARCHIVE "LINKER:--whole-archive" "<LINK_ITEM>" "LINKER:--no-whole-archive")
+endif()
 set(CMAKE_LINK_LIBRARY_USING_XBE_WHOLE_ARCHIVE_SUPPORTED TRUE)
 set(CMAKE_LINK_LIBRARY_XBE_WHOLE_ARCHIVE_ATTRIBUTES LIBRARY_TYPE=STATIC DEDUPLICATION=YES OVERRIDE=DEFAULT)
 
 # how the generated code is compiled, here and by a player kit's Setup
 set(XBE_GEN_COMPILE_OPTIONS -O2 -fno-strict-aliasing -Wno-unused-label -Wno-parentheses-equality -Wno-unused-variable)
+if(APPLE)
+    # the recompiled functions stay inside the executable: exported weak symbols would each be bound by dyld at launch
+    list(APPEND XBE_GEN_COMPILE_OPTIONS -fvisibility=hidden)
+endif()
 set(XBE_HOST_DEFINITIONS UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 # what the host links besides SDL
 if(WIN32)
@@ -396,6 +415,29 @@ function(add_xbe_image target xbe config partitions game_dir)
             "the game in assets/ (tools/build.sh --iso, --store or --game).")
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/assets)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets)
+        # XBE_HOST_CHECK: the host compiled all the same (<target>_host_check), against an image_symbols.h written from
+        # the config alone (tools/image_symbols.py): a port to another system checked before the game is at hand
+        if(XBE_HOST_CHECK)
+            find_package(Python3 REQUIRED COMPONENTS Interpreter)
+            set(check_gen ${CMAKE_CURRENT_BINARY_DIR}/host_check/${game_dir})
+            execute_process(COMMAND ${Python3_EXECUTABLE} ${XBE_ROOT_DIR}/tools/image_symbols.py
+                ${XBE_GAME_SRC}/${config} ${XBE_XDK_DIR} ${check_gen}/image_symbols.h RESULT_VARIABLE rc)
+            if(rc)
+                message(FATAL_ERROR "tools/image_symbols.py failed")
+            endif()
+            set(check_hash ${CMAKE_CURRENT_BINARY_DIR}/host_check/xbe.cpp)
+            file(WRITE ${check_hash} "// XBE_HOST_CHECK: no game, no hash\n")
+            file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${XBE_GAME_SRC}/${game_dir}/*.cpp)
+            add_library(${target}_host_check STATIC ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES}
+                ${XBE_IMGUI_SOURCES})
+            target_include_directories(${target}_host_check PUBLIC ${XBE_GAME_SRC} ${XBE_ROOT_DIR}/src/runtime ${check_gen})
+            target_include_directories(${target}_host_check SYSTEM PRIVATE ${imgui_SOURCE_DIR})
+            target_compile_options(${target}_host_check PUBLIC -fno-strict-aliasing)
+            target_compile_definitions(${target}_host_check PUBLIC ${XBE_HOST_DEFINITIONS})
+            target_compile_definitions(${target}_host_check PRIVATE XBE_SDL XBE_DEBUG_FEATURES=0)
+            target_link_libraries(${target}_host_check PUBLIC tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static>)
+            add_dependencies(${target}_host_check SDL3::SDL3-static ${XBE_GLSLANG_LIBS})
+        endif()
         return()
     endif()
     if(NOT kit_only)
@@ -473,8 +515,14 @@ function(add_xbe_image target xbe config partitions game_dir)
     # whole: an archive member is otherwise only taken for a symbol nothing defines yet, and every function the host
     # replaces already has the recompiled weak definition, so the replacements would be left out
     target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:XBE_WHOLE_ARCHIVE,${game_host}>")
-    # lld keeps the recompiled weak functions overridable by the host ones
-    target_link_options(${target} PRIVATE -fuse-ld=lld -g)
+    # lld keeps the recompiled weak functions overridable by the host ones; Apple's linker does the same (a strong
+    # definition beats a weak one)
+    if(APPLE)
+        target_link_options(${target} PRIVATE -Wl,-stack_size,0x4000000)  # the main thread's room, as Spawn's threads
+        set_target_properties(${target} PROPERTIES MACOSX_BUNDLE OFF)
+    else()
+        target_link_options(${target} PRIVATE -fuse-ld=lld -g)
+    endif()
     if(WIN32)
         target_link_options(${target} PRIVATE -municode -Wl,--subsystem,windows)  # the host's entry is wWinMain; Zig ignores -mwindows, which WIN32 adds
         xbe_link_icon(${target})

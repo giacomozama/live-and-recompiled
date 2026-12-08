@@ -64,7 +64,7 @@ set(XBE_KIT_SHA1 68a37f0d03d73dabc86a848df5ec1820dd551254)
 add_xbe_image(Game default.xbe game.toml ${GAME_PARTITIONS} game)
 
 # the version the settings menu shows (generated/version.h, version_header in cmake/XbeRecomp.cmake)
-foreach(host Game_host Game_host_debug)
+foreach(host Game_host Game_host_debug Game_host_check)
     if(TARGET ${host})
         add_dependencies(${host} version_header hud_art_pictures)
         target_include_directories(${host} PRIVATE ${CMAKE_BINARY_DIR}/generated)

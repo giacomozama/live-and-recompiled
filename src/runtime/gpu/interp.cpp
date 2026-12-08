@@ -17,7 +17,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#endif
 
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -342,6 +344,14 @@ float Rel(float u, float v) {
 // Rel of four values at once, each as Rel has it, times w; added into d in turn, as four calls would. Distance was
 // most of the matching's time
 void AddRel4(const float* u, const float* v, float w, float& d) {
+#if !(defined(__x86_64__) || defined(_M_X64))
+    // as the SSE below: a lane counts when the values differ and both are finite or infinite (not NaN)
+    for (int k = 0; k < 4; k++) {
+        const float a = u[k], b = v[k], au = std::fabs(a), av = std::fabs(b);
+        const bool counted = a != b && au <= FLT_MAX && av <= FLT_MAX;
+        d += counted ? std::fabs(a - b) / (1.0f + au + av) * w : 0.0f;
+    }
+#else
     const __m128 sign = _mm_set1_ps(-0.0f), one = _mm_set1_ps(1.0f), big = _mm_set1_ps(FLT_MAX);
     __m128 a = _mm_loadu_ps(u), b = _mm_loadu_ps(v);
     __m128 au = _mm_andnot_ps(sign, a), av = _mm_andnot_ps(sign, b);
@@ -353,6 +363,7 @@ void AddRel4(const float* u, const float* v, float w, float& d) {
     d += r[1];
     d += r[2];
     d += r[3];
+#endif
 }
 // The palette registers another draw left (Stale) count a quarter: whole, another character's bones in them took a
 // character for its look-alike; left out, an eye (its own upload a register, its face's bones left before it) was
