@@ -383,6 +383,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     bool mfx_z_ = false, mfx_kept_ = false, mfx_late_ = false, mfx_pass_ = false, mfx_reset_ = true;
     uint64_t mfx_velocity_frame_ = UINT64_MAX, mfx_scaled_frame_ = UINT64_MAX;  // frame_ values
     std::unordered_map<uint64_t, Stage*> mfx_vertex_stages_, mfx_pixel_stages_;
+    uint32_t mfx_motion_count_ = 0;  // the motion passes begun since the log line
     std::array<float, 2> jitter_{};  // the viewport offset of the 3D draws being made, in host pixels
     id<MTLCommandQueue> queue_ = nil;
     CAMetalLayer* layer_ = nil;
@@ -403,6 +404,19 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     std::shared_ptr<std::atomic<uint64_t>> completed_ = std::make_shared<std::atomic<uint64_t>>(0);
     // XBE_PERF: what the GPU took (command buffers' GPU times, in ns), and the passes encoded since the last line
     std::shared_ptr<std::atomic<uint64_t>> gpu_ns_ = std::make_shared<std::atomic<uint64_t>>(0);
+    // XBE_PERF: the GPU time by what the command buffer held (SetBucket cuts them at the borders): 0 the rest, 1 the
+    // motion pass, 2 the upscaler (MetalFX's), 4 showing the pictures
+    static constexpr int kBuckets = 5;
+    struct Buckets {
+        std::atomic<uint64_t> ns[kBuckets]{};
+    };
+    std::shared_ptr<Buckets> gpu_buckets_ = std::make_shared<Buckets>();
+    int gpu_bucket_ = 0;
+    void SetBucket(int b) {
+        if (b == gpu_bucket_ || !diag::Perf()) return;
+        Commit();
+        gpu_bucket_ = b;
+    }
     uint32_t perf_passes_ = 0, perf_commands_ = 0;
     uint64_t perf_pixels_ = 0;
     id<MTLRenderCommandEncoder> enc_ = nil;
@@ -755,10 +769,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         const uint64_t serial = cmd_serial_;
         auto done = completed_;
         auto gpu = gpu_ns_;
+        auto buckets = gpu_buckets_;
+        const int bucket = gpu_bucket_;
         perf_commands_++;
         [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
             if (buffer.GPUEndTime > buffer.GPUStartTime)
                 gpu->fetch_add(uint64_t((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9));
+            if (buffer.GPUEndTime > buffer.GPUStartTime)
+                buckets->ns[bucket].fetch_add(uint64_t((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9));
             if (buffer.error) MLOG(8, "metal: command buffer failed: %s", buffer.error.localizedDescription.UTF8String);
             uint64_t seen = done->load();
             while (seen < serial && !done->compare_exchange_weak(seen, serial)) {
@@ -2201,7 +2219,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 d.outputHeight = out_h;
                 // the picture is in the display's gamma, as the game draws it: perceptual
                 d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                const auto made_at = PerfClock::now();
                 id<MTLFXSpatialScaler> scaler = [d newSpatialScalerWithDevice:device_];
+                LOGR("metal: MetalFX's spatial scaler made in %.1f ms", PerfMs(made_at));
                 if (!scaler) {
                     LOGR("metal: MetalFX's spatial scaler could not be made for %ux%u to %ux%u", picture.w, picture.h,
                          out_w, out_h);
@@ -2224,10 +2244,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if ((picture.tex.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage ||
                 picture.tex.pixelFormat != kColorFormat)
                 return false;
+            SetBucket(2);
             EndEncoder();
             scaler.colorTexture = picture.tex;
             scaler.outputTexture = mfx_out_.tex;
             [scaler encodeToCommandBuffer:Cmd()];
+            SetBucket(0);
             mfx_out_.fur_frame = picture.fur_frame;
             return true;
         }
@@ -2263,6 +2285,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
     // XBE_MFX_FLIP: letters x and y turn the jitter handed to the scaler round on that axis (its sign convention is
     // the one thing the docs leave open), X and Y the motion's
+    // XBE_MFX_SKIP: letters to leave out for finding what costs what: m the motion draws, t the temporal scaler (the GPU
+    // line of the log says what each saves)
+    static bool MfxSkip(char c) {
+        static const char* e = diag::Env("XBE_MFX_SKIP");
+        return e && std::strchr(e, c);
+    }
     static const char* MfxFlip() {
         static const char* e = diag::Env("XBE_MFX_FLIP");
         return e ? e : "";
@@ -2331,7 +2359,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // target cleared (what no draw covers stood still)
     void MotionPassMfx(bool on) {
         mfx_pass_ = false;
+        if (!on) SetBucket(0);
         if (!on || !MfxOn()) return;
+        SetBucket(1);
         Begin();
         if (mfx_z_ && (!mfx_kept_ || mfx_late_)) MfxKeepDepth();
         if (!mfx_kept_ || !HasTexture(mfx_depth_)) return;
@@ -2352,6 +2382,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         MarkDepthRead(mfx_depth_.tex);
         if (!FullScreenPass(kDepthToColor, "psmain", mfx_depth_r32_, ViewportOf(w, h), {mfx_depth_.view()}, {})) return;
         mfx_pass_ = true;
+        mfx_motion_count_++;
         mfx_velocity_frame_ = frame_;
     }
     // One draw of the frame again into the velocity: its vertex shader hands on where each vertex is and where it was in
@@ -2364,7 +2395,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                        const uint8_t* indices) {
         std::optional<Pool> own;
         if (!BatchedPool()) own.emplace();
-        if (!mfx_pass_ || !count || !queue_) return;
+        if (!mfx_pass_ || !count || !queue_ || MfxSkip('m')) return;
         Begin();
         if (prim == kPrimPoints || FixedSprite(s, prim) || TessellatedDraw(s, prim)) return;
         PsoKey key{};
@@ -2524,7 +2555,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the picture upscaled by the temporal scaler into mfx_t_out_, the viewport's size; false (nothing done) where
     // there is no motion for it (the spatial scaler is the next try)
     bool DrawMetalFxTemporal(Image& picture, const Viewport& vp) {
-        if (!MfxOn() || mfx_velocity_frame_ != frame_ || !HasTexture(mfx_velocity_) || !HasTexture(mfx_depth_r32_) ||
+        if (!MfxOn() || MfxSkip('t') || mfx_velocity_frame_ != frame_ || !HasTexture(mfx_velocity_) || !HasTexture(mfx_depth_r32_) ||
             picture.w != mfx_velocity_.w || picture.h != mfx_velocity_.h)
             return false;
         uint32_t out_w = 0, out_h = 0;
@@ -2544,7 +2575,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 d.outputWidth = out_w;
                 d.outputHeight = out_h;
                 d.autoExposureEnabled = YES;
+                const auto made_at = PerfClock::now();
                 id<MTLFXTemporalScaler> scaler = [d newTemporalScalerWithDevice:device_];
+                LOGR("metal: MetalFX's temporal scaler made in %.1f ms", PerfMs(made_at));
                 if (!scaler) {
                     LOGR("metal: MetalFX's temporal scaler could not be made for %ux%u to %ux%u", picture.w, picture.h,
                          out_w, out_h);
@@ -2583,6 +2616,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if (mfx_scaled_frame_ + 1 != frame_) mfx_reset_ = true;
             const char* flip = MfxFlip();
             const auto jitter = MfxJitter();
+            SetBucket(2);
             EndEncoder();
             scaler.colorTexture = picture.tex;
             scaler.depthTexture = mfx_depth_r32_.tex;
@@ -2598,6 +2632,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             scaler.reset = mfx_reset_;
             scaler.depthReversed = NO;
             [scaler encodeToCommandBuffer:Cmd()];
+            SetBucket(0);
             mfx_reset_ = false;
             mfx_scaled_frame_ = frame_;
             mfx_t_out_.fur_frame = picture.fur_frame;
@@ -2608,6 +2643,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the picture drawn onto the window's drawable, then the overlay over it, and shown
     void Display(Image* picture = nullptr, bool count = true) {
         if (!layer_ || !Resize()) return;
+        SetBucket(4);
         const int vsync = app::Vsync(app::Get()) ? 1 : 0;
         if (vsync != vsync_) {
             layer_.displaySyncEnabled = vsync != 0;
@@ -2680,6 +2716,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             PerfScope timing{g_perf.swap};
             Commit(drawable);
         }
+        SetBucket(0);
         if (count) CountPicture();
     }
     void FinishPicture(Image& image) {
@@ -3258,7 +3295,9 @@ public:
             cap_seq_ = 0;
             StartCapture();
         }
-        if (image && last_picture_ < 0) FinishPicture(*image);
+        if (image && last_picture_ < 0) {
+            FinishPicture(*image);
+        }
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
             if (last_picture_ >= 0) {
@@ -3283,6 +3322,15 @@ public:
             driver_frames_++;
             if (PerfMs(driver_start_) >= 1000) {
                 const double n = driver_frames_;
+                LOGR("metal mfx: upscaler %s, %s scaler, %.1f motion passes a frame, %u pictures a frame | fps cap %u, monitor %.2f Hz",
+                     app::Get().upscaler.c_str(), mfx_temporal_ ? "temporal" : mfx_scaler_ ? "spatial" : "no",
+                     double(mfx_motion_count_) / n, Pictures(), app::Get().fps_cap, app::MonitorHz());
+                mfx_motion_count_ = 0;
+                if (diag::Perf())
+                    LOGR("metal mfx gpu ms/frame: motion pass %.2f, upscaler %.2f, showing %.2f, the rest %.2f",
+                         double(gpu_buckets_->ns[1].exchange(0)) / 1e6 / n, double(gpu_buckets_->ns[2].exchange(0)) / 1e6 / n,
+                         double(gpu_buckets_->ns[4].exchange(0)) / 1e6 / n,
+                         double(gpu_buckets_->ns[0].exchange(0)) / 1e6 / n);
                 LOGR("metal gpu: %.1f ms of GPU time a frame in %.1f command buffers, %.1f render passes of %.1f "
                      "megapixels in all",
                      double(gpu_ns_->exchange(0)) / 1e6 / n, perf_commands_ / n, perf_passes_ / n,
