@@ -663,6 +663,8 @@ float RichText(const char* text, float wrap_w, bool draw) {
 // saying so
 bool D3d11() { return gpu::g_d3d11.load(std::memory_order_relaxed) || gpu::g_opengl.load(std::memory_order_relaxed); }
 const char* NoVulkan() {
+    // Metal sets g_opengl too, for the rows it greys
+    if (gpu::g_metal.load(std::memory_order_relaxed)) return "hint_not_available_with_metal";
     return gpu::g_opengl.load(std::memory_order_relaxed) ? "hint_not_available_with_opengl"
                                                          : "hint_not_available_with_direct3d";
 }
@@ -1870,7 +1872,8 @@ void DrawAchievements() {
 // the step's setting, what to look for and the way on. Under HDR paper white, black level, gamma and the peak; else
 // black level and gamma
 void DrawCalibration(app::Settings& s) {
-    const bool hdr = s.hdr && gpu::HdrAvailable();
+    // macOS sets the SDR white and the peak itself: black level and gamma only
+    const bool hdr = s.hdr && gpu::HdrAvailable() && !gpu::g_metal.load(std::memory_order_relaxed);
     static constexpr uint32_t kSdr[] = {1, 2}, kHdr[] = {3, 1, 2, 4};
     const uint32_t* steps = hdr ? kHdr : kSdr;
     const int count = hdr ? 4 : 2;
@@ -2600,13 +2603,17 @@ void Draw(double fps) {
                         ImGui::EndDisabled();
                         Hint(can ? "hint_sends_the_picture_to_the"
                                  : "hint_the_display_or_desktop_offers", true);
+                        // macOS sets the SDR white (the display's brightness) and the display the peak: no sliders
+                        const bool system_levels = gpu::g_metal.load(std::memory_order_relaxed);
                         if (s.hdr) {
-                            DisplaySlider("paper_white_nits", &s.hdr_paper_white, app::kPaperWhiteMin,
-                                          app::kPaperWhiteMax, app::HdrPaperWhite());
-                            Hint("hint_how_bright_white_is_shown", true);
+                            if (!system_levels) {
+                                DisplaySlider("paper_white_nits", &s.hdr_paper_white, app::kPaperWhiteMin,
+                                              app::kPaperWhiteMax, app::HdrPaperWhite());
+                                Hint("hint_how_bright_white_is_shown", true);
+                            }
                             SettingSlider("highlights", &s.hdr_highlights);
                             Hint("hint_makes_the_brightest_parts_of", true);
-                            if (s.hdr_highlights) {
+                            if (s.hdr_highlights && !system_levels) {
                                 DisplaySlider("peak_brightness_nits", &s.hdr_peak, app::kPeakMin, app::kPeakMax,
                                               app::HdrPeak());
                                 Hint("hint_how_bright_the_brightest_highlights", true);
@@ -2618,10 +2625,12 @@ void Draw(double fps) {
                     SettingSlider("brightness", &s.brightness);
                     Hint("hint_raises_or_lowers_the_black", true);
                     Beside("display_calibration");
-                    ImGui::BeginDisabled(D3d11());
+                    // the test patterns are Vulkan's and Metal's
+                    const bool no_patterns = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_patterns);
                     if (ImGui::Button(T("calibrate_display"))) g_calib_step.store(0);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_test_patterns_for_brightness_and", true);
+                    Hint(no_patterns ? NoVulkan() : "hint_test_patterns_for_brightness_and", true);
                 }
 
                 if (Section("frame_rate")) {

@@ -16,6 +16,7 @@
 // indices, constants) is written a piece at a time into shared buffers behind the GPU, a buffer used again once the
 // command buffer that read it has completed. A texture that changes is made again rather than written over, as the
 // draws before it in the same command buffer still read the old one when the GPU runs them.
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
@@ -154,6 +155,76 @@ struct Out { float4 p:SV_Position; float2 uv:TEXCOORD0; };
 Out vs(uint id:SV_VertexID) { Out o; o.uv=float2((id<<1)&2,id&2); o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1); return o; }
 float4 ps(Out i):SV_Target { float3 c=picture.Sample(samp,i.uv).rgb;
  return float4(saturate(pow(saturate(c), gamma)*fade+brightness),1); }
+)";
+// the picture (t0, the window's size, 8 bit, as SDR shows it) under the overlay (t2, premultiplied over transparent,
+// when q.y) as the extended range layer takes it: linear Rec.709 in which 1 is the system's SDR white and the display's
+// headroom above it, p.z its share of white. Highlights (q.x): the brightest channel above the knee p.w bent up to p.z at white, where the
+// mask (t1, the 3D picture's size, vp the picture's place in the window) says the picture is still the 3D as it was;
+// as kHdrHlsl does it. p.x the gamma the picture is decoded with, q.z a seed for the dither
+const char* kEdrHlsl = R"(
+cbuffer B : register(b1) { float4 p; float4 vp; float4 q; };
+Texture2D img : register(t0);
+Texture2D aux : register(t1);
+Texture2D ui : register(t2);
+SamplerState ls : register(s0);
+float Hash(float2 v) { return frac(sin(dot(v, float2(12.9898, 78.233))) * 43758.5453); }
+float3 Expand(float3 c) {
+    float x = max(c.r, max(c.g, c.b));
+    if (x <= p.w) return c;
+    float t = (x - p.w) / (1 - p.w);
+    return c * ((x + (p.z - 1) * t * t) / x);
+}
+float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    int2 px = int2(pos.xy);
+    float3 g = img.Load(int3(px, 0)).rgb;
+    float4 u = q.y > 0 ? ui.Load(int3(px, 0)) : float4(0, 0, 0, 0);
+    float3 lin = pow(saturate(u.rgb + g * (1 - u.a)), p.x);
+    if (q.x > 0 && u.a < 1) {
+        // k the share of the 3D left; highlights taken from the 3D as it was and darkened after, so that a faint shadow
+        // over a light doesn't cut them off
+        float k = aux.SampleLevel(ls, (pos.xy - vp.xy) * vp.zw, 0).g;
+        float m = saturate(k * 2);
+        if (m > 0) {
+            float s = pow(clamp(k, 0.5, 1.0), p.x);
+            float d = (Hash(pos.xy + q.z) + Hash(pos.xy + q.z + 17.0) - 1) / 255.0;
+            float3 gl = pow(saturate(g + d), p.x);
+            lin += (Expand(min(gl / s, 1.0)) * s - pow(saturate(g), p.x)) * ((1 - u.a) * m);
+        }
+    }
+    return float4(lin, 1);
+}
+)";
+// the display calibration's test patterns (g_calibrate) in the picture's place, as a signal put through the brightness
+// and gamma settings as the picture is. p: the window's size, the pattern, the power; q.x the black level.
+// 1 black level: squares a little above black; 2 gamma: a square at the grey that has half of white's light against
+// lines of black and white, alike at gamma 2.2
+const char* kCalibHlsl = R"(
+cbuffer B : register(b1) { float4 p; float4 q; };
+float Level(float c, float b) { return b >= 0 ? b + c * (1 - b) : saturate((c + b) / (1 + b)); }
+bool Box(float2 v, float2 at, float2 half) { return all(abs(v - at) <= half); }
+float Pattern(float2 px) {
+    float2 v = float2((px.x - p.x * 0.5) / p.y, px.y / p.y);
+    const float y = 0.36;
+    int mode = (int)p.z;
+    if (mode == 1) {
+        const float steps[4] = {0.02, 0.04, 0.07, 0.12};
+        for (int k = 0; k < 4; k++)
+            if (Box(v, float2((k - 1.5) * 0.2, y), 0.06)) return steps[k];
+        return 0;
+    }
+    if (mode == 2) {
+        if (Box(v, float2(0, y), 0.08)) return pow(0.5, 1 / 2.2);
+        if (Box(v, float2(0, y), float2(0.42, 0.18))) return (int(px.y) & 1) ? 1 : 0;
+        return 0;
+    }
+    return 0;
+}
+float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float c = Pattern(pos.xy);
+    if (q.x != 0) c = Level(c, q.x);
+    c = pow(saturate(c), p.w);
+    return float4(c, c, c, 1);
+}
 )";
 const char* kCopyColor = R"(
 Texture2D<float4> source : register(t0);
@@ -525,6 +596,19 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
           *copy_stencil_ps_ = nullptr, *clear_vs_ = nullptr, *clear_ps_ = nullptr;
     std::unordered_map<std::string, Stage*> pass_stages_;  // full-screen passes by entry and source
     Image screen_;  // the window's drawable while a picture is drawn onto it (Display)
+    // HDR output (macOS calls it extended dynamic range): the layer a 16 bit float one in linear Rec.709 where 1 is the
+    // system's SDR white (ConfigureHdr), the picture drawn at the window's size as for SDR into hdr_frame_ and the
+    // overlay into hdr_ui_, kEdrHlsl putting both into the drawable
+    bool hdr_ok_ = false;  // a display offers headroom
+    bool hdr_on_ = false;  // the layer is set up for it
+    Image hdr_frame_, hdr_ui_;
+    // highlights (app::Settings::hdr_highlights): the 3D picture as the 2D came to draw over it (KeepHdrWorld), the
+    // mask of where the finished picture still is it (MakeHdrMask, kept for the pictures made from it after)
+    Image hdr_3d_, hdr_mask_;
+    uint32_t hdr_3d_data_ = 0;
+    bool hdr_kept_ = false, hdr_mask_ok_ = false;
+    float hdr_headroom_ = 1.0f;  // the display's, as the last look found it
+    PerfClock::time_point hdr_looked_{};
     HudSplit hud_;  // g_hud_split: the HUD's elements, and the draw's remap (its viewport and scissor)
     Image smaa_area_, smaa_search_;
     id<MTLSamplerState> blit_sampler_ = nil, copy_sampler_ = nil;
@@ -1742,9 +1826,60 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
     Image* StencilSnapshot(Image& depth) { return Snapshot(depth); }
     static const char* OutlineSource() { return kOutlineHlsl; }
-    // no HDR output here
-    bool HdrHighlights() const { return false; }
-    void KeepHdrWorld(Image&) {}
+    // HDR's highlights: the 3D picture copied as the 2D comes to draw over it
+    bool HdrHighlights() const { return hdr_on_ && app::Get().hdr_highlights > 0; }
+    void KeepHdrWorld(Image& target) {
+        if (!HdrHighlights() || target.depth || !Resolve(target) || !target.tex ||
+            target.tex.pixelFormat != kColorFormat ||
+            !MfxTarget(hdr_3d_, kColorFormat, target.w, target.h))
+            return;
+        CopyWhole(target, hdr_3d_);
+        hdr_3d_data_ = target.data;
+        hdr_kept_ = true;
+    }
+    // the picture finished: where it is still the 3D as it was kept (red; green what is left of it under a faint
+    // shadow), for the pictures shown until the next one's
+    void MakeHdrMask(Image& image) {
+        const bool have = hdr_kept_ && hdr_3d_data_ == image.data && hdr_3d_.w == image.w && hdr_3d_.h == image.h;
+        hdr_kept_ = false;
+        hdr_mask_ok_ = false;
+        if (!HdrHighlights() || !have || image.samples != 1 || !image.tex ||
+            !MfxTarget(hdr_mask_, MTLPixelFormatRG8Unorm, image.w, image.h))
+            return;
+        const float none[4] = {};
+        hdr_mask_ok_ = FullScreenPass(kHdrHlsl, "mask", hdr_mask_, ViewportOf(image.w, image.h),
+                                      {image.view(), hdr_3d_.view(), View{}}, none);
+    }
+    // the layer for linear extended range colour, or for plain SDR again
+    void ConfigureHdr(bool on) {
+        layer_.pixelFormat = on ? MTLPixelFormatRGBA16Float : kColorFormat;
+        layer_.wantsExtendedDynamicRangeContent = on;
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(on ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB);
+        if (space) {
+            layer_.colorspace = space;
+            CGColorSpaceRelease(space);
+        }
+        hdr_on_ = on;
+        hdr_looked_ = {};
+        hdr_headroom_ = 1.0f;
+        for (Image* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &hdr_mask_}) *im = Image{};
+        hdr_kept_ = hdr_mask_ok_ = false;
+        LOGR("metal: %s output", on ? "HDR (extended range)" : "SDR");
+    }
+    // the screen the window is on: its headroom, how many times SDR white the display can show now (it follows the
+    // brightness setting and what else is on screen), looked up twice a second
+    float HdrHeadroom() {
+        const auto now = PerfClock::now();
+        if (hdr_looked_ == PerfClock::time_point{} || PerfMs(hdr_looked_) >= 500.0) {
+            hdr_looked_ = now;
+            NSView* view = [layer_.delegate isKindOfClass:[NSView class]] ? (NSView*)layer_.delegate : nil;
+            NSScreen* screen = view.window.screen ?: NSScreen.mainScreen;
+            const float v = screen ? float(screen.maximumExtendedDynamicRangeColorComponentValue) : 1.0f;
+            if (std::fabs(v - hdr_headroom_) > 0.01f) LOGR("metal: HDR headroom %.2f times SDR white", v);
+            hdr_headroom_ = std::max(v, 1.0f);
+        }
+        return hdr_headroom_;
+    }
     // a colour target's pixels from guest memory (pitch bytes a row), in order with the draws
     void Fill(const Image& im, const std::vector<uint8_t>& px, uint32_t pitch) {
         const size_t bytes = size_t(pitch) * im.h;
@@ -2947,6 +3082,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             layer_.displaySyncEnabled = vsync != 0;
             vsync_ = vsync;
         }
+        if (const bool want = hdr_ok_ && app::Get().hdr; want != hdr_on_) ConfigureHdr(want);
         id<CAMetalDrawable> drawable = nil;
         {
             PerfScope timing{g_perf.swap};
@@ -2960,10 +3096,20 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         screen_.tex = drawable.texture;
         screen_.w = uint32_t(drawable.texture.width);
         screen_.h = uint32_t(drawable.texture.height);
-        SetTargets(&screen_, nullptr);
+        // under HDR the picture is drawn at the window's size as for SDR, into an image the encode pass reads
+        const bool hdr = hdr_on_ && MfxTarget(hdr_frame_, kColorFormat, screen_.w, screen_.h);
+        Image& canvas = hdr ? hdr_frame_ : screen_;
+        SetTargets(&canvas, nullptr);
         const float black[4] = {0, 0, 0, 1};
         ClearTargets(true, black, false, 0, false, 0);
-        if (!picture) {
+        // the calibration's test pattern instead of the picture, through the same gamma and brightness settings
+        const uint32_t calib = g_calibrate.load(std::memory_order_relaxed);
+        if (calib) {
+            const float p[8] = {float(screen_.w), float(screen_.h), float(calib), float(app::Get().gamma) / 220.0f,
+                                float(app::Get().brightness) / 100.0f, 0.0f, 0.0f, 0.0f};
+            FullScreenPass(kCalibHlsl, "ps", canvas, ViewportOf(screen_.w, screen_.h), {}, p);
+            picture = nullptr;
+        } else if (!picture) {
             auto it = targets_.find(shown_);
             if (it != targets_.end()) picture = &it->second;
         }
@@ -2984,19 +3130,23 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 if (temporal && DrawMetalFxTemporal(*picture, vp)) picture = &mfx_t_out_;
                 else if (DrawMetalFx(*picture, vp)) picture = &mfx_out_;
             }
-            if (!(app::Get().fsr || metalfx) || !DrawFsr(*picture, screen_, vp)) {
+            if (!(app::Get().fsr || metalfx) || !DrawFsr(*picture, canvas, vp)) {
                 const float constants[4] = {g_fade.load(), float(app::Get().gamma) / 220.0f,
                                             float(app::Get().brightness) / 100.0f, 0};
-                if (!Pass(blit_ps_, screen_, vp, {picture->view()}, constants, sizeof(constants)))
+                if (!Pass(blit_ps_, canvas, vp, {picture->view()}, constants, sizeof(constants)))
                     MLOG(6, "metal: the picture's pass could not be encoded");
             }
         }
+        bool overlay = false;
         if (ui_) {
             std::lock_guard lock(app::UiLock());
             app::UiNewFrame();
             app::UiFontResize();
+            // under HDR the overlay is drawn on its own over transparent, so that its white stays at the SDR white
+            // over the highlights
+            const bool apart = hdr && MfxTarget(hdr_ui_, kColorFormat, screen_.w, screen_.h);
             MTLRenderPassDescriptor* target = [MTLRenderPassDescriptor renderPassDescriptor];
-            target.colorAttachments[0].texture = drawable.texture;
+            target.colorAttachments[0].texture = apart ? hdr_ui_.tex : drawable.texture;
             target.colorAttachments[0].loadAction = MTLLoadActionLoad;
             target.colorAttachments[0].storeAction = MTLStoreActionStore;
             ImGui_ImplMetal_NewFrame(target);
@@ -3004,10 +3154,33 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if (app::Welcoming()) app::DrawWelcome();
             else if (app::kGame.ui) app::kGame.ui(fps_);
             ImGui::Render();
-            SetTargets(&screen_, nullptr);
-            Encoder();
-            ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), Cmd(), enc_);
-            bound_ = Bound{};  // the overlay set all it drew with
+            const ImDrawData* data = ImGui::GetDrawData();
+            if (!hdr || apart) {
+                overlay = hdr && data && data->TotalVtxCount > 0;
+                if (!hdr || overlay) {
+                    SetTargets(apart ? &hdr_ui_ : &screen_, nullptr);
+                    if (apart) {
+                        const float clear[4] = {};
+                        ClearTargets(true, clear, false, 0, false, 0);
+                    }
+                    Encoder();
+                    ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), Cmd(), enc_);
+                    bound_ = Bound{};  // the overlay set all it drew with
+                }
+            }
+        }
+        if (hdr) {
+            // into the drawable: white at the system's, highlights over the 3D as far as the display's headroom
+            const float headroom = HdrHeadroom();
+            const bool expand = hdr_mask_ok_ && HdrHighlights() && headroom > 1.01f && !calib;
+            const float knee = 1.0f - 0.5f * float(app::Get().hdr_highlights) / 100.0f;
+            const float p[12] = {2.2f, 0.0f, headroom, knee,
+                                 vp.x, vp.y, 1.0f / std::max(vp.w, 1.0f), 1.0f / std::max(vp.h, 1.0f),
+                                 expand ? 1.0f : 0.0f, overlay ? 1.0f : 0.0f, float(frame_ % 1024), 0.0f};
+            if (!FullScreenPass(kEdrHlsl, "ps", screen_, {0, 0, float(screen_.w), float(screen_.h)},
+                                {hdr_frame_.view(), expand ? hdr_mask_.view() : View{}, overlay ? hdr_ui_.view() : View{}},
+                                p))
+                MLOG(4, "metal: the HDR picture's pass could not be encoded");
         }
         screen_ = Image{};
         SetTargets(nullptr, nullptr);
@@ -3021,6 +3194,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     void FinishPicture(Image& image) {
         FinishPost(image);
         Resolve(image);
+        MakeHdrMask(image);
         ResetView();
     }
     // what FramePictures asks of a backend
@@ -3050,7 +3224,7 @@ public:
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
                               &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_,
-                              &cap_depth_, &cap_scratch_, &mfx_out_, &mfx_depth_, &mfx_depth_r32_, &mfx_velocity_, &mfx_t_out_, &mfx_hudless_, &mfx_prev_})
+                              &cap_depth_, &cap_scratch_, &hdr_frame_, &hdr_ui_, &hdr_3d_, &hdr_mask_, &mfx_out_, &mfx_depth_, &mfx_depth_r32_, &mfx_velocity_, &mfx_t_out_, &mfx_hudless_, &mfx_prev_})
                 *im = Image{};
             mfx_scaler_ = mfx_temporal_ = mfx_fg_ = nil;
         }
@@ -3107,7 +3281,10 @@ public:
         tess_ring_.least = 8u << 20;
         visibility_ = [device_ newBufferWithLength:size_t(kVisibilitySlots) * 8 options:MTLResourceStorageModeShared];
         if (visibility_) std::memset(visibility_.contents, 0, size_t(kVisibilitySlots) * 8);
-        SetHdrAvailable(false);
+        // offered where a display has headroom over SDR white
+        for (NSScreen* screen in NSScreen.screens)
+            hdr_ok_ |= screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0;
+        SetHdrAvailable(hdr_ok_);
         MslInit();
         LoadShaderCache();
         blit_sampler_ = FixedSampler(MTLSamplerMinMagFilterLinear);
