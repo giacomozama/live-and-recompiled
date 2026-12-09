@@ -503,6 +503,19 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     // MetalFX's spatial scaler (DrawMetalFx; an id<MTLFXSpatialScaler>, held untyped as it exists from macOS 13), the
     // sizes it was made for, and the picture it writes
     id mfx_scaler_ = nil;
+    // the textures' mip bias under a MetalFX scaler, as NVIDIA and AMD advise for theirs: log2(render / output) (the
+    // shaders take it, a Metal sampler cannot); set by the scaler at Present, in force the frame after (mfx_bias_frame_)
+    float mfx_bias_ = 0.0f;
+    uint64_t mfx_bias_frame_ = UINT64_MAX;
+    void NoteMfxBias(const Image& picture, uint32_t out_h) {
+        mfx_bias_ = -std::log2(std::max(float(out_h) / float(std::max(picture.h, 1u)), 1.0f));
+        mfx_bias_frame_ = frame_;
+    }
+    float MfxBias() const {
+        static const char* e = diag::Env("XBE_LOD_BIAS");  // 0: textures as the render size takes them
+        if (e && *e == '0') return 0.0f;
+        return mfx_bias_frame_ != UINT64_MAX && frame_ <= mfx_bias_frame_ + 2 ? mfx_bias_ : 0.0f;
+    }
     bool mfx_on_ = false, mfx_t_failed_ = false;
     int mfx_t_supported_ = -1;
     uint64_t mfx_on_frame_ = UINT64_MAX;
@@ -2863,6 +2876,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             scaler.outputTexture = mfx_out_.tex;
             [scaler encodeToCommandBuffer:Cmd()];
             SetBucket(0);
+            NoteMfxBias(picture, out_h);
             mfx_out_.fur_frame = picture.fur_frame;
             return true;
         }
@@ -2901,7 +2915,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // XBE_MFX_FLIP: letters x and y turn the jitter handed to the scaler round on that axis (its sign convention is
     // the one thing the docs leave open), X and Y the motion's
     // XBE_MFX_SKIP: letters to leave out for finding what costs what: m the motion draws, t the temporal scaler, f the
-    // frame interpolator (the GPU line of the log says what each saves)
+    // frame interpolator, j the jitter handed to the interpolator (the GPU line of the log says what each saves)
     static bool MfxSkip(char c) {
         static const char* e = diag::Env("XBE_MFX_SKIP");
         return e && std::strchr(e, c);
@@ -3306,6 +3320,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             SetBucket(0);
             mfx_reset_ = false;
             mfx_scaled_frame_ = frame_;
+            NoteMfxBias(picture, out_h);
             mfx_t_out_.fur_frame = picture.fur_frame;
             return true;
         }
@@ -3473,8 +3488,11 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 fi.motionTexture = mfx_velocity_.tex;
                 fi.outputTexture = generated_[0].tex;
                 fi.uiTexture = nil;
-                fi.jitterOffsetX = std::strchr(flip, 'x') ? -jitter[0] : jitter[0];
-                fi.jitterOffsetY = std::strchr(flip, 'y') ? -jitter[1] : jitter[1];
+                // (its colour is the scaler's output, already without the jitter: XBE_MFX_SKIP=j gives it none, to see
+                // whether the offset shifts the two pictures it blends against each other)
+                const float jx = MfxSkip('j') ? 0.0f : jitter[0], jy = MfxSkip('j') ? 0.0f : jitter[1];
+                fi.jitterOffsetX = std::strchr(flip, 'x') ? -jx : jx;
+                fi.jitterOffsetY = std::strchr(flip, 'y') ? -jy : jy;
                 fi.motionVectorScaleX = (std::strchr(flip, 'X') ? -1.0f : 1.0f) * float(in_w);
                 fi.motionVectorScaleY = (std::strchr(flip, 'Y') ? -1.0f : 1.0f) * float(in_h);
                 fi.deltaTime = seconds;
@@ -3575,7 +3593,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 if (temporal && DrawMetalFxTemporal(*picture, vp)) picture = &mfx_t_out_;
                 else if (DrawMetalFx(*picture, vp)) picture = &mfx_out_;
             }
-            if (!(app::Get().fsr || metalfx) || !DrawFsr(*picture, canvas, vp)) {
+            // (the pictures MetalFX frame generation made too, whatever the upscaler setting: they are smaller than the
+            // window under Auto/the size setting, and the plain blit below would stretch them bilinearly, unsharpened)
+            if (!(app::Get().fsr || metalfx || prescaled) || !DrawFsr(*picture, canvas, vp)) {
                 const float constants[4] = {g_fade.load(), float(app::Get().gamma) / 220.0f,
                                             float(app::Get().brightness) / 100.0f, 0};
                 if (!Pass(blit_ps_, canvas, vp, {picture->view()}, constants, sizeof(constants)))
@@ -3745,6 +3765,7 @@ public:
         g_lightmap_smoothing = true;
         g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
         MslInit();
+        g_shader_sample_bias = true;  // (before any shader is made)
         LoadShaderCache();
         blit_sampler_ = FixedSampler(MTLSamplerMinMagFilterLinear);
         copy_sampler_ = FixedSampler(MTLSamplerMinMagFilterNearest);
@@ -4112,6 +4133,16 @@ public:
         DrawConstants c{};
         const GuestExtent extent = target.guest;
         FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
+        // each stage's mip bias (the shaders' SampleBias): the game's own, and under a MetalFX scaler the textures (not
+        // the targets) sharper as at the output's size
+        {
+            const float upscale = MfxBias();
+            for (int i = 0; i < 4; i++) {
+                float bias = Bits(s.tss[size_t(i)][kTssMipLodBias]);
+                if (!t.is_rt[i]) bias += upscale;
+                c.ext[i] = std::clamp(bias, -16.0f, 15.99f);
+            }
+        }
         auto constants_start = PerfClock::now();
         if (!last_vsc_valid_ || vc_generation_ != uniforms_.generation ||
             std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc.v))) {

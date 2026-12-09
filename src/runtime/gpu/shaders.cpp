@@ -454,6 +454,13 @@ std::string DotInput(uint32_t map, uint32_t src) {
     }
 }
 
+// stage i's sample at coord: with g_shader_sample_bias (a backend whose samplers have no mip bias: Metal), biased by
+// DrawConstants::ext[i], which that backend fills
+std::string StageSample(int i, const std::string& coord) {
+    if (g_shader_sample_bias) return F("tex%d.SampleBias(smp%d, %s, ext[%d])", i, i, coord.c_str(), i);
+    return F("tex%d.Sample(smp%d, %s)", i, i, coord.c_str());
+}
+
 // texture shader stage i, per its mode
 std::string TexFetch(const PixelKey& k, int i) {
     uint32_t mode = (k.tex_modes >> (i * 5)) & 0x1F;
@@ -470,22 +477,22 @@ std::string TexFetch(const PixelKey& k, int i) {
     };
     auto tex2d = [&](const std::string& uv) {
         if (t.flags & kTexWide) return F("spreadtap%d(%s, spread[%d], %s)", i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
-        return F("tex%d.Sample(smp%d, %s)", i, i, uv.c_str());
+        return StageSample(i, uv);
     };
     auto cube = [&](const std::string& dir) {
         std::string c = Hooks().Cube(t, i, dir);
-        return c.empty() ? F("tex%d.Sample(smp%d, %s)", i, i, dir.c_str()) : c;
+        return c.empty() ? StageSample(i, dir) : c;
     };
     auto sample2 = [&](const std::string& uv) {
         if (t.kind == kTex2D) return tex2d(F("(%s)%s", uv.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube("float3(" + uv + ", 1)");
-        if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, float3(%s, 0))", i, i, uv.c_str());
+        if (t.kind == kTex3D) return StageSample(i, F("float3(%s, 0)", uv.c_str()));
         return std::string("float4(0,0,0,1)");
     };
     auto sample3 = [&](const std::string& uvw) {
         if (t.kind == kTex2D) return tex2d(F("(%s).xy%s", uvw.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube(uvw);
-        if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, %s)", i, i, uvw.c_str());
+        if (t.kind == kTex3D) return StageSample(i, uvw);
         return std::string("float4(0,0,0,1)");
     };
     auto depth = [&](const std::string& ref) {
@@ -1323,9 +1330,9 @@ std::string PixelHlsl(const PixelKey& k, bool motion, bool discards) {
                           i, i, i, norm.c_str(), i, i, t.shadow, i);
             else if (t.kind == kTex2D && (t.flags & kTexWide))
                 body += F("float4 t%d = spreadtap%d(%s, spread[%d], %s);\n", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
-            else if (t.kind == kTex2D) body += F("float4 t%d = tex%d.Sample(smp%d, %s);\n", i, i, i, uv.c_str());
+            else if (t.kind == kTex2D) body += F("float4 t%d = %s;\n", i, StageSample(i, uv).c_str());
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
-            else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
+            else if (t.kind) body += F("float4 t%d = %s;\n", i, StageSample(i, F("tc%d.xyz", i)).c_str());
             else body += F("float4 t%d = float4(0,0,0,1);\n", i);
             body += Unoffset(t, i);
             body += Hooks().Fetched(t, i);

@@ -409,6 +409,9 @@ struct ShaderHooks {
     virtual std::string Output() const;
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
+// set by a backend whose samplers cannot take a mip bias (Metal) before its shaders are made: stage i's fetches are
+// SampleBias by DrawConstants::ext[i], which it fills (the game's own bias, and an upscaler's)
+inline bool g_shader_sample_bias = false;
 
 // the constant buffer layout both stages share, register b1
 struct DrawConstants {
@@ -422,7 +425,7 @@ struct DrawConstants {
     float bump[4][4];   // 00 01 10 11
     float bumpl[4][4];  // scale offset
     float wvp[16];      // fixed function
-    float ext[4];       // a backend extension's, declared by ShaderHooks::Constants
+    float ext[4];       // a backend extension's, declared by ShaderHooks::Constants; g_shader_sample_bias: each stage's mip bias
     float spread[4][4]; // kTexWide: tap step in uv, taps per axis
     // fixed function, lit in view space
     float wv[16];
