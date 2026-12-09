@@ -374,13 +374,31 @@ function(add_xbe_image target xbe config partitions game_dir)
     set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
     # without the game only the tools are configured (tools/build.sh --store unpacks the package with setup-linux), and
     # assets/ changing configures again: the game's targets appear once the game is there
-    if(NOT EXISTS ${xbe_file})
+    # XBE_KIT_ONLY: a player kit without the game, for a build machine that has none (CI). The kit needs from the xbe
+    # only its SHA-1 (XBE_KIT_SHA1, set by the project) and image_symbols.h (addresses and layouts of XDK functions,
+    # committed in XBE_GAME_SRC); nothing else of the game's code is generated, so only the kit's targets build
+    set(kit_only OFF)
+    if(XBE_KIT_ONLY AND NOT EXISTS ${xbe_file})
+        if(NOT EXISTS ${XBE_GAME_SRC}/image_symbols.h OR NOT XBE_KIT_SHA1)
+            message(FATAL_ERROR "XBE_KIT_ONLY needs ${XBE_GAME_SRC}/image_symbols.h and XBE_KIT_SHA1")
+        endif()
+        set(kit_only ON)
+    endif()
+    if(kit_only)
+        file(MAKE_DIRECTORY ${GEN})
+        configure_file(${XBE_GAME_SRC}/image_symbols.h ${GEN}/image_symbols.h COPYONLY)
+        set(XBE_SHA1_FILE ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.sha1)
+        file(WRITE ${XBE_SHA1_FILE} "${XBE_KIT_SHA1}")
+        add_custom_target(recompile_${target})
+        message(STATUS "XBE_KIT_ONLY: no ${xbe}; the kit is built from ${XBE_GAME_SRC}/image_symbols.h")
+    elseif(NOT EXISTS ${xbe_file})
         message(WARNING "${xbe_file} is missing: only the tools are configured (xbe_recomp, xbe_symbols, setup). Put "
             "the game in assets/ (tools/build.sh --iso, --store or --game).")
         file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/assets)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets)
         return()
     endif()
+    if(NOT kit_only)
     set(XBE_SHA1_FILE ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.sha1)
     # the build's own recompiler, by its target: CMake only puts a target's path in a command itself when not cross
     # compiling, and a toolchain file setting CMAKE_SYSTEM_NAME counts as cross compiling even on that system
@@ -405,6 +423,7 @@ function(add_xbe_image target xbe config partitions game_dir)
         VERBATIM)
     add_custom_target(recompile_${target} DEPENDS ${GEN}/codegen.stamp)
     add_dependencies(recompile_${target} ${target}_xbe_sha1)
+    endif()
     set_source_files_properties(${GEN_SOURCES} PROPERTIES GENERATED TRUE COMPILE_OPTIONS "${XBE_GEN_COMPILE_OPTIONS}")
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${XBE_GAME_SRC}/${game_dir}/*.cpp)
     # the xbe's SHA-1 in the executable: it checks the game it finds is the release it was made from
