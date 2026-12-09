@@ -4490,6 +4490,11 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
     vi.pVertexAttributeDescriptions = attr;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = TopologyClass(k.topo);
+#ifdef __APPLE__
+    // Metal always restarts strips at the all-ones index and MoltenVK warns on every strip draw when the pipeline says
+    // otherwise; the topology is dynamic, so say it here
+    ia.primitiveRestartEnable = VK_TRUE;
+#endif
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.viewportCount = vp.scissorCount = viewports;
     // a point is drawn as its whole console pixel by the geometry shader, solid, front facing and never culled
