@@ -3083,11 +3083,12 @@ void Draw(double fps) {
                     Hint("hint_solid_lasers", true);
                     Check("floor_depth_of", &reflection::g_floor_depth);
                     Hint("hint_fixes_the_blur_on_shiny", true);
-                    // the redrawn pictures are bound by the Vulkan renderer alone (gpu::Replacement)
-                    ImGui::BeginDisabled(D3d11());
+                    // the redrawn pictures are bound by the Vulkan and Metal renderers (gpu::Replacement)
+                    const bool no_replacements = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_replacements);
                     Check("redrawn_hud", &hud_art::g_on);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
+                    Hint(no_replacements ? NoVulkan() : "hint_sights_and_other_hud_pictures", true);
                 }
                 end_tab();
             }
@@ -3114,17 +3115,19 @@ void Draw(double fps) {
                 }
 
                 if (Section("fonts")) {
-                    ImGui::BeginDisabled(D3d11());
+                    // the atlases are bound by the Vulkan and Metal renderers (gpu::FontAtlas)
+                    const bool no_fonts = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_fonts);
                     Check("hq_title_font", &game_fonts::g_title);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_hq_title_font", true);
+                    Hint(no_fonts ? NoVulkan() : "hint_hq_title_font", true);
                     // off and greyed out without Trebuchet, the setting kept
                     const bool installed = game_fonts::TextInstalled();
                     bool text = installed && game_fonts::g_text;
-                    ImGui::BeginDisabled(D3d11() || !installed);
+                    ImGui::BeginDisabled(no_fonts || !installed);
                     if (Check("hq_text_font", &text)) game_fonts::g_text = text;
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : installed ? "hint_hq_text_font" : "hint_trebuchet_missing", true);
+                    Hint(no_fonts ? NoVulkan() : installed ? "hint_hq_text_font" : "hint_trebuchet_missing", true);
                 }
 
                 if (Section("gameplay")) {

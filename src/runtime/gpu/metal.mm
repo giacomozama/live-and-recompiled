@@ -551,6 +551,23 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     bool skip_draw_ = false;  // the scissor is empty: nothing to draw
 
     std::unordered_map<uint64_t, Image> textures_;
+    // a picture drawn in a texture's place (gpu::Replacement, a game's redrawn HUD art), found by the texels' hash at
+    // each upload, kept with the texture's entry in textures_ (its key)
+    struct Replaced {
+        int index = -1;
+        bool checked = false;  // looked for since the last upload
+        uint64_t tags = 0;     // ReplacementTags when looked for
+        Image image;
+    };
+    std::unordered_map<uint64_t, Replaced> replaced_;
+    // a glyph atlas drawn again from the player's font (gpu::FontAtlas): its picture, made again when the atlas or
+    // the title's texels changed
+    struct FontPicture {
+        uint64_t id = 0, signature = 0;
+        Image image;
+    };
+    std::unordered_map<uint64_t, FontPicture> fonts_;
+    bool smooth_[6] = {};  // the stage's texture is a replacement: sampled linear across all its levels (Sampler)
     // stages by source hash, programs by their stages' hashes
     std::unordered_map<uint64_t, Stage> stages_;
     std::unordered_map<uint64_t, Stage*> vertex_stages_, pixel_stages_;
@@ -1924,7 +1941,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
 
     // a shadow or colour texture's sampler
-    id<MTLSamplerState> Sampler(const State& s, int stage, bool shadow, bool clamp = false) {
+    id<MTLSamplerState> Sampler(const State& s, int stage, bool shadow, bool clamp = false, bool smooth = false) {
         const auto& t = s.tss[stage];
         struct Desc {
             uint32_t min, mag, mip, wrap_s, wrap_t, wrap_r, aniso, compare;
@@ -1963,6 +1980,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         }();
         d.compare = shadow ? uint32_t(swapped ? swap[CmpIndex(s.rs[kRsShadowFunc])] : CmpIndex(s.rs[kRsShadowFunc]))
                            : uint32_t(MTLCompareFunctionNever);
+        if (smooth) {
+            // a replacement's levels go down from its own size: linear across them all, as Vulkan's
+            d.min = d.mag = MTLSamplerMinMagFilterLinear;
+            d.mip = MTLSamplerMipFilterLinear;
+            d.min_lod = 0;
+            d.max_lod = 1000.0f;
+            d.aniso = app::Get().aniso > 1 ? std::min(app::Get().aniso, 16u) : 1;
+        }
         // Metal's border is one of three colours
         float border[4];
         Color(t[kTssBorderColor], border);
@@ -2000,11 +2025,138 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         return [device_ newSamplerStateWithDescriptor:sd];
     }
 
+    // a replacement's picture as a texture: its levels as made (BGRA, straight alpha, rows tight)
+    bool MakeReplacement(Image& im, const gpu::Replacement& r) {
+        if (r.levels.empty() || !r.w || !r.h) return false;
+        id<MTLTexture> tex = NewTexture(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, r.w, r.h, 1, uint32_t(r.levels.size()),
+                                        MTLTextureUsageShaderRead, MTLStorageModeShared);
+        if (!tex) return false;
+        for (uint32_t l = 0; l < r.levels.size(); l++) {
+            const uint32_t w = std::max(r.w >> l, 1u), h = std::max(r.h >> l, 1u);
+            if (r.levels[l].size() < size_t(w) * h * 4) return false;
+            [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                   mipmapLevel:l
+                         slice:0
+                     withBytes:r.levels[l].data()
+                   bytesPerRow:size_t(w) * 4
+                 bytesPerImage:0];
+        }
+        im = Image{};
+        im.tex = tex;
+        im.kind = kView2D;
+        im.w = r.w;
+        im.h = r.h;
+        return true;
+    }
+    // the player's font's picture of a glyph atlas (ComposeFontAtlas over the title's level 0), each level after a box
+    // over the one before
+    bool MakeFontAtlas(Image& out, const TextureDesc& d, const FontAtlas& a, const uint8_t* guest,
+                       const uint32_t* colors) {
+        std::vector<uint8_t> px, up;
+        uint32_t pitch = 0;
+        DecodeLevel(d, 0, 0, guest, colors, px, pitch);
+        if (pitch != d.width * 4)
+            for (uint32_t y = 0; y < d.height && size_t(y + 1) * pitch <= px.size(); y++)
+                std::memmove(&px[size_t(y) * d.width * 4], &px[size_t(y) * pitch], d.width * 4);
+        px.resize(size_t(d.width) * 4 * d.height);
+        ComposeFontAtlas(a, px, up);
+        const uint32_t levels = FontAtlasLevels(a);
+        uint32_t uw = a.w * a.scale, uh = a.h * a.scale;
+        id<MTLTexture> tex = NewTexture(MTLTextureType2D, MTLPixelFormatBGRA8Unorm, uw, uh, 1, levels,
+                                        MTLTextureUsageShaderRead, MTLStorageModeShared);
+        if (!tex || up.size() < size_t(uw) * uh * 4) return false;
+        const uint32_t w0 = uw, h0 = uh;
+        auto put = [&](uint32_t l, uint32_t w, uint32_t h, const std::vector<uint8_t>& bytes) {
+            [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                   mipmapLevel:l
+                         slice:0
+                     withBytes:bytes.data()
+                   bytesPerRow:size_t(w) * 4
+                 bytesPerImage:0];
+        };
+        put(0, uw, uh, up);
+        for (uint32_t l = 1; l < levels; l++) {
+            const uint32_t w = std::max(uw >> 1, 1u), h = std::max(uh >> 1, 1u);
+            px.resize(size_t(w) * 4 * h);
+            for (uint32_t y = 0; y < h; y++)
+                for (uint32_t x = 0; x < w; x++) {
+                    const uint32_t x0 = std::min(x * 2, uw - 1), x1 = std::min(x * 2 + 1, uw - 1);
+                    const uint32_t y0 = std::min(y * 2, uh - 1), y1 = std::min(y * 2 + 1, uh - 1);
+                    for (uint32_t c = 0; c < 4; c++) {
+                        const uint32_t sum = up[(size_t(y0) * uw + x0) * 4 + c] + up[(size_t(y0) * uw + x1) * 4 + c] +
+                                             up[(size_t(y1) * uw + x0) * 4 + c] + up[(size_t(y1) * uw + x1) * 4 + c];
+                        px[(size_t(y) * w + x) * 4 + c] = uint8_t((sum + 2) / 4);
+                    }
+                }
+            put(l, w, h, px);
+            up.swap(px);
+            uw = w;
+            uh = h;
+        }
+        out = Image{};
+        out.tex = tex;
+        out.kind = kView2D;
+        out.w = w0;
+        out.h = h0;
+        return true;
+    }
+    // a glyph atlas's picture from the player's font, null where the texture is none (or it can't be made)
+    Image* FontTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, int stage, Image* own,
+                       const uint32_t* colors) {
+        auto it = fonts_.find(key);
+        if (!AnyFontAtlas() && it == fonts_.end()) return nullptr;
+        std::shared_ptr<const FontAtlas> atlas;
+        if (fi.host == Host::BGRA8 && !fi.compressed) atlas = FontAtlasFor(d.data);
+        if (atlas && (atlas->w != d.width || atlas->h != d.height)) atlas.reset();
+        if (!atlas) {
+            if (it != fonts_.end()) fonts_.erase(it);
+            return nullptr;
+        }
+        FontPicture& f = it != fonts_.end() ? it->second : fonts_[key];
+        if (!f.image.tex || f.id != atlas->id || f.signature != own->signature) {
+            f.id = atlas->id;
+            f.signature = own->signature;
+            if (!MakeFontAtlas(f.image, d, *atlas, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), colors))
+                f.image = Image{};
+        }
+        if (!f.image.tex) return nullptr;
+        smooth_[stage] = true;
+        f.image.frame = frame_;
+        return &f.image;
+    }
+    // the picture drawn in place of the guest texture own (the title's, found by its key), once made: the title's until
+    // then
+    Image* ReplacedTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, const TexInfo& info, int stage,
+                           Image* own, const uint32_t* colors) {
+        if (!own || info.sign || fi.depth || d.cube || d.depth > 1) return own;
+        if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
+        auto it = replaced_.find(key);
+        if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0)) return own;
+        Replaced& r = it != replaced_.end() ? it->second : replaced_[key];
+        if (const uint64_t tags = ReplacementTags(); !r.checked || r.tags != tags) {
+            r.checked = true;
+            r.tags = tags;
+            const int index = FindReplacement(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)));
+            if (index != r.index) r.image = Image{};
+            r.index = index;
+        }
+        if (r.index >= 0 && !r.image.tex)
+            if (const std::shared_ptr<const gpu::Replacement> picture = ReplacementPicture(r.index)) {
+                if (MakeReplacement(r.image, *picture)) LOGI("textures: %08X drawn as its replacement, %ux%u", d.data, picture->w, picture->h);
+                else r.index = -1;  // the title's texture stays, until its bytes change
+            }
+        if (!r.image.tex) return own;
+        smooth_[stage] = true;
+        r.image.frame = frame_;
+        return &r.image;
+    }
+
     Image* Texture(const State& s, int stage, TexInfo& info, bool& target, bool sampled) {
         PerfScope timing{g_perf.bind};
         TextureDesc d;
         info = {};
         target = false;
+        smooth_[stage] = false;
         if (!s.textures[stage] || !Describe(s.textures[stage], d)) return nullptr;
         const auto& fi = Format(d.format);
         info.kind = TextureKind(d);
@@ -2054,7 +2206,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         key = Hash(&info.sign, sizeof(info.sign), key);
         auto& im = textures_[key];
         const uint64_t epoch = DirtyEpoch(d.data);
-        if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash) return &im;
+        if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash)
+            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr);
         im.frame = frame_;
         auto check_start = PerfClock::now();
         const uint32_t texture_bytes = TotalSize(d);
@@ -2062,8 +2215,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         g_perf.sig += PerfMs(check_start);
         g_perf.sigs++;
         g_perf.sig_bytes += texture_bytes;
-        if (im.tex && im.signature == signature && im.epoch == epoch) return &im;
+        if (im.tex && im.signature == signature && im.epoch == epoch)
+            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr);
         PerfScope uploading{g_perf.texup};
+        if (auto r = replaced_.find(key); r != replaced_.end()) r->second.checked = false;  // new bytes: looked up again
         g_perf.texups++;
         g_perf.texup_bytes += texture_bytes;
         im.frame = frame_;
@@ -2145,7 +2300,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                             bytesPerImage:0];
                 }
             }
-        return &im;
+        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr);
     }
 
     const Raster& RasterOf(const State& s, const Assembled& a, uint64_t vs, uint32_t samples,
@@ -2658,7 +2813,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         const bool clamp = UnitTexcoords(s, a);
         if (!plain)
             for (int i = 0; i < 4; i++)
-                if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, t.info[i].shadow != 0, clamp);
+                if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, t.info[i].shadow != 0, clamp, smooth_[i]);
         if (shading) {
             views[4] = GetField(shading->field);
             samplers[4] = samplers[5] = blit_sampler_;
@@ -3217,6 +3372,9 @@ public:
             }
             targets_.clear();
             textures_.clear();
+            replaced_.clear();
+            replaced_.clear();
+            fonts_.clear();
             feedback_.clear();
             depth_bytes_.clear();
             fields_.clear();
@@ -3285,6 +3443,7 @@ public:
         for (NSScreen* screen in NSScreen.screens)
             hdr_ok_ |= screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0;
         SetHdrAvailable(hdr_ok_);
+        g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
         MslInit();
         LoadShaderCache();
         blit_sampler_ = FixedSampler(MTLSamplerMinMagFilterLinear);
@@ -3543,7 +3702,7 @@ public:
         ReadStageTextures(s, rt, ds, target, t, views);
         const uint32_t sampled = SampledStages(s);
         for (int i = 0; i < 4; i++)
-            if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp);
+            if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp, smooth_[i]);
         step(3);
         if (shading) {
             views[4] = GetField(shading->field);
@@ -3858,8 +4017,13 @@ public:
         frame_++;
         if (frame_ % 120 == 0) {
             for (auto it = textures_.begin(); it != textures_.end();)
-                if (it->second.frame + 120 < frame_) it = textures_.erase(it);
-                else ++it;
+                if (it->second.frame + 120 < frame_) {
+                    replaced_.erase(it->first);
+                    fonts_.erase(it->first);
+                    it = textures_.erase(it);
+                } else {
+                    ++it;
+                }
         }
     }
     void Redisplay(bool = true) override {
