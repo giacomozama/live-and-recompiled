@@ -70,6 +70,10 @@ endforeach()
 set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
 set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
 set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+if(APPLE)
+    # ... and the Metal renderer's Metal Shading Language (src/runtime/gpu/metal_msl.cpp)
+    set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "" FORCE)
+endif()
 FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
     GIT_TAG vulkan-sdk-1.3.296.0 GIT_SHALLOW TRUE)
 # stb_dxt for texture packs (src/runtime/gpu/texture_pack.cpp): BC1/BC3 compression, a header built into the host
@@ -365,6 +369,21 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl_glsl.cpp PROP
 # glslang's libraries in the order they link, SPIRV-Cross's after them (GLSL before its core): the
 # static libraries the host links and a player kit carries
 set(XBE_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-glsl spirv-cross-core)
+if(APPLE)
+    set(XBE_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+    # the Metal renderer: Objective-C++ (compiled as such, as FLTK is in the cross build), its shaders glslang's and
+    # SPIRV-Cross's, ImGui's backend for it
+    set(XBE_METAL_SOURCES ${XBE_ROOT_DIR}/src/runtime/gpu/metal.mm ${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm)
+    set_source_files_properties(${XBE_METAL_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc;-idirafter;${XBE_MACOS_SDK}/usr/include"
+        INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include;${imgui_SOURCE_DIR}")
+    set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/metal_msl.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include;${spirv_cross_SOURCE_DIR}"
+        COMPILE_DEFINITIONS "ENABLE_HLSL")
+    list(APPEND XBE_RUNTIME_SOURCES ${XBE_METAL_SOURCES})
+else()
+    list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/gpu/metal_msl\\.cpp$")
+endif()
 
 # a whole archive as --whole-archive ... --no-whole-archive, the way a player kit's link line has it. CMake's own
 # WHOLE_ARCHIVE wraps it in --push-state and --pop-state when lld takes them, which zig c++ rejects

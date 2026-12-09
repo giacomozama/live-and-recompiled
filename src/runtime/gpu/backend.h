@@ -172,6 +172,9 @@ std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok
 inline std::unique_ptr<Backend> g_early;
 std::unique_ptr<Backend> CreateVulkanBackend();
 std::unique_ptr<Backend> CreateOpenGLBackend();
+#ifdef __APPLE__
+std::unique_ptr<Backend> CreateMetalBackend();
+#endif
 // the renderer to draw with: XBE_RENDERER, else the settings' (app::Settings::renderer); the window is made for it
 std::string RendererName();
 // the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK)
@@ -219,6 +222,8 @@ inline std::atomic<int> g_dlssg_between{0};
 inline std::atomic<bool> g_d3d11{false};
 // the OpenGL renderer draws: the menu greys out the same as for D3D11, which it matches
 inline std::atomic<bool> g_opengl{false};
+// the Metal renderer draws (g_opengl is set with it, for the menu's greying)
+inline std::atomic<bool> g_metal{false};
 
 // the Vulkan renderer smooths baked lightmaps on the GPU (its lightmap smoother made, on a queue of its own): the
 // menu greys the setting out where it doesn't (D3D11, OpenGL, or a device with no queue to spare)

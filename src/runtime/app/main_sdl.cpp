@@ -892,6 +892,24 @@ bool VulkanSurface(void* instance, void* surface) {
 #endif
 }
 
+void* MetalLayer() {
+#ifdef __APPLE__
+    // the view is added to the window, which AppKit shows only when it is made on the main thread
+    struct Make {
+        SDL_MetalView view;
+    } make{nullptr};
+    if (!g_window) return nullptr;
+    if (!SDL_RunOnMainThread([](void* p) { static_cast<Make*>(p)->view = SDL_Metal_CreateView(g_window); }, &make,
+                             true)) {
+        LOGE("SDL: the Metal view could not be made on the main thread: %s", SDL_GetError());
+        return nullptr;
+    }
+    return make.view ? SDL_Metal_GetLayer(make.view) : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 void PixelSize(uint32_t& w, uint32_t& h) {
     int pw = 0, ph = 0;
     if (g_window) SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
@@ -1037,9 +1055,13 @@ int Run(int argc, char** argv) {
         }
     }
 #endif
+#ifdef __APPLE__
+    if (gpu::RendererName() == "metal")
+        app::g_window = SDL_CreateWindow(app::Utf8(title).c_str(), 1280, 720, flags | SDL_WINDOW_METAL);
+#endif
     // the OpenGL renderer's window is an OpenGL one (a window is made for one API): a GL 4.0 core context's
     // framebuffer, double buffered, no depth of its own (gpu/opengl.cpp draws into its own targets)
-    if (gpu::RendererName() == "opengl") {
+    if (!app::g_window && gpu::RendererName() == "opengl") {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);

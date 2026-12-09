@@ -2563,8 +2563,8 @@ void Draw(double fps) {
                     {
                         // read once at launch (gpu::CreateBackend, the window made for it); D3D11 on Windows alone
 #if defined(__APPLE__)
-                        // macOS: OpenGL, or Vulkan through MoltenVK ("moltenvk", gpu::RendererName)
-                        static const char* const kRenderers[] = {"opengl", "moltenvk"};
+                        // macOS: OpenGL, Vulkan through MoltenVK ("moltenvk") or Metal (gpu::RendererName)
+                        static const char* const kRenderers[] = {"opengl", "moltenvk", "metal"};
                         constexpr const char* kRendererHint = nullptr;
 #elif defined(_WIN32)
                         static const char* const kRenderers[] = {"vulkan", "d3d11", "opengl"};
@@ -2577,7 +2577,7 @@ void Draw(double fps) {
                         for (int i = 0; i < int(std::size(kRenderers)); i++)
                             if (s.renderer == kRenderers[i]) renderer = i;
 #if defined(__APPLE__)
-                        if (Segmented("renderer", &renderer, {"OpenGL", "Vulkan (MoltenVK)"}))
+                        if (Segmented("renderer", &renderer, {"OpenGL", "Vulkan (MoltenVK)", "Metal"}))
 #elif defined(_WIN32)
                         if (Segmented("renderer", &renderer, {"Vulkan", "Direct3D 11", "OpenGL"}))
 #else

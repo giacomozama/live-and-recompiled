@@ -296,6 +296,8 @@ uint64_t GpuDriverVersion(uint32_t vendor, uint32_t device);
 // its size in pixels, and ImGui's platform frame; any thread
 std::vector<const char*> VulkanExtensions();
 bool VulkanSurface(void* instance, void* surface);
+// the window's CAMetalLayer for the Metal renderer (macOS; the view made on the main thread), null elsewhere or on failure
+void* MetalLayer();
 // the Vulkan library SDL loaded for the window: its vkGetInstanceProcAddr (macOS: MoltenVK, bundled beside the game),
 // null for the system's loader
 void* VulkanLoaderProc();

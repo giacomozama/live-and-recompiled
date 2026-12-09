@@ -29,7 +29,8 @@ std::string RendererName() {
     // macOS: OpenGL 4.1 unless the settings pick Vulkan through MoltenVK ("moltenvk": the settings' default "vulkan"
     // stays OpenGL here); XBE_RENDERER names either
     if (override_name && *override_name) return override_name;
-    return app::Get().renderer == "moltenvk" ? "vulkan" : "opengl";
+    if (app::Get().renderer == "moltenvk") return "vulkan";
+    return app::Get().renderer == "metal" ? "metal" : "opengl";
 #else
     return override_name && *override_name ? override_name : app::Get().renderer;
 #endif
@@ -38,6 +39,14 @@ std::string RendererName() {
 // An unknown renderer name selects Vulkan. OpenGL everywhere, Windows can also select D3D11.
 std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok) {
     const std::string name = RendererName();
+#ifdef __APPLE__
+    if (name == "metal") {
+        auto backend = CreateMetalBackend();
+        ok = backend->Init(width, height);
+        if (!ok) LOGE("metal: cannot start the renderer");
+        return backend;
+    }
+#endif
     if (name == "opengl") {
         auto backend = CreateOpenGLBackend();
         ok = backend->Init(width, height);
