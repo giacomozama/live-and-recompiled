@@ -1415,6 +1415,12 @@ void main(point VOut v[1], inout TriangleStream<VOut> strip) {
 )";
 }
 
+// the corners' values blended by the weights b, what the domain shader starts from (p the corners, o the result)
+static const char* const kTessBlend = R"(#define BLEND(n) o.n = p[0].n * b.x + p[1].n * b.y + p[2].n * b.z;
+    BLEND(pos) BLEND(d0) BLEND(d1) BLEND(b0) BLEND(b1) BLEND(tc0) BLEND(tc1) BLEND(tc2) BLEND(tc3) BLEND(fogamt)
+    BLEND(psize) BLEND(x0) BLEND(x1)
+)";
+
 // The edge factors depend on an edge's two ends alone, so triangles sharing one split it alike and leave no cracks; an
 // edge reaching behind the eye takes the most. fractional_odd partitioning grows the pieces smoothly as an edge nears.
 // A triangle wholly off one side of the screen, a quarter of it past the edge, is dropped, and one with two corners
@@ -1461,10 +1467,115 @@ VOut hs(InputPatch<VOut, 3> p, uint i : SV_OutputControlPointID) { return p[i]; 
 [domain("tri")]
 VOut ds(Factors f, float3 b : SV_DomainLocation, const OutputPatch<VOut, 3> p) {
     VOut o;
-#define BLEND(n) o.n = p[0].n * b.x + p[1].n * b.y + p[2].n * b.z;
-    BLEND(pos) BLEND(d0) BLEND(d1) BLEND(b0) BLEND(b1) BLEND(tc0) BLEND(tc1) BLEND(tc2) BLEND(tc3) BLEND(fogamt)
-    BLEND(psize) BLEND(x0) BLEND(x1)
+)" + std::string(kTessBlend);
+    if (shading) s += std::string(Shading(shading).tess) + "\n";
+    return s + "    return o;\n}\n";
+}
+
+// Tessellation on a GPU API with no tessellation stage that suits (Metal's wants compute factors and another function
+// kind): the vertex shader runs over the draw's vertices into a buffer (TessCaptureHlsl, rasterization off), then a
+// second vertex shader draws every triangle as a grid of N by N pieces (TessDomainHlsl): each vertex of it reads its
+// triangle's three corners, blends them as the domain shader does and runs the program's tess code. The grid is as
+// fine everywhere (the draw's N, set by the caller) rather than by screen size, which costs vertices but leaves no
+// cracks between triangles; an edge is blended in its corners' order of index, so neighbours get the same points.
+static const char* const kCornerStruct = R"(
+struct Corner {
+    float4 pos, d0, d1, b0, b1, tc0, tc1, tc2, tc3;
+    float4 fp;  // fogamt, psize
+    float4 x0, x1;
+};
 )";
+
+std::string TessCaptureHlsl(std::string vs, bool raw) {
+    const size_t at = vs.find("VOut main(");
+    if (at == std::string::npos) return {};
+    vs.replace(at + 5, 4, "corner");
+    vs += kCornerStruct;
+    vs += "RWStructuredBuffer<Corner> corners : register(u8);\n";
+    vs += F("float4 capture(%s, uint vid : SV_VertexID) : SV_Position {\n", raw ? "VRaw ri" : "VIn i");
+    vs += F("    VOut o = corner(%s);\n", raw ? "ri" : "i");
+    vs += R"(    Corner c;
+    c.pos = o.pos; c.d0 = o.d0; c.d1 = o.d1; c.b0 = o.b0; c.b1 = o.b1;
+    c.tc0 = o.tc0; c.tc1 = o.tc1; c.tc2 = o.tc2; c.tc3 = o.tc3;
+    c.fp = float4(o.fogamt, o.psize, 0, 0);
+    c.x0 = o.x0; c.x1 = o.x1;
+    corners[vid] = c;
+    return float4(0, 0, 0, 1);
+}
+)";
+    return vs;
+}
+
+std::string TessDomainHlsl(uint32_t shading) {
+    std::string s = Common(shading) + kVsHelpers + R"(
+Texture2D tex0 : register(t0);
+SamplerState smp0 : register(s0);
+Texture2D tex1 : register(t1);
+SamplerState smp1 : register(s1);
+Texture2D tex2 : register(t2);
+SamplerState smp2 : register(s2);
+Texture2D tex3 : register(t3);
+SamplerState smp3 : register(s3);
+)" + kCornerStruct + R"(
+// x: pieces a side, y: the indices' kind (0 none, 1 16 bit, 2 32 bit), z: the draw's base vertex
+cbuffer TP : register(b10) { int4 tp; };
+StructuredBuffer<Corner> corners : register(t8);
+ByteAddressBuffer indices : register(t9);
+uint VertexOf(uint n) {
+    uint v = n;
+    if (tp.y == 1) {
+        uint w = indices.Load((n >> 1) * 4);
+        v = (n & 1) ? (w >> 16) : (w & 0xFFFF);
+    } else if (tp.y == 2) {
+        v = indices.Load(n * 4);
+    }
+    return uint(int(v) + tp.z);
+}
+VOut Fetch(uint v) {
+    Corner c = corners[v];
+    VOut o = (VOut)0;
+    o.pos = c.pos; o.d0 = c.d0; o.d1 = c.d1; o.b0 = c.b0; o.b1 = c.b1;
+    o.tc0 = c.tc0; o.tc1 = c.tc1; o.tc2 = c.tc2; o.tc3 = c.tc3;
+    o.fogamt = c.fp.x; o.psize = c.fp.y;
+    o.x0 = c.x0; o.x1 = c.x1;
+    return o;
+}
+VOut main(uint vid : SV_VertexID, uint tri : SV_InstanceID) {
+    int tz_N = tp.x;
+    uint tz_ids[3] = {VertexOf(tri * 3), VertexOf(tri * 3 + 1), VertexOf(tri * 3 + 2)};
+    // the corners in the order of their indices
+    uint3 tz_order = uint3(0, 1, 2);
+    if (tz_ids[tz_order.y] < tz_ids[tz_order.x]) tz_order.xy = tz_order.yx;
+    if (tz_ids[tz_order.z] < tz_ids[tz_order.y]) tz_order.yz = tz_order.zy;
+    if (tz_ids[tz_order.y] < tz_ids[tz_order.x]) tz_order.xy = tz_order.yx;
+    VOut p[3] = {Fetch(tz_ids[tz_order.x]), Fetch(tz_ids[tz_order.y]), Fetch(tz_ids[tz_order.z])};
+    // a triangle wholly off one side of the screen, a quarter of it past the edge, is not drawn: its corners alike
+    float3 tz_cx = float3(p[0].pos.x, p[1].pos.x, p[2].pos.x), tz_cy = float3(p[0].pos.y, p[1].pos.y, p[2].pos.y);
+    float3 tz_cw = float3(p[0].pos.w, p[1].pos.w, p[2].pos.w) * 1.25;
+    bool tz_off = all(tz_cw > 0) && (all(tz_cx > tz_cw) || all(tz_cx < -tz_cw) || all(tz_cy > tz_cw) || all(tz_cy < -tz_cw));
+    // the piece, and which of its corners this vertex is
+    int tz_piece = int(vid / 3), tz_corner = int(vid % 3);
+    int tz_i = 0, tz_j = 0;
+    int tz_up = tz_N * (tz_N + 1) / 2;
+    if (tz_piece < tz_up) {
+        while (tz_piece >= tz_N - tz_j) { tz_piece -= tz_N - tz_j; tz_j++; }
+        tz_i = tz_piece;
+        if (tz_corner == 1) tz_i++;
+        if (tz_corner == 2) tz_j++;
+    } else {
+        tz_piece -= tz_up;
+        while (tz_piece >= tz_N - 1 - tz_j) { tz_piece -= tz_N - 1 - tz_j; tz_j++; }
+        tz_i = tz_piece;
+        if (tz_corner == 0) tz_i++;
+        if (tz_corner == 1) { tz_i++; tz_j++; }
+        if (tz_corner == 2) tz_j++;
+    }
+    // the point's weights on the triangle's corners (k, i, j over N), taken to the sorted order
+    float tz_w[3] = {float(tz_N - tz_i - tz_j) / tz_N, float(tz_i) / tz_N, float(tz_j) / tz_N};
+    float3 b = float3(tz_w[tz_order.x], tz_w[tz_order.y], tz_w[tz_order.z]);
+    if (tz_off) b = float3(1, 0, 0);
+    VOut o;
+)" + std::string(kTessBlend) + "    if (tz_off) return o;\n";
     if (shading) s += std::string(Shading(shading).tess) + "\n";
     return s + "    return o;\n}\n";
 }

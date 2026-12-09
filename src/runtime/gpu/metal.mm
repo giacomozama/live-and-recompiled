@@ -6,7 +6,8 @@
 // What it leaves out, as OpenGL does: the temporal upscalers and frame generation of the Vulkan renderer and HDR.
 // Multisampling is the settings' (Targets): a frame-sized target also has a multisampled twin that draws go to, resolved
 // by a pass when the single one is read. Points are the API's own, sized by the vertex shader (Metal has no geometry shaders, as MoltenVK's
-// Vulkan has none), and tessellated draws are drawn as plain triangles.
+// Vulkan has none). Tessellated draws (the water's ripples) have no tessellator: the vertex stage writes its outputs to a
+// buffer, and a second vertex stage draws each triangle as a grid of pieces from them (SetUpTess, shaders.h).
 //
 // Drawing is encoded as Metal wants it: a render pass per pair of targets, begun when something is drawn to them and
 // ended when the next draw wants others (a clear is the pass's own load action), a blit pass for copies. One command
@@ -364,6 +365,10 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     bool bc_ = false;  // BC1 to BC3 textures
     int vsync_ = -1;
     Ring vertices_, indices_, uniforms_;
+    // what a tessellated draw's vertex stage writes for the next to read (TessCaptureHlsl); the GPU's, never the CPU's
+    Ring tess_ring_;
+    std::unordered_map<uint64_t, Stage*> tess_capture_;  // by the vertex stage's hash
+    std::unordered_map<uint32_t, Stage*> tess_domain_;   // by g_program_shading entry
     double driver_timing_[9]{};
     uint32_t driver_frames_ = 0;
     PerfClock::time_point driver_start_ = PerfClock::now();
@@ -983,7 +988,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             uint32_t blend, src, dst, src_alpha, dst_alpha, op, op_alpha, mask, color, depth, topology, samples;
         } k{};
         k.vs = p.vs->hash;
-        k.ps = p.ps->hash;
+        k.ps = p.ps ? p.ps->hash : 0;
         k.layout = layout ? layout->hash : 0;
         k.blend = r.blend;
         k.src = uint32_t(r.src);
@@ -1007,7 +1012,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         g_perf.psos++;
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = p.vs->function;
-        d.fragmentFunction = p.ps->function;
+        d.fragmentFunction = p.ps ? p.ps->function : nil;
+        if (!p.ps) d.rasterizationEnabled = NO;  // a stage that only writes a buffer (tessellation's capture)
         d.inputPrimitiveTopology = topology;
         d.rasterSampleCount = samples;
         if (has_color) {
@@ -1261,6 +1267,22 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         r.next = at + bytes;
         r.frame_bytes += bytes;
         g_perf.upload += bytes;
+        return true;
+    }
+    // bytes of the ring left for the GPU to write, not written now
+    bool Allocate(Ring& r, uint32_t bytes, uint32_t align, uint32_t& offset) {
+        if (bytes > r.capacity / 4 || !r.capacity) {
+            const uint32_t wanted = std::max(r.least, std::bit_ceil(bytes * 4));
+            if (wanted > r.capacity) NewStore(r, wanted);
+        }
+        uint32_t at = (r.next + align - 1) / align * align;
+        if (uint64_t(at) + bytes > r.capacity) {
+            NewStore(r, r.capacity);
+            at = 0;
+        }
+        if (!r.buffer) return false;
+        offset = at;
+        r.next = at + bytes;
         return true;
     }
     // a constant block's bytes in the uniform ring: the store it went to, where, and its generation
@@ -1984,6 +2006,73 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if (k.source_bytes[i] != a.buffers[i].bytes) return nullptr;
         return &k;
     }
+    // a tessellated draw (Topology::Patches with a program that tessellates): the vertex stage captured into a buffer, and
+    // a vertex stage that draws each triangle as a grid of pieces by the corners it reads there (TessDomainHlsl)
+    struct Tess {
+        Stage *capture = nullptr, *domain = nullptr;
+        uint32_t pieces = 0, triangles = 0, vertices = 0;  // a side of the grid, triangles, vertex ids in the draw
+        int32_t base = 0;
+    };
+    void SetUpTess(const Assembled& a, const Stage& vs, uint32_t shading, Tess& tess) {
+        // the vertex stage's input as it is written: its registers raw (decoded in the shader) or not
+        if (!a.regs) return;
+        const uint32_t count = a.index_count ? a.index_count : a.draw_count;
+        const uint32_t triangles = count / 3;
+        if (!triangles) return;
+        // the ids the vertex stage will have: an index and the base vertex
+        int64_t lowest = 0, highest = int64_t(count) - 1;
+        if (a.index_count) {
+            lowest = INT64_MAX;
+            highest = INT64_MIN;
+            for (uint32_t i = 0; i < a.index_count; i++) {
+                const int64_t v = a.index16 ? static_cast<const uint16_t*>(a.index_src)[i]
+                                            : static_cast<const uint32_t*>(a.index_src)[i];
+                lowest = std::min(lowest, v);
+                highest = std::max(highest, v);
+            }
+            lowest += a.base_vertex;
+            highest += a.base_vertex;
+        }
+        if (lowest < 0 || highest > 1 << 24) return;
+        // as fine as a budget of vertices a draw allows
+        uint32_t pieces = 0;
+        for (uint32_t n : {16u, 8u, 4u, 2u})
+            if (uint64_t(triangles) * 3 * n * n <= 3000000) {
+                pieces = n;
+                break;
+            }
+        if (!pieces) return;
+        auto [cit, new_capture] = tess_capture_.try_emplace(vs.hash);
+        if (new_capture)
+            cit->second = CachedStage(TessCaptureHlsl(vs.source, vs.source.find("VOut main(VRaw") != std::string::npos),
+                                      "capture", "vs_5_0");
+        auto [dit, new_domain] = tess_domain_.try_emplace(shading);
+        if (new_domain) dit->second = CachedStage(TessDomainHlsl(shading), "main", "vs_5_0");
+        if (!cit->second || !dit->second) return;
+        tess = {cit->second, dit->second, pieces, triangles, uint32_t(highest + 1), a.base_vertex};
+    }
+    void IssueTess(const Assembled& a, const Tess& tess, id<MTLRenderPipelineState> capture,
+                   id<MTLRenderPipelineState> domain) {
+        if (skip_draw_ || !enc_) return;
+        uint32_t at = 0;
+        if (!Allocate(tess_ring_, tess.vertices * kTessCornerBytes, 256, at)) return;
+        id<MTLBuffer> corners = tess_ring_.buffer;
+        SetPipeline(capture);
+        [enc_ setVertexBuffer:corners offset:at atIndex:8];
+        IssueGeometry(a);
+        [enc_ memoryBarrierWithScope:MTLBarrierScopeBuffers
+                         afterStages:MTLRenderStageVertex
+                        beforeStages:MTLRenderStageVertex];
+        SetPipeline(domain);
+        const int32_t params[4] = {int32_t(tess.pieces), a.index_count ? (a.index16 ? 1 : 2) : 0, a.base_vertex, 0};
+        [enc_ setVertexBytes:params length:sizeof(params) atIndex:10];
+        [enc_ setVertexBuffer:a.index_count ? indices_.buffer : corners offset:a.index_count ? index_offset_ : at atIndex:9];
+        issued_draws_++;
+        [enc_ drawPrimitives:MTLPrimitiveTypeTriangle
+                 vertexStart:0
+                 vertexCount:3 * tess.pieces * tess.pieces
+               instanceCount:tess.triangles];
+    }
     void IssueGeometry(const Assembled& a) {
         if (skip_draw_ || !enc_) return;
         issued_draws_++;
@@ -2213,6 +2302,7 @@ public:
         vertices_.least = 32u << 20;
         indices_.least = 4u << 20;
         uniforms_.least = 16u << 20;
+        tess_ring_.least = 8u << 20;
         visibility_ = [device_ newBufferWithLength:size_t(kVisibilitySlots) * 8 options:MTLResourceStorageModeShared];
         if (visibility_) std::memset(visibility_.contents, 0, size_t(kVisibilitySlots) * 8);
         SetHdrAvailable(false);
@@ -2404,7 +2494,8 @@ public:
         if (!replaying_) WatchDraw(s, start, count, indices);
         auto assembly_start = PerfClock::now();
         Assembled& a = assembled_;
-        if (!Assemble(s, prim, start, count, indices, a, false)) return;
+        const bool patches = TessellatedDraw(s, prim);
+        if (!Assemble(s, prim, start, count, indices, a, patches)) return;
         g_perf.assemble += PerfMs(assembly_start);
         const uint32_t index_bytes = a.index_count * (a.index16 ? 2 : 4);
         uint32_t source_bytes[16]{};
@@ -2439,6 +2530,8 @@ public:
         }
         Stage* vs = vit->second;
         if (!vs) return;
+        Tess tess;
+        if (a.topology == Topology::Patches && shading) SetUpTess(a, *vs, sh.shading, tess);
         step(2);
         const bool clamp = UnitTexcoords(s, a);
         StageTextures t;
@@ -2470,11 +2563,11 @@ public:
         Image* depth_target = Attachment(ds, multi);
         if ((rt && !color_target) || (ds && !depth_target)) return;
         const uint32_t samples = (color_target ? color_target : depth_target)->samples;
-        Program* program = Link(vs, ps);
+        Program* program = tess.domain ? Link(tess.domain, ps) : Link(vs, ps);
         if (!program) return;
         Program* depth_program = nullptr;
         const Raster* depth_raster = nullptr;
-        if (const float alpha = DepthPassAlpha(s, start, count, indices, ds, shading); alpha > 0) {
+        if (const float alpha = tess.domain ? 0.0f : DepthPassAlpha(s, start, count, indices, ds, shading); alpha > 0) {
             PixelKey key = pk;
             key.depth_pass = std::bit_cast<uint32_t>(alpha);
             auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
@@ -2584,9 +2677,15 @@ public:
         }
         SetTargets(color_target, depth_target);
         Encoder();
-        id<MTLRenderPipelineState> pso =
-            Pipeline(*program, &layout, raster, color_target != nullptr, depth_target != nullptr, topology);
+        id<MTLRenderPipelineState> pso = Pipeline(*program, tess.domain ? nullptr : &layout, raster,
+                                                  color_target != nullptr, depth_target != nullptr, topology);
         if (!pso) return;
+        id<MTLRenderPipelineState> capture_pso = nil;
+        if (tess.domain) {
+            const Program capture{tess.capture, nullptr};
+            capture_pso = Pipeline(capture, &layout, raster, color_target != nullptr, depth_target != nullptr, topology);
+            if (!capture_pso) return;
+        }
         id<MTLRenderPipelineState> depth_pso = nullptr;
         if (depth_program) {
             depth_pso = Pipeline(*depth_program, &layout, *depth_raster, color_target != nullptr,
@@ -2627,7 +2726,8 @@ public:
             static_cast<uint64_t*>(visibility_.contents)[q->slot] = 0;
             [enc_ setVisibilityResultMode:MTLVisibilityResultModeCounting offset:NSUInteger(q->slot) * 8];
         }
-        IssueGeometry(a);
+        if (tess.domain) IssueTess(a, tess, capture_pso, pso);
+        else IssueGeometry(a);
         if (q) {
             [enc_ setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
             counted_.push_back(std::move(q));

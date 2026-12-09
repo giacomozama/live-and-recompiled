@@ -383,6 +383,13 @@ std::string QuadHlsl(std::string s);
 std::string PointHlsl();
 // a g_program_shading entry's tessellation: the hull shader (entry hs) and domain shader (ds)
 std::string TessHlsl(uint32_t shading);
+// the same without a tessellation stage (Metal): the vertex stage's HLSL (VertexHlsl's; raw when its input is VRaw) with
+// an entry "capture" that writes each vertex's outputs to the Corner buffer at u8, and a vertex stage "main" that draws
+// the buffer's triangles (indices at t9, corners at t8, parameters at b10) as grids of tp.x pieces a side, instanced
+// by triangle and 3 * tp.x * tp.x vertices each
+inline constexpr uint32_t kTessCornerBytes = 192;
+std::string TessCaptureHlsl(std::string vs, bool raw);
+std::string TessDomainHlsl(uint32_t shading);
 
 // HLSL a backend extension adds; the defaults write the console path
 struct ShaderHooks {
