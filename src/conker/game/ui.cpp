@@ -2929,7 +2929,7 @@ void Draw(double fps) {
                     ImGui::BeginDisabled(!smoother);
                     Check("smooth_baked_shadows", &s.smooth_lightmaps);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_straightens_the_jagged_edges_of", true);
+                    Hint(D3d11() && !smoother ? NoVulkan() : "hint_straightens_the_jagged_edges_of", true);
                     if (s.smooth_lightmaps && smoother) {
                         SettingSlider("baked_shadow_smoothing", &s.lightmap_smoothing);
                         Hint("hint_how_far_along_an_edge", true);
@@ -2941,10 +2941,12 @@ void Draw(double fps) {
                             s.lightmap_size = kSizes[size];
                         Hint("hint_the_largest_a_smoothed_shadow", true);
                     }
-                    ImGui::BeginDisabled(D3d11());
+                    // silhouettes made larger: Vulkan's and Metal's
+                    const bool no_silhouettes = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_silhouettes);
                     Check("smooth_character_shadows", &s.smooth_character_shadows);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_shadows_under_characters", true);
+                    Hint(no_silhouettes ? NoVulkan() : "hint_draws_the_shadows_under_characters", true);
                     int fog = int(s.fog);
                     if (Segmented("fog", &fog, {"enabled", "disabled", "tint_only"})) s.fog = app::Fog(fog);
                     Hint("hint_disabled_clears_the_haze_over", true);

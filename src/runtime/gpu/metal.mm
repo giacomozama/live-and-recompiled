@@ -28,6 +28,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <ctime>
 #include <deque>
@@ -57,6 +58,7 @@
 #include "gpu/interp.h"
 #include "gpu/metal_msl.h"
 #include "gpu/post_effects.h"
+#include "gpu/lightmap_stage.h"
 #include "gpu/post_hlsl.h"
 #include "gpu/smaa_tex.h"
 #include "gpu/targets.h"
@@ -115,6 +117,7 @@ struct Image {
     GuestExtent guest{};  // Xbox dimensions, independent of the allocated texture
     uint64_t epoch = 0, signature = 0, frame = 0, palette_hash = 0;
     uint64_t fur_frame = UINT64_MAX;
+    float boost = 1.0f;  // times the render scale it is made at (a shadow silhouette's, SizeBoost)
     bool depth = false, drawn = false;
     Surface surface{};
     View view() const { return {tex, depth ? uint8_t(kViewDepth) : kind}; }
@@ -224,6 +227,70 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     if (q.x != 0) c = Level(c, q.x);
     c = pow(saturate(c), p.w);
     return float4(c, c, c, 1);
+}
+)";
+// the lightmap smoother (vulkan.cpp's kLightmapSmoothHlsl as a pixel pass): the larger picture from PrepareLightmap's
+// field (lightmap.cpp), a pixel per texel of it. t0 the lightmap's texels (B, G, R, A) and t1 their structure tensor
+// (xx, xy, yy), both read with clamped texels and sampled bilinearly here; the direction followed along the edge both
+// ways. p: w, h, scale, steps; q.x along, q.y step. The lightmap's B, G, R, A go out as the target's R, G, B, A
+const char* kLightmapSmoothHlsl = R"(
+cbuffer B : register(b1) { float4 p; float4 q; };
+Texture2D<float4> img : register(t0);
+Texture2D<float4> ten : register(t1);
+float4 AtImg(int x, int y) { return img.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
+float4 AtTen(int x, int y) { return ten.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
+float4 SampleImg(float x, float y) {
+    float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
+    int ix = int(fx), iy = int(fy);
+    return (AtImg(ix, iy) * (1 - ax) + AtImg(ix + 1, iy) * ax) * (1 - ay) +
+           (AtImg(ix, iy + 1) * (1 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
+}
+float4 SampleTen(float x, float y) {
+    float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
+    int ix = int(fx), iy = int(fy);
+    return (AtTen(ix, iy) * (1 - ax) + AtTen(ix + 1, iy) * ax) * (1 - ay) +
+           (AtTen(ix, iy + 1) * (1 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
+}
+void Tangent(float x, float y, out float tx, out float ty, out float coh) {
+    float4 j = SampleTen(x, y);
+    float a = j.x, b = j.y, c = j.z;
+    float d = sqrt((a - c) * (a - c) + 4 * b * b);
+    float l1 = (a + c + d) * 0.5, l2 = (a + c - d) * 0.5;
+    float gx = b, gy = l1 - a;
+    if (abs(gx) + abs(gy) < 1e-12) { gx = a >= c ? 1.0 : 0.0; gy = a >= c ? 0.0 : 1.0; }
+    float len = sqrt(gx * gx + gy * gy);
+    tx = -gy / len;
+    ty = gx / len;
+    float s = l1 + l2;
+    coh = s > 0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0;
+}
+float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 id = floor(pos.xy);
+    float x = (id.x + 0.5) / p.z - 0.5, y = (id.y + 0.5) / p.z - 0.5;
+    float4 base = SampleImg(x, y);
+    float tx, ty, coh;
+    Tangent(x, y, tx, ty, coh);
+    float4 acc = base;
+    float wsum = 1;
+    for (int side = -1; side <= 1; side += 2) {
+        float px = x, py = y, dx = tx * side, dy = ty * side;
+        for (int k = 1; k <= int(p.w); k++) {
+            px += dx * q.y;
+            py += dy * q.y;
+            if (px < -0.5 || py < -0.5 || px > p.x - 0.5 || py > p.y - 0.5) break;
+            float dd = float(k) * q.y;
+            float wk = exp(-0.5 * dd * dd / (q.x * q.x));
+            acc += SampleImg(px, py) * wk;
+            wsum += wk;
+            float nx, ny, nc;
+            Tangent(px, py, nx, ny, nc);
+            if (nx * dx + ny * dy < 0) { nx = -nx; ny = -ny; }
+            dx = nx;
+            dy = ny;
+        }
+    }
+    float4 v = saturate(base + (acc / wsum - base) * coh);
+    return v.zyxw;
 }
 )";
 const char* kCopyColor = R"(
@@ -567,6 +634,77 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         Image image;
     };
     std::unordered_map<uint64_t, FontPicture> fonts_;
+    // a level's baked lightmap made larger with its edges smoothed (app::Settings::smooth_lightmaps, lightmap.cpp): the
+    // field made on a worker, the picture by a pass here once it is ready
+    struct LightmapJob {
+        Host host = Host::BGRA8;
+        std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0, scale = 1;
+        float along = 5;
+        LightmapField field;
+        std::atomic<bool> done{false};
+    };
+    struct Lightmap {
+        uint32_t layers = 0;  // LightLayersGeneration it was looked up at
+        bool layer = false, lightmap = false, failed = false;
+        uint32_t params = 0;  // LightmapParams the job or image was made with
+        std::shared_ptr<LightmapJob> job;
+        Image image;
+    };
+    std::unordered_map<uint64_t, Lightmap> lightmaps_;
+    // Character shadows (smooth_character_shadows): a silhouette the title draws small, at about the size it covers
+    // on screen, was a staircase at its edge. Once a draw multiplies one onto the frame its target is made again
+    // SilhouetteSupersample() times larger, and its reads average that back down (NoteStageReads)
+    std::unordered_set<uint32_t> silhouettes_;
+    static float SilhouetteSupersample() {
+        static const float n = [] {
+            const char* v = diag::Env("XBE_SHADOW_SS");  // 1 leaves them at the render scale, for an A/B
+            return v ? std::clamp(float(std::atof(v)), 1.0f, 4.0f) : 2.0f;
+        }();
+        return n;
+    }
+    // what Targets::Target makes the surface at data larger by
+    float SizeBoost(uint32_t data, bool depth) const {
+        return !depth && app::Get().smooth_character_shadows && silhouettes_.count(data) ? SilhouetteSupersample() : 1.0f;
+    }
+    // a draw's textures read: a draw multiplying a small target onto the frame notes it a silhouette, and a read of a
+    // larger one averages its texels, as the console's taps did
+    void NoteStageReads(const State& s, const Image* rt, StageTextures& t) {
+        const auto sm = [&](uint32_t method) { return s.simple[method >> 2]; };
+        const bool multiplies = sm(kMBlendEnable) && ((sm(kMSrcBlend) == 0x306 && sm(kMDestBlend) == 0) ||
+                                                      (sm(kMSrcBlend) == 0 && sm(kMDestBlend) == 0x300));
+        const bool to_frame = rt && !rt->depth && rt->guest.w == guest_frame_.w && rt->guest.h == guest_frame_.h;
+        for (int i = 0; i < 4; i++) {
+            const Image* tx = t.images[i];
+            if (!tx || !t.is_rt[i] || tx->depth) continue;
+            const bool off_frame = tx->guest.w != guest_frame_.w || tx->guest.h != guest_frame_.h;
+            if (multiplies && to_frame && off_frame && tx != rt && app::Get().smooth_character_shadows &&
+                SilhouetteSupersample() > 1.0f && silhouettes_.insert(tx->data).second)
+                LOGR("metal: shadow silhouette %08X (%ux%u) drawn %gx larger from the next frame", tx->data, tx->guest.w,
+                     tx->guest.h, SilhouetteSupersample());
+            const float boost = tx->boost;
+            const float k = std::max(float(tx->w) / tx->guest.w, float(tx->h) / tx->guest.h);
+            if (boost <= 1.0f || k <= kUpscaledMin) continue;
+            // its softening reads its own target (a copy of it): each tap averages its console texel
+            if (rt && tx->data == rt->data) {
+                t.wide[i] = k;
+                t.box[i] = 1;
+                t.info[i].flags |= kTexWide;
+            } else if (multiplies) {
+                // laid onto the ground: each tap averages the boost's texels, one render scale texel
+                t.wide[i] = k;
+                t.box[i] = boost / k;
+                t.info[i].flags |= kTexWide;
+            }
+        }
+    }
+    struct {
+        std::mutex lock;
+        std::condition_variable wake;
+        std::deque<std::shared_ptr<LightmapJob>> queue;
+        std::thread thread;
+        bool stop = false;
+    } lmw_;
     bool smooth_[6] = {};  // the stage's texture is a replacement: sampled linear across all its levels (Sampler)
     // stages by source hash, programs by their stages' hashes
     std::unordered_map<uint64_t, Stage> stages_;
@@ -616,6 +754,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     // HDR output (macOS calls it extended dynamic range): the layer a 16 bit float one in linear Rec.709 where 1 is the
     // system's SDR white (ConfigureHdr), the picture drawn at the window's size as for SDR into hdr_frame_ and the
     // overlay into hdr_ui_, kEdrHlsl putting both into the drawable
+    bool lm_ready_ = false;  // the lightmap smoother runs
     bool hdr_ok_ = false;  // a display offers headroom
     bool hdr_on_ = false;  // the layer is set up for it
     Image hdr_frame_, hdr_ui_;
@@ -1603,6 +1742,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             copy.samples = source.samples;
             if (!CreateTargetImage(copy)) return nullptr;
         }
+        copy.boost = source.boost;
         CopyWhole(source, copy);
         return &copy;
     }
@@ -2100,6 +2240,144 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         out.h = h0;
         return true;
     }
+    // level 0 of a lightmap to the worker, which prepares its field
+    void QueueLightmap(Lightmap& l, const TextureDesc& d, const FormatInfo& fi, const uint8_t* guest,
+                       const uint32_t* colors) {
+        auto job = std::make_shared<LightmapJob>();
+        job->host = fi.host;
+        job->w = d.width;
+        job->h = d.height;
+        // lightmap_size texels across at most: at 512, 128 four times its size, 256 twice, 512 smoothed at its own
+        const app::Settings& set = app::Get();
+        job->scale = std::max(set.lightmap_size / std::max(d.width, d.height), 1u);
+        job->along = float(set.lightmap_smoothing);
+        l.params = LightmapParams(set);
+        uint32_t pitch = 0;
+        DecodeLevel(d, 0, 0, guest, colors, job->px, pitch);
+        if (fi.host == Host::BGRA8) {
+            if (pitch != d.width * 4)
+                for (uint32_t y = 0; y < d.height && size_t(y + 1) * pitch <= job->px.size(); y++)
+                    std::memmove(&job->px[size_t(y) * d.width * 4], &job->px[size_t(y) * pitch], d.width * 4);
+            job->px.resize(size_t(d.width) * 4 * d.height);
+        }
+        l.job = job;
+        std::lock_guard<std::mutex> lock(lmw_.lock);
+        lmw_.queue.push_back(job);
+        if (!lmw_.thread.joinable())
+            lmw_.thread = std::thread([this] {
+                for (;;) {
+                    std::shared_ptr<LightmapJob> j;
+                    {
+                        std::unique_lock<std::mutex> lock(lmw_.lock);
+                        lmw_.wake.wait(lock, [&] { return lmw_.stop || !lmw_.queue.empty(); });
+                        if (lmw_.stop) return;
+                        j = std::move(lmw_.queue.front());
+                        lmw_.queue.pop_front();
+                    }
+                    // a texture whose bytes changed, or that went, before its turn holds the only other reference
+                    if (j.use_count() == 1) continue;
+                    if (j->host != Host::BGRA8) {
+                        std::vector<uint8_t> px;
+                        DecodeBlocks(j->host, j->px.data(), j->w, j->h, px);
+                        j->px.swap(px);
+                    }
+                    PrepareLightmap(j->px, j->w, j->h, j->along, j->field);
+                    j->px = {};
+                    j->done.store(true, std::memory_order_release);
+                }
+            });
+        lmw_.wake.notify_one();
+    }
+    // the worker's field as the larger picture, with its levels
+    bool SmoothLightmap(Lightmap& l) {
+        const LightmapJob& j = *l.job;
+        const LightmapField& f = j.field;
+        const uint32_t w = j.w, h = j.h, ow = w * j.scale, oh = h * j.scale;
+        const size_t floats = size_t(w) * h * 4;
+        if (f.img.size() < floats || f.tensor.size() < floats) return false;
+        auto field = [&](const std::vector<float>& v, Image& out) {
+            out.tex = NewTexture(MTLTextureType2D, MTLPixelFormatRGBA32Float, w, h, 1, 1, MTLTextureUsageShaderRead,
+                                 MTLStorageModeShared);
+            if (!out.tex) return false;
+            out.kind = kView2D;
+            out.w = w;
+            out.h = h;
+            [out.tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                       mipmapLevel:0
+                             slice:0
+                         withBytes:v.data()
+                       bytesPerRow:size_t(w) * 16
+                     bytesPerImage:0];
+            return true;
+        };
+        Image img, ten, work;
+        if (!field(f.img, img) || !field(f.tensor, ten) || !MfxTarget(work, kColorFormat, ow, oh)) return false;
+        const float p[8] = {float(w), float(h), float(j.scale), float(std::max(f.steps, 0)), f.along, f.step, 0, 0};
+        if (!FullScreenPass(kLightmapSmoothHlsl, "ps", work, ViewportOf(ow, oh), {img.view(), ten.view()}, p))
+            return false;
+        uint32_t levels = 1;
+        while ((std::max(ow, oh) >> levels) > 0) levels++;
+        id<MTLTexture> tex = NewTexture(MTLTextureType2D, kColorFormat, ow, oh, 1, levels,
+                                        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, MTLStorageModePrivate);
+        if (!tex) return false;
+        EndEncoder();
+        id<MTLBlitCommandEncoder> blit = [Cmd() blitCommandEncoder];
+        [blit copyFromTexture:work.tex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(ow, oh, 1)
+                    toTexture:tex
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit generateMipmapsForTexture:tex];  // each level a box over the one above
+        [blit endEncoding];
+        l.image = Image{};
+        l.image.tex = tex;
+        l.image.kind = kView2D;
+        l.image.w = ow;
+        l.image.h = oh;
+        return true;
+    }
+    // a lightmap's smoothed copy once made, null while it is made or where the texture is none
+    Image* LightmapTexture(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
+                           const uint32_t* colors) {
+        constexpr uint32_t kMin = 16, kMax = 512;
+        const app::Settings& set = app::Get();
+        auto it = lightmaps_.find(key);
+        const bool eligible = set.smooth_lightmaps && lm_ready_ && !d.linear &&
+                              (fi.host == Host::BGRA8 || fi.host == Host::BC1 || fi.host == Host::BC2 ||
+                               fi.host == Host::BC3) &&
+                              std::min(d.width, d.height) >= kMin && std::max(d.width, d.height) <= kMax;
+        if (!eligible) {
+            if (it != lightmaps_.end()) lightmaps_.erase(it);
+            return nullptr;
+        }
+        Lightmap& l = it != lightmaps_.end() ? it->second : lightmaps_[key];
+        if (const uint32_t gen = LightLayersGeneration(); l.layers != gen) {
+            l.layers = gen;
+            l.layer = LightLayer(d.data);
+            if (!l.layer) l.lightmap = false;
+        }
+        if (!l.lightmap && l.layer && MultipliesStage(s, stage)) l.lightmap = true;
+        if (!l.lightmap) return nullptr;
+        if ((l.image.tex || l.job || l.failed) && l.params != LightmapParams(set)) {
+            l.image = Image{};
+            l.job.reset();
+            l.failed = false;
+        }
+        if (!l.image.tex && !l.job && !l.failed)
+            QueueLightmap(l, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), colors);
+        if (l.job && l.job->done.load(std::memory_order_acquire)) {
+            // a failed one stays failed, so the texture isn't queued again until it changes
+            if (!SmoothLightmap(l)) l.failed = true;
+            l.job.reset();
+        }
+        if (!l.image.tex) return nullptr;
+        smooth_[stage] = true;
+        return &l.image;
+    }
     // a glyph atlas's picture from the player's font, null where the texture is none (or it can't be made)
     Image* FontTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, int stage, Image* own,
                        const uint32_t* colors) {
@@ -2127,11 +2405,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the picture drawn in place of the guest texture own (the title's, found by its key), once made: the title's until
     // then
     Image* ReplacedTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, const TexInfo& info, int stage,
-                           Image* own, const uint32_t* colors) {
+                           Image* own, const uint32_t* colors, const State& s) {
         if (!own || info.sign || fi.depth || d.cube || d.depth > 1) return own;
         if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
         auto it = replaced_.find(key);
-        if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0)) return own;
+        if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0))
+            return LightmapOr(key, s, stage, d, fi, own, colors);
         Replaced& r = it != replaced_.end() ? it->second : replaced_[key];
         if (const uint64_t tags = ReplacementTags(); !r.checked || r.tags != tags) {
             r.checked = true;
@@ -2145,10 +2424,15 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 if (MakeReplacement(r.image, *picture)) LOGI("textures: %08X drawn as its replacement, %ux%u", d.data, picture->w, picture->h);
                 else r.index = -1;  // the title's texture stays, until its bytes change
             }
-        if (!r.image.tex) return own;
+        if (!r.image.tex) return LightmapOr(key, s, stage, d, fi, own, colors);
         smooth_[stage] = true;
         r.image.frame = frame_;
         return &r.image;
+    }
+    Image* LightmapOr(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
+                      const uint32_t* colors) {
+        if (Image* lm = LightmapTexture(key, s, stage, d, fi, colors)) return lm;
+        return own;
     }
 
     Image* Texture(const State& s, int stage, TexInfo& info, bool& target, bool sampled) {
@@ -2207,7 +2491,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         auto& im = textures_[key];
         const uint64_t epoch = DirtyEpoch(d.data);
         if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash)
-            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr);
+            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
         im.frame = frame_;
         auto check_start = PerfClock::now();
         const uint32_t texture_bytes = TotalSize(d);
@@ -2216,9 +2500,15 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         g_perf.sigs++;
         g_perf.sig_bytes += texture_bytes;
         if (im.tex && im.signature == signature && im.epoch == epoch)
-            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr);
+            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
         PerfScope uploading{g_perf.texup};
-        if (auto r = replaced_.find(key); r != replaced_.end()) r->second.checked = false;  // new bytes: looked up again
+        // new bytes: the replacement looked up again, the smoothed lightmap made again
+        if (auto r = replaced_.find(key); r != replaced_.end()) r->second.checked = false;
+        if (auto m = lightmaps_.find(key); m != lightmaps_.end()) {
+            m->second.image = Image{};
+            m->second.job.reset();
+            m->second.failed = false;
+        }
         g_perf.texups++;
         g_perf.texup_bytes += texture_bytes;
         im.frame = frame_;
@@ -2300,7 +2590,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                             bytesPerImage:0];
                 }
             }
-        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr);
+        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
     }
 
     const Raster& RasterOf(const State& s, const Assembled& a, uint64_t vs, uint32_t samples,
@@ -3361,6 +3651,13 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
 public:
     MetalBackend() = default;
     ~MetalBackend() override {
+        {
+            std::lock_guard<std::mutex> lock(lmw_.lock);
+            lmw_.stop = true;
+        }
+        lmw_.wake.notify_all();
+        if (lmw_.thread.joinable()) lmw_.thread.join();
+        g_lightmap_smoothing = false;
         if (cap_) std::fclose(cap_);
         if (device_) {
             Pool pool;
@@ -3375,6 +3672,7 @@ public:
             replaced_.clear();
             replaced_.clear();
             fonts_.clear();
+            lightmaps_.clear();
             feedback_.clear();
             depth_bytes_.clear();
             fields_.clear();
@@ -3443,6 +3741,8 @@ public:
         for (NSScreen* screen in NSScreen.screens)
             hdr_ok_ |= screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0;
         SetHdrAvailable(hdr_ok_);
+        lm_ready_ = true;
+        g_lightmap_smoothing = true;
         g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
         MslInit();
         LoadShaderCache();
@@ -4020,6 +4320,7 @@ public:
                 if (it->second.frame + 120 < frame_) {
                     replaced_.erase(it->first);
                     fonts_.erase(it->first);
+                    lightmaps_.erase(it->first);
                     it = textures_.erase(it);
                 } else {
                     ++it;

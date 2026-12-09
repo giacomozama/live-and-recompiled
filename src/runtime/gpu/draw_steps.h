@@ -30,6 +30,7 @@ protected:
         TexInfo info[4]{};
         bool is_rt[4]{}, exact[4]{};
         float scale[4] = {1, 1, 1, 1}, wide[4]{};
+        float box[4]{};  // console texels each wide read's taps average, 0 for the glow chain's 3
         Image* images[4]{};
     };
 
@@ -135,6 +136,8 @@ protected:
                 }
             }
         }
+        // a backend's own reads (Metal's shadow silhouettes, made larger than the render scale)
+        if constexpr (requires { self.NoteStageReads(s, rt, t); }) self.NoteStageReads(s, rt, t);
     }
     // the alpha above which a blended draw puts its depth in with a pass of its own after the color, 0 for none
     float DepthPassAlpha(const State& s, uint32_t start, uint32_t count, const uint8_t* indices, const Image* ds,
@@ -151,8 +154,7 @@ protected:
         FillSurfaceConstants(s, extent, c);
         if (app::Get().fog != app::Fog::Disabled) FillFogConstants(s, sh.prog, c);
         FillCombinerConstants(s, c);
-        static constexpr float kGlowBoxes[4] = {};  // every wide read the glow chain's shrink
-        FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, kGlowBoxes, c);
+        FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, t.box, c);
         if (sh.shading) FillShadingConstants(s, sh.shading, c);
         if (!sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes)) {
             PsoKey blend_key{};

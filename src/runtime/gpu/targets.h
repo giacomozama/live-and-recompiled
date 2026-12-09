@@ -64,15 +64,22 @@ protected:
         if (!guest.w || !guest.h || guest.w > 8192 || guest.h > 8192) return nullptr;
         const auto key = ResourceKey(surface.data, depth);
         auto it = targets_.find(key);
-        if (it != targets_.end() && it->second.guest.w == guest.w && it->second.guest.h == guest.h) {
+        Self& self = Backend();
+        // a backend that makes some targets larger than the render scale (Metal's shadow silhouettes): its factor
+        float boost = 1.0f;
+        if constexpr (requires { self.SizeBoost(mem::VirtualFromPhysical(surface.data), depth); })
+            boost = self.SizeBoost(mem::VirtualFromPhysical(surface.data), depth);
+        bool boosted = true;
+        if constexpr (requires { it->second.boost; }) boosted = it != targets_.end() && it->second.boost == boost;
+        if (it != targets_.end() && it->second.guest.w == guest.w && it->second.guest.h == guest.h && boosted) {
             it->second.frame = frame_;
             return &it->second;
         }
-        Self& self = Backend();
         Image im;
         im.guest = guest;
-        im.w = self.RenderSize(guest.w * render_scale_.x);
-        im.h = self.RenderSize(guest.h * render_scale_.y);
+        im.w = self.RenderSize(guest.w * render_scale_.x * boost);
+        im.h = self.RenderSize(guest.h * render_scale_.y * boost);
+        if constexpr (requires { im.boost; }) im.boost = boost;
         im.data = mem::VirtualFromPhysical(surface.data);
         im.depth = depth;
         im.surface = surface;
