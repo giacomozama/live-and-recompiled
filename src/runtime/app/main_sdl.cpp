@@ -56,6 +56,11 @@
 void x86_profile_dump();  // cpu/dispatch.cpp
 void x86_profile_mark();
 
+#ifdef __APPLE__
+#include <memory>
+static void (*g_imgui_ime)(ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData*);
+#endif
+
 namespace app {
 
 namespace {
@@ -1109,6 +1114,18 @@ int Run(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_InitForVulkan(app::g_window);
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);  // the menu feeds its own (ui.cpp)
+#ifdef __APPLE__
+    // ImGui ends its frame on the renderer's thread, and the backend's text input calls (SDL_StopTextInput) remove
+    // an NSView there: AppKit throws off the main thread (crash in ImGui::EndFrame). Run them on the main thread.
+    g_imgui_ime = ImGui::GetPlatformIO().Platform_SetImeDataFn;
+    ImGui::GetPlatformIO().Platform_SetImeDataFn = [](ImGuiContext* ctx, ImGuiViewport* vp, ImGuiPlatformImeData* data) {
+        struct Call { ImGuiContext* ctx; ImGuiViewport* vp; ImGuiPlatformImeData data; };
+        SDL_RunOnMainThread([](void* p) {
+            std::unique_ptr<Call> c(static_cast<Call*>(p));
+            g_imgui_ime(c->ctx, c->vp, &c->data);
+        }, new Call{ctx, vp, *data}, false);
+    };
+#endif
 
     input::Init();
     app::AddInputDevices();

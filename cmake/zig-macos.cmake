@@ -3,7 +3,8 @@
 # is Apple's, for use on Apple hardware under their licence: a private build input, never committed or shipped.
 #
 # Zig brings libc and libc++ for the target, the SDK the frameworks (Cocoa, Metal, IOKit...) and the headers they need:
-#   -isysroot / -F / -L      the SDK's root, its frameworks, and the .tbd stubs the frameworks depend on
+#   -isysroot / -iframework / -L  the SDK's root, its frameworks (as system headers: their own deprecation and availability
+#                            warnings are Apple's), and the .tbd stubs the frameworks depend on
 #   -idirafter usr/include   libDER and a few more headers frameworks include; after Zig's own, or libc++ breaks
 # The recompiler that does the codegen runs here: -DXBE_CODEGEN_TOOL=<a zig-glibc build's xbe_recomp>.
 set(CMAKE_SYSTEM_NAME Darwin)
@@ -44,13 +45,13 @@ set(ENV{PKG_CONFIG_LIBDIR} "${CMAKE_BINARY_DIR}/no-pkg-config")
 
 # macOS 13, the app's LSMinimumSystemVersion; -g0: Zig writes debug info by default
 set(XBE_ZIG_TARGET aarch64-macos.13.0)
-set(XBE_MACOS_FLAGS "-target ${XBE_ZIG_TARGET} -isysroot ${XBE_MACOS_SDK} -F${XBE_MACOS_SDK}/System/Library/Frameworks")
+set(XBE_MACOS_FLAGS "-target ${XBE_ZIG_TARGET} -isysroot ${XBE_MACOS_SDK} -iframework ${XBE_MACOS_SDK}/System/Library/Frameworks")
 set(CMAKE_C_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS} -idirafter ${XBE_MACOS_SDK}/usr/include")
 set(CMAKE_OBJC_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
 set(CMAKE_OBJCXX_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
 set(CMAKE_CXX_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS}")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib")
-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib -F${XBE_MACOS_SDK}/System/Library/Frameworks")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib -F${XBE_MACOS_SDK}/System/Library/Frameworks")
 
 # DLSS is NVIDIA's, for Windows and Linux
 set(XBE_DLSS OFF CACHE BOOL "no DLSS module on macOS" FORCE)
