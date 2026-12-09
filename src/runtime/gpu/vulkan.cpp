@@ -7750,20 +7750,6 @@ void VulkanBackend::ApplyWorldEffect() {
          &box);
 }
 
-namespace {
-// XBE_DOF_RADIUS: the smooth depth of field's widest blur, the disc's radius in console pixels (6.5 unless set): as
-// soft as the title's 128x128 copy of its 640x480 frame stretched back, side by side over capture 153413_0's depth
-// (the passes rerun in numpy)
-float DofRadius() {
-    static const float r = [] {
-        const char* e = diag::Env("XBE_DOF_RADIUS");
-        const float v = e && *e ? float(std::atof(e)) : 0.0f;
-        return v > 0 ? v : 6.5f;
-    }();
-    return r;
-}
-}  // namespace
-
 bool VulkanBackend::SmoothDepthOfField(const State& s) {
     Target* t = bound_rt_;
     TextureDesc d;
@@ -7791,13 +7777,7 @@ bool VulkanBackend::SmoothDepthOfField(const State& s) {
     }
     const VkImageView table_view = FieldImageView(dof_table_, table);
     if (!table_view) return false;
-    // the focus: the least blur's depth, the middle of its run of bins (nearer is the near side's)
-    uint32_t lo = 0;
-    for (uint32_t i = 1; i < table.w; i++)
-        if (table.data[i] < table.data[lo]) lo = i;
-    uint32_t hi = lo;
-    while (hi + 1 < table.w && table.data[hi + 1] <= table.data[lo]) hi++;
-    const float focus = (float(lo + hi) * 0.5f + 0.5f) / float(table.w);
+    const float focus = DofFocus(table);
     NoteSmoothDepthOfField();  // super fur's haze by the lens blur's (HazeField)
     if (cap_) fprintf(cap_, "     note smooth depth of field over %08X by %08X, focus %.4f\n", t->data, z.data, focus);
     ResolveSamples(*t);

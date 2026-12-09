@@ -2890,10 +2890,12 @@ void Draw(double fps) {
                     Hint("hint_how_strong_the_game_s_glow");
                     SettingSlider("motion_blur", &s.motion_blur);
                     Hint("hint_blurs_the_picture_as_the");
-                    ImGui::BeginDisabled(D3d11());
+                    // Vulkan's and Metal's
+                    const bool no_lens_blur = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_lens_blur);
                     Check("smooth_depth_of_field", &s.smooth_depth_of_field);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_draws_the_game_s_depth_of", true);
+                    Hint(no_lens_blur ? NoVulkan() : "hint_draws_the_game_s_depth_of", true);
                 }
 
                 if (Section("lighting")) {

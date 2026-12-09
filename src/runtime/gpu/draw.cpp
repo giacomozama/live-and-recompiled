@@ -691,6 +691,28 @@ ShadingField FocusField() { return {g_focus, kFocusBins, 1, g_focus_version}; }
 
 void NoteSmoothDepthOfField() { g_smooth_idle = 0; }
 
+// XBE_DOF_RADIUS: the smooth depth of field's widest blur, the disc's radius in console pixels (6.5 unless set): as
+// soft as the title's 128x128 copy of its 640x480 frame stretched back, side by side over capture 153413_0's depth
+// (the passes rerun in numpy)
+float DofRadius() {
+    static const float r = [] {
+        const char* e = diag::Env("XBE_DOF_RADIUS");
+        const float v = e && *e ? float(std::atof(e)) : 0.0f;
+        return v > 0 ? v : 6.5f;
+    }();
+    return r;
+}
+
+// the focus: the least blur's depth, the middle of its run of bins (nearer is the near side's)
+float DofFocus(const ShadingField& table) {
+    uint32_t lo = 0;
+    for (uint32_t i = 1; i < table.w; i++)
+        if (table.data[i] < table.data[lo]) lo = i;
+    uint32_t hi = lo;
+    while (hi + 1 < table.w && table.data[hi + 1] <= table.data[lo]) hi++;
+    return (float(lo + hi) * 0.5f + 0.5f) / float(table.w);
+}
+
 // Super fur takes a pixel over 0.9 of its field as blurred away. The title's cross-fade keeps the sharp frame showing
 // under all but its last tenth, strands and all; a lens blur's disc at a quarter of the table's blur is already some
 // 1.6 console pixels round (SmoothDepthOfField, 6.5 at 1), wider than a strand, so while it is drawn the table is

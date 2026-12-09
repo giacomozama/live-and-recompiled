@@ -726,6 +726,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pipelines_;
     std::unordered_map<uint64_t, id<MTLDepthStencilState>> depth_states_;
     std::unordered_map<ShadingField (*)(), Image> fields_;
+    Image dof_[4];  // SmoothDepthOfField's: the half size picture, near h and v, the gather
     std::unordered_map<uint64_t, std::vector<uint8_t>> shader_cache_;
     std::filesystem::path shader_cache_path_;
     bool shader_cache_valid_ = false;
@@ -1798,6 +1799,43 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             CapSaveImage(out, name);
         }
         return made ? &out : nullptr;
+    }
+    // Smooth depth of field (vulkan.cpp's SmoothDepthOfField, kSmoothDofHlsl): the title's composite (NoteDepthOfField's
+    // table) drawn over the frame as a lens blur at half size in its place; false when it can't be, the draw goes on
+    bool SmoothDepthOfField(const State& s, Image& rt) {
+        TextureDesc d;
+        if (rt.depth || !s.textures[0] || !Describe(s.textures[0], d)) return false;
+        auto zit = targets_.find(ResourceKey(d.data, true));
+        if (zit == targets_.end() || zit->second.guest.w != d.width || zit->second.guest.h != d.height) return false;
+        Image& z = zit->second;
+        if (z.w != rt.w || z.h != rt.h) return false;
+        const ShadingField table = FocusField();
+        if (!table.data || table.w < 2) return false;
+        const uint32_t hw = (rt.w + 1) / 2, hh = (rt.h + 1) / 2;
+        for (Image& im : dof_)
+            if (!MfxTarget(im, MTLPixelFormatRGBA16Float, hw, hh)) return false;
+        const View field = GetField(&FocusField);
+        Image* frame = Snapshot(rt);
+        Image* depth = Snapshot(z);
+        if (!field.tex || !frame || !depth) return false;
+        NoteSmoothDepthOfField();  // super fur's haze by the lens blur's (HazeField)
+        // fur marked the frame's alpha this frame: it lends its depth to its edge
+        const bool furred = rt.fur_frame == frame_;
+        const float k = float(rt.h) / float(std::max<uint32_t>(rt.guest.h, 1));  // host pixels per console pixel
+        const float most = std::min(DofRadius() * k * 0.5f, 16.0f);               // half size pixels
+        const float p[12] = {1.0f / rt.w, 1.0f / rt.h, float(rt.w), float(rt.h),
+                             1.0f / hw,   1.0f / hh,   float(hw),   float(hh),
+                             most,        DofFocus(table), furred ? 1.0f : 0.0f, std::max(k, 1.0f)};
+        if (cap_) std::fprintf(cap_, "%04u smooth depth of field over %08X by %08X\n", cap_i_++, rt.data, z.data);
+        const Viewport half{0, 0, float(hw), float(hh)};
+        bool ok = FullScreenPass(kSmoothDofHlsl, "down", dof_[0], half, {depth->view(), frame->view(), field}, p) &&
+                  FullScreenPass(kSmoothDofHlsl, "nearh", dof_[1], half, {dof_[0].view()}, p) &&
+                  FullScreenPass(kSmoothDofHlsl, "nearv", dof_[2], half, {dof_[1].view()}, p) &&
+                  FullScreenPass(kSmoothDofHlsl, "gather", dof_[3], half, {dof_[0].view(), dof_[2].view()}, p) &&
+                  FullScreenPass(kSmoothDofHlsl, "apply", rt, {0, 0, float(rt.w), float(rt.h)},
+                                 {frame->view(), dof_[3].view(), depth->view(), field}, p);
+        if (ok) MarkWritten(rt);
+        return ok;
     }
     // a full-screen triangle of ps into destination's viewport (a colour image, or a depth one for a pass that
     // writes depth), views at t0 up, the pass constants at b1 and b0
@@ -4133,6 +4171,13 @@ public:
         DrawConstants c{};
         const GuestExtent extent = target.guest;
         FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
+        // the title's depth of field composite, drawn as a lens blur in its place
+        if (rt && !sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes) &&
+            app::Get().smooth_depth_of_field && !hud_replay_) {
+            PsoKey blend_key{};
+            KeyBlend(s, blend_key);
+            if (NoteDepthOfField(pk, c.pc, blend_key.dst) && SmoothDepthOfField(s, *rt)) return;
+        }
         // each stage's mip bias (the shaders' SampleBias): the game's own, and under a MetalFX scaler the textures (not
         // the targets) sharper as at the output's size
         {

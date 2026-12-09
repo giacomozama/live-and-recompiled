@@ -196,6 +196,9 @@ ShadingField FocusField();
 // blur (NoteSmoothDepthOfField, each frame it does), whose disc loses the strands at a quarter of the table's blur
 ShadingField HazeField();
 void NoteSmoothDepthOfField();
+// SmoothDepthOfField's, both renderers': the widest disc in console pixels, and the focus depth of the table
+float DofRadius();
+float DofFocus(const ShadingField& table);
 // a depth of field composite in one of the last two frames
 bool DepthOfFieldLately();
 
