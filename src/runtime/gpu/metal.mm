@@ -2434,7 +2434,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // goes up to the window by FSR 1's EASU and RCAS as any smaller picture does, the HUD drawn again at their size
     static float MfxOutScale() {
         static const char* e = diag::Env("XBE_MFX_OUT");
-        const float percent = e ? float(std::atof(e)) : float(app::Get().metalfx_percent);
+        const float percent = e ? float(std::atof(e)) : float(app::MetalFxPercent());
         return std::clamp(percent > 0 ? percent : 100.0f, 40.0f, 100.0f) / 100.0f;
     }
     bool MfxPlace(Image& picture, const Viewport& vp, uint32_t& out_w, uint32_t& out_h) {

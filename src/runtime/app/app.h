@@ -194,6 +194,11 @@ void ReadDisplayHdr();
 // and 1000
 uint32_t HdrPaperWhite();
 uint32_t HdrPeak();
+// MetalFX's size setting (metalfx_percent) kept at 0, Auto: the share of the window that makes its height 1440 pixels
+// (the scalers and the interpolator cost by their pixels; a Retina window is far past that), between the least and 100
+constexpr uint32_t kMetalFxMin = 40, kMetalFxAutoHeight = 1440;
+uint32_t MetalFxPercent();
+uint32_t MetalFxAutoPercent();
 constexpr uint32_t kPaperWhiteMin = 80, kPaperWhiteMax = 500, kPeakMin = 300, kPeakMax = 4000;
 // F11 and Alt+Enter: windowed, or back to the fullscreen or borderless it was in last; any thread
 void ToggleWindowed();

@@ -2827,7 +2827,7 @@ void Draw(double fps) {
                         SettingSlider("render", &s.render_percent);
                         Hint("hint_the_size_the_game_is", pick != 1);
                         if (pick == 4 || pick == 5) {  // MetalFX: the size its scalers work at
-                            SettingSlider("metalfx_size", &s.metalfx_percent);
+                            DisplaySlider("metalfx_size", &s.metalfx_percent, app::kMetalFxMin, 100, app::MetalFxAutoPercent());
                             Hint("hint_metalfx_size", true);
                         }
                         if (pick == 1 || pick == 4 || pick == 5) {

@@ -1,5 +1,6 @@
 // the settings file in ConfigDir
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -174,6 +175,18 @@ uint32_t HdrPaperWhite() {
     if (uint32_t v = Get().hdr_paper_white) return v;
     uint32_t d = DisplayHdrPaperWhite();
     return d ? std::clamp(d, kPaperWhiteMin, kPaperWhiteMax) : 200;
+}
+
+uint32_t MetalFxAutoPercent() {
+    uint32_t w = 0, h = 0;
+    PixelSize(w, h);
+    if (!h) return 100;
+    return std::clamp<uint32_t>(uint32_t(std::lround(100.0 * kMetalFxAutoHeight / h)), kMetalFxMin, 100);
+}
+
+uint32_t MetalFxPercent() {
+    const uint32_t v = Get().metalfx_percent;
+    return v ? v : MetalFxAutoPercent();
 }
 
 uint32_t HdrPeak() {
