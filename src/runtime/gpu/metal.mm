@@ -32,6 +32,7 @@
 #include <span>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <imgui.h>
@@ -61,6 +62,13 @@ extern "C" void objc_autoreleasePoolPop(void*);
 
 namespace gpu {
 namespace {
+
+// the first n times a call site is reached, in the release log (LOG_FIRST's level is dropped there)
+#define MLOG(n, ...)                                                                \
+    do {                                                                            \
+        static std::atomic<int> _c{0};                                              \
+        if (_c.fetch_add(1, std::memory_order_relaxed) < (n)) LOGR(__VA_ARGS__);    \
+    } while (0)
 
 struct Pool {
     void* pool = objc_autoreleasePoolPush();
@@ -320,7 +328,7 @@ struct CacheRecord {
 static_assert(sizeof(CacheRecord) == 24);
 constexpr uint64_t kShaderCacheMagic = 0x3145484341534D4Dull;  // MMSCACHE1: a stage's textures, samplers, then its MSL
 // bump when HlslToMsl makes other MSL of the same source
-constexpr uint64_t kMslRevision = 1;
+constexpr uint64_t kMslRevision = 3;
 constexpr uint32_t kVisibilitySlots = 32768;  // 8 bytes each, the counted draws' passing samples
 
 // a buffer written a piece at a time behind the GPU, started over in another store when full
@@ -362,6 +370,10 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     id<MTLCommandBuffer> cmd_ = nil, last_ = nil;
     uint64_t issued_ = 0, cmd_serial_ = 0, committed_ = 0;
     std::shared_ptr<std::atomic<uint64_t>> completed_ = std::make_shared<std::atomic<uint64_t>>(0);
+    // XBE_PERF: what the GPU took (command buffers' GPU times, in ns), and the passes encoded since the last line
+    std::shared_ptr<std::atomic<uint64_t>> gpu_ns_ = std::make_shared<std::atomic<uint64_t>>(0);
+    uint32_t perf_passes_ = 0, perf_commands_ = 0;
+    uint64_t perf_pixels_ = 0;
     id<MTLRenderCommandEncoder> enc_ = nil;
     __unsafe_unretained id<MTLTexture> enc_color_ = nil, enc_depth_ = nil;
     // the targets the next draw is into, and what is to be cleared as their pass begins
@@ -453,11 +465,194 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     bool as_drawn_ = false, uncounted_ = false;  // AsDrawn and Uncounted, for the next Draw
     bool keep_geometry_ = false;
     uint32_t ww_ = 0, wh_ = 0;
+    uint32_t draws_since_ = 0, issued_draws_ = 0;
     int max_texture_ = 16384;
     bool ui_ = false;
     State sprite_;
     Assembled assembled_;
     std::array<std::vector<uint8_t>, 16> color_buffers_, padded_buffers_;
+
+    // ---- F3: the next frame's draws and targets saved (frame.txt and bitmaps under diag::CaptureDir), as the Vulkan
+    // renderer does it: each draw's line, its constants and shaders, a target written out when the frame leaves it
+    FILE* cap_ = nullptr;
+    std::filesystem::path cap_dir_;
+    uint32_t cap_i_ = 0, cap_rt_ = 0, cap_seq_ = 0, cap_more_ = 0;
+    std::unordered_set<uint32_t> cap_seen_;
+    std::unordered_set<uint64_t> cap_sh_;
+    std::array<std::array<float, 4>, 192> cap_vsc_{};
+    decltype(DrawConstants::pc) cap_pc_{};
+    Image cap_depth_, cap_scratch_;
+    // XBE_CAPTURE_STEPS=1: a small target saved after each of the first draws into it (what each draw did)
+    const Image* cap_last_ = nullptr;
+    uint32_t cap_last_i_ = 0, cap_steps_ = 0;
+    void CapFlushStep() {
+        if (!cap_last_) return;
+        char name[32];
+        std::snprintf(name, sizeof(name), "step_%04u", cap_last_i_);
+        CapSaveImage(*cap_last_, name);
+        cap_last_ = nullptr;
+    }
+
+    // an image's pixels as a bitmap, at the console's size (XBE_CAPTURE_FULL=1: its own); a depth image as grey
+    void CapSaveImage(const Image& im, const char* name) {
+        static const bool full = diag::Env("XBE_CAPTURE_FULL") && std::atoi(diag::Env("XBE_CAPTURE_FULL"));
+        if (!im.tex || im.samples != 1) return;
+        const Image* src = &im;
+        if (im.depth) {
+            static const char* const kDepthGrey = R"(
+Texture2D<float> depth : register(t0);
+float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    uint width, height;
+    depth.GetDimensions(width, height);
+    uint2 size = uint2(width, height);
+    float z = depth.Load(int3(min(uint2(saturate(uv) * size), size - 1), 0));
+    return float4(z, z, z, 1);
+}
+)";
+            if (!ScratchColor(cap_depth_, im.w, im.h)) return;
+            if (!FullScreenPass(kDepthGrey, "psmain", cap_depth_, ViewportOf(im.w, im.h), {im.view()}, {})) return;
+            src = &cap_depth_;
+        }
+        const uint32_t w = full || !im.guest.w ? im.w : im.guest.w, h = full || !im.guest.h ? im.h : im.guest.h;
+        if (w != src->w || h != src->h) {
+            if (!ScratchColor(cap_scratch_, w, h)) return;
+            if (!BlitColor(*src, WholeImage(*src), cap_scratch_, WholeImage(cap_scratch_), blit_sampler_)) return;
+            src = &cap_scratch_;
+        }
+        std::vector<uint8_t> px(size_t(w) * h * 4);
+        if (!ReadBack(*src, w, h, w * 4, px.data())) return;
+        WriteBmp(cap_dir_ / (std::string(name) + ".bmp"), px, w, h);
+    }
+    // the frame moves to another target: save the one it leaves
+    void CapStep(const Image* rt) {
+        CapFlushStep();
+        const uint32_t d = rt ? rt->data : 0;
+        if (d == cap_rt_) return;
+        if (cap_rt_) {
+            char name[32];
+            if (auto it = targets_.find(ResourceKey(cap_rt_, false)); it != targets_.end()) {
+                std::snprintf(name, sizeof(name), "%04u_%08X", cap_i_, cap_rt_);
+                CapSaveImage(it->second, name);
+            }
+            if (auto it = targets_.find(ResourceKey(cap_rt_, true)); it != targets_.end()) {
+                std::snprintf(name, sizeof(name), "%04u_%08X_z", cap_i_, cap_rt_);
+                CapSaveImage(it->second, name);
+            }
+        }
+        cap_rt_ = d;
+    }
+    void CaptureShader(const char* kind, uint64_t key, const std::string& src) {
+        if (!cap_sh_.insert(key).second) return;
+        char name[48];
+        std::snprintf(name, sizeof(name), "%s_%016llX.hlsl", kind, (unsigned long long)key);
+        if (FILE* f = OpenFile(cap_dir_ / name, "w")) {
+            std::fwrite(src.data(), 1, src.size(), f);
+            std::fclose(f);
+        }
+        std::fprintf(cap_, "     %s\n", name);
+    }
+    void StartCapture() {
+        const std::time_t now = std::time(nullptr);
+        const std::tm tm = *std::localtime(&now);
+        char stamp[32];
+        std::snprintf(stamp, sizeof(stamp), "%02d%02d%02d_%u", tm.tm_hour, tm.tm_min, tm.tm_sec, cap_seq_);
+        std::error_code ec;
+        cap_dir_ = std::filesystem::weakly_canonical(app::StateDir() / diag::CaptureDir() / stamp, ec);
+        for (int n = 2; std::filesystem::exists(cap_dir_, ec); n++)
+            cap_dir_ = std::filesystem::weakly_canonical(
+                app::StateDir() / diag::CaptureDir() / (std::string(stamp) + "-" + std::to_string(n)), ec);
+        std::filesystem::create_directories(cap_dir_, ec);
+        cap_ = OpenFile(cap_dir_ / "frame.txt", "w");
+        cap_i_ = cap_rt_ = 0;
+        cap_seen_.clear();
+        cap_sh_.clear();
+        cap_vsc_ = {};
+        std::memset(&cap_pc_, 0, sizeof(cap_pc_));
+        // every texture uploaded again in this frame, so each one's pixels can be saved with its draw
+        textures_.clear();
+    }
+    void FinishCapture(const Image* picture) {
+        CapStep(nullptr);
+        cap_steps_ = 0;
+        if (picture) CapSaveImage(*picture, "final");
+        std::fclose(cap_);
+        cap_ = nullptr;
+        LOGR("metal: frame captured to %s", cap_dir_.string().c_str());
+    }
+    // a draw's line: its state, textures, samplers, constants and shaders, and the bitmaps of its textures
+    void CaptureDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
+                     const Assembled& a, const Stage& vs, const Stage& ps, const PixelKey& pk, const Image* rt, const Image* ds,
+                     const StageTextures& t, const DrawConstants& c, const ShaderChoice& sh) {
+        PsoKey k{};
+        k.vs = vs.hash;
+        k.regs = a.regs;
+        k.topo = uint32_t(a.topology);
+        k.samples = 1;
+        KeyBlend(s, k);
+        KeyDepthStencil(s, a, k);
+        KeyRasterizer(s, a, k);
+        static const bool steps = diag::Env("XBE_CAPTURE_STEPS") && std::atoi(diag::Env("XBE_CAPTURE_STEPS"));
+        if (steps && rt && rt->w <= 256 && cap_steps_++ < 24) {
+            cap_last_ = rt;
+            cap_last_i_ = cap_i_;
+        }
+        CaptureDrawLine(cap_, cap_i_++, ds ? s.zs.data : 0, s, prim, count, k, c);
+        const interp::Tag& tag = interp::g_run_tag;
+        std::fprintf(cap_, " op %X from %08X src %08X walked %08X", k.op, tag.caller, tag.source, tag.walked);
+        if (tag.hud_depth) {
+            std::fprintf(cap_, " scopes %u:", tag.hud_depth);
+            for (uint32_t id : tag.hud)
+                if (id) std::fprintf(cap_, " %08X", id);
+        }
+        if (tag.stack[0]) {
+            std::fprintf(cap_, " stack");
+            for (uint32_t ra : tag.stack)
+                if (ra) std::fprintf(cap_, " %06X", ra);
+        }
+        for (int i = 0; i < 4; i++) {
+            TextureDesc d;
+            if (!s.textures[size_t(i)] || !Describe(s.textures[size_t(i)], d)) continue;
+            const bool target = targets_.count(ResourceKey(d.data, Format(d.format).depth)) != 0;
+            const Image* im = t.images[i];
+            std::fprintf(cap_, " | t%d %08X fmt %X %ux%u%s%s%s", i, d.data, d.format, d.width, d.height,
+                         target ? " target" : "", im ? "" : " unbound", t.info[i].shadow ? " shadow" : "");
+            if (im && !target && t.info[i].kind == kTex2D && cap_seen_.insert(d.data).second &&
+                im->tex.pixelFormat == MTLPixelFormatBGRA8Unorm && im->tex.storageMode == MTLStorageModeShared) {
+                std::vector<uint8_t> px(size_t(im->w) * im->h * 4);
+                [im->tex getBytes:px.data()
+                      bytesPerRow:size_t(im->w) * 4
+                       fromRegion:MTLRegionMake2D(0, 0, im->w, im->h)
+                      mipmapLevel:0];
+                char name[48];
+                std::snprintf(name, sizeof(name), "tex_%08X.bmp", d.data);
+                WriteBmp(cap_dir_ / name, px, im->w, im->h);
+            }
+        }
+        std::fprintf(cap_, " pkey %016llX%s", (unsigned long long)ps.hash,
+                     DescribeInputs(s, start, indices, std::min(2u, std::max(count, 1u))).c_str());
+        if (sh.shading) std::fprintf(cap_, " | shading %u", sh.shading);
+        std::fprintf(cap_, "\n     stages modes %05X", s.ps ? s.rs[kRsPsTextureModes] : 0);
+        for (int i = 0; i < 4; i++) {
+            if (!t.images[i] && i >= 2) continue;
+            const auto& ts = s.tss[size_t(i)];
+            std::fprintf(cap_, "\n     s%d filter %u %u %u | d3d addr %u %u border %08X shadow func %u", i,
+                         ts[kTssMinFilter], ts[kTssMagFilter], ts[kTssMipFilter], ts[kTssAddressU], ts[kTssAddressV],
+                         ts[kTssBorderColor], CmpIndex(s.rs[kRsShadowFunc]));
+        }
+        CaptureConstantChanges(cap_, s, cap_vsc_);
+        std::fprintf(cap_, "\n     atest ref %g func %g", c.misc[0], c.misc[1]);
+        if (std::memcmp(&cap_pc_, &c.pc, sizeof(cap_pc_)) != 0) {
+            std::memcpy(&cap_pc_, &c.pc, sizeof(cap_pc_));
+            std::fprintf(cap_, "\n     pcset");
+            for (size_t r = 0; r < std::size(c.pc); r++)
+                std::fprintf(cap_, " (%.3f %.3f %.3f %.3f)", c.pc[r][0], c.pc[r][1], c.pc[r][2], c.pc[r][3]);
+        }
+        if (count > kQuadVertices && !cap_sh_.count(vs.hash)) CaptureInputs(cap_, s, a, c);
+        if (count <= kQuadVertices) CaptureInputs(cap_, s, a, c);
+        std::fputc('\n', cap_);
+        CaptureShader("vs", vs.hash, VertexHlsl(MakeVertexEntry(s, a, sh), DrawProgram(s, sh)));
+        CaptureShader("ps", ps.hash, PixelHlsl(pk));
+    }
 
     // Begin: a render size SetGuestSize changed worked out before anything is drawn at it
     bool rescale_ = false;
@@ -490,8 +685,12 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         if (drawable) [cmd_ presentDrawable:drawable];
         const uint64_t serial = cmd_serial_;
         auto done = completed_;
+        auto gpu = gpu_ns_;
+        perf_commands_++;
         [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-            if (buffer.error) LOG_FIRST(8, "metal: command buffer failed: %s", buffer.error.localizedDescription.UTF8String);
+            if (buffer.GPUEndTime > buffer.GPUStartTime)
+                gpu->fetch_add(uint64_t((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9));
+            if (buffer.error) MLOG(8, "metal: command buffer failed: %s", buffer.error.localizedDescription.UTF8String);
             uint64_t seen = done->load();
             while (seen < serial && !done->compare_exchange_weak(seen, serial)) {
             }
@@ -507,7 +706,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         const auto start = std::chrono::steady_clock::now();
         while (!Done(serial)) {
             if (std::chrono::steady_clock::now() - start > std::chrono::seconds(1)) {
-                LOG_FIRST(4, "metal: the GPU took over a second to finish a command buffer");
+                MLOG(4, "metal: the GPU took over a second to finish a command buffer");
                 return;
             }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -557,6 +756,8 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         id<MTLTexture> first = want_color_ ? want_color_ : want_depth_;
         enc_w_ = first ? uint32_t(first.width) : 0;
         enc_h_ = first ? uint32_t(first.height) : 0;
+        perf_passes_++;
+        perf_pixels_ += uint64_t(enc_w_) * enc_h_;
         bound_ = Bound{};
         skip_draw_ = false;
         return enc_;
@@ -674,14 +875,15 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         options.languageVersion = MTLLanguageVersion2_3;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        options.fastMathEnabled = NO;  // HLSL's precise: EQUAL depth passes need bit exact positions
+        // vertex shaders exact (their positions are precise, for EQUAL depth passes); pixel shaders fast, as MoltenVK's
+        options.fastMathEnabled = profile[0] != 'v';
 #pragma clang diagnostic pop
         id<MTLLibrary> library = [device_ newLibraryWithSource:[NSString stringWithUTF8String:out.msl.source.c_str()]
                                                        options:options
                                                          error:&error];
         if (!library) {
             LOGE("metal: MSL %s/%s: %s", entry, profile, error.localizedDescription.UTF8String);
-            LOG_FIRST(4, "metal: the MSL:\n%s", out.msl.source.c_str());
+            MLOG(4, "metal: the MSL:\n%s", out.msl.source.c_str());
             return out;
         }
         out.function = [library newFunctionWithName:[NSString stringWithUTF8String:kMslEntry]];
@@ -786,7 +988,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         }
         NSError* error = nil;
         id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
-        if (!pso) LOG_FIRST(16, "metal: pipeline: %s", error.localizedDescription.UTF8String);
+        if (!pso) MLOG(16, "metal: pipeline: %s", error.localizedDescription.UTF8String);
         it->second = pso;
         return pso;
     }
@@ -967,7 +1169,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         // many kept: the GPU frames behind, wait for the oldest
         if (r.spare.size() >= kRingStores) {
             WaitSerial(r.spare.front().serial);
-            if (!Done(r.spare.front().serial)) LOG_FIRST(4, "metal: a ring's store still in use after a second");
+            if (!Done(r.spare.front().serial)) MLOG(4, "metal: a ring's store still in use after a second");
         }
         if (!r.spare.empty() && Done(r.spare.front().serial)) {
             r.buffer = r.spare.front().buffer;
@@ -977,7 +1179,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
                                             options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
         }
         r.mapped = r.buffer ? static_cast<uint8_t*>(r.buffer.contents) : nullptr;
-        if (!r.mapped) LOG_FIRST(4, "metal: a %u byte buffer could not be made", capacity);
+        if (!r.mapped) MLOG(4, "metal: a %u byte buffer could not be made", capacity);
     }
     bool Put(Ring& r, const void* data, uint32_t bytes, uint32_t align, uint32_t& offset) {
         if (bytes > r.capacity / 4 || !r.capacity) {
@@ -1083,7 +1285,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     }
     bool CreateTargetImage(Image& im) {
         if (im.samples > 1) {
-            LOG_FIRST(2, "metal: multisampled targets are not supported");
+            MLOG(2, "metal: multisampled targets are not supported");
             return false;
         }
         im.kind = kView2D;
@@ -1092,7 +1294,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
                                 (im.depth ? MTLTextureUsagePixelFormatView : 0),
                             MTLStorageModePrivate);
         if (!im.tex) {
-            LOG_FIRST(4, "metal: a %ux%u target could not be made", im.w, im.h);
+            MLOG(4, "metal: a %ux%u target could not be made", im.w, im.h);
             return false;
         }
         ClearNew(im);
@@ -1165,10 +1367,15 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         }
         const Viewport viewport{0, 0, float(out.w), float(out.h)};
         const View stencil = StencilView(*sampled);
-        return FullScreenPass(kDepthBytesHlsl, "psmain", out, viewport,
-                              {sampled->view(), stencil, furred ? furred->view() : View{}}, constants)
-                   ? &out
-                   : nullptr;
+        if (cap_) std::fprintf(cap_, "%04u depth bytes %08X format %X\n", cap_i_++, source.data, format);
+        const bool made = FullScreenPass(kDepthBytesHlsl, "psmain", out, viewport,
+                                         {sampled->view(), stencil, furred ? furred->view() : View{}}, constants);
+        if (made && cap_) {
+            char name[48];
+            std::snprintf(name, sizeof(name), "%04u_zbytes_%08X_%X", cap_i_ - 1, source.data, format);
+            CapSaveImage(out, name);
+        }
+        return made ? &out : nullptr;
     }
     // a full-screen triangle of ps into destination's viewport (a colour image, or a depth one for a pass that
     // writes depth), views at t0 up, the pass constants at b1 and b0
@@ -1238,6 +1445,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     // source's depth and stencil into destination: a copy where they are one size, else drawn (the stencil a bit a
     // pass)
     bool PreserveDepth(Image& source, Image& destination) {
+        if (cap_) std::fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, source.data, destination.data);
         if (source.w == destination.w && source.h == destination.h) {
             CopyWhole(source, destination);
             return true;
@@ -1409,13 +1617,21 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         d.max_lod = std::max(d.max_lod, d.min_lod);
         // the console tests texel OP r, Metal (as Vulkan) tests r OP texel
         static const uint8_t swap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
-        d.compare = shadow ? uint32_t(swap[CmpIndex(s.rs[kRsShadowFunc])]) : uint32_t(MTLCompareFunctionNever);
+        // XBE_METAL_SHADOW_SWAP=0 leaves the comparison as the console's own (OpenGL's and D3D11's), for an A/B
+        static const bool swapped = [] {
+            const char* v = diag::Env("XBE_METAL_SHADOW_SWAP");
+            return !(v && *v == '0');
+        }();
+        d.compare = shadow ? uint32_t(swapped ? swap[CmpIndex(s.rs[kRsShadowFunc])] : CmpIndex(s.rs[kRsShadowFunc]))
+                           : uint32_t(MTLCompareFunctionNever);
         // Metal's border is one of three colours
         float border[4];
         Color(t[kTssBorderColor], border);
-        d.border = border[3] < 0.5f ? uint32_t(MTLSamplerBorderColorTransparentBlack)
-                   : (border[0] + border[1] + border[2]) / 3 >= 0.5f ? uint32_t(MTLSamplerBorderColorOpaqueWhite)
-                                                                       : uint32_t(MTLSamplerBorderColorOpaqueBlack);
+        // by its colour first: a shadow silhouette's border is white with no alpha (00FFFFFF), which must not become
+        // transparent black (everything outside the silhouette went dark)
+        d.border = (border[0] + border[1] + border[2]) / 3 >= 0.5f ? uint32_t(MTLSamplerBorderColorOpaqueWhite)
+                   : border[3] < 0.5f                             ? uint32_t(MTLSamplerBorderColorTransparentBlack)
+                                                                  : uint32_t(MTLSamplerBorderColorOpaqueBlack);
         // the mip bias has no sampler state in Metal: left out
         const uint64_t key = Hash(&d, sizeof(d));
         auto [it, added] = samplers_.try_emplace(key, nil);
@@ -1521,7 +1737,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         MTLPixelFormat format = MetalFormat(host);
         if (format == MTLPixelFormatInvalid) return nullptr;
         // BC textures of fewer than 4x4 texels, volumes and a GPU without BC: decoded
-        const bool expand = fi.compressed && (!bc_ || d.width < 4 || d.height < 4 || d.depth > 1);
+        const bool expand = fi.compressed && (!bc_ || cap_ || d.width < 4 || d.height < 4 || d.depth > 1);
         if (expand) {
             host = Host::BGRA8;
             format = MetalFormat(host);
@@ -1666,6 +1882,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     }
     void IssueGeometry(const Assembled& a) {
         if (skip_draw_ || !enc_) return;
+        issued_draws_++;
         if (a.index_count)
             [enc_ drawIndexedPrimitives:mode_
                              indexCount:a.index_count
@@ -1754,7 +1971,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
             drawable = [layer_ nextDrawable];
         }
         if (!drawable) {
-            LOG_FIRST(4, "metal: no drawable to show a picture on");
+            MLOG(4, "metal: no drawable to show a picture on");
             return;
         }
         screen_ = Image{};
@@ -1769,11 +1986,17 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
             if (it != targets_.end()) picture = &it->second;
         }
         const auto vp = PictureViewport();
+        MLOG(6, "metal: display: picture %s (%ux%u, %s), screen %ux%u, viewport %.0f,%.0f %.0fx%.0f, %u draws asked, %u issued",
+             picture ? "set" : "none", picture ? picture->w : 0, picture ? picture->h : 0,
+             picture && picture->tex ? "texture" : "no texture", screen_.w, screen_.h, vp.x, vp.y, vp.w, vp.h,
+             draws_since_, issued_draws_);
+        draws_since_ = issued_draws_ = 0;
         if (picture && picture->tex && !picture->depth && picture->samples == 1) {
             if (!app::Get().fsr || !DrawFsr(*picture, screen_, vp)) {
                 const float constants[4] = {g_fade.load(), float(app::Get().gamma) / 220.0f,
                                             float(app::Get().brightness) / 100.0f, 0};
-                Pass(blit_ps_, screen_, vp, {picture->view()}, constants, sizeof(constants));
+                if (!Pass(blit_ps_, screen_, vp, {picture->view()}, constants, sizeof(constants)))
+                    MLOG(6, "metal: the picture's pass could not be encoded");
             }
         }
         if (ui_) {
@@ -1816,6 +2039,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
 public:
     MetalBackend() = default;
     ~MetalBackend() override {
+        if (cap_) std::fclose(cap_);
         if (device_) {
             Pool pool;
             Commit();
@@ -1832,7 +2056,8 @@ public:
             generated_ = {};
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
-                              &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_})
+                              &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_,
+                              &cap_depth_, &cap_scratch_})
                 *im = Image{};
         }
     }
@@ -1998,6 +2223,11 @@ public:
             return;
         }
         if (!rt && !ds) return;
+        if (cap_) {
+            CapStep(rt);
+            std::fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f stencil %02X\n", cap_i_++,
+                         s.rt.data, s.zs.data, flags, color, z, stencil & 0xFF);
+        }
         if (rt && !Resolve(*rt)) return;
         if (ds && !Resolve(*ds)) return;
         float c[4];
@@ -2028,6 +2258,7 @@ public:
         g_perf.verts += count;
         if (!queue_) return;
         Begin();
+        draws_since_++;
         hud_.Reset();
         auto step_start = PerfClock::now();
         auto step = [&](unsigned part) {
@@ -2067,10 +2298,13 @@ public:
         sh.shading = DrawShading(s, sh);
         const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
         StartFurOcclusion(s, shading, rt);
-        auto [vit, new_vs] = vertex_stages_.try_emplace(VertexKey(s, a, sh));
+        // a point's vertex shader writes its size, any other's must not (Metal rejects the pipeline)
+        const bool point_draw = a.topology == Topology::Points;
+        auto [vit, new_vs] = vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ (point_draw ? 0x706F696E74ull : 0));
         if (new_vs) {
             const auto ve = MakeVertexEntry(s, a, sh);
-            vit->second = CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0");
+            vit->second =
+                CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", point_draw ? "vs_5_0p" : "vs_5_0");
         }
         Stage* vs = vit->second;
         if (!vs) return;
@@ -2177,7 +2411,7 @@ public:
                 }
                 const AttribFormat f = Attrib(e.format);
                 if (f.format == MTLVertexFormatInvalid) {
-                    LOG_FIRST(8, "metal: vertex format %u unknown", unsigned(e.format));
+                    MLOG(8, "metal: vertex format %u unknown", unsigned(e.format));
                     return;
                 }
                 layout.e[r] = {f.format, stride, e.offset, e.buffer};
@@ -2212,6 +2446,10 @@ public:
         const MTLPrimitiveTopologyClass topology = a.topology == Topology::Points  ? MTLPrimitiveTopologyClassPoint
                                                    : a.topology == Topology::Lines ? MTLPrimitiveTopologyClassLine
                                                                                    : MTLPrimitiveTopologyClassTriangle;
+        if (cap_) {
+            CapStep(rt);
+            CaptureDraw(s, prim, start, count, indices, a, *vs, *ps, pk, rt, ds, t, c, sh);
+        }
         SetTargets(color_target, depth_target);
         Encoder();
         id<MTLRenderPipelineState> pso =
@@ -2278,6 +2516,7 @@ public:
         PerfScope timing{g_perf.copy};
         if (!queue_) return;
         Begin();
+        if (cap_) std::fprintf(cap_, "%04u copy %08X to %08X\n", cap_i_++, src.data, dst.data);
         CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
@@ -2285,6 +2524,25 @@ public:
         if (!queue_) return;
         Begin();
         Image* image = FrontPicture(front);
+        if (cap_) {
+            static const char kAnchor[] = "-LMR";
+            for (const auto& [id, e] : hud_.elements)
+                if (!e.last.Empty())
+                    std::fprintf(cap_, "hud element %08X edge %c box %.1f %.1f %.1f %.1f against %u\n", id,
+                                 kAnchor[e.anchor], e.last.x0, e.last.y0, e.last.x1, e.last.y1, e.against);
+            FinishCapture(image);
+            // XBE_CAPTURE_FRAMES=N: one F3 captures N frames in a row
+            if (cap_more_) {
+                cap_more_--;
+                cap_seq_++;
+                StartCapture();
+            }
+        } else if (g_capture.exchange(false) && CaptureOn()) {
+            const char* n = diag::Env("XBE_CAPTURE_FRAMES");
+            cap_more_ = n ? uint32_t(std::max(1l, std::strtol(n, nullptr, 10)) - 1) : 0;
+            cap_seq_ = 0;
+            StartCapture();
+        }
         if (image && last_picture_ < 0) FinishPicture(*image);
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
@@ -2310,6 +2568,12 @@ public:
             driver_frames_++;
             if (PerfMs(driver_start_) >= 1000) {
                 const double n = driver_frames_;
+                LOGR("metal gpu: %.1f ms of GPU time a frame in %.1f command buffers, %.1f render passes of %.1f "
+                     "megapixels in all",
+                     double(gpu_ns_->exchange(0)) / 1e6 / n, perf_commands_ / n, perf_passes_ / n,
+                     double(perf_pixels_) / 1e6 / n);
+                perf_commands_ = perf_passes_ = 0;
+                perf_pixels_ = 0;
                 LOGR("metal timing ms/frame: prepare %.2f targets %.2f vs %.2f textures/samplers %.2f ps/program %.2f "
                      "stream %.2f constants %.2f bind %.2f submit/queries %.2f",
                      driver_timing_[0] / n, driver_timing_[1] / n, driver_timing_[2] / n, driver_timing_[3] / n,
@@ -2451,6 +2715,9 @@ public:
         PollReports(true);
     }
     void SetGamma(const uint8_t*) override {}  // Presentation gamma comes from app::Settings.
+    void Note(const char* text) override {
+        if (cap_) std::fprintf(cap_, "     note %s\n", text);
+    }
     void ClearReport() override { counted_.clear(); }
     void GetReport(uint32_t report) override {
         Pool pool;

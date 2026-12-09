@@ -81,7 +81,11 @@ bool HlslToMsl(const std::string& src, const char* entry, const char* profile, M
     sh.setSourceEntryPoint(entry);
     // the Vulkan renderer's preamble, and points as the API's own (it has no geometry shader to size them): the vertex
     // shader hands on the point's size and the pixel shader reads the corner of the sprite it is at (shaders.cpp)
-    std::string preamble = "#define VK_LOC(n) [[vk::location(n)]]\n#define XBE_POINT_SIZE\n";
+    // Metal refuses a point size written for any other primitive, so a vertex shader has it only when its profile ends
+    // in 'p' (vs_5_0p, for points); the pixel shader reads the corner whatever it is drawn with
+    const bool points = !vertex || profile[std::strlen(profile) - 1] == 'p';
+    std::string preamble = "#define VK_LOC(n) [[vk::location(n)]]\n";
+    if (points) preamble += "#define XBE_POINT_SIZE\n";
     preamble += vertex ? "#define XBE_STAGE_VS\n" : "#define XBE_STAGE_PS\n";
     sh.setPreamble(preamble.c_str());
     sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
@@ -115,7 +119,9 @@ bool HlslToMsl(const std::string& src, const char* entry, const char* profile, M
         o.platform = spirv_cross::CompilerMSL::Options::macOS;
         o.argument_buffers = false;
         o.enable_decoration_binding = false;  // the bindings below, by register
-        o.invariant_float_math = true;        // HLSL's precise: EQUAL depth passes need bit exact positions
+        // HLSL's precise (the vertex shaders' positions, for EQUAL depth passes) reaches SPIRV-Cross as NoContraction,
+        // which it wraps by itself; invariant_float_math would wrap every float operation of every shader
+        o.invariant_float_math = false;
         c.set_msl_options(o);
         // every register at its own index in each of the three tables: bN buffer(N), tN texture(N), sN sampler(N)
         for (uint32_t n = 0; n < kRegisters; n++) {

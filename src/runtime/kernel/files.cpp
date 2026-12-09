@@ -897,7 +897,13 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
                       : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
                                : std::fread(HostPtr(at), 1, chunk, f->fp);
         n += uint32_t(done);
-        if (done < chunk) break;
+        if (done < chunk) {
+            // a read ending at the end of the file is ordinary; a failed one, or a write cut short, is not
+            if (f->fp && (write || std::ferror(f->fp)))
+                LOGR("files: %s of %s stopped after %u of %u bytes at %llX: %s", write ? "write" : "read",
+                     f->xbox.c_str(), n, len, (unsigned long long)pos, std::strerror(errno));
+            break;
+        }
     }
     f->pos = pos + n;
     if (write) g_host_changes++;
@@ -1013,6 +1019,7 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
                 std::fflush(f->fp);
                 uint64_t size = fs::file_size(f->host, ec);
                 if (cls == 20 || R64(in) < size) fs::resize_file(f->host, R64(in), ec);
+                if (ec) LOGR("files: resizing %s to %llu failed: %s", f->xbox.c_str(), (unsigned long long)R64(in), ec.message().c_str());
                 g_host_changes++;
             }
             break;
