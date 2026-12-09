@@ -641,7 +641,7 @@ constexpr Line kLines[] = {
      "La hierba lejana se mece con el viento, se mantiene tan espesa como la cercana y sólida por lejos que esté, en lugar de aclararse y desvanecerse como en la consola.",
      "L'erba lontana ondeggia al vento, resta fitta come quella vicina e rimane solida a qualsiasi distanza, invece di diradarsi e svanire come su console.",
      "遠くの草も風で揺れ、近くの草と同じ密度のまま、どれだけ遠くても消えずに残ります。本体のように薄くなって消えることはありません。"},
-    {"modern_explosions", "Modern explosions", "Moderne Explosionen", "Explosions modernes", "Explosiones modernas", "Esplosioni moderne", "モダンな爆発"},
+    {"modern_explosions", "Modern effects", "Moderne Effekte", "Effets modernes", "Efectos modernos", "Effetti moderni", "モダンなエフェクト"},
     {"hint_explosions_drawn_as_fire", "Multiplayer explosions are drawn as swelling fireballs that cool into smoke, instead of small pictures stretched flat. Stun, EMP, gas, napalm and smoke grenades get effects of their own.",
      "Mehrspieler-Explosionen werden als anschwellende Feuerbälle gezeichnet, die zu Rauch abkühlen, statt als kleine, flach gestreckte Bilder. Schall-, EMP-, Gas-, Napalm- und Rauchgranaten bekommen eigene Effekte.",
      "Les explosions en multijoueur sont dessinées comme des boules de feu qui enflent puis refroidissent en fumée, au lieu de petites images étirées à plat. Les grenades sonores, IEM, à gaz, au napalm et fumigènes ont leurs propres effets.",
