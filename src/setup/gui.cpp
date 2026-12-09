@@ -37,7 +37,7 @@ namespace fs = std::filesystem;
 
 namespace setup {
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 bool WindowAvailable() { return true; }  // Linux: gui_linux.cpp, which loads this file's window as a module
 #endif
 
@@ -525,6 +525,8 @@ int RunWindow(const Options& defaults) {
 
 #ifdef _WIN32
     const char* shortcut_label = "Add a desktop icon";
+#elif defined(__APPLE__)
+    const char* shortcut_label = "Add the game to Applications";
 #else
     const char* shortcut_label =
         shortcut::OnSteamDeck() ? "Add the game to Steam" : "Add the game to the applications menu";

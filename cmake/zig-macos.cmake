@@ -25,8 +25,9 @@ set(XBE_MACOS_SDK "${XBE_MACOS_SDK}" CACHE PATH "the macOS SDK" FORCE)
 
 set(CMAKE_C_COMPILER ${ZIG_HOST_DIR}/zig${HOST_EXE} cc)
 set(CMAKE_CXX_COMPILER ${ZIG_HOST_DIR}/zig${HOST_EXE} c++)
-# SDL's Cocoa code is Objective-C
+# SDL's Cocoa code is Objective-C, FLTK's (Setup's window) Objective-C++
 set(CMAKE_OBJC_COMPILER ${ZIG_HOST_DIR}/zig${HOST_EXE} cc)
+set(CMAKE_OBJCXX_COMPILER ${ZIG_HOST_DIR}/zig${HOST_EXE} c++)
 set(CMAKE_USER_MAKE_RULES_OVERRIDE ${CMAKE_CURRENT_LIST_DIR}/zig-rules.cmake)  # `zig ar` for the static libraries
 set(CMAKE_LINK_DEPENDS_USE_LINKER OFF)
 
@@ -46,6 +47,7 @@ set(XBE_ZIG_TARGET aarch64-macos.13.0)
 set(XBE_MACOS_FLAGS "-target ${XBE_ZIG_TARGET} -isysroot ${XBE_MACOS_SDK} -F${XBE_MACOS_SDK}/System/Library/Frameworks")
 set(CMAKE_C_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS} -idirafter ${XBE_MACOS_SDK}/usr/include")
 set(CMAKE_OBJC_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
+set(CMAKE_OBJCXX_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
 set(CMAKE_CXX_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS}")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib")

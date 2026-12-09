@@ -23,7 +23,7 @@ set(SDL_RENDER OFF CACHE BOOL "" FORCE)
 set(SDL_GPU OFF CACHE BOOL "" FORCE)
 set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.18 GIT_SHALLOW TRUE)
-# FLTK for Setup's window. Windows: static, on the Win32 API. Linux: built twice below (setup_gui_module), for X11 alone
+# FLTK for Setup's window. Windows: static, on the Win32 API; macOS the same, on Cocoa. Linux: built twice below (setup_gui_module), for X11 alone
 # and for Wayland alone, each into a window module Setup carries and loads at run time (src/setup/gui_linux.cpp), so
 # Setup links no desktop library. Its bundled image libraries and libdecor (cairo title bars), no GL, D-Bus, tools or
 # tests, and none of X11's optional extensions, so the window asks a desktop for as few libraries as possible
@@ -31,7 +31,7 @@ set(XBE_FLTK_OFF FLTK_BUILD_TEST FLTK_BUILD_EXAMPLES FLTK_BUILD_FLUID FLTK_BUILD
     FLTK_BUILD_HTML_DOCS FLTK_BUILD_PDF_DOCS FLTK_OPTION_SVG FLTK_OPTION_PRINT_SUPPORT FLTK_BUILD_SHARED_LIBS
     FLTK_USE_SYSTEM_LIBJPEG FLTK_USE_SYSTEM_LIBPNG FLTK_USE_SYSTEM_ZLIB FLTK_USE_XINERAMA FLTK_USE_XFIXES
     FLTK_USE_XCURSOR FLTK_USE_DBUS FLTK_USE_SYSTEM_LIBDECOR FLTK_USE_LIBDECOR_GTK)
-if(WIN32)
+if(WIN32 OR APPLE)
     foreach(option ${XBE_FLTK_OFF})
         set(${option} OFF CACHE BOOL "" FORCE)
     endforeach()
@@ -76,6 +76,13 @@ FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/
 FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_TAG 003501f6d7a8668ce8b6d875e34dd97ad0d5d5b5
     SOURCE_SUBDIR none)
 FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz vulkan_headers volk vma glslang spirv_cross fltk stb)
+if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
+    # cross built: Apple's CoreFoundation headers (FLTK's C++ includes them through ApplicationServices) declare enums
+    # as Apple's clang reads them in plain C++ and Zig's does not, so FLTK is compiled as Objective-C++, in which both
+    # do; and libDER, which Security.h includes, is in the SDK's usr/include
+    target_compile_options(fltk PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-x objective-c++>"
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-idirafter ${XBE_MACOS_SDK}/usr/include>")
+endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_glslang.cmake ${glslang_SOURCE_DIR})
 # the DLSS module, a library of its own beside the game (Zig builds)
@@ -143,8 +150,8 @@ if(WIN32)
     endfunction()
 endif()
 
-# macOS (tools/build-macos.sh): no Setup or player kit, the build is from a checkout. xbe_unpack puts the game's files
-# in assets/ from a disc image or the digital release's package, as Setup's unpacker does
+# macOS, built from a checkout (tools/build-macos.sh): xbe_unpack puts the game's files in assets/ from a disc image or
+# the digital release's package, as Setup's unpacker does. (Setup below is the other way, from the Zig build.)
 if(APPLE)
     add_executable(xbe_unpack ${XBE_ROOT_DIR}/src/macos/unpack.cpp ${XBE_ROOT_DIR}/src/setup/store.cpp
         ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp)
@@ -153,16 +160,17 @@ endif()
 
 # Setup, the player-side build: finds the game, recompiles it and links it with a prebuilt host (add_xbe_player_kit),
 # from a window or the command line
-if(NOT APPLE)
 add_executable(setup ${XBE_ROOT_DIR}/src/setup/main.cpp
     ${XBE_ROOT_DIR}/src/setup/store.cpp
     ${XBE_ROOT_DIR}/src/setup/shortcut.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp
     ${XBE_ROOT_DIR}/src/runtime/gpu/disc_programs.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp)
-# built under its final name: setup-windows.exe, setup-linux
+# built under its final name: setup-windows.exe, setup-macos, setup-linux
 if(WIN32)
     set_target_properties(setup PROPERTIES OUTPUT_NAME setup-windows)
+elseif(APPLE)
+    set_target_properties(setup PROPERTIES OUTPUT_NAME setup-macos)
 else()
     set_target_properties(setup PROPERTIES OUTPUT_NAME setup-linux)
 endif()
@@ -174,6 +182,12 @@ if(WIN32)
     target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui.cpp)
     target_link_libraries(setup PRIVATE fltk ole32 shell32 uuid)  # ole32 and on: shortcut.cpp
     xbe_link_icon(setup)
+elseif(APPLE)
+    # the window is FLTK on Cocoa, linked in; the kit is not appended to the executable (a signed Mach-O is left as it is
+    # linked) but a file of its own beside it, kit.payload (tools/package.cmake)
+    target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui.cpp)
+    target_include_directories(setup PRIVATE ${fltk_SOURCE_DIR} ${fltk_BINARY_DIR})
+    target_link_libraries(setup PRIVATE fltk)
 else()
     # setup_gui_module(<x11|wayland> <FLTK options>...): FLTK built for that backend alone (PIC, static), and gui.cpp
     # linked with it into setup-gui-<backend>.so, which exports setup_gui_run alone (gui.map) and must resolve against
@@ -242,7 +256,6 @@ else()
     add_dependencies(setup setup_gui_x11 setup_gui_wayland)
     target_link_libraries(setup PRIVATE ${CMAKE_DL_LIBS})
 endif()
-endif()  # NOT APPLE
 
 set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -376,6 +389,10 @@ if(WIN32)
 else()
     set(XBE_HOST_SYSTEM_LIBS ${CMAKE_DL_LIBS} pthread)
 endif()
+# macOS: the frameworks SDL's build links the game with (the Game link line of a zig-macos build lists them), for the kit
+# Setup builds the game with. They are in every Mac's system; Setup's SDK has the stubs to link against
+set(XBE_MACOS_FRAMEWORKS CoreMedia CoreVideo Cocoa UniformTypeIdentifiers IOKit ForceFeedback Carbon CoreAudio AudioToolbox
+    AVFoundation Foundation GameController Metal QuartzCore CoreHaptics)
 
 # One executable per recompiled image: its code from <XBE_GAME_SRC>/<config> (partitions as that config sets them),
 # the runtime, XBE_HOST_SOURCES shared by every image of the game, and <XBE_GAME_SRC>/<game_dir> hooks only this
@@ -561,6 +578,8 @@ function(add_xbe_player_kit target title)
             "players build with the same toolchain")
     elseif(WIN32)
         set(os windows)
+    elseif(APPLE)
+        set(os macos)
     else()
         set(os linux)
     endif()
@@ -583,7 +602,11 @@ function(add_xbe_player_kit target title)
     # the link line: the host whole (its replacements beat the recompiled weak functions), glslang, SDL and its system
     # libraries (SDL3staticTargets.cmake), the host's, CMake's defaults for a C++ program
     separate_arguments(std_libs NATIVE_COMMAND "${CMAKE_CXX_STANDARD_LIBRARIES}")
-    set(libs -Wl,--whole-archive ${lib}/lib${target}_host.a -Wl,--no-whole-archive)
+    if(os STREQUAL "macos")
+        set(libs -Xlinker -force_load -Xlinker ${lib}/lib${target}_host.a)
+    else()
+        set(libs -Wl,--whole-archive ${lib}/lib${target}_host.a -Wl,--no-whole-archive)
+    endif()
     foreach(l ${XBE_GLSLANG_LIBS})
         list(APPEND libs ${lib}/$<TARGET_FILE_NAME:${l}>)
     endforeach()
@@ -593,6 +616,37 @@ function(add_xbe_player_kit target title)
         separate_arguments(ldflags NATIVE_COMMAND "${XBE_KIT_CXX_FLAGS}")
         list(APPEND ldflags -Wl,--subsystem,windows -municode -fuse-ld=lld)  # Zig ignores -mwindows
         list(APPEND libs ${lib}/icon.res)  # the exe's icon
+        set(cxx zig)
+        set(driver c++)
+    elseif(os STREQUAL "macos")
+        set(sdl_libs m)
+        # the compile flags too, as CMake links, but not this machine's SDK (-isysroot, -F): Setup finds the player's
+        separate_arguments(ldflags NATIVE_COMMAND "${XBE_KIT_CXX_FLAGS}")
+        set(kept)
+        set(skip OFF)
+        foreach(f ${ldflags})
+            if(skip)
+                set(skip OFF)
+            elseif(f STREQUAL "-isysroot")
+                set(skip ON)
+            elseif(NOT f MATCHES "^-F")
+                list(APPEND kept ${f})
+            endif()
+        endforeach()
+        set(ldflags ${kept} -Wl,-stack_size,0x4000000)  # the main thread's room, as Spawn's threads
+        # the cxxflags, the same
+        set(kept)
+        set(skip OFF)
+        foreach(f ${cxxflags})
+            if(skip)
+                set(skip OFF)
+            elseif(f STREQUAL "-isysroot")
+                set(skip ON)
+            elseif(NOT f MATCHES "^-F")
+                list(APPEND kept ${f})
+            endif()
+        endforeach()
+        set(cxxflags ${kept})
         set(cxx zig)
         set(driver c++)
     else()
@@ -606,6 +660,12 @@ function(add_xbe_player_kit target title)
     foreach(l ${sdl_libs} ${XBE_HOST_SYSTEM_LIBS})
         list(APPEND libs -l${l})
     endforeach()
+    if(os STREQUAL "macos")
+        # what SDL's own build links (SDL3's CMake picks them from the SDK: the Game's link line has the list)
+        foreach(f ${XBE_MACOS_FRAMEWORKS})
+            list(APPEND libs -framework ${f})
+        endforeach()
+    endif()
     list(APPEND libs ${std_libs})
     # beside the game: the DLSS module and NVIDIA's DLSS library, when this build makes them
     set(files)

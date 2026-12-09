@@ -1256,6 +1256,11 @@ SPIRV-Cross vulkan-sdk-1.3.296.0 (https://github.com/KhronosGroup/SPIRV-Cross), 
 Copyright 2015-2021 Arm Limited. Licensed under the Apache License, Version 2.0; its text is with glslang's above.
 
 
+MoltenVK v1.4.2 (https://github.com/KhronosGroup/MoltenVK), the Vulkan renderer's layer over Metal in the macOS release
+
+Copyright (c) 2015-2026 The Brenwill Workshop Ltd. Licensed under the Apache License, Version 2.0; its text is with glslang's above.
+
+
 stb_dxt (https://github.com/nothings/stb), the texture packs' BC1/BC3 compression, under the MIT License of the two it
 offers
 

@@ -5,13 +5,15 @@
 // Setup takes the game from where the player points it (its files, a disc image or the digital release's package, which
 // it unpacks), checks it is the release the kit was made for,
 // unpacks the compiler the kit carries for this host into work/toolchain/<os>-<host> (once), recompiles the game,
-// compiles the result with that compiler and links the game beside itself. It runs on Windows and on Linux, and builds
-// for the system it runs on: <exe>.exe on Windows (Zig's mingw-w64), the native <exe> on Linux (Zig, against
-// glibc), both with the Zig the kit pins.
+// compiles the result with that compiler and links the game beside itself. It runs on Windows, on Linux and on macOS
+// (Apple Silicon), and builds for the system it runs on: <exe>.exe on Windows (Zig's mingw-w64), the native <exe> on
+// Linux (Zig, against glibc) and on macOS (Zig, linked against the frameworks of the Mac's own Xcode or command line
+// tools), all with the Zig the kit pins. On macOS the kit is the kit.payload file beside the executable (in the app's
+// Resources), not appended to it.
 //
-//   setup-windows.exe, setup-linux                      a window: pick the game, the working folder and the folder
+//   setup-windows.exe, setup-linux, setup-macos         a window: pick the game, the working folder and the folder
 //                                                       the game is made in (the last two start as the defaults)
-//   setup-windows.exe, setup-linux --cli --source PATH [--work DIR] [--game-dir DIR]
+//   setup-windows.exe, setup-linux, setup-macos --cli --source PATH [--work DIR] [--game-dir DIR]
 //                                  [--jobs N] [--keep] [--portable] [--debug-features] [--shortcut]
 //                                  [--launcher] [--root DIR]
 //
@@ -27,7 +29,7 @@
 // when done); --launcher starts the game, building it first when it is missing or was made by another kit (on the
 // console); --root is the folder Setup would be in. --help lists them all with their defaults.
 #include <miniz.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include "mspack/mspack.h"
 #include <strings.h>
 #endif
@@ -59,6 +61,9 @@
 #include <io.h>
 #include <windows.h>
 #else
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -80,9 +85,14 @@ namespace {
 
 #ifdef _WIN32
 constexpr const char* kHost = "windows";
+#elif defined(__APPLE__)
+constexpr const char* kHost = "macos";
 #else
 constexpr const char* kHost = "linux";
 #endif
+
+// the kit's per-OS tomls, which an unpacked kit is cleared of
+constexpr const char* kKitTomls[] = {"kit.toml", "windows.toml", "linux.toml", "macos.toml", ".payload"};
 
 void (*g_sink)(const char*) = nullptr;  // the window's, when there is one
 std::atomic<bool> g_cancel{false};
@@ -116,7 +126,7 @@ void Say(const char* fmt, ...) {
 struct Kit {
     std::string title, exe, xbe, sha1;
     std::vector<std::string> also_sha1;  // releases with the same code and another header
-    std::string target;  // windows or linux, what the game is built for
+    std::string target;  // windows, linux or macos, what the game is built for
     fs::path config, xdk, recomp, cxx;
     std::vector<fs::path> include;
     std::vector<std::string> driver;  // the compiler's own first arguments (zig's "c++"), before every command
@@ -142,7 +152,18 @@ fs::path ExePath() {
     p.resize(GetModuleFileNameW(nullptr, p.data(), DWORD(p.size())));
     return fs::path(p);
 #else
+#ifdef __APPLE__
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string path(size, '\0');
+    if (_NSGetExecutablePath(path.data(), &size) != 0) return {};
+    path.resize(std::strlen(path.c_str()));
+    std::error_code ec;
+    fs::path real = fs::canonical(path, ec);
+    return ec ? fs::path(path) : real;
+#else
     return fs::read_symlink("/proc/self/exe");
+#endif
 #endif
 }
 
@@ -166,9 +187,10 @@ constexpr size_t kMagicSize = 8, kFooterSize = kMagicSize + 16;
 std::vector<uint8_t> g_kit_zip;
 std::string g_kit_stamp;  // the zip's checksum and size: what .payload holds in a folder it is unpacked in
 
-// reads the kit out of Setup's executable; false only when there is one and it is damaged
-bool LoadPayload(std::string& error) {
-    std::ifstream in(ExePath(), std::ios::binary);
+// reads the kit out of the file at `path` (Setup's executable, or on macOS the kit.payload beside it); false only when
+// there is one and it is damaged
+bool LoadPayloadFrom(const fs::path& path, std::string& error) {
+    std::ifstream in(path, std::ios::binary);
     in.seekg(0, std::ios::end);
     uint64_t end = uint64_t(std::max<std::streamoff>(in.tellg(), 0));
     char footer[kFooterSize];
@@ -193,6 +215,19 @@ bool LoadPayload(std::string& error) {
     unsigned long crc = static_cast<unsigned long>(mz_crc32(MZ_CRC32_INIT, g_kit_zip.data(), g_kit_zip.size()));
     std::snprintf(stamp, sizeof(stamp), "%08lx %llu", crc, static_cast<unsigned long long>(size));
     g_kit_stamp = stamp;
+    return true;
+}
+
+bool LoadPayload(std::string& error) {
+    if (!LoadPayloadFrom(ExePath(), error) || !g_kit_zip.empty()) return error.empty();
+#ifdef __APPLE__
+    // macOS: a signed executable is left as it was linked, so the kit is its own file beside it: kit.payload (the
+    // zip and its footer, as the other systems append), in the same folder or in the bundle's Resources
+    for (const fs::path& dir : {ExeDir(), ExeDir() / ".." / "Resources"}) {
+        std::error_code ec;
+        if (fs::is_regular_file(dir / "kit.payload", ec)) return LoadPayloadFrom(dir / "kit.payload", error);
+    }
+#endif
     return true;
 }
 
@@ -236,7 +271,7 @@ bool UnpackKit(const fs::path& dir, std::string& error) {
     if (ours && line == g_kit_stamp && fs::exists(dir / "kit.toml", ec)) return true;
     if (ours) {
         for (const char* d : {"bin", "config", "xdk", "include", "lib", "files", "trebuc"}) fs::remove_all(dir / d, ec);
-        for (const char* f : {"kit.toml", "windows.toml", "linux.toml", ".payload"}) fs::remove(dir / f, ec);
+        for (const char* f : kKitTomls) fs::remove(dir / f, ec);
     }
 
     mz_zip_archive z{};
@@ -311,7 +346,7 @@ bool LoadKit(const fs::path& kit_dir, Kit& k, std::string& error) {
     k.driver = Strings(o["driver"]);
     k.cxxflags = Strings(o["cxxflags"]);
     k.ldflags = Strings(o["ldflags"]);
-    for (auto& s : Strings(o["libs"])) k.libs.push_back(s.rfind("-", 0) == 0 ? s : (kit_dir / s).generic_string());
+    for (auto& s : Strings(o["libs"])) k.libs.push_back(s.rfind("-", 0) == 0 || s.find('/') == std::string::npos ? s : (kit_dir / s).generic_string());
     for (auto& s : Strings(o["files"])) k.files.push_back(kit_dir / s);
     if (auto s = o["host"].value<std::string>()) k.host = (kit_dir / *s).generic_string();
     if (auto s = o["host_debug"].value<std::string>()) k.host_debug = (kit_dir / *s).generic_string();
@@ -768,6 +803,32 @@ bool EnsureToolchain(const fs::path& kit_dir, const Kit& k) {
     return true;
 }
 
+#ifdef __APPLE__
+// Apple's SDK on this Mac, which the link needs for the frameworks (Cocoa, Metal and so on): the compiler and the C
+// library come with Setup, these stubs come with Xcode or its command line tools. Empty with why in `error` when there is none
+std::string FindMacSdk(std::string& error) {
+    std::string sdk;
+    if (FILE* p = popen("/usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null", "r")) {
+        char line[4096];
+        if (std::fgets(line, sizeof(line), p)) sdk = line;
+        pclose(p);
+    }
+    while (!sdk.empty() && (sdk.back() == '\n' || sdk.back() == '\r')) sdk.pop_back();
+    std::error_code ec;
+    if (sdk.empty() || !fs::is_directory(fs::path(sdk) / "System/Library/Frameworks", ec)) {
+        // the command line tools alone, when xcrun is not set up
+        for (const char* d : {"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"})
+            if (fs::is_directory(fs::path(d) / "System/Library/Frameworks", ec)) sdk = d;
+    }
+    if (sdk.empty() || !fs::is_directory(fs::path(sdk) / "System/Library/Frameworks", ec)) {
+        error = "The game is linked with Apple's developer tools, which this Mac does not have yet.\n"
+                "Open Terminal, run   xcode-select --install   (a download of a few hundred MB), and run Setup again.";
+        return {};
+    }
+    return sdk;
+}
+#endif
+
 // the game's files in `assets` below the game folder, from wherever the source has them
 bool Stage(const setup::Options& opt, const Kit& k, Source& src, fs::path& assets_out) {
     fs::path assets = opt.game_dir / "assets";
@@ -832,7 +893,7 @@ void FindDiscPrograms(const Source& src, const fs::path& assets, const fs::path&
     else Say("  none found; the game looks for them itself on its first run\n");
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 // the game's text font on Linux: Trebuchet MS Bold, out of the kit's trebuc32.exe (Microsoft's installer, a CAB
 // inside) into fonts/ beside the game, with THIRD_PARTY.txt for its licence. Without it the game draws its own font
 void InstallFont(const fs::path& kit_dir, const fs::path& game_dir) {
@@ -1056,8 +1117,16 @@ bool Build(const Options& opt) {
     SetEnv("ZIG_GLOBAL_CACHE_DIR", k.toolchain / "cache");
     SetEnv("ZIG_LOCAL_CACHE_DIR", work / "zig-cache");
     Say("Recompiling %s for %s. This takes a few minutes and only needs doing once.\n\n", k.title.c_str(),
-        k.target == "windows" ? "Windows" : "Linux");
+        k.target == "windows" ? "Windows" : k.target == "macos" ? "macOS" : "Linux");
 
+#ifdef __APPLE__
+    // before the long part (and the game's unpacking), not after it
+    std::string mac_sdk = FindMacSdk(error);
+    if (mac_sdk.empty()) {
+        Say("%s\n", error.c_str());
+        return fail();
+    }
+#endif
     // 1. the game
     Source src = Resolve(opt.source, k);
     if (src.kind == Kind::Missing) {
@@ -1104,8 +1173,8 @@ bool Build(const Options& opt) {
         if (!opt.keep) {
             clear();
             for (const char* d : {"bin", "config", "xdk", "include", "lib", "files", "trebuc"}) fs::remove_all(work / d, ec);
-            for (const char* f : {"kit.toml", "windows.toml", "linux.toml", ".payload", "unpack.log"})
-                fs::remove(work / f, ec);
+            for (const char* f : kKitTomls) fs::remove(work / f, ec);
+            fs::remove(work / "unpack.log", ec);
         }
         fs::remove_all(work / "toolchain", ec);
         fs::remove(work, ec);  // only when it is empty now
@@ -1216,6 +1285,12 @@ bool Build(const Options& opt) {
         std::vector<fs::path> order = objects;
         std::sort(order.begin(), order.end(), [&](const fs::path& a, const fs::path& b) { return rank(a) < rank(b); });
         for (auto& o : order) put(o.generic_string());
+#ifdef __APPLE__
+        put("-isysroot");
+        put(mac_sdk);
+        put("-F" + mac_sdk + "/System/Library/Frameworks");
+        put("-L" + mac_sdk + "/usr/lib");
+#endif
         for (auto& s : k.ldflags) put(s);
         // with the debug features, their host in place of the other
         for (auto& s : k.libs) put(opt.debug_features && s == k.host ? k.host_debug : s);
@@ -1246,7 +1321,7 @@ bool Build(const Options& opt) {
     for (auto& f : k.files)
         if (!Place(f, game_dir / f.filename())) Say("  (the game runs without %s)\n", f.filename().string().c_str());
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     InstallFont(work, game_dir);
 #endif
 

@@ -61,6 +61,82 @@ bool Add(const fs::path& exe, fs::path& made, std::string& error) {
     return SUCCEEDED(hr);
 }
 
+#elif defined(__APPLE__)
+
+namespace {
+
+// a string as one word of a shell script: in single quotes, with each quote closed around an escaped one
+std::string ShellWord(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return out + "'";
+}
+
+// the game's icon as an .icns: one 256 x 256 picture (type ic08, a PNG), which is all a bundle's icon needs
+bool WriteIcns(const fs::path& path) {
+    size_t size = 0;
+    void* png = tdefl_write_image_to_png_file_in_memory_ex(app::kIcon, app::kIconSize, app::kIconSize, 4, &size,
+                                                           MZ_DEFAULT_LEVEL, MZ_FALSE);
+    if (!png) return false;
+    auto be32 = [](std::string& o, uint32_t v) {
+        for (int i = 3; i >= 0; i--) o += char((v >> (8 * i)) & 0xFF);
+    };
+    std::string icns = "icns";
+    be32(icns, uint32_t(16 + size));
+    icns += "ic08";
+    be32(icns, uint32_t(8 + size));
+    icns.append(static_cast<const char*>(png), size);
+    mz_free(png);
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    return f.write(icns.data(), std::streamsize(icns.size())) && f.flush();
+}
+
+}  // namespace
+
+// a small app in ~/Applications whose one job is to start the game from its folder, so Launchpad and Spotlight find it
+bool Add(const fs::path& exe, fs::path& made, std::string& error) {
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] != '/') {
+        error = "HOME is not set";
+        return false;
+    }
+    made = fs::path(home) / "Applications" / "Live & Recompiled.app";
+    std::error_code ec;
+    fs::remove_all(made, ec);
+    fs::create_directories(made / "Contents/MacOS", ec);
+    fs::create_directories(made / "Contents/Resources", ec);
+    if (ec) {
+        error = "cannot create " + made.string() + ": " + ec.message();
+        return false;
+    }
+    bool has_icon = WriteIcns(made / "Contents/Resources/Game.icns");
+    {
+        std::ofstream f(made / "Contents/MacOS/launch", std::ios::binary | std::ios::trunc);
+        f << "#!/bin/sh\ncd " << ShellWord(exe.parent_path().string()) << " && exec " << ShellWord(exe.string()) << "\n";
+        if (!f.flush()) {
+            error = "cannot write " + (made / "Contents/MacOS/launch").string();
+            return false;
+        }
+    }
+    fs::permissions(made / "Contents/MacOS/launch", fs::perms(0755), ec);
+    std::ofstream f(made / "Contents/Info.plist", std::ios::binary | std::ios::trunc);
+    f << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+         "<plist version=\"1.0\">\n<dict>\n"
+         "    <key>CFBundleName</key><string>Live &amp; Recompiled</string>\n"
+         "    <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled.launcher</string>\n"
+         "    <key>CFBundleExecutable</key><string>launch</string>\n"
+         "    <key>CFBundlePackageType</key><string>APPL</string>\n";
+    if (has_icon) f << "    <key>CFBundleIconFile</key><string>Game</string>\n";
+    f << "    <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n"
+         "</dict>\n</plist>\n";
+    if (!f.flush()) {
+        error = "cannot write " + made.string();
+        return false;
+    }
+    return true;
+}
+
 #else
 
 namespace {

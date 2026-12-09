@@ -4,6 +4,8 @@
 #               every build there), the native Game, setup-linux and the player kit's Linux half
 #   zig-windows the Windows port with the pinned Zig, on either host: Game.exe, the player kit's Windows half and
 #               setup-windows.exe. On Windows it runs its own xbe_recomp
+#   zig-macos   the macOS port (Apple Silicon) with the pinned Zig, from Linux, against a macOS SDK ($SDKROOT,
+#               cmake/zig-macos.cmake): the Mac's xbe_recomp, host library and setup-macos
 #   profile     zig-glibc with frame pointers, for perf (docs/performance.md); its own folder, never packaged
 #
 # Every build is the pinned Zig (fetched first if missing), so what is measured in one holds for the others: no system
@@ -29,13 +31,16 @@ function(xbe_configure what)
         set(args ${glibc})
     elseif(what STREQUAL "profile")
         set(args ${glibc} "-DXBE_ZIG_EXTRA_FLAGS=-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer" ${codegen})
+    elseif(what STREQUAL "zig-macos")
+        # a macOS SDK is needed ($SDKROOT, cmake/zig-macos.cmake); the codegen is zig-glibc's, run here
+        set(args -DCMAKE_TOOLCHAIN_FILE=${XBE_ROOT}/cmake/zig-macos.cmake ${codegen})
     elseif(what STREQUAL "zig-windows")
         set(args -DCMAKE_TOOLCHAIN_FILE=${XBE_ROOT}/cmake/zig-windows.cmake)
         if(NOT CMAKE_HOST_WIN32)
             list(APPEND args ${codegen})
         endif()
     else()
-        message(FATAL_ERROR "xbe_configure: zig-glibc, zig-windows or profile, not '${what}'")
+        message(FATAL_ERROR "xbe_configure: zig-glibc, zig-windows, zig-macos or profile, not '${what}'")
     endif()
     execute_process(COMMAND ${CMAKE_COMMAND} -S ${XBE_ROOT} -B ${dir} -G Ninja -DCMAKE_BUILD_TYPE=Release ${args}
         COMMAND_ERROR_IS_FATAL ANY)

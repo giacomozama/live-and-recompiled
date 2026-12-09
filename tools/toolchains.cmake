@@ -7,7 +7,7 @@
 #               machine to build the game with it, so the prebuilt half and the player's own build of the game code come from one
 #               compiler and one libc++. A new Zig needs a new player release too.
 #
-# Included by cmake/zig-windows.cmake, cmake/zig-glibc.cmake, fetch-toolchain.cmake, configure.cmake and
+# Included by cmake/zig-windows.cmake, cmake/zig-glibc.cmake, cmake/zig-macos.cmake, fetch-toolchain.cmake, configure.cmake and
 # package.cmake. To update it: change the version and both SHA-256s (ziglang.org's download index lists them), then
 # delete the build folders that use it.
 
@@ -17,6 +17,9 @@ set(ZIG_linux_ARCHIVE zig-x86_64-linux-${ZIG_VERSION}.tar.xz)
 set(ZIG_linux_SHA256 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00)
 set(ZIG_windows_ARCHIVE zig-x86_64-windows-${ZIG_VERSION}.zip)
 set(ZIG_windows_SHA256 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e)
+# the compiler Setup on macOS (Apple Silicon) carries; nothing here runs it, a macOS Setup unpacks it on the player's Mac
+set(ZIG_macos_ARCHIVE zig-aarch64-macos-${ZIG_VERSION}.tar.xz)
+set(ZIG_macos_SHA256 b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489)
 
 # this host, and where the toolchain goes: $XBE_TOOLCHAIN_ROOT, default toolchain/ at the repository root
 if(CMAKE_HOST_WIN32)
@@ -69,7 +72,7 @@ function(toolchain_fetch tool host)
     message(STATUS "installed ${out}")
 endfunction()
 
-# toolchain_archive(ZIG <linux|windows> <var>): the pinned archive itself, downloaded and checked into
+# toolchain_archive(ZIG <linux|windows|macos> <var>): the pinned archive itself, downloaded and checked into
 # toolchain/archives/ unless it is there already; var gets its path. The release carries it inside each Setup.
 function(toolchain_archive tool host var)
     set(archive ${${tool}_${host}_ARCHIVE})
