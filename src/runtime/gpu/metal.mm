@@ -383,7 +383,32 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     bool mfx_z_ = false, mfx_kept_ = false, mfx_late_ = false, mfx_pass_ = false, mfx_reset_ = true;
     uint64_t mfx_velocity_frame_ = UINT64_MAX, mfx_scaled_frame_ = UINT64_MAX;  // frame_ values
     std::unordered_map<uint64_t, Stage*> mfx_vertex_stages_, mfx_pixel_stages_;
-    uint32_t mfx_motion_count_ = 0;  // the motion passes begun since the log line
+    // MetalFX's frame interpolator (an id<MTLFXFrameInterpolator>, macOS 26), which makes the picture between the frame
+    // before and this one from the temporal scaler's two outputs, the depth and the motion. generated_[0] is the picture
+    // it makes (shown first), generated_[1] the frame's own scaled picture (shown half a frame later, and the picture
+    // before for the next frame); mfx_fg_frame_ is the frame_ of the last one kept, mfx_fg_shown_ whether this frame's
+    // pictures are those (Display must not scale them again)
+    id mfx_fg_ = nil;
+    int mfx_fg_supported_ = -1;
+    bool mfx_fg_failed_ = false, mfx_fg_shown_ = false;
+    uint32_t mfx_motion_count_ = 0, mfx_fg_count_ = 0;  // the motion passes begun and the pictures between made, since the log line
+    uint32_t mfx_fg_in_w_ = 0, mfx_fg_in_h_ = 0, mfx_fg_out_w_ = 0, mfx_fg_out_h_ = 0;
+    uint64_t mfx_fg_frame_ = UINT64_MAX;
+    // the 3D's projection as the game's constants give it (MfxView), what the interpolator weighs depth by: depth = A + B / w,
+    // so near is where depth is 0, far where it is 1
+    // the HUD drawn again at the output's size over the upscaled picture (Backend::SetHudDraw, as Vulkan's HudNative): the
+    // scaler and the interpolator get the 3D as the first 2D draw after it found it (mfx_hudless_, a copy of the frame's
+    // target taken then), the 2D from that draw on (mfx_hud_from_, of mfx_hud_n_ the frame's draws) comes again onto each
+    // picture shown. Not done in a frame whose 2D tests depth (mfx_hud_unsafe_: its depth is the render size's), nor
+    // once a replay failed (mfx_hud_off_). XBE_MFX_HUD=0: left out
+    Backend::HudDraw hud_draw_ = nullptr;
+    void* hud_self_ = nullptr;
+    uint32_t mfx_hud_n_ = 0, mfx_hud_from_ = UINT32_MAX, mfx_hud_at_ = 0;
+    bool mfx_hud_unsafe_ = false, mfx_hud_off_ = false, hud_replay_ = false;
+    Image mfx_hudless_, mfx_prev_;
+    uint32_t mfx_phases_ = 16;  // the jitter's cycle: 8 a pixel of the output each render pixel covers (as Vulkan's upscalers)
+    float mfx_near_ = 1.0f, mfx_far_ = 1000.0f, mfx_fov_y_ = 1.0f, mfx_aspect_ = 16.0f / 9.0f;
+    std::chrono::steady_clock::time_point mfx_fg_last_{};
     std::array<float, 2> jitter_{};  // the viewport offset of the 3D draws being made, in host pixels
     id<MTLCommandQueue> queue_ = nil;
     CAMetalLayer* layer_ = nil;
@@ -405,10 +430,11 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     // XBE_PERF: what the GPU took (command buffers' GPU times, in ns), and the passes encoded since the last line
     std::shared_ptr<std::atomic<uint64_t>> gpu_ns_ = std::make_shared<std::atomic<uint64_t>>(0);
     // XBE_PERF: the GPU time by what the command buffer held (SetBucket cuts them at the borders): 0 the rest, 1 the
-    // motion pass, 2 the upscaler (MetalFX's), 4 showing the pictures
+    // motion pass, 2 the upscaler (MetalFX's), 3 the frame interpolator, 4 showing the pictures
     static constexpr int kBuckets = 5;
     struct Buckets {
         std::atomic<uint64_t> ns[kBuckets]{};
+        std::atomic<uint64_t> last_end{0};  // the latest end of a buffer, ns
     };
     std::shared_ptr<Buckets> gpu_buckets_ = std::make_shared<Buckets>();
     int gpu_bucket_ = 0;
@@ -773,10 +799,17 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         const int bucket = gpu_bucket_;
         perf_commands_++;
         [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-            if (buffer.GPUEndTime > buffer.GPUStartTime)
-                gpu->fetch_add(uint64_t((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9));
-            if (buffer.GPUEndTime > buffer.GPUStartTime)
-                buckets->ns[bucket].fetch_add(uint64_t((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9));
+            // busy time: from the later of its start and the end of the buffer before (a buffer's start can be when it
+            // was queued, behind the one before, which counted twice and summed to more than the frame took)
+            if (buffer.GPUEndTime > buffer.GPUStartTime) {
+                const uint64_t start = uint64_t(buffer.GPUStartTime * 1e9), end = uint64_t(buffer.GPUEndTime * 1e9);
+                uint64_t last = buckets->last_end.load();
+                while (end > last && !buckets->last_end.compare_exchange_weak(last, end)) {
+                }
+                const uint64_t busy = end - std::max(start, std::min(last, end));
+                gpu->fetch_add(busy);
+                buckets->ns[bucket].fetch_add(busy);
+            }
             if (buffer.error) MLOG(8, "metal: command buffer failed: %s", buffer.error.localizedDescription.UTF8String);
             uint64_t seen = done->load();
             while (seen < serial && !done->compare_exchange_weak(seen, serial)) {
@@ -2265,7 +2298,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (mfx_on_frame_ == frame_) return mfx_on_;
         mfx_on_frame_ = frame_;
         mfx_on_ = false;
-        if (mfx_t_failed_ || !queue_ || app::Get().upscaler != "metalfx_temporal" || Pictures() != 1) return false;
+        if (mfx_t_failed_ || !queue_ || Pictures() != 1 ||
+            (app::Get().upscaler != "metalfx_temporal" && !MfxFgWanted()))
+            return false;
         if (@available(macOS 13.0, *)) {
             if (mfx_t_supported_ < 0) {
                 mfx_t_supported_ = [MTLFXTemporalScalerDescriptor supportsDevice:device_] ? 1 : 0;
@@ -2285,8 +2320,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
     // XBE_MFX_FLIP: letters x and y turn the jitter handed to the scaler round on that axis (its sign convention is
     // the one thing the docs leave open), X and Y the motion's
-    // XBE_MFX_SKIP: letters to leave out for finding what costs what: m the motion draws, t the temporal scaler (the GPU
-    // line of the log says what each saves)
+    // XBE_MFX_SKIP: letters to leave out for finding what costs what: m the motion draws, t the temporal scaler, f the
+    // frame interpolator (the GPU line of the log says what each saves)
     static bool MfxSkip(char c) {
         static const char* e = diag::Env("XBE_MFX_SKIP");
         return e && std::strchr(e, c);
@@ -2298,7 +2333,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the picture's 3D moved by this much, in host pixels: the next point of Halton's (2, 3) a frame, within half a
     // pixel each way
     std::array<float, 2> MfxJitter() const {
-        const uint32_t i = uint32_t(frame_ % 16) + 1;
+        const uint32_t i = uint32_t(frame_ % mfx_phases_) + 1;
         return {Halton(i, 2) - 0.5f, Halton(i, 3) - 0.5f};
     }
     // a draw's place in the frame, noted: the 3D draws' target and depth, and the first 2D after them takes the depth
@@ -2306,6 +2341,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (!rt || rt->guest.w != guest_frame_.w || rt->guest.h != guest_frame_.h) return;
         if (!flat) {
             if (s.rs[kRsZEnable] && !hud) {
+                MfxView(s);
                 mfx_rs_ = s.rt;
                 mfx_zs_ = s.zs;
                 mfx_z_ = true;
@@ -2313,7 +2349,50 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             }
         } else if (mfx_z_ && s.rt.data == mfx_rs_.data && (!mfx_kept_ || mfx_late_)) {
             MfxKeepDepth();
+            if (mfx_kept_ && !mfx_late_) MfxKeepHudless();
         }
+    }
+    // the frame's target as the 3D left it, kept at the draw about to begin its 2D (the one the HUD is drawn again from)
+    void MfxKeepHudless() {
+        mfx_hud_from_ = UINT32_MAX;
+        mfx_hud_unsafe_ = false;
+        static const bool off = [] {
+            const char* e = diag::Env("XBE_MFX_HUD");
+            return e && *e == '0';
+        }();
+        if (off || mfx_hud_off_) return;  // (hud_draw_ is set at Present, after the draws)
+        auto ri = targets_.find(ResourceKey(mfx_rs_.data, false));
+        if (ri == targets_.end()) return;
+        Image& rt = ri->second;
+        if (!MfxTarget(mfx_hudless_, kColorFormat, rt.w, rt.h)) return;
+        Resolve(rt);
+        if (!rt.tex || rt.tex.pixelFormat != kColorFormat) return;
+        CopyWhole(rt, mfx_hudless_);
+        mfx_hud_from_ = mfx_hud_at_;
+    }
+    // the camera of a 3D draw, as Vulkan's TrackView reads it from the view constants (a perspective projection only)
+    void MfxView(const State& s) {
+        const ViewConstants& vc = g_view_constants;
+        if (vc.viewport < 0 || !(s.vs_handle & 1) || s.zscale == 0) return;
+        const auto& v0 = s.vsc[size_t(vc.viewport)];
+        const auto& v1 = s.vsc[size_t(vc.viewport + 1)];
+        std::array<float, 4> pr[4];
+        for (int i = 0; i < 4; i++) pr[i] = s.vsc[size_t(vc.projection + i)];
+        const bool perspective = pr[0][0] != 0 && pr[0][1] == 0 && pr[1][0] == 0 && pr[1][1] != 0 && pr[2][0] == 0 &&
+                                 pr[2][1] == 0 && pr[2][3] != 0 && pr[3][0] == 0 && pr[3][1] == 0 && pr[3][2] == -1 &&
+                                 pr[3][3] == 0 && v0[0] != 0 && v0[1] != 0 && v0[2] != 0;
+        if (!perspective) return;
+        const float A = (v1[2] - v0[2] * pr[2][2]) / s.zscale, B = v0[2] * pr[2][3] / s.zscale;
+        const float vx = 1.0f / std::fabs(pr[0][0]), vy = 1.0f / std::fabs(pr[1][1]);
+        if (std::fabs(A) > 1e-9f && A < 1.0f && B != 0) {
+            const float n = std::fabs(B / A), f = std::fabs(B / (1.0f - A));
+            if (f > n * 1.01f) {
+                mfx_near_ = n;
+                mfx_far_ = f;
+            }
+        }
+        mfx_fov_y_ = 2.0f * std::atan(vy);
+        mfx_aspect_ = vx / std::max(vy, 1e-6f);
     }
     void MfxKeepDepth() {
         auto zi = targets_.find(ResourceKey(mfx_zs_.data, true));
@@ -2350,9 +2429,17 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         im = std::move(next);
         return true;
     }
+    // app::Settings::metalfx_percent (XBE_MFX_OUT=<percent> overrides it): the temporal scaler and the interpolator
+    // work at this share of the window's size each way (their cost follows the pixels they make); the picture shown
+    // goes up to the window by FSR 1's EASU and RCAS as any smaller picture does, the HUD drawn again at their size
+    static float MfxOutScale() {
+        static const char* e = diag::Env("XBE_MFX_OUT");
+        const float percent = e ? float(std::atof(e)) : float(app::Get().metalfx_percent);
+        return std::clamp(percent > 0 ? percent : 100.0f, 40.0f, 100.0f) / 100.0f;
+    }
     bool MfxPlace(Image& picture, const Viewport& vp, uint32_t& out_w, uint32_t& out_h) {
-        out_w = RenderSize(vp.w);
-        out_h = RenderSize(vp.h);
+        out_w = RenderSize(vp.w * MfxOutScale());
+        out_h = RenderSize(vp.h * MfxOutScale());
         return picture.w <= out_w && picture.h <= out_h;
     }
     // the frame's motion pass begins (on) or ends: the depth the 3D left, in the form the scaler reads, and a velocity
@@ -2609,6 +2696,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 mfx_t_in_h_ = picture.h;
                 mfx_t_out_w_ = out_w;
                 mfx_t_out_h_ = out_h;
+                {
+                    const float ratio = float(out_h) / float(std::max(picture.h, 1u));
+                    mfx_phases_ = std::clamp(uint32_t(std::lround(8.0f * ratio * ratio)), 8u, 72u);
+                }
                 mfx_reset_ = true;
             }
             id<MTLFXTemporalScaler> scaler = mfx_temporal_;
@@ -2639,6 +2730,213 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             return true;
         }
         return false;
+    }
+    // frame generation by MetalFX (app::Settings::frame_generator "metalfx"): two pictures a frame (it makes the one
+    // between), the temporal scaler's pictures its input, so the 3D is jittered and its motion drawn whatever the
+    // upscaler setting says. The game draws once a frame meanwhile (Pictures)
+    bool MfxFgWanted() {
+        const app::Settings& set = app::Get();
+        if (mfx_fg_failed_ || !queue_ || set.frame_generator != "metalfx" || set.frame_generation != 2 ||
+            g_capture.load() || (window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)))
+            return false;
+        return MfxFgSupported();
+    }
+    // whether this device and system have the interpolator (and the temporal scaler it builds on), asked once
+    bool MfxFgSupported() {
+        if (mfx_fg_supported_ < 0) {
+            mfx_fg_supported_ = 0;
+            if (@available(macOS 26.0, *)) {
+                mfx_fg_supported_ = [MTLFXFrameInterpolatorDescriptor supportsDevice:device_] &&
+                                            [MTLFXTemporalScalerDescriptor supportsDevice:device_]
+                                        ? 1
+                                        : 0;
+            }
+            if (!mfx_fg_supported_) LOGR("metal: MetalFX's frame interpolation is not supported here (macOS 26 and a GPU with it)");
+            g_mfx_fg_state = mfx_fg_supported_ ? 1 : 3;
+        }
+        return mfx_fg_supported_ == 1;
+    }
+    // a colour image of the size, its texture with at least this usage, made anew when either differs
+    bool MfxFgImage(Image& im, uint32_t w, uint32_t h, MTLTextureUsage need) {
+        need |= MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        if (HasTexture(im) && im.w == w && im.h == h && (im.tex.usage & need) == need) return true;
+        Image next;
+        next.w = w;
+        next.h = h;
+        next.kind = kView2D;
+        next.tex = NewTexture(MTLTextureType2D, kColorFormat, w, h, 1, 1, need, MTLStorageModePrivate);
+        if (!next.tex) return false;
+        ClearNew(next);
+        im = std::move(next);
+        return true;
+    }
+    // Present's step with frame generation on: the frame's picture upscaled by the temporal scaler, the one between it
+    // and the frame before made from them, and both kept as the frame's pictures (generated_[0] first, [1] its own),
+    // for ShowFrame to show on its schedule. Nothing kept (the frame shown alone) where the scaler had no motion, and
+    // the picture between left out with no frame before it
+    // the frame's draws from mfx_hud_from_ on drawn again onto picture (the output's size), which stands in for the
+    // frame's target meanwhile
+    bool MfxDrawHud(Image& picture, uint32_t slot) {
+        auto it = targets_.find(ResourceKey(mfx_rs_.data, false));
+        if (it == targets_.end() || !picture.tex || !hud_draw_) return false;
+        Image* t = &it->second;
+        Image stand;
+        stand.tex = picture.tex;
+        stand.kind = picture.kind;
+        stand.w = picture.w;
+        stand.h = picture.h;
+        stand.data = t->data;
+        stand.guest = t->guest;
+        stand.surface = t->surface;
+        stand.drawn = true;
+        stand.epoch = t->epoch;  // as current as the target it stands in for: nothing of guest memory is put into it
+        stand.signature = t->signature;
+        stand.frame = t->frame;
+        stand.palette_hash = t->palette_hash;
+        EndEncoder();
+        std::swap(*t, stand);
+        const bool was = std::exchange(replaying_, true);
+        hud_replay_ = true;
+        const bool done = hud_draw_(hud_self_, slot, mfx_hud_from_, mfx_hud_n_, false);
+        hud_replay_ = false;
+        replaying_ = was;
+        EndEncoder();
+        std::swap(*t, stand);
+        return done;
+    }
+    // the log says when the reason a frame went out as one picture changes (XBE_PERF)
+    void MfxFgWhy(const char* why) {
+        if (!diag::Perf() || why == mfx_fg_why_) return;
+        mfx_fg_why_ = why;
+        LOGR("metal mfx: frame %llu: %s", (unsigned long long)frame_, why);
+    }
+    const char* mfx_fg_why_ = nullptr;
+    void MfxFrameGenerate(Image& image) {
+        mfx_fg_shown_ = false;
+        if (!MfxFgWanted()) return MfxFgWhy("one picture: generator off or frame_generation is not 2 (or captured, minimised, unsupported)");
+        if (!MfxOn() || !queue_) return MfxFgWhy("one picture: the temporal scaler is off this frame");
+        if (@available(macOS 26.0, *)) {
+            const auto vp = PictureViewport();
+            // the 3D alone through the scaler and the interpolator where the HUD can be drawn again over what they make
+            // (and only where the picture shown is the target the 3D was drawn on: a menu that makes its picture in
+            // another, from the 3D's, draws its text there, not onto the 3D's)
+            const auto front = targets_.find(ResourceKey(mfx_rs_.data, false));
+            const bool hud_native = hud_draw_ && mfx_hud_from_ != UINT32_MAX && !mfx_hud_unsafe_ && !mfx_hud_off_ &&
+                                    front != targets_.end() && &front->second == &image && HasTexture(mfx_hudless_) &&
+                                    mfx_hudless_.w == image.w && mfx_hudless_.h == image.h;
+            // (the interpolator's colour is the scaler's output, at the output's size: given the render size's, its picture
+            // came out in the top left corner)
+            Image& input = hud_native ? mfx_hudless_ : image;
+            if (!DrawMetalFxTemporal(input, vp))
+                return MfxFgWhy("one picture: no motion or depth for the temporal scaler this frame (or the sizes differ)");
+            Image& cur = mfx_t_out_;
+            const uint32_t in_w = mfx_velocity_.w, in_h = mfx_velocity_.h;
+            const bool new_scaler = !mfx_fg_ || mfx_fg_in_w_ != in_w || mfx_fg_in_h_ != in_h ||
+                                    mfx_fg_out_w_ != cur.w || mfx_fg_out_h_ != cur.h;
+            if (new_scaler) {
+                mfx_fg_ = nil;
+                MTLFXFrameInterpolatorDescriptor* d = [MTLFXFrameInterpolatorDescriptor new];
+                d.scaler = mfx_temporal_;
+                d.colorTextureFormat = kColorFormat;
+                d.outputTextureFormat = kColorFormat;
+                d.depthTextureFormat = MTLPixelFormatR32Float;
+                d.motionTextureFormat = MTLPixelFormatRG16Float;
+                d.uiTextureFormat = MTLPixelFormatInvalid;
+                d.inputWidth = in_w;
+                d.inputHeight = in_h;
+                d.outputWidth = cur.w;
+                d.outputHeight = cur.h;
+                const auto made_at = PerfClock::now();
+                id<MTLFXFrameInterpolator> made = [d newFrameInterpolatorWithDevice:device_];
+                LOGR("metal: MetalFX's frame interpolator made in %.1f ms", PerfMs(made_at));
+                if (!made) {
+                    LOGR("metal: MetalFX's frame interpolator could not be made for %ux%u to %ux%u", in_w, in_h, cur.w,
+                         cur.h);
+                    mfx_fg_failed_ = true;
+                    g_mfx_fg_state = 2;
+                    return;
+                }
+                const auto fits = [](id<MTLTexture> t, MTLTextureUsage need) { return (t.usage & need) == need; };
+                if (!fits(mfx_depth_r32_.tex, made.depthTextureUsage) || !fits(mfx_velocity_.tex, made.motionTextureUsage)) {
+                    LOGR("metal: MetalFX's frame interpolator wants other texture usage than the targets have");
+                    mfx_fg_failed_ = true;
+                    g_mfx_fg_state = 2;
+                    return;
+                }
+                mfx_fg_ = made;
+                mfx_fg_in_w_ = in_w;
+                mfx_fg_in_h_ = in_h;
+                mfx_fg_out_w_ = cur.w;
+                mfx_fg_out_h_ = cur.h;
+                mfx_fg_frame_ = UINT64_MAX;
+                g_mfx_fg_state = 1;
+            }
+            id<MTLFXFrameInterpolator> fi = mfx_fg_;
+            const bool own = MfxFgImage(generated_[1], cur.w, cur.h, 0) &&
+                             MfxFgImage(mfx_prev_, cur.w, cur.h, fi.colorTextureUsage);
+            const bool out = MfxFgImage(generated_[0], cur.w, cur.h, fi.outputTextureUsage);
+            if (!own) return MfxFgWhy("one picture: the kept picture could not be made");
+            const auto now = std::chrono::steady_clock::now();
+            float seconds = std::chrono::duration<float>(now - mfx_fg_last_).count();
+            if (!(seconds > 0 && seconds < 1)) seconds = 1.0f / 60.0f;
+            mfx_fg_last_ = now;
+            // generated_[1] still holds the frame before's picture: the one before for this
+            const bool between = out && mfx_fg_frame_ + 1 == frame_ && mfx_scaled_frame_ == frame_;
+            if (between && !MfxSkip('f')) {
+                const char* flip = MfxFlip();
+                const auto jitter = MfxJitter();
+                SetBucket(3);
+                EndEncoder();
+                fi.colorTexture = cur.tex;
+                fi.prevColorTexture = mfx_prev_.tex;
+                fi.depthTexture = mfx_depth_r32_.tex;
+                fi.motionTexture = mfx_velocity_.tex;
+                fi.outputTexture = generated_[0].tex;
+                fi.uiTexture = nil;
+                fi.jitterOffsetX = std::strchr(flip, 'x') ? -jitter[0] : jitter[0];
+                fi.jitterOffsetY = std::strchr(flip, 'y') ? -jitter[1] : jitter[1];
+                fi.motionVectorScaleX = (std::strchr(flip, 'X') ? -1.0f : 1.0f) * float(in_w);
+                fi.motionVectorScaleY = (std::strchr(flip, 'Y') ? -1.0f : 1.0f) * float(in_h);
+                fi.deltaTime = seconds;
+                // the game's projection (MfxView)
+                fi.nearPlane = mfx_near_;
+                fi.farPlane = mfx_far_;
+                fi.fieldOfView = mfx_fov_y_ * (180.0f / 3.14159265f);  // MetalFX takes degrees
+                fi.aspectRatio = mfx_aspect_;
+                fi.depthReversed = NO;
+                fi.shouldResetHistory = NO;  // (the frame before was scaled and kept: `between`)
+                [fi encodeToCommandBuffer:Cmd()];
+                SetBucket(0);
+            }
+            MfxFgWhy(between                         ? "two pictures: the one between made"
+                     : !out                          ? "one picture: the picture between could not be made"
+                     : mfx_fg_frame_ + 1 != frame_   ? "one picture: no frame before this one (history reset)"
+                                                     : "one picture: the interpolator is skipped (XBE_MFX_SKIP)");
+            // the frame's own, kept as the one before for the next (without the HUD) and as the picture shown
+            CopyWhole(cur, mfx_prev_);
+            CopyWhole(cur, generated_[1]);
+            generated_[1].fur_frame = cur.fur_frame;
+            if (hud_native) {
+                // the HUD over each picture shown, at the output's size
+                bool drawn = MfxDrawHud(generated_[1], 1);
+                if (drawn && between && !MfxSkip('f')) drawn = MfxDrawHud(generated_[0], 0);
+                static bool told = false;
+                if (drawn && !std::exchange(told, true))
+                    LOGR("metal: the HUD drawn again at the output's size over the upscaled pictures (from draw %u of %u)",
+                         mfx_hud_from_, mfx_hud_n_);
+                if (!drawn) {
+                    mfx_hud_off_ = true;
+                    LOGR("metal: the HUD could not be drawn again over the upscaled picture (the frame's draws number "
+                         "other than counted?): it goes through the scaler from now on");
+                }
+            }
+            mfx_fg_frame_ = frame_;
+            mfx_fg_count_ += between && !MfxSkip('f');
+            mfx_fg_shown_ = true;
+            taken_ = between ? 3u : 2u;
+            generated_count_ = 2;
+            last_picture_ = 1;
+        }
     }
     // the picture drawn onto the window's drawable, then the overlay over it, and shown
     void Display(Image* picture = nullptr, bool count = true) {
@@ -2681,7 +2979,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             const bool temporal = app::Get().upscaler == "metalfx_temporal";
             const bool metalfx = temporal || app::Get().upscaler == "metalfx";
             // the temporal scaler where the frame's motion was drawn (MotionPass), else the spatial one
-            if (metalfx) {
+            const bool prescaled = mfx_fg_shown_ && (picture == &generated_[0] || picture == &generated_[1]);
+            if (metalfx && !prescaled) {
                 if (temporal && DrawMetalFxTemporal(*picture, vp)) picture = &mfx_t_out_;
                 else if (DrawMetalFx(*picture, vp)) picture = &mfx_out_;
             }
@@ -2751,9 +3050,9 @@ public:
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
                               &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_,
-                              &cap_depth_, &cap_scratch_, &mfx_out_, &mfx_depth_, &mfx_depth_r32_, &mfx_velocity_, &mfx_t_out_})
+                              &cap_depth_, &cap_scratch_, &mfx_out_, &mfx_depth_, &mfx_depth_r32_, &mfx_velocity_, &mfx_t_out_, &mfx_hudless_, &mfx_prev_})
                 *im = Image{};
-            mfx_scaler_ = mfx_temporal_ = nil;
+            mfx_scaler_ = mfx_temporal_ = mfx_fg_ = nil;
         }
     }
     bool Init(uint32_t width, uint32_t height) override {
@@ -2783,6 +3082,7 @@ public:
         if (!queue_) return false;
         const char* name = device_.name.UTF8String;
         LOGR("metal: %s", name ? name : "?");
+        MfxFgSupported();  // the menu's choice of it
         if (name && std::find(Adapters().begin(), Adapters().end(), name) == Adapters().end())
             Adapters().push_back(name);
         for (uint32_t samples : {2u, 4u, 8u})
@@ -2914,10 +3214,12 @@ public:
         if (!queue_) return;
         Begin();
         // the frame cleared whole: the depth kept of it is a picture's that's gone (TrackMfx keeps it again)
-        if (mfx_z_ && (flags & kClearZ) && (flags & kClearTarget) && !count && s.zs.data == mfx_zs_.data &&
-            s.rt.data == mfx_rs_.data) {
+        if (hud_replay_ && !(flags & kClearTarget && s.rt.data == mfx_rs_.data)) return;  // the HUD drawn again
+        if (!hud_replay_ && mfx_z_ && (flags & kClearZ) && (flags & kClearTarget) && !count &&
+            s.zs.data == mfx_zs_.data && s.rt.data == mfx_rs_.data) {
             mfx_kept_ = false;
             mfx_late_ = false;
+            mfx_hud_from_ = UINT32_MAX;
         }
         Image* rt = (flags & kClearTarget) ? Target(s.rt, false) : nullptr;
         Image* ds = (flags & (kClearZ | kClearStencil)) ? Target(s.zs, true) : nullptr;
@@ -2981,7 +3283,8 @@ public:
     }
     void Draw(const State& original, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         std::optional<Pool> own;
-        if (!BatchedPool()) own.emplace();
+        // (the HUD drawn again runs inside Present's own pool: a batched one pushed or popped there would not nest)
+        if (hud_replay_ || !BatchedPool()) own.emplace();
         PerfScope timing{g_perf.draw};
         g_perf.draws++;
         g_perf.verts += count;
@@ -2997,6 +3300,7 @@ public:
         const State& s = SpriteState(original, prim);
         const bool uncounted = std::exchange(uncounted_, false);
         if (!uncounted) serial_++;
+        if (!hud_replay_ && !uncounted) mfx_hud_at_ = mfx_hud_n_++;
         const bool as_drawn = std::exchange(as_drawn_, false) && replaying_ && !uncounted;
         if (!reports_.empty() && (++poll_draws_ & 31) == 0) PollReports();
         if (!replaying_) WatchDraw(s, start, count, indices);
@@ -3027,9 +3331,15 @@ public:
         TrackPost(s, a, sh.prog, rt, ds);
         // a temporal upscaler's: the 3D jittered, its depth kept for the motion pass (TrackMfx)
         bool jittered = false;
-        if (MfxOn() && rt) {
+        if (hud_replay_) {
+            // the HUD drawn again: only what goes onto the frame's own target (the passes into others keep the
+            // pictures they made), at the output's size
+            if (!rt || s.rt.data != mfx_rs_.data) return;
+        } else if (MfxOn() && rt) {
             const bool flat = ScreenSpace(s, a, sh.prog ? PosW(s) : kPosWUnknown);
             TrackMfx(s, flat, rt, hud);
+            if (!flat && mfx_hud_from_ != UINT32_MAX && s.rt.data == mfx_rs_.data && s.rs[kRsZEnable])
+                mfx_hud_unsafe_ = true;
             jittered = !flat && !hud && !replaying_ && rt->guest.w == guest_frame_.w && rt->guest.h == guest_frame_.h;
         }
         sh.shading = DrawShading(s, sh);
@@ -3276,6 +3586,7 @@ public:
         if (!queue_) return;
         Begin();
         Image* image = FrontPicture(front);
+        mfx_fg_shown_ = false;
         if (cap_) {
             static const char kAnchor[] = "-LMR";
             for (const auto& [id, e] : hud_.elements)
@@ -3297,7 +3608,11 @@ public:
         }
         if (image && last_picture_ < 0) {
             FinishPicture(*image);
+            MfxFrameGenerate(*image);
         }
+        mfx_hud_n_ = 0;
+        mfx_hud_from_ = UINT32_MAX;
+        mfx_hud_unsafe_ = false;
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
             if (last_picture_ >= 0) {
@@ -3322,14 +3637,15 @@ public:
             driver_frames_++;
             if (PerfMs(driver_start_) >= 1000) {
                 const double n = driver_frames_;
-                LOGR("metal mfx: upscaler %s, %s scaler, %.1f motion passes a frame, %u pictures a frame | fps cap %u, monitor %.2f Hz",
-                     app::Get().upscaler.c_str(), mfx_temporal_ ? "temporal" : mfx_scaler_ ? "spatial" : "no",
-                     double(mfx_motion_count_) / n, Pictures(), app::Get().fps_cap, app::MonitorHz());
-                mfx_motion_count_ = 0;
+                LOGR("metal mfx: upscaler %s, generator %s, %s scaler, %s interpolator, %.1f motion passes and %.1f pictures between made a frame, %u pictures a frame | frame_generation %u, fps cap %u, monitor %.2f Hz",
+                     app::Get().upscaler.c_str(), app::Get().frame_generator.c_str(), mfx_temporal_ ? "temporal" : mfx_scaler_ ? "spatial" : "no",
+                     mfx_fg_ ? "an" : "no", double(mfx_motion_count_) / n, double(mfx_fg_count_) / n, Pictures(),
+                     app::Get().frame_generation, app::Get().fps_cap, app::MonitorHz());
+                mfx_motion_count_ = mfx_fg_count_ = 0;
                 if (diag::Perf())
-                    LOGR("metal mfx gpu ms/frame: motion pass %.2f, upscaler %.2f, showing %.2f, the rest %.2f",
+                    LOGR("metal mfx gpu ms/frame: motion pass %.2f, upscaler %.2f, interpolator %.2f, showing %.2f, the rest %.2f",
                          double(gpu_buckets_->ns[1].exchange(0)) / 1e6 / n, double(gpu_buckets_->ns[2].exchange(0)) / 1e6 / n,
-                         double(gpu_buckets_->ns[4].exchange(0)) / 1e6 / n,
+                         double(gpu_buckets_->ns[3].exchange(0)) / 1e6 / n, double(gpu_buckets_->ns[4].exchange(0)) / 1e6 / n,
                          double(gpu_buckets_->ns[0].exchange(0)) / 1e6 / n);
                 LOGR("metal gpu: %.1f ms of GPU time a frame in %.1f command buffers, %.1f render passes of %.1f "
                      "megapixels in all",
@@ -3379,6 +3695,13 @@ public:
     }
     // motion vectors for the temporal scaler (MotionPassMfx, DrawMotionMfx)
     bool Motion() override { return MfxOn(); }
+    void SetHudDraw(HudDraw draw, void* self) override {
+        hud_draw_ = draw;
+        hud_self_ = self;
+    }
+    // no motion pass running (no depth kept, the draws left out): the render thread need not work out each draw's
+    // constants before to have DrawMotion turn it away
+    bool MotionSkips() override { return !mfx_pass_ || MfxSkip('m'); }
     void MotionPass(bool on, uint32_t /*slot*/) override {
         Pool pool;
         MotionPassMfx(on);
@@ -3389,6 +3712,7 @@ public:
     }
     uint32_t Pictures() override {
         if (!queue_ || g_capture.load() || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) return 1;
+        if (MfxFgWanted()) return 1;  // MetalFX makes the picture between: the game draws once
         return PicturesWanted();
     }
     // own is always true here: no frame is drawn light (Light) and the last picture time is the frame's own

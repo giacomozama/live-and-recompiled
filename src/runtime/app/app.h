@@ -47,6 +47,9 @@ struct Settings {
     std::string upscaler{};
     uint32_t upscaler_quality{};
     uint32_t upscaler_percent{};
+    // MetalFX (Metal renderer): the size its temporal scaler and frame interpolator work at, a share of the window's each way
+    // (the picture then goes up to the window as any smaller one does); 100 the window's
+    uint32_t metalfx_percent{};
     // the network DLSS runs: 0 the one recommended for the GPU (gpu::DlssCnn), 1 the transformer, 2 the CNN
     uint32_t dlss_network{};
     // RCAS (FSR 1's sharpening) over DLSS's or FSR 3.1's picture, in % (0 off); fsr_sharpness is FSR 1's own

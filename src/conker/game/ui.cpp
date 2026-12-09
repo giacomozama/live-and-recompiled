@@ -2660,7 +2660,21 @@ void Draw(double fps) {
                     // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
                     // again, FSR 3's frame generation, or DLSS's. Only with a rate past the game's own; both need the
                     // Vulkan renderer
-                    if (app::Get().frame_generation > 1) {
+                    if (app::Get().frame_generation > 1 && gpu::g_metal.load(std::memory_order_relaxed)) {
+                        // the Metal renderer's: its own draw again, or MetalFX's, which makes the one picture between
+                        // (120 FPS from the game's 60) on macOS 26
+                        const int mstate = gpu::g_mfx_fg_state.load();
+                        const bool mfits = app::Get().frame_generation == 2;
+                        int mgen = s.frame_generator == "metalfx" ? 1 : 0;
+                        const bool mruns = mstate == 1 && mfits;
+                        const char* mlabel = mstate == 3 ? "generator_metalfx_unavailable" : "generator_metalfx";
+                        if (Segmented("frame_generation", &mgen, {"generator_game", mlabel}, !mruns && mgen != 1 ? 2u : 0u))
+                            s.frame_generator = mgen == 1 ? "metalfx" : "game";
+                        Hint(mgen == 1 ? (mstate == 2 ? "hint_generator_metalfx_failed"
+                                          : !mfits    ? "hint_generator_metalfx_limit"
+                                                      : "hint_generator_metalfx")
+                                       : "hint_generator_game", true);
+                    } else if (app::Get().frame_generation > 1) {
                         int gen = s.frame_generator == "dlss" ? 2 : s.frame_generator == "fsr3" ? 1 : 0;
                         // FSR 3 makes up to three pictures between the game's frames (2x to 4x), and only in the
                         // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
@@ -2812,6 +2826,10 @@ void Draw(double fps) {
                     } else {
                         SettingSlider("render", &s.render_percent);
                         Hint("hint_the_size_the_game_is", pick != 1);
+                        if (pick == 4 || pick == 5) {  // MetalFX: the size its scalers work at
+                            SettingSlider("metalfx_size", &s.metalfx_percent);
+                            Hint("hint_metalfx_size", true);
+                        }
                         if (pick == 1 || pick == 4 || pick == 5) {
                             SettingSlider("fsr_sharpness", &s.fsr_sharpness);
                             Hint("hint_how_strongly_the_upscaled_picture");
