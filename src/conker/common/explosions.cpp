@@ -1423,6 +1423,10 @@ float4 volume(O i) : SV_Target {
     int n = (int)head.x;
     float trans = 1;
     float3 light = 0;
+    // what the camera follows lies at the middle of the picture: a volume nearer the eye than that stands between
+    // them, and fades (the smoke grenade's alone keeps blocking)
+    float dmid = b.SampleLevel(ps, float2(0.5, 0.5), 0).r;
+    float fade_mid = clamp(dmid >= 0.9999999 ? 250.0 : ViewW(dmid), 80.0, 250.0);
     for (int k = 0; k < n; k++) {
         float3 c = bl[k * 3].xyz;
         float R = bl[k * 3].w, t = bl[k * 3 + 1].x, seed = bl[k * 3 + 1].y;
@@ -1552,6 +1556,14 @@ float4 volume(O i) : SV_Target {
                     m.sigma = sum;
                     m.emit += pm.emit;
                 }
+            }
+            // only the smoke grenade's cloud may blind the camera: every other volume thins out over the stretch
+            // nearest the eye, so one the camera sits in or passes through fades instead of filling the view
+            if (kind != 5) {
+                float cf = smoothstep(fade_mid * 1.0, fade_mid * 1.4, sa[sg] + (st + dither) * dz);
+                cf *= cf * cf;
+                m.sigma *= cf;
+                m.emit *= cf;
             }
             if (m.sigma <= 0 && !any(m.emit > 0)) continue;
             float al = 1 - exp(-m.sigma * dz);
@@ -2019,7 +2031,11 @@ float4 effect(O i) : SV_Target {
                 float r = length(dp);
                 float core = exp(-r * r / (sz * sz) * 1.5) * 2.0;
                 float halo = exp(-r / (sz * 4.0)) * 0.35 + exp(-r / (sz * 14.0)) * 0.08;
-                add += (lerp(col, 1, 0.75) * core + col * halo) * flick * fade * vis;
+                // in front of what the camera follows it fades like the volumes (only the smoke grenade's blocks)
+                float dm = DistAt(float2(0.5, 0.5));
+                dm = clamp(dm > 1e6 ? 250.0 : dm, 80.0, 250.0);
+                float cf = smoothstep(dm * 1.0, dm * 1.4, -tip.z);
+                add += (lerp(col, 1, 0.75) * core + col * halo) * flick * fade * vis * cf * cf;
             }
             if (!far) flash += col * flick * fade * 0.6 * Lit(scene, nrm, c + up * 15.0, 45.0);
         } else if (kind == 4) {
