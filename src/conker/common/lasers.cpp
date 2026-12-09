@@ -20,6 +20,7 @@
 
 #include "common/display.h"
 #include "gpu/shaders.h"
+#include "kernel/kernel.h"
 
 bool lasers::g_on = true;
 
@@ -42,8 +43,9 @@ constexpr const char* kPost = R"(
     float3 lc = saturate(v0.rgb);
     // multiplayer beams carry their team's colour in the vertices; single player's are white (the red is the picture's)
     if (min(lc.r, min(lc.g, lc.b)) > 0.7) lc = float3(1, 0.04, 0);
-    // team_colors Blue / orange (xc.w its value / 100): the game's green and red as the other team colours' solid ones
-    else if (xc.w > 0.005) {
+    // team_colors Blue / orange (xc.w its value / 100), in a match only (xs[0].x): the game's green and red as the other
+    // team colours' solid ones; single player's red beams stay red
+    else if (xc.w > 0.005 && xs[0].x > 0.5) {
         if (lc.g > 0.6 && lc.r < 0.5) lc = float3(0x28, 0x8C, 0xFF) / 255.0;
         else if (lc.r > 0.6 && lc.g < 0.5) lc = float3(0xFF, 0x94, 0x00) / 255.0;
     }
@@ -57,9 +59,14 @@ constexpr const char* kPost = R"(
     outc = float4(saturate(lrgb), la);
 )";
 
+// xs[0].x: 1 in a match ([0x7819D5]), when the beams' colours are teams'
+void Fill(float (*xs)[4], const float*) {
+    xs[0][0] = kernel::G<uint8_t>(0x7819D5) ? 1.0f : 0.0f;
+}
+
 }  // namespace
 
 void lasers::Init() {
     gpu::g_program_shading.push_back(
-        {.on = &g_on, .post = kPost, .level = &display::g_team_colors, .texture_key = kLaserKey});
+        {.on = &g_on, .fill = Fill, .post = kPost, .level = &display::g_team_colors, .texture_key = kLaserKey});
 }
