@@ -2723,7 +2723,7 @@ void Draw(double fps) {
                 // the picture's size and what rebuilds it; hoisted so the quality section sees what runs even folded
                 const int dlss_state = gpu::g_dlss_state.load();
                 const int fsr3_state = gpu::g_fsr3_state.load();
-                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.fsr ? 1 : 0;
+                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
                 bool dlss = pick == 3;
                 bool fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
                 if (Section("upscaling_and_sharpening")) {
@@ -2734,9 +2734,15 @@ void Draw(double fps) {
                     // out. The hint says what the choice does, or why it can't
                     const uint32_t greyed = (pick != 3 && dlss_state != 1 ? 8u : 0u) |
                                             (pick != 2 && (fsr3_state != 1 || D3d11()) ? 4u : 0u);
-                    if (Segmented("upscaling", &pick,
-                                  {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"}, greyed)) {
-                        s.upscaler = pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
+                    // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
+                    const bool metalfx = gpu::g_metal.load(std::memory_order_relaxed);
+                    if (metalfx ? Segmented("upscaling", &pick,
+                                            {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss",
+                                             "upscaler_metalfx", "upscaler_metalfx_temporal"}, greyed)
+                                : Segmented("upscaling", &pick,
+                                            {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"},
+                                            greyed)) {
+                        s.upscaler = pick == 5 ? "metalfx_temporal" : pick == 4 ? "metalfx" : pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
                         s.fsr = pick == 1;
                     }
                     const char* why = nullptr;
@@ -2751,6 +2757,10 @@ void Draw(double fps) {
                               : fsr3_state == 2   ? "hint_fsr_3_failed_to_start"
                               : fsr3_state == 1   ? "hint_dlss_renders_fewer_pixels_and"
                                                   : "hint_fsr_3_needs_more_of_the_gpu";
+                    else if (pick == 4)
+                        why = "hint_metalfx_spatial";
+                    else if (pick == 5)
+                        why = s.frame_generation > 1 ? "hint_metalfx_temporal_needs_one" : "hint_metalfx_temporal";
                     else if (pick == 1)
                         why = "hint_amd_fidelityfx_super_resolution_edge";
                     else
@@ -2802,7 +2812,7 @@ void Draw(double fps) {
                     } else {
                         SettingSlider("render", &s.render_percent);
                         Hint("hint_the_size_the_game_is", pick != 1);
-                        if (pick == 1) {
+                        if (pick == 1 || pick == 4 || pick == 5) {
                             SettingSlider("fsr_sharpness", &s.fsr_sharpness);
                             Hint("hint_how_strongly_the_upscaled_picture");
                             SettingSlider("fur_sharpness", &s.fur_sharpness);

@@ -556,6 +556,8 @@ function(add_xbe_image target xbe config partitions game_dir)
     # definition beats a weak one)
     if(APPLE)
         target_link_options(${target} PRIVATE -Wl,-stack_size,0x4000000)  # the main thread's room, as Spawn's threads
+        # the Metal renderer's upscaler (MetalFX, macOS 13 on): linked weakly, the game starts without it
+        target_link_options(${target} PRIVATE -Wl,-weak_framework,MetalFX)
         set_target_properties(${target} PROPERTIES MACOSX_BUNDLE OFF)
     else()
         target_link_options(${target} PRIVATE -fuse-ld=lld -g)
@@ -684,6 +686,8 @@ function(add_xbe_player_kit target title)
         foreach(f ${XBE_MACOS_FRAMEWORKS})
             list(APPEND libs -framework ${f})
         endforeach()
+        # MetalFX (the Metal renderer's upscaler) is macOS 13 on: linked weakly, the game starts without it
+        list(APPEND libs -weak_framework MetalFX)
     endif()
     list(APPEND libs ${std_libs})
     # beside the game: the DLSS module and NVIDIA's DLSS library, when this build makes them
