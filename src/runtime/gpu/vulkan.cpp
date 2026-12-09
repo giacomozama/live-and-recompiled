@@ -1313,7 +1313,8 @@ private:
     VkSampler FindSampler(const SamplerDesc& sd);
     VkSampler MakeSampler(const SamplerDesc& sd);
     void SetViewportScissor(const State& s, GuestExtent size);
-    void ViewportScissorFor(const State& s, GuestExtent size, VkViewport& vp, VkRect2D& r) const;
+    void ViewportScissorFor(const State& s, GuestExtent size, VkViewport& vp, VkRect2D& r);
+    bool AlwaysSlice(const State& s);
     void SetBlendFactorStencilRef(const State& s);
     // a draw pipeline's dynamic state (CreateDrawPipeline) from the draw's whole key: its culling and winding, depth
     // test, write and compare, stencil test, ops and masks, set where they differ from what is set
@@ -6294,7 +6295,11 @@ void VulkanBackend::BuildPipelineKey(const State& s, const Assembled& a, uint64_
     k.rtfmt = bound_rt_ ? DxgiOf(bound_rt_->fmt) : 0;
     k.samples = bound_ms_ ? msaa_ : 1;
     KeyBlend(s, k);
-    if (k.has_ds) KeyDepthStencil(s, a, k);
+    if (k.has_ds) {
+        KeyDepthStencil(s, a, k);
+        // ALWAYS writing depth: see AlwaysWritesDepth
+        if (k.zen && k.zwrite && CmpIndex(k.zfunc) == 7 && AlwaysSlice(s)) k.zfunc = 0x203;
+    }
     KeyRasterizer(s, a, k);
 }
 
@@ -6490,8 +6495,15 @@ bool AlwaysWritesDepth(const State& s) {
     return s.rs[kRsZEnable] != 0 && SimpleState(s, kMZWriteEnable) != 0 && SimpleState(s, kMZFunc) == 0x207;
 }
 
+// Only a draw of 3D pieces: a screen space one (the pause screen's grey quads, drawn in turn onto each other, the
+// later one over the earlier) keeps ALWAYS over the whole range, or the first stayed on top of the second
+bool VulkanBackend::AlwaysSlice(const State& s) {
+    static const Assembled none;
+    return AlwaysWritesDepth(s) && !ScreenSpace(s, none, PosW(s));
+}
+
 // viewport covers the target, the guest viewport is in the shader; scissor clips to it
-void VulkanBackend::ViewportScissorFor(const State& s, GuestExtent size, VkViewport& vp, VkRect2D& r) const {
+void VulkanBackend::ViewportScissorFor(const State& s, GuestExtent size, VkViewport& vp, VkRect2D& r) {
     float W = float(bound_rt_ ? bound_rt_->w : bound_ds_->w);
     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
     float sc = W / size.w, scy = H / size.h;  // across and down: a target's scale differs by axis (app::RenderScale)
@@ -6516,7 +6528,7 @@ void VulkanBackend::ViewportScissorFor(const State& s, GuestExtent size, VkViewp
     x1 = std::clamp<int32_t>(x1, 0, int32_t(W));
     y1 = std::clamp<int32_t>(y1, 0, int32_t(H));
     // as SetViewport and SetScissor make them, moved by the draw's jitter
-    vp = {vx + jitter_[0], H + jitter_[1], vw, -H, 0, AlwaysWritesDepth(s) ? kAlwaysDepthSlice : 1.0f};
+    vp = {vx + jitter_[0], H + jitter_[1], vw, -H, 0, AlwaysSlice(s) ? kAlwaysDepthSlice : 1.0f};
     r = {{x0, y0}, {uint32_t(std::max(x1 - x0, 0)), uint32_t(std::max(y1 - y0, 0))}};
 }
 
@@ -6541,7 +6553,7 @@ void VulkanBackend::SetDynamic(const PsoKey& k) {
     d.front = k.ccw && !points ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     d.zen = k.zen;
     d.zwrite = k.zwrite;
-    d.zfunc = Cmp(k.zen && k.zwrite && CmpIndex(k.zfunc) == 7 ? 0x203u : k.zfunc);  // ALWAYS: see AlwaysWritesDepth
+    d.zfunc = Cmp(k.zfunc);
     d.sten = k.sten;
     d.fail = StencilOp(k.sfail);
     d.pass = StencilOp(k.spass);
@@ -7277,7 +7289,7 @@ void VulkanBackend::TrackPost(const State& s, bool flat, bool can_copy) {
         if (post_done_ && !flat) post_trace_.solid_after++;
     }
     if (post_done_ && hdr_3d_rt_) HdrTrack(s, flat);
-    if (post_done_ && !flat && s.zs.header && AlwaysWritesDepth(s)) {
+    if (post_done_ && !flat && s.zs.header && AlwaysSlice(s)) {
         Target* ct = FindTarget(s.rt, false);  // post_rt_ is a target's own data, not the draw's raw surface
         if (ct && ct->data == post_rt_) {
             choc_drawn_ = true;
