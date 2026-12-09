@@ -30,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -380,6 +381,30 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     __unsafe_unretained id<MTLTexture> want_color_ = nil, want_depth_ = nil;
     bool clear_color_ = false, clear_z_ = false, clear_stencil_ = false;
     float clear_rgba_[4]{}, clear_depth_ = 1;
+    // what each depth texture's passes have shown of whether its contents outlive a pass: one that every pass of
+    // begins with a full clear and nothing ever reads (sampled or copied) need not be stored when its pass ends
+    struct DepthUse {
+        __weak id<MTLTexture> tex = nil;
+        uint32_t clear_streak = 0;  // passes in a row that began with a full clear
+        bool keep = false;          // read, or loaded after a pass that dropped it: stored from then on
+        bool dropped = false;       // the last pass's store was skipped
+    };
+    std::unordered_map<void*, DepthUse> depth_use_;
+    static constexpr uint32_t kDepthDropAfter = 60;
+    DepthUse& UseOf(id<MTLTexture> tex) {
+        DepthUse& u = depth_use_[(__bridge void*)tex];
+        if (u.tex != tex) {
+            u = DepthUse{};
+            u.tex = tex;
+        }
+        return u;
+    }
+    // a depth texture (or a view of one) read by a shader or a copy: its contents are wanted
+    void MarkDepthRead(id<MTLTexture> tex) {
+        if (!tex) return;
+        id<MTLTexture> base = tex.parentTexture ? tex.parentTexture : tex;
+        UseOf(base).keep = true;
+    }
     uint32_t clear_stencil_value_ = 0;
     uint32_t enc_w_ = 0, enc_h_ = 0;
     bool skip_draw_ = false;  // the scissor is empty: nothing to draw
@@ -671,8 +696,22 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the serial of the command buffer that reads what is encoded now
     uint64_t UseSerial() const { return cmd_ ? cmd_serial_ : issued_; }
     bool Done(uint64_t serial) const { return completed_->load(std::memory_order_acquire) >= serial; }
+    // the pass in progress ended, after the clears waiting are made (a clear with no draw after it is still a clear)
     void EndEncoder() {
+        if ((clear_color_ || clear_z_ || clear_stencil_) && (want_color_ || want_depth_)) Encoder();
+        clear_color_ = clear_z_ = clear_stencil_ = false;
+        EndEncoderNow();
+    }
+    void EndEncoderNow() {
         if (!enc_) return;
+        if (enc_depth_) {
+            DepthUse& u = UseOf(enc_depth_);
+            const bool drop = !u.keep && u.clear_streak >= kDepthDropAfter;
+            const MTLStoreAction action = drop ? MTLStoreActionDontCare : MTLStoreActionStore;
+            [enc_ setDepthStoreAction:action];
+            [enc_ setStencilStoreAction:action];
+            u.dropped = drop;
+        }
         [enc_ endEncoding];
         enc_ = nil;
         enc_color_ = enc_depth_ = nil;
@@ -715,15 +754,20 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
 
     // ---- passes: what the next draw is drawn into
     void SetTargets(const Image* color, const Image* depth) {
-        want_color_ = color ? color->tex : nil;
-        want_depth_ = depth ? depth->tex : nil;
+        id<MTLTexture> c = color ? color->tex : nil;
+        id<MTLTexture> d = depth ? depth->tex : nil;
+        // clears waiting belong to the targets they were asked for: made before others are wanted
+        if ((clear_color_ || clear_z_ || clear_stencil_) && (c != want_color_ || d != want_depth_)) Encoder();
+        want_color_ = c;
+        want_depth_ = d;
     }
     // the pass for the targets wanted, begun if there is none or it is another's (or has clears waiting)
-    id<MTLRenderCommandEncoder> Encoder() {
+    // overwrites: the draw to come covers the whole color target, so a pass begun for it need not read it back
+    id<MTLRenderCommandEncoder> Encoder(bool overwrites = false) {
         if (enc_ && enc_color_ == want_color_ && enc_depth_ == want_depth_ && !clear_color_ && !clear_z_ &&
             !clear_stencil_)
             return enc_;
-        EndEncoder();
+        EndEncoderNow();
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         if (want_color_) {
             MTLRenderPassColorAttachmentDescriptor* c = pass.colorAttachments[0];
@@ -733,20 +777,28 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 c.loadAction = MTLLoadActionClear;
                 c.clearColor = MTLClearColorMake(clear_rgba_[0], clear_rgba_[1], clear_rgba_[2], clear_rgba_[3]);
             } else {
-                c.loadAction = MTLLoadActionLoad;
+                c.loadAction = overwrites ? MTLLoadActionDontCare : MTLLoadActionLoad;
             }
         }
         if (want_depth_) {
             MTLRenderPassDepthAttachmentDescriptor* d = pass.depthAttachment;
             d.texture = want_depth_;
-            d.storeAction = MTLStoreActionStore;
+            d.storeAction = MTLStoreActionUnknown;  // decided as the pass ends (EndEncoderNow)
             d.loadAction = clear_z_ ? MTLLoadActionClear : MTLLoadActionLoad;
             d.clearDepth = double(clear_depth_);
             MTLRenderPassStencilAttachmentDescriptor* s = pass.stencilAttachment;
             s.texture = want_depth_;
-            s.storeAction = MTLStoreActionStore;
+            s.storeAction = MTLStoreActionUnknown;
             s.loadAction = clear_stencil_ ? MTLLoadActionClear : MTLLoadActionLoad;
             s.clearStencil = clear_stencil_value_;
+            DepthUse& u = UseOf(want_depth_);
+            if (clear_z_ && clear_stencil_) {
+                u.clear_streak++;
+            } else {
+                u.clear_streak = 0;
+                if (u.dropped) u.keep = true;  // loaded what was not stored: this once is lost, never again
+            }
+            u.dropped = false;
         }
         pass.visibilityResultBuffer = visibility_;
         clear_color_ = clear_z_ = clear_stencil_ = false;
@@ -764,13 +816,19 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
     // the targets wanted cleared whole, as their pass begins
     void ClearTargets(bool color, const float* rgba, bool z, float depth, bool stencil, uint32_t stencil_value) {
-        clear_color_ = color && want_color_;
-        if (clear_color_) std::memcpy(clear_rgba_, rgba, sizeof(clear_rgba_));
-        clear_z_ = z && want_depth_;
-        clear_depth_ = depth;
-        clear_stencil_ = stencil && want_depth_;
-        clear_stencil_value_ = stencil_value;
-        if (clear_color_ || clear_z_ || clear_stencil_) Encoder();
+        // made as the pass for the next draw begins, so a color clear and a depth clear are one pass
+        if (color && want_color_) {
+            clear_color_ = true;
+            std::memcpy(clear_rgba_, rgba, sizeof(clear_rgba_));
+        }
+        if (z && want_depth_) {
+            clear_z_ = true;
+            clear_depth_ = depth;
+        }
+        if (stencil && want_depth_) {
+            clear_stencil_ = true;
+            clear_stencil_value_ = stencil_value;
+        }
     }
 
     // ---- the shader cache: each stage's textures, samplers and MSL by its source's hash
@@ -1125,6 +1183,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 View v = t.index < view_count ? views[t.index] : View{};
                 id<MTLTexture> tex = Fits(v, t.kind) ? v.tex : dummy_[t.kind];
                 if (bound_.valid && bound_.tex[stage][t.index] == tex) continue;
+                if (v.kind == kViewDepth || v.kind == kViewStencil) MarkDepthRead(v.tex);
                 if (stage) [enc_ setFragmentTexture:tex atIndex:t.index];
                 else [enc_ setVertexTexture:tex atIndex:t.index];
                 bound_.tex[stage][t.index] = tex;
@@ -1303,6 +1362,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // source's from into destination's to: a copy where the rectangles are one size, else a draw (colour) with the
     // filter given
     void CopyRegion(const Image& source, const Rect& from, const Image& destination, const Rect& to) {
+        if (source.depth) MarkDepthRead(source.tex);
         EndEncoder();
         id<MTLBlitCommandEncoder> blit = [Cmd() blitCommandEncoder];
         [blit copyFromTexture:source.tex
@@ -1318,6 +1378,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
     // the whole of a texture of the same size and format
     void CopyWhole(const Image& source, const Image& destination) {
+        if (source.depth) MarkDepthRead(source.tex);
         EndEncoder();
         id<MTLBlitCommandEncoder> blit = [Cmd() blitCommandEncoder];
         [blit copyFromTexture:source.tex toTexture:destination.tex];
@@ -1389,7 +1450,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         const Raster& raster = state ? *state : neutral;
         if (destination.depth) SetTargets(nullptr, &destination);
         else SetTargets(&destination, nullptr);
-        Encoder();
+        // a plain full-target pass writes every pixel of a color target: nothing to load first
+        Encoder(!state && !destination.depth && viewport.x <= 0 && viewport.y <= 0 &&
+                viewport.w >= float(destination.w) && viewport.h >= float(destination.h));
         id<MTLRenderPipelineState> pso = Pipeline(*p, nullptr, raster, !destination.depth, destination.depth,
                                                   MTLPrimitiveTopologyClassTriangle);
         if (!pso) return false;
@@ -2251,8 +2314,30 @@ public:
         if (rt) MarkWritten(*rt);
         if (ds) MarkWritten(*ds);
     }
+    // an autorelease pool drained every few draws instead of after each: the objects a draw makes are few, and a pool's
+    // push and pop are paid per draw otherwise. Held by the thread that draws; any other thread draws under its own.
+    struct DrawPool {
+        void* pool = nullptr;
+        uint32_t draws = 0;
+        std::thread::id thread;
+    } draw_pool_;
+    bool BatchedPool() {
+        const auto me = std::this_thread::get_id();
+        if (draw_pool_.pool && draw_pool_.thread != me) return false;
+        if (draw_pool_.pool && ++draw_pool_.draws >= 64) {
+            objc_autoreleasePoolPop(draw_pool_.pool);
+            draw_pool_.pool = nullptr;
+        }
+        if (!draw_pool_.pool) {
+            draw_pool_.pool = objc_autoreleasePoolPush();
+            draw_pool_.thread = me;
+            draw_pool_.draws = 0;
+        }
+        return true;
+    }
     void Draw(const State& original, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
-        Pool pool;
+        std::optional<Pool> own;
+        if (!BatchedPool()) own.emplace();
         PerfScope timing{g_perf.draw};
         g_perf.draws++;
         g_perf.verts += count;
