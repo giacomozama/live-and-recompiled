@@ -447,6 +447,17 @@ X86_FUNC(sub_002A7B60) {
         LOGR("display: the Highest frame rate setting is now %u", display::g_frame_rate);
         app::SaveChanged();
     }
+    // DLSS frame generation makes only so many pictures between the game's frames on this GPU (known once NGX has been
+    // asked, gpu::g_dlssg_between): a rate past that comes down to the most it makes, the setting shown as it runs
+    if (!display::FrameRateLocked() && app::Get().frame_generator == "dlss") {
+        const uint32_t between = uint32_t(gpu::g_dlssg_between.load());
+        if (between && display::g_frame_rate > (between + 1) * 60) {
+            display::SetFrameRate((between + 1) * 60);
+            LOGR("display: DLSS frame generation makes up to %u pictures between, the frame rate is now %u", between,
+                 display::g_frame_rate);
+            app::SaveChanged();
+        }
+    }
     uint32_t rate = Rate();
     // the monitor changed: a setting past its most comes down to that (or back up)
     if (display::Shown() / rate != app::Get().frame_generation) display::SetFrameRate(display::g_frame_rate);

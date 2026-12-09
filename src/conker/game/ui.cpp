@@ -2622,7 +2622,10 @@ void Draw(double fps) {
                     constexpr uint32_t kRates[] = {30, 60, 120, 180, 240};
                     int rate = 0;
                     // past the first rate to reach the monitor's refresh, greyed out (a setting there runs at it)
-                    const uint32_t most = display::MostFrameRate();
+                    uint32_t most = display::MostFrameRate();
+                    // and past what DLSS frame generation makes on this GPU while it is the generator
+                    if (const int between = gpu::g_dlssg_between.load(); between && s.frame_generator == "dlss")
+                        most = std::min(most, uint32_t(between + 1) * 60);
                     uint32_t off = 0;
                     for (int i = 0; i < 5; i++) {
                         if (kRates[i] > most) off |= 1u << i;
@@ -2665,7 +2668,20 @@ void Draw(double fps) {
                         const bool dlss_fits = dg_between == 0 || int(app::Get().frame_generation) - 1 <= dg_between;
                         const bool dlss_runs = dg_state == 1 && !D3d11() && dlss_fits;
                         const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
-                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", "generator_dlss"}, greyed))
+                        // greyed, DLSS says why in parentheses
+                        char dlss_name[64];
+                        const char* dlss_label = "generator_dlss";
+                        if (!dlss_runs && gen != 2) {
+                            if (D3d11()) {
+                                dlss_label = "generator_dlss_vulkan";
+                            } else if (dg_state != 1) {
+                                dlss_label = "generator_dlss_unavailable";
+                            } else {
+                                std::snprintf(dlss_name, sizeof dlss_name, T("generator_dlss_up_to"), unsigned(dg_between + 1) * 60);
+                                dlss_label = dlss_name;
+                            }
+                        }
+                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", dlss_label}, greyed))
                             s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
                         Hint(gen == 2   ? (D3d11()           ? NoVulkan()
                                            : !dlss_fits      ? "hint_generator_dlss_limit"
