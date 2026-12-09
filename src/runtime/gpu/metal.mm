@@ -3,8 +3,9 @@
 // are the title's: rows run from the top, depth is 0 to 1, a pixel shader's position is SV_Position's, so the shared
 // shaders and rectangles carry over unchanged and no target is flipped.
 //
-// What it leaves out, as OpenGL does: the temporal upscalers and frame generation of the Vulkan renderer, HDR and
-// multisampling. Points are the API's own, sized by the vertex shader (Metal has no geometry shaders, as MoltenVK's
+// What it leaves out, as OpenGL does: the temporal upscalers and frame generation of the Vulkan renderer and HDR.
+// Multisampling is the settings' (Targets): a frame-sized target also has a multisampled twin that draws go to, resolved
+// by a pass when the single one is read. Points are the API's own, sized by the vertex shader (Metal has no geometry shaders, as MoltenVK's
 // Vulkan has none), and tessellated draws are drawn as plain triangles.
 //
 // Drawing is encoded as Metal wants it: a render pass per pair of targets, begun when something is drawn to them and
@@ -979,7 +980,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                                         bool has_depth, MTLPrimitiveTopologyClass topology) {
         struct Key {
             uint64_t vs, ps, layout;
-            uint32_t blend, src, dst, src_alpha, dst_alpha, op, op_alpha, mask, color, depth, topology, pad;
+            uint32_t blend, src, dst, src_alpha, dst_alpha, op, op_alpha, mask, color, depth, topology, samples;
         } k{};
         k.vs = p.vs->hash;
         k.ps = p.ps->hash;
@@ -995,6 +996,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         k.color = has_color;
         k.depth = has_depth;
         k.topology = uint32_t(topology);
+        // the targets wanted (SetTargets) say how many samples a pixel has
+        const uint32_t samples =
+            uint32_t(want_color_ ? want_color_.sampleCount : want_depth_ ? want_depth_.sampleCount : 1);
+        k.samples = samples;
         const uint64_t key = Hash(&k, sizeof(k));
         auto [it, added] = pipelines_.try_emplace(key, nil);
         if (!added) return it->second;
@@ -1004,7 +1009,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         d.vertexFunction = p.vs->function;
         d.fragmentFunction = p.ps->function;
         d.inputPrimitiveTopology = topology;
-        d.rasterSampleCount = 1;
+        d.rasterSampleCount = samples;
         if (has_color) {
             MTLRenderPipelineColorAttachmentDescriptor* c = d.colorAttachments[0];
             c.pixelFormat = kColorFormat;
@@ -1277,9 +1282,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
 
     // ---- textures
     id<MTLTexture> NewTexture(MTLTextureType type, MTLPixelFormat format, uint32_t w, uint32_t h, uint32_t depth,
-                              uint32_t levels, MTLTextureUsage usage, MTLStorageMode storage) {
+                              uint32_t levels, MTLTextureUsage usage, MTLStorageMode storage, uint32_t samples = 1) {
         MTLTextureDescriptor* d = [MTLTextureDescriptor new];
-        d.textureType = type;
+        d.textureType = samples > 1 ? MTLTextureType2DMultisample : type;
+        d.sampleCount = samples;
         d.pixelFormat = format;
         d.width = w;
         d.height = h;
@@ -1343,15 +1349,15 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         [[Cmd() renderCommandEncoderWithDescriptor:pass] endEncoding];
     }
     bool CreateTargetImage(Image& im) {
-        if (im.samples > 1) {
-            MLOG(2, "metal: multisampled targets are not supported");
-            return false;
-        }
         im.kind = kView2D;
-        im.tex = NewTexture(MTLTextureType2D, im.depth ? kDepthFormat : kColorFormat, im.w, im.h, 1, 1,
-                            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
-                                (im.depth ? MTLTextureUsagePixelFormatView : 0),
-                            MTLStorageModePrivate);
+        // a multisampled target is only drawn into and resolved (ResolveTexture), never sampled
+        im.tex = im.samples > 1
+                     ? NewTexture(MTLTextureType2D, im.depth ? kDepthFormat : kColorFormat, im.w, im.h, 1, 1,
+                                  MTLTextureUsageRenderTarget, MTLStorageModePrivate, im.samples)
+                     : NewTexture(MTLTextureType2D, im.depth ? kDepthFormat : kColorFormat, im.w, im.h, 1, 1,
+                                  MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+                                      (im.depth ? MTLTextureUsagePixelFormatView : 0),
+                                  MTLStorageModePrivate);
         if (!im.tex) {
             MLOG(4, "metal: a %ux%u target could not be made", im.w, im.h);
             return false;
@@ -1415,6 +1421,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             out.guest = source.guest;
             if (!CreateTargetImage(out)) return nullptr;
         }
+        if (!Resolve(source)) return nullptr;
         Image* sampled = SnapshotResource(source);
         if (!sampled) return nullptr;
         if (furred && !Resolve(*furred)) furred = nullptr;
@@ -1478,7 +1485,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // source's from into destination's to, scaled with sampler's filter: a copy, or a draw where the sizes differ
     bool BlitColor(const Image& source, const Rect& from, Image& destination, const Rect& to,
                    id<MTLSamplerState> sampler) {
-        if (from.right - from.left == to.right - to.left && from.bottom - from.top == to.bottom - to.top) {
+        if (source.samples > 1) return false;
+        if (source.samples == destination.samples && from.right - from.left == to.right - to.left &&
+            from.bottom - from.top == to.bottom - to.top) {
             CopyRegion(source, from, destination, to);
             return true;
         }
@@ -1509,7 +1518,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // pass)
     bool PreserveDepth(Image& source, Image& destination) {
         if (cap_) std::fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, source.data, destination.data);
-        if (source.w == destination.w && source.h == destination.h) {
+        if (source.samples > 1 && destination.samples == 1) return ResolveTexture(source, destination);
+        if (source.samples == destination.samples && source.w == destination.w && source.h == destination.h) {
             CopyWhole(source, destination);
             return true;
         }
@@ -1564,8 +1574,39 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         return BlitColor(source, WholeImage(source), destination, WholeImage(destination),
                          linear ? blit_sampler_ : copy_sampler_);
     }
-    void ResolveColor(const Image& source, Image& destination) {
-        BlitColor(source, WholeImage(source), destination, WholeImage(destination), copy_sampler_);
+    void ResolveColor(const Image& source, Image& destination) { ResolveTexture(source, destination); }
+    // a multisampled image's samples into the single sampled one of its size: an empty pass that loads the samples and
+    // stores them as they were and resolved (depth and stencil take the first sample)
+    bool ResolveTexture(const Image& source, Image& destination) {
+        if (!source.tex || !destination.tex || source.samples < 2 || destination.samples != 1 ||
+            source.w != destination.w || source.h != destination.h || source.depth != destination.depth)
+            return false;
+        if (source.depth) MarkDepthRead(source.tex);
+        EndEncoder();
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        if (source.depth) {
+            MTLRenderPassDepthAttachmentDescriptor* d = pass.depthAttachment;
+            d.texture = source.tex;
+            d.resolveTexture = destination.tex;
+            d.loadAction = MTLLoadActionLoad;
+            d.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            d.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+            MTLRenderPassStencilAttachmentDescriptor* s = pass.stencilAttachment;
+            s.texture = source.tex;
+            s.resolveTexture = destination.tex;
+            s.loadAction = MTLLoadActionLoad;
+            s.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            s.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0;
+        } else {
+            MTLRenderPassColorAttachmentDescriptor* c = pass.colorAttachments[0];
+            c.texture = source.tex;
+            c.resolveTexture = destination.tex;
+            c.loadAction = MTLLoadActionLoad;
+            c.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        }
+        [[Cmd() renderCommandEncoderWithDescriptor:pass] endEncoding];
+        perf_passes_++;
+        return true;
     }
     bool CopyPixels(const Image& source, GuestRect source_rect, Image& destination, GuestRect destination_rect) {
         const auto from = RenderRect(source, source_rect);
@@ -2153,6 +2194,8 @@ public:
         LOGR("metal: %s", name ? name : "?");
         if (name && std::find(Adapters().begin(), Adapters().end(), name) == Adapters().end())
             Adapters().push_back(name);
+        for (uint32_t samples : {2u, 4u, 8u})
+            if ([device_ supportsTextureSampleCount:samples]) supported_samples_ |= samples;
         bc_ = [device_ supportsBCTextureCompression];
         LOGR("metal: BC textures %s", bc_ ? "yes" : "no (decoded)");
         layer_.device = device_;
@@ -2291,13 +2334,16 @@ public:
             std::fprintf(cap_, "%04u clear rt %08X ds %08X flags %X color %08X z %.3f stencil %02X\n", cap_i_++,
                          s.rt.data, s.zs.data, flags, color, z, stencil & 0xFF);
         }
-        if (rt && !Resolve(*rt)) return;
-        if (ds && !Resolve(*ds)) return;
         float c[4];
         Color(color, c);
-        SetTargets(rt, ds);
-        const bool do_z = ds && (flags & kClearZ), do_stencil = ds && (flags & kClearStencil);
+        const bool multi = (!rt || rt->ms) && (!ds || ds->ms);
         const bool partial = count && rects;
+        Image* color_target = rt && multi && !partial ? rt->ms.get() : Attachment(rt, multi);
+        const bool both_depth = (flags & (kClearZ | kClearStencil)) == (kClearZ | kClearStencil);
+        Image* depth_target = ds && multi && !partial && both_depth ? ds->ms.get() : Attachment(ds, multi);
+        if ((rt && !color_target) || (ds && !depth_target)) return;
+        SetTargets(color_target, depth_target);
+        const bool do_z = ds && (flags & kClearZ), do_stencil = ds && (flags & kClearStencil);
         if (partial) {
             const Image& target = rt ? *rt : *ds;
             for (uint32_t i = 0; i < count; ++i) {
@@ -2311,8 +2357,8 @@ public:
             ClearTargets(rt != nullptr, c, do_z, z, do_stencil, stencil & 255);
             if (rt) rt->fur_frame = UINT64_MAX;
         }
-        if (rt) MarkWritten(*rt);
-        if (ds) MarkWritten(*ds);
+        if (rt) MarkWritten(*rt, multi);
+        if (ds) MarkWritten(*ds, multi);
     }
     // an autorelease pool drained every few draws instead of after each: the objects a draw makes are few, and a pool's
     // push and pop are paid per draw otherwise. Held by the thread that draws; any other thread draws under its own.
@@ -2419,10 +2465,11 @@ public:
         if (new_ps) pit->second = CachedStage(PixelHlsl(pk), "main", "ps_5_0");
         Stage* ps = pit->second;
         if (!ps) return;
-        Image* color_target = rt;
-        Image* depth_target = ds;
-        if ((rt && !Resolve(*rt)) || (ds && !Resolve(*ds))) return;
-        const uint32_t samples = 1;
+        const bool multi = (!rt || rt->ms) && (!ds || ds->ms);
+        Image* color_target = Attachment(rt, multi);
+        Image* depth_target = Attachment(ds, multi);
+        if ((rt && !color_target) || (ds && !depth_target)) return;
+        const uint32_t samples = (color_target ? color_target : depth_target)->samples;
         Program* program = Link(vs, ps);
         if (!program) return;
         Program* depth_program = nullptr;
@@ -2594,7 +2641,7 @@ public:
         }
         step(8);
         g_perf.d_record += PerfMs(record_start);
-        FinishDraw(s, rt, ds, color_target, target, fur_mask, false, depth_program != nullptr);
+        FinishDraw(s, rt, ds, color_target, target, fur_mask, multi, depth_program != nullptr);
     }
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) override {
         Pool pool;
