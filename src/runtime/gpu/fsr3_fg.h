@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "gpu/dlss.h"
+#include "gpu/fsr3.h"
 
 struct VmaAllocator_T;
 
@@ -32,6 +33,7 @@ struct Generate {
     float meters_per_unit = 1;
     float frame_ms = 16.7f;
     bool reset = false;
+    Timer timer;
 };
 
 class FrameGenerator {

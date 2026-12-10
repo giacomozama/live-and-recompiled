@@ -531,6 +531,8 @@ struct FrameGenerator::State {
 
     // a pass recorded with these bindings (a name it declares and slots lack is left to the validation layer: the
     // dummy image stands in for a sampled one)
+    Timer timer;  // Run's Generate's, for the passes it dispatches
+
     bool Dispatch(VkCommandBuffer cmd, Pass pass, const Slots& slots, uint32_t x, uint32_t y, uint32_t z = 1) {
         const std::vector<Binding>& bs = binds[pass];
         std::array<VkDescriptorImageInfo, 40> images{};
@@ -578,7 +580,9 @@ struct FrameGenerator::State {
         n++;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[pass]);
         vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[pass], 0, n, writes.data());
+        timer(kPasses[pass].label);
         vkCmdDispatch(cmd, std::max(x, 1u), std::max(y, 1u), std::max(z, 1u));
+        timer(nullptr);
         // the next pass reads what this one wrote
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -766,6 +770,7 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
         g.current.height != s.dh || g.previous.width != s.dw || g.previous.height != s.dh ||
         g.count < 1 || g.count > kMaxBetween)
         return false;
+    s.timer = g.timer;
     for (uint32_t k = 0; k < g.count; k++)
         if (g.output[k].width != s.dw || g.output[k].height != s.dh) return false;
     const uint32_t rw = s.rw, rh = s.rh, dw = s.dw, dh = s.dh;

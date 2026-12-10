@@ -493,6 +493,47 @@ std::shared_ptr<const FontAtlas> FontAtlasFor(uint32_t data_va) {
 
 bool AnyFontAtlas() { return g_any_font.load(std::memory_order_acquire); }
 
+namespace {
+std::vector<uint32_t> g_glyph_textures;  // under g_font_lock
+std::atomic<bool> g_any_glyphs{false};
+}  // namespace
+
+void SetGlyphTexture(uint32_t data_va, bool on) {
+    std::lock_guard<std::mutex> lock(g_font_lock);
+    auto it = std::find(g_glyph_textures.begin(), g_glyph_textures.end(), data_va);
+    if (on && it == g_glyph_textures.end()) g_glyph_textures.push_back(data_va);
+    if (!on && it != g_glyph_textures.end()) g_glyph_textures.erase(it);
+    g_any_glyphs.store(!g_glyph_textures.empty(), std::memory_order_release);
+}
+
+namespace {
+std::atomic<uint64_t> g_glyph_sizes[4];  // w << 32 | h, 0 free
+}  // namespace
+
+void SetGlyphSize(uint32_t w, uint32_t h) {
+    const uint64_t v = uint64_t(w) << 32 | h;
+    if (!v) return;
+    for (auto& slot : g_glyph_sizes) {
+        uint64_t cur = slot.load(std::memory_order_acquire);
+        if (cur == v) return;
+        if (!cur && slot.compare_exchange_strong(cur, v, std::memory_order_acq_rel)) return;
+        if (cur == v) return;
+    }
+}
+
+bool IsGlyphSize(uint32_t w, uint32_t h) {
+    const uint64_t v = uint64_t(w) << 32 | h;
+    for (const auto& slot : g_glyph_sizes)
+        if (slot.load(std::memory_order_acquire) == v) return true;
+    return false;
+}
+
+bool IsGlyphTexture(uint32_t data_va) {
+    if (!g_any_glyphs.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(g_font_lock);
+    return std::find(g_glyph_textures.begin(), g_glyph_textures.end(), data_va) != g_glyph_textures.end();
+}
+
 void ComposeFontAtlas(const FontAtlas& a, const std::vector<uint8_t>& px, std::vector<uint8_t>& out) {
     const uint32_t ow = a.w * a.scale, oh = a.h * a.scale;
     // each channel without ink and with full ink: its least and most over the title's atlas, or its one value

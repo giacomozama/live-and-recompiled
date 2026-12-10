@@ -122,6 +122,7 @@ struct Font {
     bool on = false;                      // the setting mine was made for
     std::shared_ptr<const gpu::FontAtlas> atlas;
     uint32_t texture = 0;  // the atlas's level 0 the glyphs were seen drawing from, given the atlas
+    uint32_t glyphs_from = 0;  // the texture the glyphs were seen drawing from, the game's or the atlas's place
 };
 std::vector<Font> g_fonts;  // game thread
 bool g_string = false;      // a string's first glyph is yet to be sent, game thread
@@ -129,6 +130,11 @@ bool g_string = false;      // a string's first glyph is yet to be sent, game th
 void Unregister(Font& font) {
     if (font.texture) gpu::SetFontAtlas(font.texture, nullptr);
     font.texture = 0;
+}
+
+void ForgetGlyphs(Font& font) {
+    if (font.glyphs_from) gpu::SetGlyphTexture(font.glyphs_from, false);
+    font.glyphs_from = 0;
 }
 
 bool Readable(uint32_t va, uint32_t size) { return va && mem::IsCommitted(va) && mem::IsCommitted(va + size - 1); }
@@ -327,6 +333,7 @@ void Write(const Font& font, const std::vector<uint8_t>& bytes, uint32_t space) 
 void Pick(uint32_t f, uint32_t map) {
     const int kind = Identify(f);
     if (kind < 0) return;
+    gpu::SetGlyphSize(kKnown[kind].w, kKnown[kind].h);  // its draws taken for 2D, its titles too
     const uint32_t glyphs = R32(f + 8);
     if (!Readable(map, kMapSlots * 4)) return;
     uint32_t count = 0;
@@ -349,6 +356,7 @@ void Pick(uint32_t f, uint32_t map) {
     if (!mine && !original) {
         // loaded again, or another font in its place
         Unregister(font);
+        ForgetGlyphs(font);
         font = Font{};
         font.f = f, font.glyphs = glyphs, font.count = count, font.kind = kind;
         font.original.assign(now, now + bytes);
@@ -387,7 +395,7 @@ void game_fonts::GlyphQuad() {
     if (!current) return;
     const uint32_t f = R32(kFontTable + R32(current + 0x10) * 4);
     auto it = std::find_if(g_fonts.begin(), g_fonts.end(), [&](const Font& x) { return x.f == f; });
-    if (it == g_fonts.end() || (!it->atlas && !it->texture)) return;
+    if (it == g_fonts.end() || (!it->atlas && !it->texture && it->glyphs_from)) return;
     uint32_t data = 0;
     {
         d3d::FlushPending();
@@ -396,6 +404,12 @@ void game_fonts::GlyphQuad() {
         if (gpu::Describe(d3d::State().textures[0], d) && d.width == kKnown[it->kind].w &&
             d.height == kKnown[it->kind].h)
             data = d.data;
+    }
+    // the texture its glyphs draw from, for the renderer to take them for 2D (the game's own font too)
+    if (data && data != it->glyphs_from) {
+        ForgetGlyphs(*it);
+        it->glyphs_from = data;
+        gpu::SetGlyphTexture(data, true);
     }
     if (!it->atlas) {
         Unregister(*it);

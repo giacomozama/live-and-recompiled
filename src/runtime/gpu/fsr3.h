@@ -12,6 +12,16 @@ struct VmaAllocator_T;
 
 namespace gpu::fsr3 {
 
+// XBE_PERF: the renderer's GPU timer around each pass ('perf: gpu passes', kind fsr): called with the pass's name
+// before its dispatch and with null after it; nothing when fn is null
+struct Timer {
+    void (*fn)(void* user, const char* pass) = nullptr;
+    void* user = nullptr;
+    void operator()(const char* pass) const {
+        if (fn) fn(user, pass);
+    }
+};
+
 // FSR 3.1's quality modes, as XbeDlssQuality's: native AA (1x), Quality (1.5x), Balanced (1.7x), Performance (2x),
 // Ultra Performance (3x)
 float Ratio(uint32_t quality);
@@ -34,6 +44,7 @@ struct Evaluate {
     float depth_to_view[4] = {};
     float meters_per_unit = 1;
     float frame_ms = 16.7f;
+    Timer timer;
 };
 
 // depth_to_view for a projection by its planes and vertical field of view (radians), depth 0 at the near plane
@@ -55,7 +66,8 @@ public:
     // a reactive mask (out, R32_SFLOAT at the render size, GENERAL) from how far color, the picture with what blends
     // over it, is from opaque, the picture before it (both read only): AMD's pass for it, recorded into cmd outside a
     // render pass once Prepare has made the pipelines
-    bool Reactive(VkCommandBuffer cmd, const XbeDlssImage& opaque, const XbeDlssImage& color, const XbeDlssImage& out);
+    bool Reactive(VkCommandBuffer cmd, const XbeDlssImage& opaque, const XbeDlssImage& color, const XbeDlssImage& out,
+                  const Timer& timer = {});
     // its images released: the device idle
     void Release();
 #ifdef XBE_FSR3_DEBUG

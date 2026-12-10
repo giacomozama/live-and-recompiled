@@ -584,7 +584,7 @@ VkFormat Upscaler::DebugImage(VkCommandBuffer cmd, int which, VkBuffer dst, uint
 // ffxFsr3UpscalerContextGenerateReactiveMask with the parameters AMD's samples give it: tonemapped, the largest
 // channel's change, 0.9 past 0.2 and 0 under
 bool Upscaler::Reactive(VkCommandBuffer cmd, const XbeDlssImage& opaque, const XbeDlssImage& color,
-                        const XbeDlssImage& out) {
+                        const XbeDlssImage& out, const Timer& timer) {
     State& s = *s_;
     if (!s.compiled || opaque.width != color.width || opaque.height != color.height || out.width != color.width ||
         out.height != color.height)
@@ -627,7 +627,9 @@ bool Upscaler::Reactive(VkCommandBuffer cmd, const XbeDlssImage& opaque, const X
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipes[kAutogenReactive]);
     n = s.AddSamplers(writes.data(), images.data(), n);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layouts[kAutogenReactive], 0, n, writes.data());
+    timer(d.name);
     vkCmdDispatch(cmd, (color.width + 7) / 8, (color.height + 7) / 8, 1);
+    timer(nullptr);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
@@ -893,7 +895,9 @@ bool Upscaler::Run(VkCommandBuffer cmd, const Evaluate& e) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipes[pass]);
         n = s.AddSamplers(writes.data(), images.data(), n);
         vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layouts[pass], 0, n, writes.data());
+        e.timer(d.name);
         vkCmdDispatch(cmd, std::max(x, 1u), std::max(y, 1u), 1);
+        e.timer(nullptr);
         // the next pass reads what this one wrote
         VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         after.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

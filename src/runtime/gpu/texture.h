@@ -94,6 +94,14 @@ struct FontAtlas {
 void SetFontAtlas(uint32_t data_va, std::shared_ptr<const FontAtlas> atlas);
 std::shared_ptr<const FontAtlas> FontAtlasFor(uint32_t data_va);  // null without one
 bool AnyFontAtlas();  // cheap, a bind's first test
+// a texture the game's text draws its glyphs from (the game's own atlas, the player's fonts on or off), or no longer
+// (on false): the renderer takes its draws for 2D; any thread
+void SetGlyphTexture(uint32_t data_va, bool on);
+bool IsGlyphTexture(uint32_t data_va);
+// a size only the game's font atlases have: a texture of it is taken for glyphs, whether or not its text went through
+// the string drawing GlyphQuad watches (the frontend's titles don't); any thread
+void SetGlyphSize(uint32_t w, uint32_t h);
+bool IsGlyphSize(uint32_t w, uint32_t h);
 // set by a renderer that draws them (Vulkan): the game patches its fonts only then
 extern std::atomic<bool> g_font_atlases;
 // the picture at a.w * a.scale by a.h * a.scale BGRA texels: the title's atlas level 0 (px, a.w by a.h BGRA, rows

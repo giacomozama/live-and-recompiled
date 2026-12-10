@@ -1418,9 +1418,10 @@ void LogPerf() {
                        : 0.0,
              p.reuse_ms[0] / n, p.reuse_ms[1] / n, p.reuse_ms[2] / n, p.reuse_ms[3] / n, p.reuse_ms[4] / n);
         LOGR("perf: frame copies per frame: %.1f for draws reading their target (%.1f first, %.1f draws between, "
-             "%.1f writes between, %.1f other shader; %.1f shared), %.1f screen, %.1f in the HUD redraw, %.1f 3D copies",
+             "%.1f writes between, %.1f other shader; %.1f shared), %.1f screen, %.1f in the HUD redraw, %.1f 3D copies, "
+             "%.1f FSR 3 opaque copies",
              (p.fb_first + p.fb_gap + p.fb_writes + p.fb_ps) / n, p.fb_first / n, p.fb_gap / n, p.fb_writes / n,
-             p.fb_ps / n, p.fb_shared / n, p.fb_screen / n, p.fb_hud / n, p.hdr_copies / n);
+             p.fb_ps / n, p.fb_shared / n, p.fb_screen / n, p.fb_hud / n, p.hdr_copies / n, p.fsr_copies / n);
         {
             // the programs that took the most time, with why their draws missed the fast path: changed (state set
             // between), unkept (the draw before not kept), gated (capture, post effects, a surface's depth), inputs

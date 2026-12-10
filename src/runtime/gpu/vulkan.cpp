@@ -1008,9 +1008,14 @@ public:
     void ApplyFade();
     bool Due(std::chrono::steady_clock::time_point& at) override {
         if (held_.empty()) return false;
-        TimeHeld();
+        TimeHeld(false);  // under the render thread's lock: Show submits
+        const auto now = std::chrono::steady_clock::now();
+        const Held& h = held_.front();
+        // one not yet submitted whose frame the GPU is done with: due now (ShowDue shows only what is due, and the
+        // render thread between batches never got to it, the frame's pictures going up together at the next frame);
         // the GPU not done with the first yet: looked at again shortly
-        at = held_.front().after ? std::chrono::steady_clock::now() + std::chrono::microseconds(500) : held_.front().at;
+        if (h.cmd && Completed() >= h.after) at = now;
+        else at = h.after ? now + std::chrono::microseconds(500) : h.at;
         return true;
     }
     void Show() override;
@@ -1272,6 +1277,9 @@ private:
     void AddDlssDeviceExtensions(std::vector<const char*>& exts);
     void UpdateUpscaler();
     VkExtent2D PictureExtent() const;
+    // the upscaler's output (DLSS, FSR 3, and frame generation after it): the picture, in points on a screen of 1.5
+    // pixels a point or more (Retina), DrawFrame bringing it to the screen's pixels
+    VkExtent2D UpscaleExtent() const;
     app::Scale UpscaleScale();
     // app::Settings::upscaler_quality's Custom; the mode DLSS is made in for it (its model by the quality, and NGX's
     // settings), the nearest of its size
@@ -1931,7 +1939,7 @@ private:
     app::Scale aside_{1, 1};
     app::Scale AsideScale(app::Scale frame) {
         if (!upscale_ || !guest_w_ || !guest_h_) return frame;
-        const VkExtent2D out = PictureExtent();
+        const VkExtent2D out = UpscaleExtent();
         return {float(out.width) / float(guest_w_), float(out.height) / float(guest_h_)};
     }
     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
@@ -2319,11 +2327,13 @@ private:
         uint64_t draws;
         uint64_t prog = 0;  // the program of the pass's first draw, as 'perf: programs' names it
         uint32_t kind = 0;  // 0 the frame's, 1 drawing again, 2 the HUD at the output's size, 3 motion, 4 msaa resolve,
-                            // 5 msaa spread
-        auto Tie() const { return std::tie(w, h, fmt, depth_only, samples, prog, kind); }
+                            // 5 msaa spread, 6 an FSR 3 pass (FsrStamp)
+        const char* name = nullptr;  // the FSR 3 pass's
+        auto Tie() const { return std::tie(w, h, fmt, depth_only, samples, prog, kind, name); }
         bool operator<(const PassKey& o) const { return Tie() < o.Tie(); }
     };
     bool pass_prog_set_ = false;
+    bool fsr_open_ = false;  // FsrStamp's first stamp written, its second not
     bool in_draw_ = false;     // inside Draw, past its count: a pass it begins counts it and takes its program
     uint64_t draw_prog_ = 0;   // that draw's program
     VkQueryPool pass_pool_[kFrames] = {};
@@ -2333,6 +2343,12 @@ private:
     uint32_t stamp_kind_ = 0;  // StampBegin's kind while its stamp is open
     uint32_t pass_slot_ = 0;
     void PassStamp(bool start);
+    // XBE_PERF: a stamp before an FSR 3 pass's dispatch (its name) or after it (null), as PassStamp's
+    void FsrStamp(const char* pass);
+    fsr3::Timer FsrTimer() {
+        if (!diag::Perf()) return {};
+        return {[](void* self, const char* pass) { static_cast<VulkanBackend*>(self)->FsrStamp(pass); }, this};
+    }
     void PassFrameDone(uint32_t slot);
     // Adaptive fur shading (dlss_fur_auto, AutoFurRate): the rate in use (0 full, 1 half, 2 quarter); the GPU's time
     // of the last frame measured, smoothed; frames over and under budget in a row; frames before it may try a finer
@@ -2417,8 +2433,27 @@ private:
         std::chrono::steady_clock::time_point at;
         uint64_t after = 0;
         std::chrono::steady_clock::duration offset{};
+        // defer_presents_: its command buffer recorded, not yet submitted (after: the frame's own command buffer's
+        // timeline value), waiting on wait (its image's acquire), its frame's slot to keep until it is done
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore wait = VK_NULL_HANDLE;
+        uint32_t slot = 0;
     };
-    void TimeHeld();
+    // submit: held pictures not yet submitted go once their frame is done (SubmitHeld); not from Due, which runs under
+    // the render thread's lock (MoltenVK's submit may wait for a drawable)
+    void TimeHeld(bool submit = true);
+    // MoltenVK takes a swap chain image's drawable when it encodes the command buffer drawing into it, in
+    // vkQueueSubmit, and holds it until the picture leaves the screen; of three, the frame's pictures took theirs
+    // before the frame's own GPU work (the upscaler's 14 ms on an M3) had started, and the submit blocked in
+    // nextDrawable for 15 ms a frame with the GPU idle a third of the time: 48 FPS, two pictures a frame at 120 Hz,
+    // whatever the render size. Here the pictures' command buffers are submitted once the frame's is done on the GPU
+    // (TimeHeld, polled by Due), or before the next submit or show, whichever comes first. XBE_DEFER_PRESENT=0 submits
+    // them at once, as elsewhere
+    bool defer_presents_ = false;
+    bool submitting_held_ = false;
+    void SubmitHeld();
+    // timeline: signals the next timeline value (returned); a held picture's doesn't (SubmitHeld), 0 returned
+    uint64_t SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkSemaphore signal_sem, bool timeline = true);
     std::deque<Held> held_;
     std::chrono::steady_clock::time_point gen_last_{};
     double gen_period_ = 1.0 / 60;
@@ -3020,6 +3055,11 @@ bool VulkanBackend::CreateDevice() {
         return false;
     }
     g_vk = {dev_, vma_};
+    {
+        const char* e = diag::Env("XBE_DEFER_PRESENT");
+        defer_presents_ = portability_ && !(e && *e == '0');
+        if (defer_presents_) LOGR("vulkan: pictures submitted once their frame is done on the GPU (MoltenVK drawables)");
+    }
     fsr3_ = fsr3::Upscaler::Make(phys_, dev_, vma_);
     g_fsr3_state = fsr3_ ? 1 : 0;
     fg_ = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
@@ -3418,7 +3458,25 @@ void VulkanBackend::Submit(bool wait, VkSemaphore wait_sem, VkSemaphore signal_s
     EndRendering();
     GpuStamp(false);
     vkEndCommandBuffer(cmd_);
-    uint64_t value = ++fence_value_;
+    if (!submitting_held_) SubmitHeld();  // the pictures held back go first, in queue order
+    const uint64_t value = SubmitCmd(cmd_, wait_sem, signal_sem);
+    Frame& f = CurrentFrame();
+    f.fence = value;
+    if (wait) {
+        WaitTimeline(value);
+        vkResetCommandPool(dev_, f.pool, 0);
+        f.garbage.clear();
+        f.used = 0;
+        kept_runs_.clear();  // their geometry was in the ring
+        kept_draws_.clear();
+        BeginCommands(f.cmd);
+        Begin();
+        GpuStamp(true);
+    }
+}
+
+uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkSemaphore signal_sem, bool timeline) {
+    uint64_t value = timeline ? ++fence_value_ : 0;
     VkSemaphore signals[2] = {timeline_, signal_sem};
     uint64_t values[2] = {value, 0};
     uint64_t wait_value = 0;
@@ -3433,25 +3491,38 @@ void VulkanBackend::Submit(bool wait, VkSemaphore wait_sem, VkSemaphore signal_s
     si.pWaitSemaphores = &wait_sem;
     si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_;
+    si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = signal_sem ? 2 : 1;
     si.pSignalSemaphores = signals;
+    if (!timeline) {  // the binary semaphores alone
+        si.pNext = nullptr;
+        si.signalSemaphoreCount = signal_sem ? 1 : 0;
+        si.pSignalSemaphores = &signals[1];
+    }
     if (VkResult r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE); r != VK_SUCCESS) {
         LOG_FIRST(4, "vulkan: submit failed (%d)", int(r));
     }
-    Frame& f = CurrentFrame();
-    f.fence = value;
-    if (wait) {
-        WaitTimeline(value);
-        vkResetCommandPool(dev_, f.pool, 0);
-        f.garbage.clear();
-        f.used = 0;
-        kept_runs_.clear();  // their geometry was in the ring
-        kept_draws_.clear();
-        BeginCommands(f.cmd);
-        Begin();
-        GpuStamp(true);
+    return value;
+}
+
+// the held pictures' command buffers not yet submitted, in order, each shown its spacing after now (its frame done on
+// the GPU, they go up at once). They take no timeline value: submitted while the next frame is recorded, one would
+// pass the value that frame's occlusion reports and queries were given (fence_value_ + 1), and the reports were read
+// before their draws were done, 0 pixels: characters culled after a while. Their slot (pool, uploads, garbage) is kept
+// until the next timeline submission is done, which comes after them in queue order
+void VulkanBackend::SubmitHeld() {
+    const auto now = std::chrono::steady_clock::now();
+    submitting_held_ = true;
+    for (Held& h : held_) {
+        if (!h.cmd) continue;
+        SubmitCmd(h.cmd, h.wait, present_sem_[h.bi], false);
+        Frame& f = frames_[h.slot];
+        f.fence = std::max(f.fence, fence_value_ + 1);
+        h.at = now + h.offset;
+        h.after = 0;
+        h.cmd = VK_NULL_HANDLE;
     }
+    submitting_held_ = false;
 }
 
 void VulkanBackend::WaitTimeline(uint64_t value) {
@@ -3669,6 +3740,32 @@ void VulkanBackend::PassStamp(bool start) {
     }
 }
 
+void VulkanBackend::FsrStamp(const char* pass) {
+    if (pass_open_ && pass) return;  // inside a render pass's stamps: not expected, outside a render pass
+    if (pass) {
+        if (!pass_pool_[0]) {
+            // the pools PassStamp makes: a pass's first stamp makes them (nothing drawn yet: FSR's not timed)
+            return;
+        }
+        const uint32_t slot = uint32_t(frame_ % kFrames);
+        if (pass_stamps_[slot] + 2 > kPassStamps) return;
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pass_pool_[slot], pass_stamps_[slot]);
+        PassKey k{};
+        k.kind = 6;
+        k.name = pass;
+        k.draws = draw_serial_;
+        pass_keys_[slot].push_back(k);
+        pass_slot_ = slot;
+        fsr_open_ = true;
+    } else if (fsr_open_) {
+        const uint32_t slot = pass_slot_;
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pass_pool_[slot], pass_stamps_[slot] + 1);
+        pass_stamps_[slot] += 2;
+        pass_keys_[slot].back().draws = 0;
+        fsr_open_ = false;
+    }
+}
+
 // the frame in flight that last used this slot is done: its passes' times added up by key, logged once a second
 void VulkanBackend::PassFrameDone(uint32_t slot) {
     if (!pass_pool_[slot]) return;
@@ -3710,10 +3807,16 @@ void VulkanBackend::PassFrameDone(uint32_t slot) {
     std::vector<std::pair<PassKey, Sum>> list(sums.begin(), sums.end());
     std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
     std::string line;
-    static const char* const kKinds[] = {"frame", "again", "hud", "motion", "resolve", "spread", "?", "?"};
-    for (size_t i = 0; i < list.size() && i < 16; i++) {
+    static const char* const kKinds[] = {"frame", "again", "hud", "motion", "resolve", "spread", "fsr", "?"};
+    for (size_t i = 0; i < list.size() && i < 24; i++) {
         const auto& [k, s] = list[i];
         char part[200];
+        if (k.name) {
+            std::snprintf(part, sizeof(part), "%sfsr %s %.2f ms (%.1f passes)", i ? ", " : "", k.name, s.ms / frames,
+                          s.passes / frames);
+            line += part;
+            continue;
+        }
         std::snprintf(part, sizeof(part), "%s%ux%u fmt %u%s x%u %s %llX %.2f ms (%.1f passes, %.0f draws)",
                       i ? ", " : "", k.w, k.h, k.fmt, k.depth_only ? " depth" : "", k.samples, kKinds[k.kind & 7],
                       (unsigned long long)k.prog, s.ms / frames, s.passes / frames, s.draws / frames);
@@ -7307,11 +7410,14 @@ bool VulkanBackend::ScreenSpaceDraw(const State& s, const Assembled& a) { return
 
 // a glyph of the title's text: stage 0 samples a glyph atlas. The frontend's menus draw it with a transform that isn't
 // screen space, so it read as 3D, and the 2D cutoff (the effects, the HUD kept apart) fell after it: frame generation
-// took the text for part of the picture and it ghosted
+// took the text for part of the picture and it ghosted. The game's own atlas counts as well as the player's fonts'
+// (FontAtlasFor): by its size (IsGlyphSize, the frontend's titles never pass the string drawing that names the
+// texture), or as GlyphQuad saw it (IsGlyphTexture). With the player's fonts off the Chapters menu's "Game 1" (capture
+// 124334_0, draws 412-453) read as 3D, the copy fell at the frame's end, and the title was interpolated
 bool VulkanBackend::TextDraw(const State& s) {
     TextureDesc d;
-    return AnyFontAtlas() && s.textures[0] && Describe(s.textures[0], d) && !d.cube && d.depth == 1 &&
-           FontAtlasFor(d.data) != nullptr;
+    return s.textures[0] && Describe(s.textures[0], d) && !d.cube && d.depth == 1 &&
+           (IsGlyphSize(d.width, d.height) || IsGlyphTexture(d.data) || FontAtlasFor(d.data) != nullptr);
 }
 
 // stage 0 samples a target, or any stage a depth buffer through a color format: the title's own passes over the frame
@@ -7534,6 +7640,7 @@ void VulkanBackend::Fsr3Opaque(const State& s, Target& rt, bool can_copy) {
     r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.extent = {rt.w, rt.h, 1};
     vkCmdCopyImage(cmd_, rt.res->image, kSrc, im->image, kDst, 1, &r);
+    g_perf.fsr_copies++;
 }
 
 // the picture's reactive mask, when it has a copy from before what blends over it and wrote no depth since
@@ -7559,7 +7666,7 @@ void VulkanBackend::Fsr3Reactive() {
     const XbeDlssImage o{opaque->image, opaque->view, opaque->format, VK_IMAGE_ASPECT_COLOR_BIT, opaque->w, opaque->h};
     const XbeDlssImage c{t->res->image, t->res->view, t->res->format, VK_IMAGE_ASPECT_COLOR_BIT, t->w, t->h};
     const XbeDlssImage m{out->image, out->view, out->format, VK_IMAGE_ASPECT_COLOR_BIT, out->w, out->h};
-    const bool ok = fsr3_->Reactive(cmd_, o, c, m);
+    const bool ok = fsr3_->Reactive(cmd_, o, c, m, FsrTimer());
     ForgetDrawCmd();
     if (ok) fsr_reactive_frame_[slot] = presents_ + 1;
 }
@@ -8928,7 +9035,7 @@ app::Scale VulkanBackend::UpscaleScale() {
     lod_bias_ = 0;
     jitter_phases_ = 16;
     if (!upscale_ || !guest_w_ || !guest_h_) return {0, 0};
-    VkExtent2D out = PictureExtent();
+    VkExtent2D out = UpscaleExtent();
     uint32_t w = 0, h = 0;
     if (out.width < 32 || out.height < 32) return {0, 0};
     // Custom (quality 5): the render size the setting's share of the output's each way, past the modes' too (DLSS's
@@ -9032,7 +9139,7 @@ void VulkanBackend::Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const {
 void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*>& sources,
                             const std::vector<Image*>& copies, const std::vector<Image*>& masks,
                             const std::vector<uint32_t>& slots, ImageRef& last) {
-    VkExtent2D out = PictureExtent();
+    VkExtent2D out = UpscaleExtent();
     Image& first = *sources[0];
     if (!EnsureDlss(first.w, first.h, out.width, out.height)) return;
     // FSR's frame time: since the pictures before, shared among these
@@ -9139,6 +9246,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
             }
             Fsr3Camera(f, slots[i]);
             EndRendering();
+            f.timer = FsrTimer();
             ok = fsr3_->Run(cmd_, f);
         } else {
             ok = dlss_->evaluate(cmd_, &e);
@@ -9360,6 +9468,7 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
                 made = dlss_->fg_evaluate(cmd_, &x) != 0;
             }
         } else {
+            g.timer = FsrTimer();
             made = fg_->Run(cmd_, g);
         }
         ForgetDrawCmd();  // the generator bound its own pipeline and descriptors
@@ -9529,7 +9638,15 @@ bool VulkanBackend::BeginHud(const HudAt& at, uint32_t slot, ImageRef& out) {
         GrabTrace(7, "HUD drawn again at %ux%u from draw %u of %u, %s", out->w, out->h, at.from, at.total,
                   hud_skip_ ? "other targets left out" : "every draw");
     if (cap_) fprintf(cap_, "     note the HUD drawn again at %ux%u over the upscaled picture\n", out->w, out->h);
-    sv.cap = std::exchange(cap_, nullptr);  // the capture is the frame's own drawing
+    // the capture is the frame's own drawing; XBE_CAPTURE_HUD=1: the HUD drawn again too, after its note (the depth
+    // stand-in, the draws left out, the stand-ins' pictures)
+    static const bool cap_hud = diag::Env("XBE_CAPTURE_HUD") != nullptr;
+    sv.cap = cap_;
+    if (cap_ && cap_hud)
+        fprintf(cap_, "     note HUD again from draw %u of %u, depth %s, stencil %s, other targets %s\n", at.from,
+                at.total, hud_zout_ && sv.zs.t ? "stood in" : "none", kept && kept->stencil_view ? "copied" : "cleared",
+                hud_skip_ ? "left out" : "drawn");
+    else cap_ = nullptr;
     bound_rt_ = bound_ds_ = nullptr;
     kept_.ok = false;
     same_state_ = false;
@@ -10292,6 +10409,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const bool as_drawn = std::exchange(as_drawn_, false) && !uncounted;
     if (&s != &sprite_ && !uncounted && !hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordDraw(s);
     if (hud_replay_ && hud_skip_ && &s != &sprite_ && HudSkips(s)) {
+        if (cap_) fprintf(cap_, "     note HUD again: draw %u onto %08X left out\n", pass_serial_, s.rt.data);
         FlushRun();
         kept_.ok = false;  // the next draw takes the whole way, not this one's state
         return;
@@ -11301,6 +11419,14 @@ VkExtent2D VulkanBackend::PictureExtent() const {
     return {std::max(1u, uint32_t(std::round(vw))), std::max(1u, uint32_t(std::round(vw / aspect)))};
 }
 
+VkExtent2D VulkanBackend::UpscaleExtent() const {
+    const VkExtent2D pic = PictureExtent();
+    const float density = app::PixelDensity();
+    if (density < 1.5f) return pic;
+    return {std::max(1u, uint32_t(std::lround(float(pic.width) / density))),
+            std::max(1u, uint32_t(std::lround(float(pic.height) / density)))};
+}
+
 // the overlay, once a frame: each of the frame's pictures draws it (DrawUi)
 void VulkanBackend::BuildUi() {
     std::lock_guard lock(app::UiLock());
@@ -11335,6 +11461,10 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
         upscaled = true;
         mark = dlss_src_[i];
     }
+    // a picture frame generation made between two of the upscaler's: sharpened as they are (at Retina sizes brought to
+    // the screen as they are, UpscaleExtent), so the pictures shown in turn don't alternate soft and sharp
+    for (size_t i = 0; picture && upscale_ && i < fg_outs_.size(); i++)
+        if (fg_outs_[i].get() == picture || fg_mixs_[i].get() == picture) upscaled = true;
     fsr = fsr && (upscaled ? set.dlss_sharpness > 0 : set.fsr);
     const float sharpness = float(upscaled ? set.dlss_sharpness : set.fsr_sharpness) / 100.0f;
     const float fur_share = upscaled && !mark ? 1.0f : float(set.fur_sharpness) / 100.0f;
@@ -11766,12 +11896,20 @@ void VulkanBackend::SaveRecorded() {
 }
 
 // the held pictures due by now, in order
-void VulkanBackend::TimeHeld() {
+void VulkanBackend::TimeHeld(bool submit) {
     if (held_.empty() || !held_.front().after) return;
-    const uint64_t done = Completed();
+    uint64_t done = Completed();
+    for (const Held& h : held_)
+        if (h.cmd) {
+            if (submit && done >= h.after) {
+                SubmitHeld();
+                done = Completed();
+            }
+            break;
+        }
     const auto now = std::chrono::steady_clock::now();
     for (Held& h : held_)
-        if (h.after && done >= h.after) {
+        if (!h.cmd && h.after && done >= h.after) {
             h.at = now + h.offset;
             h.after = 0;
         }
@@ -11794,6 +11932,7 @@ void VulkanBackend::Show() {
 // frame comes are late, queued together: each passed over at once by the next but the last, which is up until the
 // next frame's first is done (without present waits the FPS counter counts that one)
 void VulkanBackend::ShowHeld() {
+    SubmitHeld();
     for (const Held& h : held_) QueuePresent(h.bi);
     pics_drawn_ += held_.size();
     if (!held_.empty()) CountShown(1);
@@ -12511,12 +12650,24 @@ void VulkanBackend::Present(const Surface& front) {
         BeginCommands(f.present[i]);
         DrawFrame(i < shows.size() ? shows[i] : nullptr, bi, true, i < masks.size() ? masks[i] : nullptr);
         g_perf.p_frame += PerfLap(perf_t);
+        const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(gen_period_ * spacing * double(i)));
+        if (defer_presents_) {
+            // submitted when the frame's own command buffer is done (SubmitHeld)
+            EndRendering();
+            vkEndCommandBuffer(cmd_);
+            Held h{bi, now + offset, trace_main_, offset};
+            h.cmd = f.present[i];
+            h.wait = f.acquired[i];
+            h.slot = uint32_t(frame_ % kFrames);
+            held_.push_back(h);
+            if (AcquireTrace()) trace_images_ += std::to_string(bi) + "@held ";
+            continue;
+        }
         Submit(false, f.acquired[i], present_sem_[bi]);
         g_perf.p_submit += PerfLap(perf_t);
         if (AcquireTrace()) trace_images_ += std::to_string(bi) + "@" + std::to_string(fence_value_) + " ";
         if (!i) first = fence_value_;
-        const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(gen_period_ * spacing * double(i)));
         // timed from the GPU finishing the first with V-Sync too: a GPU slower than the pictures' spacing (Lab, 11 ms a
         // frame at 120) had both ready in one refresh, and the compositor showed the later alone (present trace: done
         // 1-2 ms apart). XBE_GEN_GPU_TIMED=0: with V-Sync timed from their submission, as before
