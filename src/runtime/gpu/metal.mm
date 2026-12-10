@@ -62,6 +62,8 @@
 #include "gpu/post_effects.h"
 #include "gpu/lightmap_stage.h"
 #include "gpu/post_hlsl.h"
+#include "gpu/shader_gen.h"
+#include "gpu/shader_record.h"
 #include "gpu/smaa_tex.h"
 #include "gpu/targets.h"
 #include "kernel/memory.h"
@@ -792,6 +794,33 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     std::unordered_map<uint64_t, std::vector<uint8_t>> shader_cache_;
     std::filesystem::path shader_cache_path_;
     bool shader_cache_valid_ = false;
+    std::mutex shader_cache_lock_;  // shader_cache_ and its file: the warm-up's threads compile too
+    // The warm-up (StartWarmUp): the stages and pipelines shaders.rec, the shipped records (app::GameInfo::base_shaders)
+    // and the disc's (gpu/shader_gen.h) name, made on threads under the title's while it boots, taken by CachedStage
+    // and Pipeline as a draw first needs them. Their pipelines are looked up in archive_ (MTLBinaryArchive,
+    // metal-pipelines.bin in app::CacheDir), and those it lacked added after, one at a time (no word that adding is
+    // safe from several threads), so a later run's are the GPU's code read back, nothing compiled
+    struct Warm {
+        std::mutex lock;
+        std::unordered_map<uint64_t, Stage> stages;                     // by SourceHash
+        std::unordered_map<uint64_t, id<MTLRenderPipelineState>> psos;  // by PipelineHash
+        std::atomic<bool> stop{false};
+        std::atomic<bool> running{false};
+        std::thread thread;
+    } warm_;
+    // the render thread's: shader_gen::Stamp of the last warm-up (0 none, or one stopped), the frames until the
+    // settings are checked against it (CheckWarmUp), and the vertex programs recorded and since drawn
+    uint64_t warm_stamp_ = 0;
+    int warm_check_ = 0;
+    shader_record::Programs warm_programs_;
+    // the draws' shaders and pipelines recorded into shaders.rec as the Vulkan renderer records them (the same
+    // VertexEntry, PixelKey and PipelineEntry: either renderer warms up from the other's), and each stage's record id
+    shader_record::Recorder record_;
+    std::unordered_map<const Stage*, uint64_t> record_ids_;
+    id<MTLBinaryArchive> archive_ = nil;
+    // Metal 3 on macOS 14: a vertex stream's stride set as it is bound (MTLBufferLayoutStrideDynamic), not part of the
+    // pipeline, as on Vulkan: records keep no strides, so the warm-up makes only such pipelines
+    bool dyn_stride_ = false;
     std::array<std::array<float, 4>, 192> last_vsc_{};
     DrawConstants last_dc_{};
     bool last_vsc_valid_ = false, last_dc_valid_ = false;
@@ -819,6 +848,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         struct Vb {
             __unsafe_unretained id<MTLBuffer> buffer = nil;
             uint32_t offset = 0;
+            uint32_t stride = 0;  // the dynamic stride set, 0 none
         } vb[16];
         __unsafe_unretained id<MTLTexture> tex[2][kSlots];
         __unsafe_unretained id<MTLSamplerState> smp[2][kSlots];
@@ -1379,14 +1409,24 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // ---- stages and programs
     Stage Compile(const std::string& source, const char* entry, const char* profile) {
         PerfScope timing{g_perf.compile};
+        bool translated = false;
+        Stage out = CompileStage(source, entry, profile, translated);
+        if (translated) g_perf.shaders++;
+        return out;
+    }
+    // any thread (the warm-up's too): translated set when the MSL was made, not read from the cache
+    Stage CompileStage(const std::string& source, const char* entry, const char* profile, bool& translated) {
         Stage out;
         out.hash = SourceHash(source, entry, profile);
         if (profile[0] == 'v') out.source = source;
         const uint64_t key = out.hash ^ (kMslRevision << 40);
         bool have = false;
-        if (auto it = shader_cache_.find(key); it != shader_cache_.end()) have = UnpackStage(it->second, out.msl);
+        {
+            std::lock_guard<std::mutex> lock(shader_cache_lock_);
+            if (auto it = shader_cache_.find(key); it != shader_cache_.end()) have = UnpackStage(it->second, out.msl);
+        }
         if (!have) {
-            g_perf.shaders++;
+            translated = true;
             const auto start = std::chrono::steady_clock::now();
             std::string err;
             out.msl = MslStage{};
@@ -1396,7 +1436,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             }
             const double ms = SinceMs(start);
             if (ms >= 100) LOGR("metal: translating %s took %.0f ms (saved for next launch)", profile, ms);
-            SaveShader(key, PackStage(out.msl));
+            std::vector<uint8_t> packed = PackStage(out.msl);
+            std::lock_guard<std::mutex> lock(shader_cache_lock_);
+            SaveShader(key, std::move(packed));
         }
         NSError* error = nil;
         MTLCompileOptions* options = [MTLCompileOptions new];
@@ -1423,7 +1465,17 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     Stage* CachedStage(const std::string& source, const char* entry, const char* profile) {
         const uint64_t key = SourceHash(source, entry, profile);
         auto [it, added] = stages_.try_emplace(key);
-        if (added) it->second = Compile(source, entry, profile);
+        if (added) {
+            // made ahead by the warm-up, else now
+            std::unique_lock<std::mutex> lock(warm_.lock);
+            if (auto w = warm_.stages.find(key); w != warm_.stages.end()) {
+                it->second = std::move(w->second);
+                warm_.stages.erase(w);
+            } else {
+                lock.unlock();
+                it->second = Compile(source, entry, profile);
+            }
+        }
         return it->second.function ? &it->second : nullptr;
     }
     Program* Link(const Stage* vs, const Stage* ps) {
@@ -1453,14 +1505,16 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
 
     // ---- pipelines and state objects
-    id<MTLRenderPipelineState> Pipeline(const Program& p, const Layout* layout, const Raster& r, bool has_color,
-                                        bool has_depth, MTLPrimitiveTopologyClass topology) {
+    // the key a draw's pipeline is kept by (pipelines_, warm_.psos)
+    static uint64_t PipelineHash(uint64_t vs, uint64_t ps, const Layout* layout, const Raster& r, bool has_color,
+                                 bool has_depth, MTLPrimitiveTopologyClass topology, uint32_t samples,
+                                 MTLPixelFormat format) {
         struct Key {
             uint64_t vs, ps, layout;
             uint32_t blend, src, dst, src_alpha, dst_alpha, op, op_alpha, mask, color, depth, topology, samples, format;
         } k{};
-        k.vs = p.vs->hash;
-        k.ps = p.ps ? p.ps->hash : 0;
+        k.vs = vs;
+        k.ps = ps;
         k.layout = layout ? layout->hash : 0;
         k.blend = r.blend;
         k.src = uint32_t(r.src);
@@ -1473,18 +1527,15 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         k.color = has_color;
         k.depth = has_depth;
         k.topology = uint32_t(topology);
-        // the targets wanted (SetTargets) say how many samples a pixel has
-        const uint32_t samples =
-            uint32_t(want_color_ ? want_color_.sampleCount : want_depth_ ? want_depth_.sampleCount : 1);
         k.samples = samples;
-        // the colour target's format: the frame's, or a motion pass's velocity (RG16F)
-        const MTLPixelFormat format = want_color_ ? want_color_.pixelFormat : kColorFormat;
         k.format = uint32_t(format);
-        const uint64_t key = Hash(&k, sizeof(k));
-        auto [it, added] = pipelines_.try_emplace(key, nil);
-        if (!added) return it->second;
-        PerfScope timing{g_perf.compile};
-        g_perf.psos++;
+        return Hash(&k, sizeof(k));
+    }
+    // any thread: what a pipeline is made from
+    MTLRenderPipelineDescriptor* PipelineDescriptor(const Program& p, const Layout* layout, const Raster& r,
+                                                    bool has_color, bool has_depth,
+                                                    MTLPrimitiveTopologyClass topology, uint32_t samples,
+                                                    MTLPixelFormat format) const {
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = p.vs->function;
         d.fragmentFunction = p.ps ? p.ps->function : nil;
@@ -1519,7 +1570,11 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 v.attributes[reg].offset = e.offset;
                 v.attributes[reg].bufferIndex = buffer;
                 if (e.stride) {
-                    v.layouts[buffer].stride = e.stride;
+                    // with dynamic strides set as the stream is bound (BindVertexBuffer)
+                    if (@available(macOS 14.0, *))
+                        v.layouts[buffer].stride = dyn_stride_ ? MTLBufferLayoutStrideDynamic : e.stride;
+                    else
+                        v.layouts[buffer].stride = e.stride;
                     v.layouts[buffer].stepFunction = MTLVertexStepFunctionPerVertex;
                 } else {
                     // a stream with no stride reads the same vertex for all
@@ -1530,6 +1585,33 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             }
             d.vertexDescriptor = v;
         }
+        return d;
+    }
+    // made: set when the pipeline was made or taken from the warm-up now, not found made (a draw records it then)
+    id<MTLRenderPipelineState> Pipeline(const Program& p, const Layout* layout, const Raster& r, bool has_color,
+                                        bool has_depth, MTLPrimitiveTopologyClass topology, bool* made = nullptr) {
+        // the targets wanted (SetTargets) say how many samples a pixel has
+        const uint32_t samples =
+            uint32_t(want_color_ ? want_color_.sampleCount : want_depth_ ? want_depth_.sampleCount : 1);
+        // the colour target's format: the frame's, or a motion pass's velocity (RG16F)
+        const MTLPixelFormat format = want_color_ ? want_color_.pixelFormat : kColorFormat;
+        const uint64_t key =
+            PipelineHash(p.vs->hash, p.ps ? p.ps->hash : 0, layout, r, has_color, has_depth, topology, samples, format);
+        auto [it, added] = pipelines_.try_emplace(key, nil);
+        if (!added) return it->second;
+        if (made) *made = true;
+        {
+            std::lock_guard<std::mutex> lock(warm_.lock);
+            if (auto w = warm_.psos.find(key); w != warm_.psos.end()) {
+                it->second = w->second;
+                warm_.psos.erase(w);
+                return it->second;
+            }
+        }
+        PerfScope timing{g_perf.compile};
+        g_perf.psos++;
+        MTLRenderPipelineDescriptor* d =
+            PipelineDescriptor(p, layout, r, has_color, has_depth, topology, samples, format);
         NSError* error = nil;
         id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
         if (!pso) MLOG(16, "metal: pipeline: %s", error.localizedDescription.UTF8String);
@@ -1638,12 +1720,42 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         c.buffer = buffer;
         c.offset = offset;
     }
-    void BindVertexBuffer(uint32_t slot, id<MTLBuffer> buffer, uint32_t offset) {
+    // a pipeline's layout leaves a stream's stride out with dynamic strides (PipelineDescriptor): set here
+    void BindVertexBuffer(uint32_t slot, id<MTLBuffer> buffer, uint32_t offset, uint32_t stride) {
         auto& v = bound_.vb[slot];
-        if (bound_.valid && v.buffer == buffer && v.offset == offset) return;
-        [enc_ setVertexBuffer:buffer offset:offset atIndex:kMslVertexBuffer + slot];
+        const uint32_t dynamic = dyn_stride_ && stride ? stride : 0;
+        if (bound_.valid && v.buffer == buffer && v.offset == offset && v.stride == dynamic) return;
+        if (@available(macOS 14.0, *)) {
+            if (dynamic)
+                [enc_ setVertexBuffer:buffer offset:offset attributeStride:dynamic atIndex:kMslVertexBuffer + slot];
+            else
+                [enc_ setVertexBuffer:buffer offset:offset atIndex:kMslVertexBuffer + slot];
+        } else {
+            [enc_ setVertexBuffer:buffer offset:offset atIndex:kMslVertexBuffer + slot];
+        }
         v.buffer = buffer;
         v.offset = offset;
+        v.stride = dynamic;
+    }
+    // a layout's key: each register's format, stream and offset, and its stream's stride unless strides are dynamic
+    // (then only whether it has one: a stream without reads one vertex for all, a step function the pipeline keeps)
+    void HashLayout(Layout& layout) const {
+        uint32_t words[16 * 4]{};
+        for (int r = 0; r < 16; r++) {
+            if (!((layout.regs >> r) & 1)) continue;
+            const Layout::Element& e = layout.e[r];
+            words[r * 4] = uint32_t(e.format);
+            words[r * 4 + 1] = dyn_stride_ ? uint32_t(e.stride != 0) : e.stride;
+            words[r * 4 + 2] = e.offset;
+            words[r * 4 + 3] = e.slot;
+        }
+        layout.hash = Hash(words, sizeof(words), layout.regs);
+    }
+    // a draw's pixel stage recorded for the warm-up (not a point sprite's: the Vulkan renderer has no such key)
+    void RecordPixel(const Stage* stage, const PixelKey& pk) {
+        if (!stage || (pk.proj & kProjPointSprite)) return;
+        record_.Add(shader_record::kPixel, &pk, sizeof(pk));
+        record_ids_[stage] = shader_record::Id(shader_record::kPixel, &pk, sizeof(pk));
     }
     // the state is as set: what is drawn next sets only what differs
     void Validate() { bound_.valid = true; }
@@ -2794,12 +2906,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
     }
 
-    const Raster& RasterOf(const State& s, const Assembled& a, uint64_t vs, uint32_t samples,
-                           DepthPass pass = DepthPass::Original, bool fur_mask = false) {
-        PerfScope timing{g_perf.d_pso};
+    // the draw's fixed state as the Vulkan renderer keys it (vs and regs 0: what the state takes alone)
+    static PsoKey RasterKey(const State& s, const Assembled& a, uint32_t samples, DepthPass pass = DepthPass::Original,
+                            bool fur_mask = false) {
         PsoKey k{};
-        k.vs = vs;
-        k.regs = a.regs;
         k.topo = uint32_t(a.topology);
         k.samples = samples;
         KeyBlend(s, k);
@@ -2808,10 +2918,11 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (fur_mask && (k.wmask & 7)) k.wmask |= 8 | kWmaskAlphaMax;
         if (pass != DepthPass::Original) k.zwrite = pass == DepthPass::Depth;
         if (pass == DepthPass::Depth) k.blend = k.wmask = k.sten = 0;
-        k.vs = k.regs = 0;  // what the state takes alone
-        auto [it, added] = rasters_.try_emplace(Hash(&k, sizeof(k)));
-        Raster& r = it->second;
-        if (!added) return r;
+        return k;
+    }
+    // any thread: k's state for Metal
+    static Raster MakeRaster(const PsoKey& k) {
+        Raster r;
         r.blend = k.blend;
         r.src = BlendFactor(k.src);
         r.dst = BlendFactor(k.dst);
@@ -2839,13 +2950,22 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         r.sfail = StencilOperation(k.sfail);
         r.szfail = StencilOperation(k.szfail);
         r.spass = StencilOperation(k.spass);
-        const bool points = a.topology == Topology::Points;
+        const bool points = k.topo == uint32_t(Topology::Points);
         r.wire = !points && k.fill == kFillWireframe;
         r.cull = k.cull;
         r.front = !points && k.ccw ? MTLWindingCounterClockwise : MTLWindingClockwise;
         r.zbias = float(k.zbias);
         r.zslope = k.zslope;
         return r;
+    }
+    const Raster& RasterOf(const State& s, const Assembled& a, uint64_t vs, uint32_t samples,
+                           DepthPass pass = DepthPass::Original, bool fur_mask = false) {
+        (void)vs;
+        PerfScope timing{g_perf.d_pso};
+        const PsoKey k = RasterKey(s, a, samples, pass, fur_mask);
+        auto [it, added] = rasters_.try_emplace(Hash(&k, sizeof(k)));
+        if (added) it->second = MakeRaster(k);
+        return it->second;
     }
     std::unordered_map<uint64_t, Raster> rasters_;
     MTLPrimitiveType mode_ = MTLPrimitiveTypeTriangle;
@@ -3357,7 +3477,6 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         Layout layout;
         layout.regs = a.regs;
         {
-            uint32_t words[16 * 4]{};
             for (int r = 0; r < 16; r++) {
                 if (!((a.regs >> r) & 1)) continue;
                 const VertexElement e = a.elements[r];
@@ -3366,12 +3485,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 const AttribFormat f = Attrib(e.format);
                 if (f.format == MTLVertexFormatInvalid) return;
                 layout.e[r] = {f.format, stride, e.offset, e.buffer};
-                words[r * 4] = uint32_t(f.format);
-                words[r * 4 + 1] = stride;
-                words[r * 4 + 2] = e.offset;
-                words[r * 4 + 3] = e.buffer;
             }
-            layout.hash = Hash(words, sizeof(words), a.regs);
+            HashLayout(layout);
         }
         // constants: the draw's own (b1), and b0 as the motion vertex shader reads it, the registers now, those the
         // picture before had, and the fixed function's transform then
@@ -3423,7 +3538,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         BindConstants(0, vc_buffer, vc_offset);
         BindConstants(1, dc_buffer_, dc_offset_);
         for (int r = 0; r < 16; r++)
-            if ((a.regs >> r) & 1) BindVertexBuffer(layout.e[r].slot, vertices_.buffer, base[layout.e[r].slot]);
+            if ((a.regs >> r) & 1) BindVertexBuffer(layout.e[r].slot, vertices_.buffer, base[layout.e[r].slot], layout.e[r].stride);
         BindViews(*program, views, 6, samplers, 6);
         ApplyRaster(raster, SimpleState(s, kMStencilRef) & 255, nullptr);
         const auto jitter = MfxJitter();
@@ -3892,7 +4007,337 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
 
 public:
     MetalBackend() = default;
+    // ---- the warm-up: the recorded, shipped and disc's shaders and pipelines made while the title boots
+    shader_gen::Context WarmContext() const {
+        shader_gen::Context ctx;  // the frame's format (kColorFormat), no tessellation or shading rate in the records
+        ctx.samples = std::max(samples_, 1u);
+        return ctx;
+    }
+    void StartWarmUp() {
+        // a second instance on this Mac shares the files: it reads them only
+        record_.Open(app::CacheDir(), RecordLayout(), app::Instance() <= 1);
+        std::vector<shader_record::Entry> entries = record_.TakeEntries();
+        warm_programs_ = record_.TakePrograms();
+        if (!app::Get().shader_warmup) return;
+        const shader_gen::Context ctx = WarmContext();
+        warm_stamp_ = shader_gen::Stamp(ctx);
+        warm_.running = true;
+        warm_.thread = std::thread([this, e = std::move(entries), p = warm_programs_, ctx]() mutable {
+            WarmUp(std::move(e), std::move(p), ctx);
+            warm_.running = false;
+        });
+    }
+    // the warm-up again once the settings menu has shut on settings that draw with other shaders (MSAA, fog, a shading
+    // on or off), as VulkanBackend::CheckWarmUp: a few frames after, one still running for the old settings stopped first
+    void CheckWarmUp() {
+        if (shader_record::g_settings_closed.exchange(false)) warm_check_ = 3;
+        if (!warm_check_ || (warm_check_ > 1 && --warm_check_)) return;
+        const shader_gen::Context ctx = WarmContext();
+        const uint64_t stamp = shader_gen::Stamp(ctx);
+        if (!app::Get().shader_warmup || stamp == warm_stamp_) {
+            warm_check_ = 0;
+            return;
+        }
+        if (warm_.running) {
+            warm_.stop = true;
+            warm_stamp_ = 0;
+            return;
+        }
+        if (warm_.thread.joinable()) warm_.thread.join();
+        warm_.stop = false;
+        warm_check_ = 0;
+        warm_stamp_ = stamp;
+        warm_.running = true;
+        LOGR("shaders: the settings changed, warming up again");
+        warm_.thread = std::thread([this, p = warm_programs_, ctx]() mutable {
+            std::vector<shader_record::Entry> entries;
+            shader_record::ReadRecords(app::CacheDir() / "shaders.rec", RecordLayout(), entries);
+            WarmUp(std::move(entries), std::move(p), ctx);
+            warm_.running = false;
+        });
+    }
+    void StopWarmUp() {
+        warm_.stop = true;
+        if (warm_.thread.joinable()) warm_.thread.join();
+    }
+    // metal-pipelines.bin read back, or a new archive when there is none or it can't be read (another macOS, say)
+    void OpenArchive() {
+        if (archive_) return;
+        const std::filesystem::path path = app::CacheDir() / "metal-pipelines.bin";
+        MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        NSError* error = nil;
+        if (exists) {
+            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.string().c_str()]];
+            archive_ = [device_ newBinaryArchiveWithDescriptor:ad error:&error];
+            if (!archive_)
+                LOGR("metal: pipeline archive not read (%s), starting a new one",
+                     error ? error.localizedDescription.UTF8String : "?");
+        }
+        if (!archive_) {
+            ad.url = nil;
+            archive_ = [device_ newBinaryArchiveWithDescriptor:ad error:&error];
+            if (!archive_)
+                LOGR("metal: no pipeline archive (%s)", error ? error.localizedDescription.UTF8String : "?");
+        }
+    }
+    // the pipelines the archive lacked added to it, one at a time, and the file replaced (written beside, renamed over)
+    void FillArchive(std::vector<MTLRenderPipelineDescriptor*>& misses) {
+        if (!archive_ || misses.empty() || app::Instance() > 1) return;
+        const auto t = std::chrono::steady_clock::now();
+        size_t added = 0;
+        for (MTLRenderPipelineDescriptor* d : misses) {
+            if (warm_.stop) break;
+            @autoreleasepool {
+                d.binaryArchives = nil;
+                NSError* error = nil;
+                if ([archive_ addRenderPipelineFunctionsWithDescriptor:d error:&error]) added++;
+                else MLOG(4, "metal: pipeline not archived: %s", error ? error.localizedDescription.UTF8String : "?");
+            }
+        }
+        misses.clear();
+        if (!added) return;
+        const std::filesystem::path path = app::CacheDir() / "metal-pipelines.bin";
+        std::filesystem::path fresh = path;
+        fresh += ".new";
+        NSError* error = nil;
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:fresh.string().c_str()]];
+        std::error_code ec;
+        if ([archive_ serializeToURL:url error:&error]) {
+            std::filesystem::rename(fresh, path, ec);
+        } else {
+            std::filesystem::remove(fresh, ec);
+        }
+        LOGR("metal: %zu pipelines added to the archive in %.0f ms%s", added, SinceMs(t),
+             error || ec ? ", not written" : "");
+    }
+    void WarmUp(std::vector<shader_record::Entry> entries, shader_record::Programs programs,
+                shader_gen::Context ctx) {
+        struct Done {
+            ~Done() { shader_record::SetWork(shader_record::Work::None); }
+        } done;
+        @autoreleasepool {
+            OpenArchive();
+        }
+        shader_record::AddDiscPrograms(programs);  // the recorded vertex programs this machine hasn't run yet
+        // the disc's records beside the recorded ones: kept from a run before, or made after those are (a first run)
+        std::unordered_set<uint64_t> ids;
+        for (const auto& e : entries) ids.insert(e.id);
+        AddBaseShaders(entries, ids, ctx.samples);
+        std::vector<shader_record::Entry> disc;
+        const bool kept = shader_gen::Load(ctx, false, warm_.stop, disc);
+        for (auto& e : disc)
+            if (ids.insert(e.id).second) entries.push_back(std::move(e));
+        std::unordered_map<uint64_t, WarmMade> made;
+        WarmEntries(entries, programs, made, kept ? "recorded and disc" : "recorded");
+        if (kept || warm_.stop) return;
+        shader_record::SetWork(shader_record::Work::Generating);
+        if (!shader_gen::Load(ctx, true, warm_.stop, disc)) return;
+        std::vector<shader_record::Entry> fresh;
+        for (auto& e : disc)
+            if (ids.insert(e.id).second) fresh.push_back(std::move(e));
+        WarmEntries(fresh, programs, made, "disc");
+    }
+    // app::GameInfo::base_shaders not among ids yet; recorded at one sample, so with MSAA each of their pipelines is
+    // also made at the frame's samples (VulkanBackend::AddBaseShaders)
+    static void AddBaseShaders(std::vector<shader_record::Entry>& entries, std::unordered_set<uint64_t>& ids,
+                               uint32_t samples) {
+        std::vector<shader_record::Entry> base;
+        if (!app::kGame.base_shaders) return;
+        if (!shader_record::ReadRecords(app::kGame.base_shaders, app::kGame.base_shaders_size, kRecordLayout, base)) {
+            LOGR("shaders: the shipped records are of another layout, left out");
+            return;
+        }
+        const size_t before = entries.size();
+        for (auto& e : base) {
+            if (samples > 1 && e.kind == shader_record::kPipeline && e.bytes.size() == sizeof(PipelineEntry)) {
+                PipelineEntry p;
+                std::memcpy(&p, e.bytes.data(), sizeof(p));
+                if (p.k.samples == 1) {
+                    p.k.samples = samples;
+                    const uint64_t id = shader_record::Id(e.kind, &p, sizeof(p));
+                    if (ids.insert(id).second) {
+                        const auto* b = reinterpret_cast<const uint8_t*>(&p);
+                        entries.push_back({e.kind, id, std::vector<uint8_t>(b, b + sizeof(p))});
+                    }
+                }
+            }
+            if (ids.insert(e.id).second) entries.push_back(std::move(e));
+        }
+        LOGR("shaders: %zu of %zu shipped records added", entries.size() - before, base.size());
+    }
+    // a stage the warm-up made, by its record id: what a pipeline needs of it (the stage itself goes to warm_.stages,
+    // which the render thread may take meanwhile)
+    struct WarmMade {
+        uint64_t hash = 0;
+        id<MTLFunction> function = nil;
+    };
+    void WarmEntries(const std::vector<shader_record::Entry>& entries, const shader_record::Programs& programs,
+                     std::unordered_map<uint64_t, WarmMade>& made, const char* what) {
+        if (entries.empty()) return;
+        const auto t = std::chrono::steady_clock::now();
+        std::vector<const shader_record::Entry*> shaders, pipelines;
+        for (const auto& e : entries) {
+            if (e.kind == shader_record::kVertex || e.kind == shader_record::kPixel) shaders.push_back(&e);
+            else if (e.kind == shader_record::kPipeline) pipelines.push_back(&e);
+            // the motion pass's: the Vulkan renderer's own
+        }
+        const size_t before = made.size();
+        shader_record::SetWork(shader_record::Work::Compiling, uint32_t(shaders.size() + pipelines.size()));
+        WarmShaders(shaders, programs, made);
+        std::vector<MTLRenderPipelineDescriptor*> misses;
+        size_t from_archive = 0;
+        const size_t psos = WarmPipelines(pipelines, made, misses, from_archive);
+        LOGR("shaders: made %zu of %zu %s shaders and %zu of %zu pipelines ahead (%zu from the archive) in %.0f ms%s",
+             made.size() - before, shaders.size(), what, psos, pipelines.size(), from_archive, SinceMs(t),
+             warm_.stop ? ", stopped" : "");
+        FillArchive(misses);
+    }
+    // counted for the overlay however it ends; real: work done, not caches read back (shader_record::g_work_real)
+    struct WarmTick {
+        bool real = false;
+        ~WarmTick() {
+            if (real) shader_record::g_work_real.store(true, std::memory_order_relaxed);
+            shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    // vertex shaders of programs this machine has not run yet are left out: shader_programs.bin has no words for them
+    void WarmShaders(const std::vector<const shader_record::Entry*>& list, const shader_record::Programs& programs,
+                     std::unordered_map<uint64_t, WarmMade>& made) {
+        std::mutex made_lock;
+        ParallelFor(list.size(), warm_.stop, [&](size_t i) {
+            WarmTick tick;
+            const shader_record::Entry& e = *list[i];
+            static const std::vector<uint32_t> none;
+            std::string src;
+            const char* profile = "vs_5_0";
+            if (e.kind == shader_record::kVertex && e.bytes.size() == sizeof(shader_record::VertexEntry)) {
+                shader_record::VertexEntry v;
+                std::memcpy(&v, e.bytes.data(), sizeof(v));
+                if (v.shading > g_program_shading.size()) return;
+                auto p = programs.find(v.program);
+                if (v.program && p == programs.end()) return;
+                src = VertexHlsl(v, v.program ? p->second : none);
+            } else if (e.kind == shader_record::kPixel && e.bytes.size() == sizeof(PixelKey)) {
+                PixelKey pk;
+                std::memcpy(&pk, e.bytes.data(), sizeof(pk));
+                if (pk.shading > g_program_shading.size()) return;
+                src = PixelHlsl(pk);
+                profile = "ps_5_0";
+            } else {
+                return;
+            }
+            const uint64_t hash = SourceHash(src, "main", profile);
+            {
+                // made already (this run's draws, or another record with the same source)
+                std::lock_guard<std::mutex> lock(warm_.lock);
+                if (auto w = warm_.stages.find(hash); w != warm_.stages.end() && w->second.function) {
+                    std::lock_guard<std::mutex> m(made_lock);
+                    made[e.id] = {hash, w->second.function};
+                    return;
+                }
+            }
+            @autoreleasepool {
+                Stage stage = CompileStage(src, "main", profile, tick.real);
+                if (!stage.function) return;
+                const WarmMade m{hash, stage.function};
+                {
+                    std::lock_guard<std::mutex> lock(warm_.lock);
+                    warm_.stages.emplace(hash, std::move(stage));
+                }
+                std::lock_guard<std::mutex> lock(made_lock);
+                made[e.id] = m;
+            }
+        });
+    }
+    // the pipelines whose shaders WarmShaders made, how many were made; with dynamic strides only (the records keep
+    // none), not points (a point's vertex stage is vs_5_0p here, its sprite unknown) nor patches (made as drawn)
+    size_t WarmPipelines(const std::vector<const shader_record::Entry*>& list,
+                         const std::unordered_map<uint64_t, WarmMade>& made,
+                         std::vector<MTLRenderPipelineDescriptor*>& misses, size_t& from_archive) {
+        if (!dyn_stride_) {
+            shader_record::g_work_done.fetch_add(uint32_t(list.size()), std::memory_order_relaxed);
+            return 0;
+        }
+        std::atomic<size_t> n{0}, hits{0};
+        std::mutex miss_lock;
+        id<MTLBinaryArchive> archive = archive_;
+        ParallelFor(list.size(), warm_.stop, [&](size_t i) {
+            WarmTick tick;
+            const shader_record::Entry& e = *list[i];
+            if (e.bytes.size() != sizeof(PipelineEntry)) return;
+            PipelineEntry p;
+            std::memcpy(&p, e.bytes.data(), sizeof(p));
+            const PsoKey& k = p.k;
+            MTLPrimitiveTopologyClass topology;
+            if (k.topo == uint32_t(Topology::Triangles)) topology = MTLPrimitiveTopologyClassTriangle;
+            else if (k.topo == uint32_t(Topology::Lines)) topology = MTLPrimitiveTopologyClassLine;
+            else return;
+            if (k.rtfmt != DXGI_FORMAT_B8G8R8A8_UNORM || (!k.has_rt && !k.has_ds)) return;
+            const uint32_t samples = std::max(k.samples, 1u);
+            if (!(supported_samples_ & samples) && samples > 1) return;
+            auto vs = made.find(p.vs_id);
+            auto ps = made.find(p.ps_id);
+            if (vs == made.end() || ps == made.end()) return;
+            Layout layout;
+            layout.regs = uint16_t(k.regs);
+            for (int r = 0; r < 16; r++) {
+                if (!((k.regs >> r) & 1)) continue;
+                const uint32_t w = k.elements[r];
+                const AttribFormat f = Attrib(w & 0xFF);
+                if (f.format == MTLVertexFormatInvalid) return;
+                // a stride of some size: set as bound (dynamic), the records keep none
+                layout.e[r] = {f.format, 1, w >> 16, (w >> 8) & 0xFF};
+            }
+            HashLayout(layout);
+            const Raster raster = MakeRaster(k);
+            const uint64_t key = PipelineHash(vs->second.hash, ps->second.hash, &layout, raster, k.has_rt != 0,
+                                              k.has_ds != 0, topology, samples, kColorFormat);
+            {
+                std::lock_guard<std::mutex> lock(warm_.lock);
+                if (warm_.psos.count(key)) return;
+            }
+            @autoreleasepool {
+                Stage vs_stage, ps_stage;
+                vs_stage.function = vs->second.function;
+                ps_stage.function = ps->second.function;
+                const Program program{&vs_stage, &ps_stage};
+                MTLRenderPipelineDescriptor* d = PipelineDescriptor(program, &layout, raster, k.has_rt != 0,
+                                                                    k.has_ds != 0, topology, samples, kColorFormat);
+                NSError* error = nil;
+                id<MTLRenderPipelineState> pso = nil;
+                if (archive) {
+                    d.binaryArchives = @[ archive ];
+                    pso = [device_ newRenderPipelineStateWithDescriptor:d
+                                                                options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                             reflection:nil
+                                                                  error:&error];
+                    if (pso) hits++;
+                }
+                if (!pso) {
+                    tick.real = true;
+                    error = nil;
+                    pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
+                    if (!pso) {
+                        MLOG(16, "metal: warm-up pipeline: %s", error ? error.localizedDescription.UTF8String : "?");
+                        return;
+                    }
+                    if (archive) {
+                        std::lock_guard<std::mutex> lock(miss_lock);
+                        misses.push_back(d);
+                    }
+                }
+                std::lock_guard<std::mutex> lock(warm_.lock);
+                if (warm_.psos.emplace(key, pso).second) n++;
+            }
+        });
+        from_archive = hits;
+        return n;
+    }
+
     ~MetalBackend() override {
+        StopWarmUp();
         {
             std::lock_guard<std::mutex> lock(lmw_.lock);
             lmw_.stop = true;
@@ -3988,6 +4433,9 @@ public:
         g_lightmap_smoothing = true;
         g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
         MslInit();
+        if (@available(macOS 14.0, *))
+            dyn_stride_ = [device_ supportsFamily:MTLGPUFamilyMetal3] && !diag::Env("XBE_METAL_FIXED_STRIDE");
+        LOGR("metal: vertex strides %s", dyn_stride_ ? "dynamic (pipelines made ahead)" : "in the pipelines (shaders made ahead only)");
         g_shader_sample_bias = true;  // (before any shader is made)
         LoadShaderCache();
         blit_sampler_ = FixedSampler(MTLSamplerMinMagFilterLinear);
@@ -4007,6 +4455,7 @@ public:
         }
         if (!ui_ || !Resize()) return false;
         ApplyRenderScale();
+        StartWarmUp();
         return true;
     }
     // what a texture slot with nothing for it reads: a texel of each kind, zero (depth: far)
@@ -4232,6 +4681,15 @@ public:
             const auto ve = MakeVertexEntry(s, a, sh);
             vit->second =
                 CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", point_draw ? "vs_5_0p" : "vs_5_0");
+            // recorded for the warm-up (not a point's: the records' are the Vulkan renderer's vs_5_0)
+            if (vit->second && !point_draw) {
+                record_.Add(shader_record::kVertex, &ve, sizeof(ve));
+                record_ids_[vit->second] = shader_record::Id(shader_record::kVertex, &ve, sizeof(ve));
+                if (sh.prog) {
+                    record_.AddProgram(s.vs->hash, s.vs->program);
+                    warm_programs_.emplace(s.vs->hash, s.vs->program);
+                }
+            }
         }
         Stage* vs = vit->second;
         if (!vs) return;
@@ -4260,7 +4718,10 @@ public:
         // Metal has no geometry shaders: a point sprite's pixel shader reads the point coordinate instead
         if (a.topology == Topology::Points && s.rs[kRsPointSpriteEnable]) pk.proj |= kProjPointSprite;
         auto [pit, new_ps] = pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)));
-        if (new_ps) pit->second = CachedStage(PixelHlsl(pk), "main", "ps_5_0");
+        if (new_ps) {
+            pit->second = CachedStage(PixelHlsl(pk), "main", "ps_5_0");
+            RecordPixel(pit->second, pk);
+        }
         Stage* ps = pit->second;
         if (!ps) return;
         const bool multi = (!rt || rt->ms) && (!ds || ds->ms);
@@ -4276,7 +4737,10 @@ public:
             PixelKey key = pk;
             key.depth_pass = std::bit_cast<uint32_t>(alpha);
             auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
-            if (added) it->second = CachedStage(PixelHlsl(key), "main", "ps_5_0");
+            if (added) {
+                it->second = CachedStage(PixelHlsl(key), "main", "ps_5_0");
+                RecordPixel(it->second, key);
+            }
             if (it->second) {
                 depth_program = Link(vs, it->second);
                 if (depth_program) depth_raster = &RasterOf(s, a, vs->hash, samples, DepthPass::Depth);
@@ -4329,7 +4793,6 @@ public:
         Layout layout;
         layout.regs = a.regs;
         {
-            uint32_t words[16 * 4]{};
             for (int r = 0; r < 16; r++) {
                 if (!((a.regs >> r) & 1)) continue;
                 VertexElement e = a.elements[r];
@@ -4345,12 +4808,8 @@ public:
                     return;
                 }
                 layout.e[r] = {f.format, stride, e.offset, e.buffer};
-                words[r * 4] = uint32_t(f.format);
-                words[r * 4 + 1] = stride;
-                words[r * 4 + 2] = e.offset;
-                words[r * 4 + 3] = e.buffer;
             }
-            layout.hash = Hash(words, sizeof(words), a.regs);
+            HashLayout(layout);
         }
         step(5);
         DrawConstants c{};
@@ -4400,9 +4859,32 @@ public:
         SetTargets(color_target, depth_target);
         Encoder();
         if (pass_samples_) NotePassDraw(vs->hash, ps->hash);
+        bool made = false;
         id<MTLRenderPipelineState> pso = Pipeline(*program, tess.domain ? nullptr : &layout, raster,
-                                                  color_target != nullptr, depth_target != nullptr, topology);
+                                                  color_target != nullptr, depth_target != nullptr, topology, &made);
         if (!pso) return;
+        // a pipeline new to this run recorded for the warm-up, as the Vulkan renderer keys it
+        const auto record = [&](const Stage* ps_stage, DepthPass pass, bool mask) {
+            if (tess.domain || point_draw || (color_target && want_color_.pixelFormat != kColorFormat)) return;
+            const auto v = record_ids_.find(vs), p = record_ids_.find(ps_stage);
+            if (v == record_ids_.end() || p == record_ids_.end()) return;
+            PsoKey k = RasterKey(s, a, samples, pass, mask);
+            k.regs = a.regs;
+            for (int r = 0; r < 16; r++)
+                if ((a.regs >> r) & 1) {
+                    const VertexElement& e = a.elements[size_t(r)];
+                    k.elements[r] = e.format | uint32_t(e.buffer) << 8 | uint32_t(e.offset) << 16;
+                }
+            k.has_rt = color_target != nullptr;
+            k.has_ds = depth_target != nullptr;
+            k.rtfmt = DXGI_FORMAT_B8G8R8A8_UNORM;  // kColorFormat
+            ShaderChoice ids;
+            ids.vid = v->second;
+            ids.pid = p->second;
+            const PipelineEntry e = MakePipelineEntry(k, ids);
+            record_.Add(shader_record::kPipeline, &e, sizeof(e));
+        };
+        if (made) record(ps, depth_program ? DepthPass::Color : DepthPass::Original, fur_mask);
         id<MTLRenderPipelineState> capture_pso = nil;
         if (tess.domain) {
             const Program capture{tess.capture, nullptr};
@@ -4411,15 +4893,17 @@ public:
         }
         id<MTLRenderPipelineState> depth_pso = nullptr;
         if (depth_program) {
+            bool depth_made = false;
             depth_pso = Pipeline(*depth_program, &layout, *depth_raster, color_target != nullptr,
-                                 depth_target != nullptr, topology);
+                                 depth_target != nullptr, topology, &depth_made);
             if (!depth_pso) depth_program = nullptr;
+            else if (depth_made) record(depth_program->ps, DepthPass::Depth, false);
         }
         SetPipeline(pso);
         BindConstants(0, vc_buffer_, vc_offset_);
         BindConstants(1, dc_buffer_, dc_offset_);
         for (int r = 0; r < 16; r++)
-            if ((a.regs >> r) & 1) BindVertexBuffer(layout.e[r].slot, vertices_.buffer, base[layout.e[r].slot]);
+            if ((a.regs >> r) & 1) BindVertexBuffer(layout.e[r].slot, vertices_.buffer, base[layout.e[r].slot], layout.e[r].stride);
         BindViews(*program, views, 6, samplers, 6);
         float blend[4];
         Color(SimpleState(s, kMBlendColor), blend);
@@ -4481,6 +4965,7 @@ public:
     }
     void Present(const Surface& front) override {
         RollWorldFog();
+        CheckWarmUp();
         Pool pool;
         if (!queue_) return;
         Begin();
