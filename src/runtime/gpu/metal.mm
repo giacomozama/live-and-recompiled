@@ -3416,26 +3416,18 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         im = std::move(next);
         return true;
     }
-    // app::Settings::metalfx_percent (XBE_MFX_OUT=<percent> overrides it): the temporal scaler and the interpolator
-    // work at this share of the window's size each way (their cost follows the pixels they make); the picture shown
-    // goes up to the window by FSR 1's EASU and RCAS as any smaller picture does, the HUD drawn again at their size
+    // MetalFX's output is the screen, as FSR 3's and DLSS's: the quality setting picks the render size under it
+    // (UpscalePercent). XBE_MFX_OUT=<percent> makes it that share of the screen instead, for measuring what the scaler
+    // and the interpolator cost by their pixels (the picture then stretched to the screen by EASU and RCAS)
     static float MfxOutScale() {
         static const char* e = diag::Env("XBE_MFX_OUT");
-        const float percent = e ? float(std::atof(e)) : float(app::MetalFxPercent());
-        return std::clamp(percent > 0 ? percent : 100.0f, 40.0f, 100.0f) / 100.0f;
+        return e ? std::clamp(float(std::atof(e)), 25.0f, 100.0f) / 100.0f : 1.0f;
     }
+    // the temporal scaler's output: the screen (a game picture larger than it, the picture's size: anti-aliased, the
+    // final pass bringing it down)
     bool MfxPlace(Image& picture, const Viewport& vp, uint32_t& out_w, uint32_t& out_h) {
-        // (a scaler only goes up: with the render size above the size setting its output is the render size, as a
-        // temporal anti-aliaser, and the picture shown comes down to the window by the final pass; returning false
-        // here left the scaler, and so frame generation, off)
-        out_w = RenderSize(vp.w * MfxOutScale());
-        out_h = RenderSize(vp.h * MfxOutScale());
-        // (a size at or under the render size would make the scaler an anti-aliaser only, with the picture then
-        // stretched by EASU as with no upscaler: it works at the window's size then, as the spatial scaler always does)
-        if (out_w <= picture.w || out_h <= picture.h) {
-            out_w = std::max(RenderSize(vp.w), picture.w);
-            out_h = std::max(RenderSize(vp.h), picture.h);
-        }
+        out_w = std::max(RenderSize(vp.w * MfxOutScale()), picture.w);
+        out_h = std::max(RenderSize(vp.h * MfxOutScale()), picture.h);
         return true;
     }
     // the frame's motion pass begins (on) or ends: the depth the 3D left, in the form the scaler reads, and a velocity
@@ -3730,10 +3722,28 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // upscaler setting says. The game draws once a frame meanwhile (Pictures)
     // a MetalFX scaler anti-aliases the picture itself (the temporal one by accumulating, and frame generation forces it
     // on), so neither MSAA nor SMAA is added under any MetalFX upscaler
+public:
+    // (public: targets.h and post_effects.h ask it from outside the class, where a private one read as missing)
     bool UpscalerOwnsAa() {
         const std::string& u = app::Get().upscaler;
         return u == "metalfx" || u == "metalfx_temporal" || MfxFgWanted();
     }
+    // the render size where MetalFX's temporal scaler runs (its upscaler, or MetalFX frame generation, which runs on
+    // it), as a share of the screen: the quality setting's, as FSR 3's (app::Settings::upscaler_quality: Native AA 1x,
+    // Quality 1.5x, Balanced 1.7x, Performance 2x, Ultra performance 3x; Custom upscaler_percent). 0 elsewhere: the
+    // render size setting. Settings only (not a capture or a minimised window), so the targets aren't remade by them
+    float UpscalePercent() const {
+        const app::Settings& set = app::Get();
+        const bool fg = set.frame_generator == "metalfx" && set.frame_generation == 2 && !mfx_fg_failed_ &&
+                        mfx_fg_supported_ != 0;
+        const bool temporal = set.upscaler == "metalfx_temporal" && PicturesWanted() == 1 && !mfx_t_failed_;
+        if (!fg && !temporal) return 0.0f;
+        if (set.upscaler_quality >= 5) return float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
+        constexpr float kRatios[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+        return 100.0f / kRatios[set.upscaler_quality];
+    }
+
+private:
     bool MfxFgWanted() {
         const app::Settings& set = app::Get();
         if (mfx_fg_failed_ || !queue_ || set.frame_generator != "metalfx" || set.frame_generation != 2 ||
@@ -5027,6 +5037,7 @@ public:
     void Present(const Surface& front) override {
         RollWorldFog();
         g_metalfx_aa.store(UpscalerOwnsAa(), std::memory_order_relaxed);
+        g_metalfx_quality.store(UpscalePercent() > 0.0f, std::memory_order_relaxed);
         CheckWarmUp();
         Pool pool;
         if (g_mem_report.exchange(false)) ReportMemory();

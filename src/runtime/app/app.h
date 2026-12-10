@@ -43,13 +43,11 @@ struct Settings {
     // a temporal upscaler over the frame's pictures, which then sets the render size itself: "off", "dlss" (an NVIDIA
     // RTX GPU, with the DLSS module beside the game) or "fsr3" (AMD FSR 3.1, any GPU the Vulkan renderer runs it on);
     // its quality, XbeDlssQuality (gpu/dlss.h), FSR 3.1's modes in the same order with native AA for DLAA, then 5
-    // Custom: the render size upscaler_percent % of the output's each way
+    // Custom: the render size upscaler_percent % of the output's each way. MetalFX's temporal scaler (the Metal renderer's
+    // "metalfx_temporal", and its frame generation) takes the same quality
     std::string upscaler{};
     uint32_t upscaler_quality{};
     uint32_t upscaler_percent{};
-    // MetalFX (Metal renderer): the size its temporal scaler and frame interpolator work at, a share of the window's each way
-    // (the picture then goes up to the window as any smaller one does); 100 the window's
-    uint32_t metalfx_percent{};
     // the Metal renderer's Retina default (MetalBackend::RetinaDefault) has been applied, once: a size picked after it stays
     bool retina_default_done{};
     // the network DLSS runs: 0 the one recommended for the GPU (gpu::DlssCnn), 1 the transformer, 2 the CNN
@@ -196,11 +194,6 @@ void ReadDisplayHdr();
 // and 1000
 uint32_t HdrPaperWhite();
 uint32_t HdrPeak();
-// MetalFX's size setting (metalfx_percent) kept at 0, Auto: the share of the window that makes its height 1440 pixels
-// (the scalers and the interpolator cost by their pixels; a Retina window is far past that), between the least and 100
-constexpr uint32_t kMetalFxMin = 40, kMetalFxAutoHeight = 1440;
-uint32_t MetalFxPercent();
-uint32_t MetalFxAutoPercent();
 constexpr uint32_t kPaperWhiteMin = 80, kPaperWhiteMax = 500, kPeakMin = 300, kPeakMax = 4000;
 // F11 and Alt+Enter: windowed, or back to the fullscreen or borderless it was in last; any thread
 void ToggleWindowed();

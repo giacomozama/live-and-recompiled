@@ -229,6 +229,9 @@ inline std::atomic<bool> g_metal{false};
 // a MetalFX upscaler or MetalFX frame generation anti-aliases the picture (MetalBackend::UpscalerOwnsAa): the menu greys
 // out MSAA and SMAA, which the renderer leaves off then. Set each frame
 inline std::atomic<bool> g_metalfx_aa{false};
+// MetalFX's temporal scaler sets the render size (MetalBackend::UpscalePercent): the menu shows the quality row, as
+// FSR 3's and DLSS's, in place of the render size slider
+inline std::atomic<bool> g_metalfx_quality{false};
 
 // the Vulkan renderer smooths baked lightmaps on the GPU (its lightmap smoother made, on a queue of its own): the
 // menu greys the setting out where it doesn't (D3D11, OpenGL, or a device with no queue to spare)

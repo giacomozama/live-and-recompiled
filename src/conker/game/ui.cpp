@@ -2913,6 +2913,22 @@ void Draw(double fps) {
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
                             Hint("hint_how_much_of_fsr_s", true);
                         }
+                    } else if (MetalRows() && !RendererPending() && gpu::g_metalfx_quality.load(std::memory_order_relaxed)) {
+                        // MetalFX's temporal scaler (its upscaler, or MetalFX frame generation, which runs on it):
+                        // the screen its output, the quality the render size under it, as FSR 3's
+                        int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
+                        if (Segmented("metalfx_quality", &quality,
+                                      {"native_aa", "quality", "balanced", "performance", "ultra_performance", "custom"}))
+                            s.upscaler_quality = uint32_t(quality);
+                        Hint("hint_how_many_pixels_metalfx_renders", quality != 5);
+                        if (quality == 5) {  // Custom: the render size's share, past the modes' too
+                            SettingSlider("render", &s.upscaler_percent);
+                            Hint("hint_the_size_the_game_is", true);
+                        }
+                        SettingSlider("fsr_sharpness", &s.fsr_sharpness);
+                        Hint("hint_how_strongly_the_upscaled_picture");
+                        SettingSlider("fur_sharpness", &s.fur_sharpness);
+                        Hint("hint_how_much_of_fsr_s", true);
                     } else {
                         // a Retina screen tops out at 100 % (RenderPercentMax), a larger size kept from before brought down
                         const uint32_t render_max = app::RenderPercentMax();
@@ -2920,10 +2936,6 @@ void Draw(double fps) {
                         Slider("render", &s.render_percent, uint32_t(app::SettingAt(&s.render_percent).min), render_max,
                                uint32_t(std::min<int64_t>(std::get<int64_t>(app::SettingAt(&s.render_percent).def.v), render_max)));
                         Hint("hint_the_size_the_game_is", pick != 1);
-                        if (pick == 4 || pick == 5) {  // MetalFX: the size its scalers work at
-                            DisplaySlider("metalfx_size", &s.metalfx_percent, app::kMetalFxMin, 100, app::MetalFxAutoPercent());
-                            Hint("hint_metalfx_size", true);
-                        }
                         if (pick == 1 || pick == 4 || pick == 5) {
                             SettingSlider("fsr_sharpness", &s.fsr_sharpness);
                             Hint("hint_how_strongly_the_upscaled_picture");

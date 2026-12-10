@@ -12,6 +12,7 @@
 //   CopyPixels(source, from, destination, to), the rectangles in guest pixels
 //   BeforeResize(), before targets are replaced
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -143,8 +144,12 @@ protected:
         Self& self = Backend();
         const auto [picture_w, picture_h] = Self::ViewportSize(self.PictureViewport());
         const auto& set = app::Get();
-        const uint32_t render_percent = app::RenderPercent();
-        const float percent = render_percent / 100.0f;
+        // a temporal upscaler's quality setting picks the render size under the screen (UpscalePercent, where the
+        // backend has one and it runs), else the render size setting
+        float upscale = 0.0f;
+        if constexpr (requires { self.UpscalePercent(); }) upscale = self.UpscalePercent();
+        const uint32_t render_percent = upscale > 0.0f ? uint32_t(std::lround(upscale)) : app::RenderPercent();
+        const float percent = upscale > 0.0f ? upscale / 100.0f : render_percent / 100.0f;
         const GuestExtent requested{self.RenderSize(picture_w * percent), self.RenderSize(picture_h * percent)};
         const uint32_t wanted = set.smaa || BackendOwnsAa(self) ? 1
                                 : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
