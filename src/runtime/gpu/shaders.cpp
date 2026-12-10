@@ -1501,7 +1501,9 @@ std::string TessCaptureHlsl(std::string vs, bool raw) {
     vs.replace(at + 5, 4, "corner");
     vs += kCornerStruct;
     vs += "RWStructuredBuffer<Corner> corners : register(u8);\n";
-    vs += F("float4 capture(%s, uint vid : SV_VertexID) : SV_Position {\n", raw ? "VRaw ri" : "VIn i");
+    // void: no output, so SPIRV-Cross writes a vertex function returning void, which a pipeline without rasterization
+    // takes (a float4 position from one left Metal without the capture's pipeline, and the water undrawn)
+    vs += F("void capture(%s, uint vid : SV_VertexID) {\n", raw ? "VRaw ri" : "VIn i");
     vs += F("    VOut o = corner(%s);\n", raw ? "ri" : "i");
     vs += R"(    Corner c;
     c.pos = o.pos; c.d0 = o.d0; c.d1 = o.d1; c.b0 = o.b0; c.b1 = o.b1;
@@ -1509,7 +1511,6 @@ std::string TessCaptureHlsl(std::string vs, bool raw) {
     c.fp = float4(o.fogamt, o.psize, 0, 0);
     c.x0 = o.x0; c.x1 = o.x1;
     corners[vid] = c;
-    return float4(0, 0, 0, 1);
 }
 )";
     return vs;
