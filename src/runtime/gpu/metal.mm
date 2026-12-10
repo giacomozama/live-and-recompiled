@@ -3070,9 +3070,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         return std::clamp(percent > 0 ? percent : 100.0f, 40.0f, 100.0f) / 100.0f;
     }
     bool MfxPlace(Image& picture, const Viewport& vp, uint32_t& out_w, uint32_t& out_h) {
-        out_w = RenderSize(vp.w * MfxOutScale());
-        out_h = RenderSize(vp.h * MfxOutScale());
-        return picture.w <= out_w && picture.h <= out_h;
+        // (a scaler only goes up: with the render size above the size setting its output is the render size, as a
+        // temporal anti-aliaser, and the picture shown comes down to the window by the final pass; returning false
+        // here left the scaler, and so frame generation, off)
+        out_w = std::max(RenderSize(vp.w * MfxOutScale()), picture.w);
+        out_h = std::max(RenderSize(vp.h * MfxOutScale()), picture.h);
+        return true;
     }
     // the frame's motion pass begins (on) or ends: the depth the 3D left, in the form the scaler reads, and a velocity
     // target cleared (what no draw covers stood still)
