@@ -117,6 +117,9 @@ struct Image {
     uint32_t w = 0, h = 0, data = 0;
     uint32_t samples = 1;
     std::unique_ptr<Image> ms;
+    // a target's multisampled copy (ms): the target's own texture, which each of its colour passes resolves into as
+    // it ends (MetalBackend::EndEncoderNow)
+    id<MTLTexture> resolve = nil;
     Newest newest = Newest::Both;
     GuestExtent guest{};  // Xbox dimensions, independent of the allocated texture
     uint64_t epoch = 0, signature = 0, frame = 0, palette_hash = 0;
@@ -662,6 +665,17 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     }
     id<MTLRenderCommandEncoder> enc_ = nil;
     __unsafe_unretained id<MTLTexture> enc_color_ = nil, enc_depth_ = nil;
+    // a multisampled colour target's own texture, resolved into as its pass ends (Image::resolve): the pass's, the
+    // wanted one's
+    __unsafe_unretained id<MTLTexture> enc_resolve_ = nil, want_resolve_ = nil;
+    // the multisampled colour textures whose last pass resolved them, and into what: nothing drawn into them since,
+    // so a resolve asked for (ResolveTexture) is already made. Held, so their addresses stay theirs
+    struct Resolved {
+        id<MTLTexture> ms = nil, into = nil;
+    };
+    std::unordered_map<void*, Resolved> resolved_;
+    // XBE_PERF: multisampled colour passes, those that loaded the samples, resolves made as a pass ended and alone
+    uint32_t perf_ms_passes_ = 0, perf_ms_loads_ = 0, perf_resolves_folded_ = 0, perf_resolves_alone_ = 0;
     // the targets the next draw is into, and what is to be cleared as their pass begins
     __unsafe_unretained id<MTLTexture> want_color_ = nil, want_depth_ = nil;
     bool clear_color_ = false, clear_z_ = false, clear_stencil_ = false;
@@ -797,9 +811,9 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     std::mutex shader_cache_lock_;  // shader_cache_ and its file: the warm-up's threads compile too
     // The warm-up (StartWarmUp): the stages and pipelines shaders.rec, the shipped records (app::GameInfo::base_shaders)
     // and the disc's (gpu/shader_gen.h) name, made on threads under the title's while it boots, taken by CachedStage
-    // and Pipeline as a draw first needs them. Their pipelines are looked up in archive_ (MTLBinaryArchive,
-    // metal-pipelines.bin in app::CacheDir), and those it lacked added after, one at a time (no word that adding is
-    // safe from several threads), so a later run's are the GPU's code read back, nothing compiled
+    // and Pipeline as a draw first needs them. Their pipelines are looked up in archives_ (MTLBinaryArchive,
+    // metal-pipelines-N.bin in app::CacheDir), and those they lacked put in new ones after, one at a time (no word
+    // that adding is safe from several threads), so a later run's are the GPU's code read back, nothing compiled
     struct Warm {
         std::mutex lock;
         std::unordered_map<uint64_t, Stage> stages;                     // by SourceHash
@@ -817,7 +831,12 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     // VertexEntry, PixelKey and PipelineEntry: either renderer warms up from the other's), and each stage's record id
     shader_record::Recorder record_;
     std::unordered_map<const Stage*, uint64_t> record_ids_;
-    id<MTLBinaryArchive> archive_ = nil;
+    // the archive files read back, only ever looked in: an archive that was read or written once and then added to
+    // crashed in serializeToURL (macOS 15, MTLMetalScriptBuilder) or failed to write, so pipelines missing from them
+    // go to new ones, each written once (FillArchive)
+    NSArray<id<MTLBinaryArchive>>* archives_ = nil;
+    bool archives_open_ = false;
+    static constexpr size_t kArchivePipelines = 1024, kArchiveFiles = 32;
     // Metal 3 on macOS 14: a vertex stream's stride set as it is bound (MTLBufferLayoutStrideDynamic), not part of the
     // pipeline, as on Vulkan: records keep no strides, so the warm-up makes only such pipelines
     bool dyn_stride_ = false;
@@ -1128,9 +1147,16 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             [enc_ setStencilStoreAction:action];
             u.dropped = drop;
         }
+        if (enc_resolve_) {
+            // kept, as later passes may load it, and resolved: the target is then the samples' as they are now
+            [enc_ setColorStoreAction:MTLStoreActionStoreAndMultisampleResolve atIndex:0];
+            if (resolved_.size() >= 256) resolved_.clear();
+            resolved_[(__bridge void*)enc_color_] = Resolved{enc_color_, enc_resolve_};
+        }
         [enc_ endEncoding];
         enc_ = nil;
         enc_color_ = enc_depth_ = nil;
+        enc_resolve_ = nil;
     }
     // the command buffer to the GPU, shown on drawable if there is one
     void Commit(id<CAMetalDrawable> drawable = nil) {
@@ -1212,6 +1238,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // ---- passes: what the next draw is drawn into
     void SetTargets(const Image* color, const Image* depth) {
         id<MTLTexture> c = color ? color->tex : nil;
+        want_resolve_ = color && !color->depth && color->samples > 1 ? color->resolve : nil;
         id<MTLTexture> d = depth ? depth->tex : nil;
         // clears waiting belong to the targets they were asked for: made before others are wanted
         if ((clear_color_ || clear_z_ || clear_stencil_) && (c != want_color_ || d != want_depth_)) Encoder();
@@ -1235,6 +1262,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 c.clearColor = MTLClearColorMake(clear_rgba_[0], clear_rgba_[1], clear_rgba_[2], clear_rgba_[3]);
             } else {
                 c.loadAction = overwrites ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            }
+            resolved_.erase((__bridge void*)want_color_);  // drawn again: its resolve is to be made anew
+            if (want_resolve_) {
+                // multisampled: resolved into its target as the pass ends (EndEncoderNow), no pass of its own
+                c.resolveTexture = want_resolve_;
+                c.storeAction = MTLStoreActionUnknown;
+                perf_ms_passes_++;
+                if (c.loadAction == MTLLoadActionLoad) perf_ms_loads_++;
             }
         }
         if (want_depth_) {
@@ -1279,6 +1314,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         enc_ = [Cmd() renderCommandEncoderWithDescriptor:pass];
         enc_color_ = want_color_;
         enc_depth_ = want_depth_;
+        enc_resolve_ = want_color_ ? want_resolve_ : nil;
         id<MTLTexture> first = want_color_ ? want_color_ : want_depth_;
         enc_w_ = first ? uint32_t(first.width) : 0;
         enc_h_ = first ? uint32_t(first.height) : 0;
@@ -1979,6 +2015,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     void CopyRegion(const Image& source, const Rect& from, const Image& destination, const Rect& to) {
         if (source.depth) MarkDepthRead(source.tex);
         EndEncoder();
+        resolved_.erase((__bridge void*)destination.tex);
         id<MTLBlitCommandEncoder> blit = [Cmd() blitCommandEncoder];
         [blit copyFromTexture:source.tex
                   sourceSlice:0
@@ -1995,6 +2032,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     void CopyWhole(const Image& source, const Image& destination) {
         if (source.depth) MarkDepthRead(source.tex);
         EndEncoder();
+        resolved_.erase((__bridge void*)destination.tex);
         id<MTLBlitCommandEncoder> blit = [Cmd() blitCommandEncoder];
         [blit copyFromTexture:source.tex toTexture:destination.tex];
         [blit endEncoding];
@@ -2232,6 +2270,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             return false;
         if (source.depth) MarkDepthRead(source.tex);
         EndEncoder();
+        if (!source.depth) {
+            const auto r = resolved_.find((__bridge void*)source.tex);
+            if (r != resolved_.end() && r->second.into == destination.tex) {
+                perf_resolves_folded_++;
+                return true;
+            }
+            perf_resolves_alone_++;
+        }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         if (source.depth) {
             MTLRenderPassDepthAttachmentDescriptor* d = pass.depthAttachment;
@@ -4082,57 +4128,100 @@ public:
         warm_.stop = true;
         if (warm_.thread.joinable()) warm_.thread.join();
     }
-    // metal-pipelines.bin read back, or a new archive when there is none or it can't be read (another macOS, say)
-    void OpenArchive() {
-        if (archive_) return;
-        const std::filesystem::path path = app::CacheDir() / "metal-pipelines.bin";
-        MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+    // the archive files: metal-pipelines-N.bin, N counting up from 1
+    static std::vector<std::pair<uint32_t, std::filesystem::path>> ArchiveFiles() {
+        std::vector<std::pair<uint32_t, std::filesystem::path>> files;
         std::error_code ec;
-        const bool exists = std::filesystem::exists(path, ec);
-        NSError* error = nil;
-        if (exists) {
-            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.string().c_str()]];
-            archive_ = [device_ newBinaryArchiveWithDescriptor:ad error:&error];
-            if (!archive_)
-                LOGR("metal: pipeline archive not read (%s), starting a new one",
-                     error ? error.localizedDescription.UTF8String : "?");
+        for (const auto& f : std::filesystem::directory_iterator(app::CacheDir(), ec)) {
+            const std::string name = f.path().filename().string();
+            unsigned n = 0;
+            char tail[8] = {};
+            if (std::sscanf(name.c_str(), "metal-pipelines-%u.%7s", &n, tail) == 2 && std::string(tail) == "bin")
+                files.emplace_back(n, f.path());
         }
-        if (!archive_) {
-            ad.url = nil;
-            archive_ = [device_ newBinaryArchiveWithDescriptor:ad error:&error];
-            if (!archive_)
-                LOGR("metal: no pipeline archive (%s)", error ? error.localizedDescription.UTF8String : "?");
-        }
+        std::sort(files.begin(), files.end());
+        return files;
     }
-    // the pipelines the archive lacked added to it, one at a time, and the file replaced (written beside, renamed over)
+    // the archive files read back; ones that can't be (another macOS, say) are removed, and all of them once there are
+    // kArchiveFiles (the settings changed often: a new set from what is drawn now)
+    void OpenArchives() {
+        if (std::exchange(archives_open_, true)) return;
+        std::error_code ec;
+        std::filesystem::remove(app::CacheDir() / "metal-pipelines.bin", ec);  // the single archive of before
+        auto files = ArchiveFiles();
+        if (files.size() >= kArchiveFiles) {
+            for (const auto& [n, path] : files) std::filesystem::remove(path, ec);
+            LOGR("metal: %zu pipeline archives, removed to start anew", files.size());
+            files.clear();
+        }
+        NSMutableArray<id<MTLBinaryArchive>>* list = [NSMutableArray array];
+        for (const auto& [n, path] : files) {
+            MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
+            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.string().c_str()]];
+            NSError* error = nil;
+            id<MTLBinaryArchive> a = [device_ newBinaryArchiveWithDescriptor:ad error:&error];
+            if (a) {
+                [list addObject:a];
+            } else {
+                LOGR("metal: pipeline archive %s not read (%s), removed", path.filename().string().c_str(),
+                     error ? error.localizedDescription.UTF8String : "?");
+                std::filesystem::remove(path, ec);
+            }
+        }
+        archives_ = list.count ? [list copy] : nil;
+    }
+    // the pipelines the archives lacked, put in new ones of kArchivePipelines at most, one at a time, each written once
+    // (written beside, renamed over)
     void FillArchive(std::vector<MTLRenderPipelineDescriptor*>& misses) {
-        if (!archive_ || misses.empty() || app::Instance() > 1) return;
+        if (misses.empty() || app::Instance() > 1) return;
         const auto t = std::chrono::steady_clock::now();
-        size_t added = 0;
-        for (MTLRenderPipelineDescriptor* d : misses) {
-            if (warm_.stop) break;
+        const auto files = ArchiveFiles();
+        uint32_t next = files.empty() ? 1 : files.back().first + 1;
+        size_t added = 0, written = 0, archives = 0;
+        std::string why;
+        for (size_t at = 0; at < misses.size() && !warm_.stop; at += kArchivePipelines) {
             @autoreleasepool {
-                d.binaryArchives = nil;
                 NSError* error = nil;
-                if ([archive_ addRenderPipelineFunctionsWithDescriptor:d error:&error]) added++;
-                else MLOG(4, "metal: pipeline not archived: %s", error ? error.localizedDescription.UTF8String : "?");
+                id<MTLBinaryArchive> archive = [device_ newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new]
+                                                                                 error:&error];
+                if (!archive) {
+                    why = std::string(", no archive: ") + (error ? error.localizedDescription.UTF8String : "?");
+                    break;
+                }
+                size_t in = 0;
+                for (size_t i = at; i < std::min(at + kArchivePipelines, misses.size()) && !warm_.stop; i++) {
+                    MTLRenderPipelineDescriptor* d = misses[i];
+                    d.binaryArchives = nil;
+                    error = nil;
+                    if ([archive addRenderPipelineFunctionsWithDescriptor:d error:&error]) in++;
+                    else MLOG(4, "metal: pipeline not archived: %s", error ? error.localizedDescription.UTF8String : "?");
+                }
+                added += in;
+                if (!in || warm_.stop) continue;
+                const std::filesystem::path path = app::CacheDir() / ("metal-pipelines-" + std::to_string(next) + ".bin");
+                std::filesystem::path fresh = path;
+                fresh += ".new";
+                std::error_code ec;
+                error = nil;
+                if ([archive serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:fresh.string().c_str()]]
+                                      error:&error]) {
+                    std::filesystem::rename(fresh, path, ec);
+                    if (!ec) {
+                        written += in;
+                        archives++;
+                        next++;
+                        continue;
+                    }
+                    why = ", not written: " + ec.message();
+                } else {
+                    why = std::string(", not written: ") + (error ? error.localizedDescription.UTF8String : "?");
+                }
+                std::filesystem::remove(fresh, ec);
             }
         }
         misses.clear();
-        if (!added) return;
-        const std::filesystem::path path = app::CacheDir() / "metal-pipelines.bin";
-        std::filesystem::path fresh = path;
-        fresh += ".new";
-        NSError* error = nil;
-        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:fresh.string().c_str()]];
-        std::error_code ec;
-        if ([archive_ serializeToURL:url error:&error]) {
-            std::filesystem::rename(fresh, path, ec);
-        } else {
-            std::filesystem::remove(fresh, ec);
-        }
-        LOGR("metal: %zu pipelines added to the archive in %.0f ms%s", added, SinceMs(t),
-             error || ec ? ", not written" : "");
+        LOGR("metal: %zu pipelines archived, %zu written in %zu new archives, in %.0f ms%s", added, written, archives,
+             SinceMs(t), why.c_str());
     }
     void WarmUp(std::vector<shader_record::Entry> entries, shader_record::Programs programs,
                 shader_gen::Context ctx) {
@@ -4140,7 +4229,7 @@ public:
             ~Done() { shader_record::SetWork(shader_record::Work::None); }
         } done;
         @autoreleasepool {
-            OpenArchive();
+            OpenArchives();
         }
         shader_record::AddDiscPrograms(programs);  // the recorded vertex programs this machine hasn't run yet
         // the disc's records beside the recorded ones: kept from a run before, or made after those are (a first run)
@@ -4284,7 +4373,8 @@ public:
         }
         std::atomic<size_t> n{0}, hits{0};
         std::mutex miss_lock;
-        id<MTLBinaryArchive> archive = archive_;
+        NSArray<id<MTLBinaryArchive>>* archives = archives_;
+        const bool archiving = app::Instance() <= 1;
         ParallelFor(list.size(), warm_.stop, [&](size_t i) {
             WarmTick tick;
             const shader_record::Entry& e = *list[i];
@@ -4329,8 +4419,8 @@ public:
                                                                     k.has_ds != 0, topology, samples, kColorFormat);
                 NSError* error = nil;
                 id<MTLRenderPipelineState> pso = nil;
-                if (archive) {
-                    d.binaryArchives = @[ archive ];
+                if (archives) {
+                    d.binaryArchives = archives;
                     pso = [device_ newRenderPipelineStateWithDescriptor:d
                                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                              reflection:nil
@@ -4345,7 +4435,8 @@ public:
                         MLOG(16, "metal: warm-up pipeline: %s", error ? error.localizedDescription.UTF8String : "?");
                         return;
                     }
-                    if (archive) {
+                    if (archiving) {
+                        d.binaryArchives = nil;
                         std::lock_guard<std::mutex> lock(miss_lock);
                         misses.push_back(d);
                     }
@@ -4988,6 +5079,7 @@ public:
     }
     void Present(const Surface& front) override {
         RollWorldFog();
+        g_metalfx_aa.store(UpscalerOwnsAa(), std::memory_order_relaxed);
         CheckWarmUp();
         Pool pool;
         if (!queue_) return;
@@ -5067,6 +5159,11 @@ public:
                      "megapixels in all",
                      double(gpu_ns_->exchange(0)) / 1e6 / n, perf_commands_ / n, perf_passes_ / n,
                      double(perf_pixels_) / 1e6 / n);
+                if (perf_ms_passes_ || perf_resolves_alone_)
+                    LOGR("metal msaa: %.1f multisampled colour passes a frame, %.1f of them loading the samples; "
+                         "%.1f resolves made as a pass ended, %.1f alone",
+                         perf_ms_passes_ / n, perf_ms_loads_ / n, perf_resolves_folded_ / n, perf_resolves_alone_ / n);
+                perf_ms_passes_ = perf_ms_loads_ = perf_resolves_folded_ = perf_resolves_alone_ = 0;
                 perf_commands_ = perf_passes_ = 0;
                 perf_pixels_ = 0;
                 if (pass_samples_) LogPassTimes(n);

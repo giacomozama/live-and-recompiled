@@ -226,6 +226,9 @@ inline std::atomic<bool> g_d3d11{false};
 inline std::atomic<bool> g_opengl{false};
 // the Metal renderer draws (g_opengl is set with it, for the menu's greying)
 inline std::atomic<bool> g_metal{false};
+// a MetalFX upscaler or MetalFX frame generation anti-aliases the picture (MetalBackend::UpscalerOwnsAa): the menu greys
+// out MSAA and SMAA, which the renderer leaves off then. Set each frame
+inline std::atomic<bool> g_metalfx_aa{false};
 
 // the Vulkan renderer smooths baked lightmaps on the GPU (its lightmap smoother made, on a queue of its own): the
 // menu greys the setting out where it doesn't (D3D11, OpenGL, or a device with no queue to spare)

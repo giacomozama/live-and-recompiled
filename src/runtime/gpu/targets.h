@@ -59,6 +59,8 @@ protected:
         ms->data = image.data;
         ms->samples = samples;
         if (!Backend().CreateTargetImage(*ms)) return false;
+        // a backend that resolves as the multisampled copy's pass ends (Metal) keeps what it resolves into
+        if constexpr (requires { ms->resolve = image.tex; }) ms->resolve = image.tex;
         image.ms = std::move(ms);
         image.newest = Image::Newest::Single;
         return true;

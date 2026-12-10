@@ -2870,7 +2870,8 @@ void Draw(double fps) {
                     constexpr uint32_t kAa[] = {0, 1, 2, 4, 8};  // 0 off, 1 SMAA, else MSAA samples
                     // DLSS anti-aliases the picture itself: the choice is kept for when it is off
                     int aa = s.smaa ? 1 : s.msaa >= 8 ? 4 : s.msaa >= 4 ? 3 : s.msaa >= 2 ? 2 : 0;
-                    ImGui::BeginDisabled(dlss || fsr3_runs);
+                    const bool metalfx_aa = gpu::g_metalfx_aa.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(dlss || fsr3_runs || metalfx_aa);
                     if (Segmented("anti_aliasing", &aa, {"off", "SMAA", "MSAA 2x", "MSAA 4x", "MSAA 8x"})) {
                         s.smaa = aa == 1;
                         s.msaa = aa >= 2 ? kAa[aa] : 1;
@@ -2878,6 +2879,7 @@ void Draw(double fps) {
                     ImGui::EndDisabled();
                     Hint(fsr3_runs ? "hint_fsr_3_anti_aliases_the_picture"
                          : dlss    ? "hint_dlss_anti_aliases_the_picture"
+                         : metalfx_aa ? "hint_metalfx_anti_aliases_the_picture"
                                    : "hint_smooths_jagged_edges_smaa_is",
                          true);
                 }
