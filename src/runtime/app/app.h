@@ -50,6 +50,8 @@ struct Settings {
     // MetalFX (Metal renderer): the size its temporal scaler and frame interpolator work at, a share of the window's each way
     // (the picture then goes up to the window as any smaller one does); 100 the window's
     uint32_t metalfx_percent{};
+    // the Metal renderer's Retina default (MetalBackend::RetinaDefault) has been applied, once: a size picked after it stays
+    bool retina_default_done{};
     // the network DLSS runs: 0 the one recommended for the GPU (gpu::DlssCnn), 1 the transformer, 2 the CNN
     uint32_t dlss_network{};
     // RCAS (FSR 1's sharpening) over DLSS's or FSR 3.1's picture, in % (0 off); fsr_sharpness is FSR 1's own
@@ -310,6 +312,8 @@ void* MetalLayer();
 // null for the system's loader
 void* VulkanLoaderProc();
 void PixelSize(uint32_t& w, uint32_t& h);
+// the window's pixels a point each way: 2 on a Retina screen (macOS), 1 on most others; 0 with no window
+float PixelDensity();
 void UiNewFrame();
 // any thread, before handing the window over to a relaunched instance (kernel::Relaunch): losing the focus to it no
 // longer minimizes an exclusive fullscreen window, which would give the desktop's mode back for the new one's start

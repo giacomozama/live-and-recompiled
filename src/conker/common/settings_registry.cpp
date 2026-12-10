@@ -80,6 +80,7 @@ std::span<const app::Setting> Registry() {
         Setting{"upscaler_quality", &s.upscaler_quality, 1, kNo}.Range(0, 5),
         Setting{"upscaler_percent", &s.upscaler_percent, 33, kNo}.Range(10, 100),
         Setting{"metalfx_percent", &s.metalfx_percent, 0, kNo}.Range(app::kMetalFxMin, 100).OrZero(),
+        {"retina_default_done", &s.retina_default_done, false, kNo},
         Setting{"dlss_network", &s.dlss_network, 0, kNo}.Range(0, 2),
         Setting{"dlss_sharpness", &s.dlss_sharpness, 0, kNo}.Range(0, 100),
         {"fsr", &s.fsr, false, {false, false, true, true}},

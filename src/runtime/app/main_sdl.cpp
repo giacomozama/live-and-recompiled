@@ -922,6 +922,8 @@ void PixelSize(uint32_t& w, uint32_t& h) {
     h = uint32_t(std::max(ph, 0));
 }
 
+float PixelDensity() { return g_window ? SDL_GetWindowPixelDensity(g_window) : 0.0f; }
+
 void UiNewFrame() {
     ImGui_ImplSDL3_NewFrame();
     // the backend, opening no pads of its own (Manual), says there are none: ImGui would drop the pad keys the menu

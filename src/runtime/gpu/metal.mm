@@ -3118,6 +3118,28 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             it = reports_.erase(it);
         }
     }
+    // A Retina screen (2 pixels a point or more) has 4 to 5 times the pixels of the 1080p the game is mostly drawn at
+    // elsewhere, which the default render size (the whole window) all draws. The first time the Metal renderer starts on
+    // one with the upscaling settings still at their defaults (100 %, no upscaler or FSR 1.0), the render size goes to
+    // kRetinaPercent and MetalFX's spatial scaler brings the picture to the window. Once only (retina_default_done), so
+    // a size picked later stays; not on a first launch's welcome screen, whose preset sets the size again (the next
+    // launch does it then), nor on a screen of 1 pixel a point (a later start on a Retina one still does it)
+    static constexpr uint32_t kRetinaPercent = 67;
+    void RetinaDefault() {
+        app::Settings& s = app::Get();
+        if (s.retina_default_done || (app::FirstRun() && app::kGame.welcome)) return;
+        const float density = app::PixelDensity();
+        if (density < 1.5f) return;
+        s.retina_default_done = true;
+        if (s.render_percent == 100 && s.upscaler == "off") {
+            s.render_percent = kRetinaPercent;
+            s.upscaler = "metalfx";
+            s.fsr = false;
+            LOGR("metal: Retina screen (%.1f pixels a point): render size %u %%, MetalFX upscaling, as a default",
+                 density, kRetinaPercent);
+        }
+        app::SaveChanged();
+    }
     bool Resize() {
         uint32_t w = 0, h = 0;
         app::PixelSize(w, h);
@@ -4454,6 +4476,7 @@ public:
             ui_ = ImGui_ImplMetal_Init(device_);
         }
         if (!ui_ || !Resize()) return false;
+        RetinaDefault();
         ApplyRenderScale();
         StartWarmUp();
         return true;
