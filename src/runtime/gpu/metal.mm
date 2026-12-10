@@ -23,6 +23,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <SDL3/SDL.h>
+#include <objc/runtime.h>
 
 #include <algorithm>
 #include <atomic>
@@ -71,6 +72,290 @@
 // the thread's autorelease pool: the render thread has no run loop to drain what Metal's calls hand back
 extern "C" void* objc_autoreleasePoolPush(void);
 extern "C" void objc_autoreleasePoolPop(void*);
+
+// XBE_PERF: what MetalFX's scaler and frame interpolator encode, seen through a stand-in for the command buffer handed
+// to them (MfxProbe): each encoder they make, its GPU time (timestamps at its start and end, in a sample buffer of its
+// own), the gap before it, its dispatches (pipeline, grid, threads) and draws, the sizes of the textures it binds, and
+// the command buffer's other calls (event waits and the like). The interpolator's compute encoder is cut into one
+// encoder a dispatch (what was bound set again on each, fences keeping them in order), so each dispatch has its time,
+// named by MetalFX's debug groups. A few frames, once; XBE_MFX_PROBE=0: none
+namespace mfxprobe {
+struct Pass {
+    std::string kind, group;
+    NSUInteger sample = NSUIntegerMax;
+    uint32_t dispatches = 0, draws = 0;
+    double threads = 0;
+    std::vector<std::pair<std::string, uint32_t>> grids;  // "P<n> grid tg" and how many times
+    std::vector<std::string> textures;
+    std::vector<std::pair<std::string, uint32_t>> other;
+};
+struct Log {
+    std::string name;
+    unsigned long long frame = 0;
+    std::vector<Pass> passes;
+    std::vector<std::pair<std::string, uint32_t>> calls;
+    std::vector<const void*> pipes;
+    id<MTLCounterSampleBuffer> samples = nil;
+    NSUInteger next = 0, capacity = 0;
+    NSMutableArray* keep = [NSMutableArray array];
+    static void Count(std::vector<std::pair<std::string, uint32_t>>& v, const std::string& key) {
+        for (auto& [k, n] : v)
+            if (k == key) {
+                n++;
+                return;
+            }
+        if (v.size() < 24) v.emplace_back(key, 1);
+    }
+    NSUInteger Take() {
+        if (!samples || next + 2 > capacity) return NSUIntegerMax;
+        const NSUInteger i = next;
+        next += 2;
+        return i;
+    }
+    std::string Pipe(id p) {
+        const void* key = (__bridge const void*)p;
+        size_t i = 0;
+        while (i < pipes.size() && pipes[i] != key) i++;
+        if (i == pipes.size()) pipes.push_back(key);
+        NSString* label = [p respondsToSelector:@selector(label)] ? [p label] : nil;
+        return "P" + std::to_string(i) + (label.length ? std::string("(") + label.UTF8String + ")" : std::string());
+    }
+};
+}  // namespace mfxprobe
+
+@interface XbeMfxEncProbe : NSProxy {
+@public
+    id target_;
+    std::shared_ptr<mfxprobe::Log> log_;
+    size_t pass_;
+    std::string pipe_;
+    // cutting a compute encoder at each dispatch: the command buffer, the dispatch type, what was bound (calls kept to
+    // set again; setBytes' bytes copied), the fence between the pieces, the debug groups open
+    bool split_;
+    id<MTLCommandBuffer> cmd_;
+    MTLDispatchType type_;
+    NSMutableArray* state_;
+    std::vector<std::pair<NSData*, NSUInteger>> bytes_;  // setBytes: index -> bytes (latest wins)
+    id<MTLFence> fence_;
+    std::vector<std::string> groups_;
+    uint32_t dispatch_;
+}
+@end
+@implementation XbeMfxEncProbe
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)s {
+    return [target_ methodSignatureForSelector:s];
+}
+- (BOOL)respondsToSelector:(SEL)s {
+    return [target_ respondsToSelector:s];
+}
+- (BOOL)conformsToProtocol:(Protocol*)p {
+    return [target_ conformsToProtocol:p];
+}
+- (std::string)groupName {
+    std::string g;
+    for (const auto& n : groups_) g += (g.empty() ? "" : "/") + n;
+    return g;
+}
+// the next piece: the one before ended after it updates the fence, a new encoder (its own timestamps) waits for it,
+// with all bound before set again and the debug groups opened again
+- (void)cut {
+    for (size_t i = 0; i < groups_.size(); i++) [target_ popDebugGroup];
+    [target_ updateFence:fence_];
+    [target_ endEncoding];
+    MTLComputePassDescriptor* d = [MTLComputePassDescriptor computePassDescriptor];
+    d.dispatchType = type_;
+    const NSUInteger i = log_->Take();
+    if (i != NSUIntegerMax) {
+        d.sampleBufferAttachments[0].sampleBuffer = log_->samples;
+        d.sampleBufferAttachments[0].startOfEncoderSampleIndex = i;
+        d.sampleBufferAttachments[0].endOfEncoderSampleIndex = i + 1;
+    }
+    target_ = [cmd_ computeCommandEncoderWithDescriptor:d];
+    [target_ waitForFence:fence_];
+    for (NSInvocation* inv in state_) [inv invokeWithTarget:target_];
+    for (const auto& [data, index] : bytes_) [target_ setBytes:data.bytes length:data.length atIndex:index];
+    for (const auto& n : groups_) [target_ pushDebugGroup:@(n.c_str())];
+    mfxprobe::Pass pass;
+    pass.kind = "dispatch";
+    pass.sample = i;
+    log_->passes.push_back(pass);
+    pass_ = log_->passes.size() - 1;
+}
+- (void)forwardInvocation:(NSInvocation*)inv {
+    const SEL s = inv.selector;
+    const char* name = sel_getName(s);
+    const bool dispatch = s == @selector(dispatchThreadgroups:threadsPerThreadgroup:) ||
+                          s == @selector(dispatchThreads:threadsPerThreadgroup:);
+    if (split_ && dispatch && dispatch_++ > 0) [self cut];
+    mfxprobe::Pass& p = log_->passes[pass_];
+    if (dispatch) p.group = [self groupName];
+    if (s == @selector(pushDebugGroup:)) {
+        __unsafe_unretained NSString* g = nil;
+        [inv getArgument:&g atIndex:2];
+        groups_.emplace_back(g.UTF8String ? g.UTF8String : "?");
+        mfxprobe::Log::Count(p.other, "group " + groups_.back());
+    } else if (s == @selector(popDebugGroup)) {
+        if (!groups_.empty()) groups_.pop_back();
+    } else if (s == @selector(setComputePipelineState:)) {
+        __unsafe_unretained id pso = nil;
+        [inv getArgument:&pso atIndex:2];
+        pipe_ = log_->Pipe(pso);
+    } else if (dispatch) {
+        MTLSize a{}, b{};
+        [inv getArgument:&a atIndex:2];
+        [inv getArgument:&b atIndex:3];
+        const bool groups = s == @selector(dispatchThreadgroups:threadsPerThreadgroup:);
+        p.dispatches++;
+        p.threads += groups ? double(a.width * a.height * a.depth) * double(b.width * b.height * b.depth)
+                            : double(a.width * a.height * a.depth);
+        char key[160];
+        std::snprintf(key, sizeof(key), "%s %s %lux%lux%lu tg %lux%lux%lu", pipe_.c_str(), groups ? "groups" : "threads",
+                      (unsigned long)a.width, (unsigned long)a.height, (unsigned long)a.depth, (unsigned long)b.width,
+                      (unsigned long)b.height, (unsigned long)b.depth);
+        mfxprobe::Log::Count(p.grids, key);
+    } else if (!std::strncmp(name, "draw", 4)) {
+        p.draws++;
+        mfxprobe::Log::Count(p.other, name);
+    } else if (s == @selector(setTexture:atIndex:)) {
+        __unsafe_unretained id<MTLTexture> t = nil;
+        [inv getArgument:&t atIndex:2];
+        if (t) {
+            char key[64];
+            std::snprintf(key, sizeof(key), "%lux%lu f%lu", (unsigned long)t.width, (unsigned long)t.height,
+                          (unsigned long)t.pixelFormat);
+            if (std::find(p.textures.begin(), p.textures.end(), key) == p.textures.end() && p.textures.size() < 16)
+                p.textures.emplace_back(key);
+        }
+    } else if (s != @selector(endEncoding) && std::strncmp(name, "set", 3)) {
+        mfxprobe::Log::Count(p.other, name);
+    }
+    // what stays bound, kept to be set again on the next piece
+    if (split_) {
+        if (s == @selector(setBytes:length:atIndex:)) {
+            const void* data = nullptr;
+            NSUInteger length = 0, index = 0;
+            [inv getArgument:&data atIndex:2];
+            [inv getArgument:&length atIndex:3];
+            [inv getArgument:&index atIndex:4];
+            NSData* copy = [NSData dataWithBytes:data length:length];
+            bool found = false;
+            for (auto& [d, i] : bytes_)
+                if (i == index) {
+                    d = copy;
+                    found = true;
+                }
+            if (!found) bytes_.emplace_back(copy, index);
+        } else if (!std::strncmp(name, "set", 3) || !std::strncmp(name, "useResource", 11) ||
+                   !std::strncmp(name, "useHeap", 7)) {
+            [inv retainArguments];
+            [state_ addObject:inv];
+        }
+    }
+    [inv invokeWithTarget:target_];
+}
+@end
+
+@interface XbeMfxCmdProbe : NSProxy {
+@public
+    id<MTLCommandBuffer> target_;
+    std::shared_ptr<mfxprobe::Log> log_;
+}
+@end
+@implementation XbeMfxCmdProbe
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)s {
+    return [(id)target_ methodSignatureForSelector:s];
+}
+- (BOOL)respondsToSelector:(SEL)s {
+    return [(id)target_ respondsToSelector:s];
+}
+- (BOOL)conformsToProtocol:(Protocol*)p {
+    return [(id)target_ conformsToProtocol:p];
+}
+- (id)wrap:(id)enc kind:(const char*)kind sample:(NSUInteger)sample split:(bool)split type:(MTLDispatchType)type {
+    if (!enc) return nil;
+    mfxprobe::Pass pass;
+    pass.kind = kind;
+    pass.sample = sample;
+    log_->passes.push_back(pass);
+    XbeMfxEncProbe* e = [XbeMfxEncProbe alloc];
+    e->target_ = enc;
+    e->log_ = log_;
+    e->pass_ = log_->passes.size() - 1;
+    e->split_ = split;
+    e->cmd_ = target_;
+    e->type_ = type;
+    e->state_ = [NSMutableArray array];
+    e->fence_ = split ? [target_.device newFence] : nil;
+    e->split_ = split && e->fence_;
+    e->dispatch_ = 0;
+    [log_->keep addObject:e];
+    return e;
+}
+- (void)forwardInvocation:(NSInvocation*)inv {
+    const SEL s = inv.selector;
+    id made = nil;
+    if (s == @selector(computeCommandEncoder) || s == @selector(computeCommandEncoderWithDispatchType:) ||
+        s == @selector(computeCommandEncoderWithDescriptor:)) {
+        MTLComputePassDescriptor* d = nil;
+        if (s == @selector(computeCommandEncoderWithDescriptor:)) {
+            __unsafe_unretained MTLComputePassDescriptor* given = nil;
+            [inv getArgument:&given atIndex:2];
+            d = [given copy];
+        } else {
+            d = [MTLComputePassDescriptor computePassDescriptor];
+            MTLDispatchType type = MTLDispatchTypeSerial;
+            if (s == @selector(computeCommandEncoderWithDispatchType:)) [inv getArgument:&type atIndex:2];
+            d.dispatchType = type;
+        }
+        const NSUInteger i = log_->Take();
+        if (i != NSUIntegerMax) {
+            d.sampleBufferAttachments[0].sampleBuffer = log_->samples;
+            d.sampleBufferAttachments[0].startOfEncoderSampleIndex = i;
+            d.sampleBufferAttachments[0].endOfEncoderSampleIndex = i + 1;
+        }
+        made = [self wrap:[target_ computeCommandEncoderWithDescriptor:d]
+                     kind:d.dispatchType == MTLDispatchTypeConcurrent ? "compute (concurrent)" : "compute"
+                   sample:i
+                    split:log_->name == "interpolator" && i != NSUIntegerMax
+                     type:d.dispatchType];
+    } else if (s == @selector(renderCommandEncoderWithDescriptor:)) {
+        __unsafe_unretained MTLRenderPassDescriptor* given = nil;
+        [inv getArgument:&given atIndex:2];
+        MTLRenderPassDescriptor* d = [given copy];
+        const NSUInteger i = log_->Take();
+        if (i != NSUIntegerMax) {
+            d.sampleBufferAttachments[0].sampleBuffer = log_->samples;
+            d.sampleBufferAttachments[0].startOfVertexSampleIndex = i;
+            d.sampleBufferAttachments[0].endOfFragmentSampleIndex = i + 1;
+        }
+        made = [self wrap:[target_ renderCommandEncoderWithDescriptor:d] kind:"render" sample:i split:false
+                     type:MTLDispatchTypeSerial];
+    } else if (s == @selector(blitCommandEncoder) || s == @selector(blitCommandEncoderWithDescriptor:)) {
+        MTLBlitPassDescriptor* d = nil;
+        if (s == @selector(blitCommandEncoderWithDescriptor:)) {
+            __unsafe_unretained MTLBlitPassDescriptor* given = nil;
+            [inv getArgument:&given atIndex:2];
+            d = [given copy];
+        } else {
+            d = [MTLBlitPassDescriptor blitPassDescriptor];
+        }
+        const NSUInteger i = log_->Take();
+        if (i != NSUIntegerMax) {
+            d.sampleBufferAttachments[0].sampleBuffer = log_->samples;
+            d.sampleBufferAttachments[0].startOfEncoderSampleIndex = i;
+            d.sampleBufferAttachments[0].endOfEncoderSampleIndex = i + 1;
+        }
+        made = [self wrap:[target_ blitCommandEncoderWithDescriptor:d] kind:"blit" sample:i split:false
+                     type:MTLDispatchTypeSerial];
+    } else {
+        mfxprobe::Log::Count(log_->calls, sel_getName(s));
+        [inv invokeWithTarget:(id)target_];
+        return;
+    }
+    __unsafe_unretained id ret = made;
+    [inv setReturnValue:&ret];
+}
+@end
 
 namespace gpu {
 namespace {
@@ -3648,6 +3933,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 d.outputWidth = out_w;
                 d.outputHeight = out_h;
                 d.autoExposureEnabled = YES;
+                // its fast pipelines compiled before it returns, not in the background with a slower interim scaler
+                // meanwhile: the frame interpolator is made from it (MfxFrameGenerate) right after
+                d.requiresSynchronousInitialization = YES;
                 const auto made_at = PerfClock::now();
                 id<MTLFXTemporalScaler> scaler = [d newTemporalScalerWithDevice:device_];
                 LOGR("metal: MetalFX's temporal scaler made in %.1f ms: %ux%u in, %ux%u out (window picture %.0fx%.0f, MetalFX size %.0f%%)", PerfMs(made_at),
@@ -3710,7 +3998,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             scaler.motionVectorScaleY = (std::strchr(flip, 'Y') ? -1.0f : 1.0f) * float(picture.h);
             scaler.reset = mfx_reset_;
             scaler.depthReversed = NO;
-            [scaler encodeToCommandBuffer:Cmd()];
+            [scaler encodeToCommandBuffer:MfxProbe(Cmd(), "temporal scaler")];
             SetBucket(bucket_was);
             mfx_reset_ = false;
             mfx_scaled_frame_ = frame_;
@@ -3817,6 +4105,107 @@ private:
         std::swap(*t, stand);
         return done;
     }
+    // the command buffer MetalFX encodes what (the scaler, the interpolator) into: a stand-in that notes its work
+    // (mfxprobe) on the frames probed (XBE_PERF: the 120th, 180th and 240th pictures between, after the warm-up; the scaler
+    // in the same frames), the buffer itself otherwise
+    uint32_t mfx_probe_seen_ = 0, mfx_probe_done_ = 0;
+    id<MTLCounterSampleBuffer> mfx_probe_samples_ = nil;
+    bool MfxProbeFrame() const {
+        static const char* e = diag::Env("XBE_MFX_PROBE");
+        return diag::Perf() && !(e && e[0] == '0') && mfx_probe_done_ < 3 &&
+               mfx_probe_seen_ == 120 + 60 * mfx_probe_done_;  // (a second apart: each probe's samples resolved first)
+    }
+    id<MTLCommandBuffer> MfxProbe(id<MTLCommandBuffer> real, const char* what) {
+        if (!MfxProbeFrame()) return real;
+        if (!mfx_probe_samples_) {
+            id<MTLCounterSet> set = nil;
+            for (id<MTLCounterSet> c in device_.counterSets)
+                if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) set = c;
+            if (set && [device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+                MTLCounterSampleBufferDescriptor* d = [[MTLCounterSampleBufferDescriptor alloc] init];
+                d.counterSet = set;
+                d.storageMode = MTLStorageModeShared;
+                d.sampleCount = 1024;
+                d.label = @"MetalFX probe timestamps";
+                mfx_probe_samples_ = [device_ newCounterSampleBufferWithDescriptor:d error:nil];
+            }
+            if (!mfx_probe_samples_) LOGR("metal mfx probe: no timestamps here (the encoders are listed without times)");
+        }
+        auto log = std::make_shared<mfxprobe::Log>();
+        log->name = what;
+        log->frame = (unsigned long long)frame_;
+        log->samples = mfx_probe_samples_;
+        // the scaler's half, then the interpolator's, of the sample buffer
+        const NSUInteger first = std::strcmp(what, "interpolator") ? 0 : 512;
+        log->next = first;
+        log->capacity = first + 512;
+        MTLTimestamp cpu0 = 0, gpu0 = 0;
+        [device_ sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+        id<MTLDevice> device = device_;
+        LOGR("metal mfx probe: frame %llu: %s encoded through a stand-in command buffer", log->frame, what);
+        [real addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            MTLTimestamp cpu1 = 0, gpu1 = 0;
+            [device sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+            const double ns = gpu1 > gpu0 && cpu1 > cpu0 ? double(cpu1 - cpu0) / double(gpu1 - gpu0) : 1.0;
+            const MTLCounterResultTimestamp* t = nullptr;
+            NSData* data = nil;
+            if (log->samples && log->next > first) {
+                data = [log->samples resolveCounterRange:NSMakeRange(first, log->next - first)];
+                if (data && data.length >= (log->next - first) * sizeof(MTLCounterResultTimestamp))
+                    t = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+            }
+            const auto at = [&](NSUInteger i) -> uint64_t {
+                if (!t || i == NSUIntegerMax || i < first || i >= log->next) return 0;
+                const uint64_t v = t[i - first].timestamp;
+                return v == MTLCounterErrorValue ? 0 : v;
+            };
+            uint64_t lo = UINT64_MAX, hi = 0, prev_end = 0;
+            double busy = 0, gaps = 0;
+            for (const auto& p : log->passes) {
+                const uint64_t a = at(p.sample), b = p.sample == NSUIntegerMax ? 0 : at(p.sample + 1);
+                if (a && b > a) {
+                    lo = std::min(lo, a);
+                    hi = std::max(hi, b);
+                    busy += double(b - std::max(a, std::min(prev_end, b)));
+                    if (prev_end && a > prev_end) gaps += double(a - prev_end);
+                    prev_end = std::max(prev_end, b);
+                }
+            }
+            std::string calls;
+            for (const auto& [k, n] : log->calls) calls += " " + k + (n > 1 ? " x" + std::to_string(n) : "");
+            LOGR("metal mfx probe: frame %llu %s: %zu encoders, %zu pipelines, first start to last end %.2f ms, in "
+                 "encoders %.2f ms, between them %.2f ms, the buffer %.2f ms (%s) | other calls:%s",
+                 log->frame, log->name.c_str(), log->passes.size(), log->pipes.size(),
+                 hi > lo ? double(hi - lo) * ns / 1e6 : 0.0, busy * ns / 1e6, gaps * ns / 1e6,
+                 (buffer.GPUEndTime - buffer.GPUStartTime) * 1e3, buffer.error ? "failed" : "ok",
+                 calls.empty() ? " none" : calls.c_str());
+            uint64_t before = 0;
+            for (size_t i = 0; i < log->passes.size(); i++) {
+                const auto& p = log->passes[i];
+                const uint64_t a = at(p.sample), b = p.sample == NSUIntegerMax ? 0 : at(p.sample + 1);
+                std::string grids, tex, other;
+                for (const auto& [k, n] : p.grids)
+                    grids += (grids.empty() ? "" : "; ") + k + (n > 1 ? " x" + std::to_string(n) : "");
+                for (const auto& k : p.textures) tex += (tex.empty() ? "" : ", ") + k;
+                for (const auto& [k, n] : p.other) other += " " + k + (n > 1 ? " x" + std::to_string(n) : "");
+                // (end after the one before's end: the time it added, where its start sample is early, as a
+                // render pass with no vertex stage)
+                LOGR("metal mfx probe:   %zu %s [%s] %.3f ms, ends %.3f ms after the one before (gap before %.3f): %u "
+                     "dispatches %.2fM threads, %u draws | %s | textures %s |%s",
+                     i, p.kind.c_str(), p.group.c_str(), a && b > a ? double(b - a) * ns / 1e6 : -1.0,
+                     before && b > before ? double(b - before) * ns / 1e6 : -1.0,
+                     before && a > before ? double(a - before) * ns / 1e6 : 0.0, p.dispatches, p.threads / 1e6, p.draws,
+                     grids.c_str(), tex.c_str(), other.c_str());
+                if (b) before = std::max(before, b);
+            }
+            log->keep = nil;  // the stand-ins let go (they hold the log)
+        }];
+        XbeMfxCmdProbe* probe = [XbeMfxCmdProbe alloc];
+        probe->target_ = real;
+        probe->log_ = log;
+        [log->keep addObject:probe];
+        return (id<MTLCommandBuffer>)probe;
+    }
     // the log says when the reason a frame went out as one picture changes (XBE_PERF)
     void MfxFgWhy(const char* why) {
         if (!diag::Perf() || why == mfx_fg_why_) return;
@@ -3922,7 +4311,9 @@ private:
                 fi.aspectRatio = mfx_aspect_;
                 fi.depthReversed = NO;
                 fi.shouldResetHistory = NO;  // (the frame before was scaled and kept: `between`)
-                [fi encodeToCommandBuffer:Cmd()];
+                [fi encodeToCommandBuffer:MfxProbe(Cmd(), "interpolator")];
+                if (MfxProbeFrame()) mfx_probe_done_++;
+                mfx_probe_seen_++;
                 SetBucket(bucket_was);
             }
             MfxFgWhy(between                         ? "two pictures: the one between made"
