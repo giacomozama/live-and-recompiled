@@ -270,6 +270,12 @@ void ApplyNow() {
             SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED_DISPLAY(target), SDL_WINDOWPOS_CENTERED_DISPLAY(target));
     }
     StoreDesktop();
+    const Mode d = Desktop();
+    LOGR("window: %s at %ux%u%s (desktop %ux%u, pixel density %.2f; borderless draws %.0f%% of the window's pixels "
+         "across)",
+         s.display_mode == DisplayMode::Fullscreen ? "fullscreen" : "borderless", s.width, s.height,
+         change ? ", the display's mode changed" : (s.display_mode == DisplayMode::Fullscreen ? ", the desktop's mode" : ""),
+         d.width, d.height, double(PixelDensity()), double(ResolutionShare()) * 100.0);
 }
 
 // to GameInfo::message; true: the game took it

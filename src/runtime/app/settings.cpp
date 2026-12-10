@@ -228,11 +228,17 @@ float ResolutionShare() {
     if (s.display_mode != DisplayMode::Borderless || !s.width || !s.height) return 1.0f;
     const Mode desk = Desktop();
     if (!desk.width || !desk.height) return 1.0f;
-    // the frame letterboxed in each, as the renderers place it: the chosen mode's height over the desktop's (the same
-    // units, points on a Retina screen, so the share holds for the window's pixels)
+    // the frame letterboxed in each, as the renderers place it: the chosen mode's height over the desktop's. The
+    // setting counts pixels; the desktop mode, on a Retina screen, points: its pixels are the points times the
+    // window's pixel density (1800x1125 on a 1512x982 desktop at 2x is 1800 of its 3024 pixels across, not all of
+    // them, as the points' share clamped it to)
+    float density = 1.0f;
+#ifdef __APPLE__
+    if (const float d = PixelDensity(); d >= 1.5f) density = d;
+#endif
     const float aspect = FrameAspect();
     const float chosen = std::min(float(s.height), float(s.width) / aspect);
-    const float desktop = std::min(float(desk.height), float(desk.width) / aspect);
+    const float desktop = std::min(float(desk.height), float(desk.width) / aspect) * density;
     return std::clamp(chosen / desktop, 0.1f, 1.0f);
 }
 

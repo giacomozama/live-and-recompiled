@@ -11482,10 +11482,11 @@ VkExtent2D VulkanBackend::PictureExtent() const {
 
 VkExtent2D VulkanBackend::UpscaleExtent() const {
     const VkExtent2D pic = PictureExtent();
-    // borderless at a resolution: that resolution's size (app::ResolutionShare), the picture then stretched to the
-    // window; a Retina screen's points
+    // borderless at a resolution: that resolution's size (app::ResolutionShare, in pixels), the picture then
+    // stretched to the window; else on a Retina screen its points
     const float density = app::PixelDensity();
-    const float k = app::ResolutionShare() / (density < 1.5f ? 1.0f : density);
+    const float share = app::ResolutionShare();
+    const float k = share < 1.0f ? share : 1.0f / (density < 1.5f ? 1.0f : density);
     if (k == 1.0f) return pic;
     return {std::max(1u, uint32_t(std::lround(float(pic.width) * k))),
             std::max(1u, uint32_t(std::lround(float(pic.height) * k)))};
