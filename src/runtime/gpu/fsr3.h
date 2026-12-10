@@ -5,12 +5,19 @@
 // what it hands DLSS (gpu/dlss.h): color, depth and motion at the render size, the jitter, and an output to write.
 #include <memory>
 #include <stdint.h>
+#include <string>
 
 #include "gpu/dlss.h"
 
 struct VmaAllocator_T;
 
 namespace gpu::fsr3 {
+
+// the SDK's shared headers as the upscaler and frame generation compile them (null: as they are). The GLSL workgroup
+// barrier is the HLSL one's, GroupMemoryBarrierWithGroupSync: shared memory alone. AMD's GLSL orders every kind
+// (groupMemoryBarrier), which Metal compiles to a device and texture fence at each sync (MoltenVK); SPD's last
+// workgroup handoff keeps it, around its count
+const std::string* PatchedShared(const std::string& path);
 
 // XBE_PERF: the renderer's GPU timer around each pass ('perf: gpu passes', kind fsr): called with the pass's name
 // before its dispatch and with null after it; nothing when fn is null

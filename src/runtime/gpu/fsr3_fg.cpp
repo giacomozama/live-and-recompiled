@@ -171,6 +171,7 @@ private:
                 if (!p) return nullptr;
                 return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             }
+            if (const std::string* p = PatchedShared(path)) return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             return new IncludeResult(f->path, f->text, f->size, nullptr);
         }
         return nullptr;

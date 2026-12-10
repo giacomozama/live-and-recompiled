@@ -207,6 +207,7 @@ private:
                 if (!p) return nullptr;
                 return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             }
+            if (const std::string* p = PatchedShared(path)) return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             return new IncludeResult(f->path, f->text, f->size, nullptr);
         }
         return nullptr;
@@ -308,6 +309,35 @@ float Lanczos2(float x) {
 }
 
 }  // namespace
+
+const std::string* PatchedShared(const std::string& path) {
+    auto patch = [](const char* file, std::initializer_list<std::pair<const char*, const char*>> edits) {
+        const SourceFile* f = FindSource(file);
+        if (!f) return std::string();
+        std::string s(f->text, f->size);
+        for (const auto& [from, to] : edits) {
+            const size_t at = s.find(from);
+            if (at == std::string::npos) {
+                LOGE("fsr3: %s has no '%s'", file, from);
+                return std::string();
+            }
+            s.replace(at, std::strlen(from), to);
+        }
+        return s;
+    };
+    static const std::string core =
+        patch("ffx_core_glsl.h", {{"#define FFX_GROUP_MEMORY_BARRIER groupMemoryBarrier(); barrier()",
+                                   "#define FFX_GROUP_MEMORY_BARRIER memoryBarrierShared(); barrier()"}});
+    // the group's mip stores out before its count, and the last group's reads after it
+    static const std::string spd =
+        patch("spd/ffx_spd.h", {{"    if (localInvocationIndex == 0)\n    {\n        SpdIncreaseAtomicCounter(slice);\n    }\n\n"
+                                 "    ffxSpdWorkgroupShuffleBarrier();",
+                                 "    groupMemoryBarrier();\n    barrier();\n"
+                                 "    if (localInvocationIndex == 0)\n    {\n        SpdIncreaseAtomicCounter(slice);\n    }\n\n"
+                                 "    groupMemoryBarrier();\n    barrier();"}});
+    const std::string* p = path == "ffx_core_glsl.h" ? &core : path == "spd/ffx_spd.h" ? &spd : nullptr;
+    return p && !p->empty() ? p : nullptr;
+}
 
 struct Upscaler::State {
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
