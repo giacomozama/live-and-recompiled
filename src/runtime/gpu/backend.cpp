@@ -39,6 +39,10 @@ std::string RendererName() {
 // An unknown renderer name selects Vulkan. OpenGL everywhere, Windows can also select D3D11.
 std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok) {
     const std::string name = RendererName();
+    // which renderer starts and what chose it: XBE_RENDERER over the settings', or a fallback (macOS: no MoltenVK)
+    const char* env = diag::Env("XBE_RENDERER");
+    LOGR("Renderer: %s (setting \"%s\"%s)", name.c_str(), app::Get().renderer.c_str(),
+         env && *env ? ", XBE_RENDERER overrides it" : !g_forced.empty() ? ", fallback" : "");
 #ifdef __APPLE__
     if (name == "metal") {
         auto backend = CreateMetalBackend();

@@ -669,6 +669,50 @@ const char* NoVulkan() {
                                                          : "hint_not_available_with_direct3d";
 }
 
+// the renderer setting as read at launch (gpu::CreateBackend): one picked since waits for a restart
+const std::string& StartRenderer() {
+    static const std::string r = app::Get().renderer;
+    return r;
+}
+// the renderer drawing this run, and the one a setting names (gpu::RendererName), as the menu names them
+const char* RunningRendererLabel() {
+    if (gpu::g_metal.load(std::memory_order_relaxed)) return "Metal";
+    if (gpu::g_d3d11.load(std::memory_order_relaxed)) return "Direct3D 11";
+    if (gpu::g_opengl.load(std::memory_order_relaxed)) return "OpenGL";
+    return "Vulkan";
+}
+const char* ChosenRendererLabel(const std::string& r) {
+#if defined(__APPLE__)
+    return r == "moltenvk" ? "Vulkan" : r == "metal" ? "Metal" : "OpenGL";
+#else
+    return r == "opengl" ? "OpenGL" : r == "d3d11" ? "Direct3D 11" : "Vulkan";
+#endif
+}
+// a renderer picked in the menu that isn't running yet: the upscaling and frame generation rows list its choices, not
+// the running renderer's, none greyed by the running one's states (they say to restart)
+bool RendererPending() { return app::Get().renderer != StartRenderer(); }
+// the renderer whose choices those rows list: Metal's (MetalFX), Vulkan's (FSR 3, DLSS) or neither (OpenGL, D3D11)
+bool MetalRows() {
+    return RendererPending() ? app::Get().renderer == "metal" : gpu::g_metal.load(std::memory_order_relaxed);
+}
+bool VulkanRows() {
+    if (!RendererPending()) return !D3d11();
+    const std::string& r = app::Get().renderer;
+#if defined(__APPLE__)
+    return r == "moltenvk";  // the settings' other names are OpenGL there (gpu::RendererName)
+#else
+    return r != "opengl" && r != "d3d11";
+#endif
+}
+// why a Vulkan row can't run under the renderer picked
+const char* NoVulkanRows() {
+    if (!RendererPending()) return NoVulkan();
+    const std::string& r = app::Get().renderer;
+    return r == "metal" ? "hint_not_available_with_metal"
+           : r == "d3d11" ? "hint_not_available_with_direct3d"
+                          : "hint_not_available_with_opengl";
+}
+
 void Hint(const char* text, bool checkbox = false) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const bool inline_hint = g_row.open && g_row.frame == ImGui::GetFrameCount();
@@ -2317,6 +2361,7 @@ void Draw(double fps) {
     }
 
     app::Settings& s = app::Get();
+    StartRenderer();  // read before the menu can change it
     static bool calibrated = false;  // the menu's window takes the focus back from the calibration
     if (g_calib_step.load() >= 0) {
         DrawCalibration(s);
@@ -2588,8 +2633,15 @@ void Draw(double fps) {
 #endif
                             s.renderer = kRenderers[renderer];
                         if (kRendererHint) Hint(kRendererHint);
-                        static const std::string start_renderer = s.renderer;
-                        if (s.renderer != start_renderer) WarningCard("hint_restart_the_game_for_this");
+                        if (RendererPending()) {
+                            WarningCard("hint_restart_the_game_for_this");
+                        } else if (const char* running = RunningRendererLabel();
+                                   std::strcmp(running, ChosenRendererLabel(s.renderer)) != 0) {
+                            // started with another (XBE_RENDERER, or a fallback): said, not silent
+                            char text[256];
+                            std::snprintf(text, sizeof text, T("hint_renderer_not_the_chosen"), running);
+                            WarningCard(text);
+                        }
                     }
 
                 }
@@ -2669,17 +2721,20 @@ void Draw(double fps) {
                     // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
                     // again, FSR 3's frame generation, or DLSS's. Only with a rate past the game's own; both need the
                     // Vulkan renderer
-                    if (app::Get().frame_generation > 1 && gpu::g_metal.load(std::memory_order_relaxed)) {
+                    // (a renderer picked and not running yet: its choices, none greyed, the hint saying to restart)
+                    const bool fg_pending = RendererPending();
+                    if (app::Get().frame_generation > 1 && MetalRows()) {
                         // the Metal renderer's: its own draw again, or MetalFX's, which makes the one picture between
                         // (120 FPS from the game's 60) on macOS 26
-                        const int mstate = gpu::g_mfx_fg_state.load();
+                        const int mstate = fg_pending ? 1 : gpu::g_mfx_fg_state.load();
                         const bool mfits = app::Get().frame_generation == 2;
                         int mgen = s.frame_generator == "metalfx" ? 1 : 0;
                         const bool mruns = mstate == 1 && mfits;
                         const char* mlabel = mstate == 3 ? "generator_metalfx_unavailable" : "generator_metalfx";
                         if (Segmented("frame_generation", &mgen, {"generator_game", mlabel}, !mruns && mgen != 1 ? 2u : 0u))
                             s.frame_generator = mgen == 1 ? "metalfx" : "game";
-                        Hint(mgen == 1 ? (mstate == 2 ? "hint_generator_metalfx_failed"
+                        Hint(mgen == 1 ? (fg_pending  ? "hint_restart_the_game_for_this"
+                                          : mstate == 2 ? "hint_generator_metalfx_failed"
                                           : !mfits    ? "hint_generator_metalfx_limit"
                                                       : "hint_generator_metalfx")
                                        : "hint_generator_game", true);
@@ -2689,19 +2744,24 @@ void Draw(double fps) {
                         // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
                         // kept, the game's drawing again meanwhile)
                         const int fg_state = gpu::g_fsr3_fg_state.load();
-                        const bool fsr_runs = fg_state == 1 && !D3d11();
+                        const bool vk = VulkanRows();
+                        const bool fsr_runs = fg_pending ? vk : fg_state == 1 && !D3d11();
                         // DLSS's is NGX's, in the DLSS module (an NVIDIA GPU with the module beside the game), and
                         // makes as many pictures between as the GPU allows (known once NGX has been asked)
                         const int dg_state = gpu::g_dlssg_state.load();
                         const int dg_between = gpu::g_dlssg_between.load();
                         const bool dlss_fits = dg_between == 0 || int(app::Get().frame_generation) - 1 <= dg_between;
-                        const bool dlss_runs = dg_state == 1 && !D3d11() && dlss_fits;
+#if defined(__APPLE__)
+                        const bool dlss_runs = !fg_pending && dg_state == 1 && !D3d11() && dlss_fits;
+#else
+                        const bool dlss_runs = fg_pending ? vk : dg_state == 1 && !D3d11() && dlss_fits;
+#endif
                         const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
                         // greyed, DLSS says why in parentheses
                         char dlss_name[64];
                         const char* dlss_label = "generator_dlss";
                         if (!dlss_runs && gen != 2) {
-                            if (D3d11()) {
+                            if (!vk) {
                                 dlss_label = "generator_dlss_vulkan";
                             } else if (dg_state != 1) {
                                 dlss_label = "generator_dlss_unavailable";
@@ -2712,7 +2772,8 @@ void Draw(double fps) {
                         }
                         if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", dlss_label}, greyed))
                             s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
-                        Hint(gen == 2   ? (D3d11()           ? NoVulkan()
+                        Hint(gen != 0 && fg_pending ? (vk ? "hint_restart_the_game_for_this" : NoVulkanRows())
+                             : gen == 2 ? (D3d11()           ? NoVulkan()
                                            : !dlss_fits      ? "hint_generator_dlss_limit"
                                            : dg_state == 1   ? "hint_generator_dlss"
                                                              : "hint_generator_dlss_failed")
@@ -2755,10 +2816,19 @@ void Draw(double fps) {
                     // renderer can't run is greyed out unless it is the one chosen (so it can be left); a renderer
                     // without either (D3D11, OpenGL) draws as if none were chosen, the setting kept, their rows left
                     // out. The hint says what the choice does, or why it can't
-                    const uint32_t greyed = (pick != 3 && dlss_state != 1 ? 8u : 0u) |
-                                            (pick != 2 && (fsr3_state != 1 || D3d11()) ? 4u : 0u);
+                    // A renderer picked and not running yet lists its own choices, greyed only where it has none (DLSS
+                    // on macOS), the hint saying to restart
+                    const bool up_pending = RendererPending();
+                    const bool vk = VulkanRows();
+#if defined(__APPLE__)
+                    const bool dlss_can = !up_pending && dlss_state == 1;
+#else
+                    const bool dlss_can = up_pending ? vk : dlss_state == 1;
+#endif
+                    const bool fsr3_can = up_pending ? vk : fsr3_state == 1 && !D3d11();
+                    const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u);
                     // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
-                    const bool metalfx = gpu::g_metal.load(std::memory_order_relaxed);
+                    const bool metalfx = MetalRows();
                     // Metal lists neither FSR 3.1 nor DLSS (not there); its row maps back to pick's values
                     bool picked = false;
                     if (metalfx) {
@@ -2778,7 +2848,9 @@ void Draw(double fps) {
                         s.fsr = pick == 1;
                     }
                     const char* why = nullptr;
-                    if (pick == 3)
+                    if (up_pending && pick >= 2)
+                        why = (pick == 2 || pick == 3) && !vk ? NoVulkanRows() : "hint_restart_the_game_for_this";
+                    else if (pick == 3)
                         why = dlss_state == 4   ? NoVulkan()
                               : dlss_state == 3 ? "hint_the_dlss_files_aren_t"
                               : dlss_state == 2 ? "hint_dlss_failed_to_start_on"
