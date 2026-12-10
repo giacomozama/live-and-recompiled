@@ -5492,7 +5492,7 @@ public:
         }
         step(8);
         g_perf.d_record += PerfMs(record_start);
-        FinishDraw(s, rt, ds, color_target, target, fur_mask, multi, depth_program != nullptr);
+        FinishDraw(s, shading, rt, ds, color_target, target, fur_mask, multi, depth_program != nullptr);
     }
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) override {
         Pool pool;
