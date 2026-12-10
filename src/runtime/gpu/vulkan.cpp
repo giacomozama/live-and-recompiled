@@ -1145,6 +1145,10 @@ private:
     // render passes: SetTargets names the attachments, EnsureRendering begins a pass on them when none is
     void SetTargets(Image* color, Image* depth) { desired_ = {color, depth}; }
     void EnsureRendering();
+    // the target's color started as clear's, not loaded: a whole picture drawn over it (DrawFrame). On a tile-based GPU
+    // (MoltenVK) LOAD reads the image back in and a clear drawn after is a pass over every pixel more
+    void BeginClearedRendering(Image& target, const VkClearColorValue& clear);
+    const VkClearColorValue* clear_next_ = nullptr;
     void EndRendering();
     void SetViewport(float x, float y, float w, float h);
     void SetScissor(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -3651,6 +3655,10 @@ void VulkanBackend::EnsureRendering() {
         a->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         a->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     }
+    if (const VkClearColorValue* clear = std::exchange(clear_next_, nullptr); clear && c) {
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.clearValue.color = *clear;
+    }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     uint32_t w = c ? c->w : z->w;
     uint32_t h = c ? c->h : z->h;
@@ -3674,6 +3682,15 @@ void VulkanBackend::EnsureRendering() {
     rendering_ = true;
     active_ = desired_;
     if (diag::Perf() && !stamp_kind_) PassStamp(true);
+}
+
+void VulkanBackend::BeginClearedRendering(Image& target, const VkClearColorValue& clear) {
+    SetTargets(&target, nullptr);
+    bound_rt_ = bound_ds_ = nullptr;
+    EndRendering();
+    clear_next_ = &clear;
+    EnsureRendering();
+    clear_next_ = nullptr;
 }
 
 void VulkanBackend::EndRendering() {
@@ -11559,13 +11576,8 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
             sharpened = true;
         }
     }
-    SetTargets(&bb, nullptr);
-    bound_rt_ = bound_ds_ = nullptr;
-    EnsureRendering();
-    VkClearAttachment ca{VK_IMAGE_ASPECT_COLOR_BIT, 0};
-    ca.clearValue.color = {{0, 0, 0, 1}};
-    VkClearRect cr{{{0, 0}, {bb.w, bb.h}}, 0, 1};
-    vkCmdClearAttachments(cmd_, 1, &ca, 1, &cr);
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}}, kNone{{0, 0, 0, 0}};
+    BeginClearedRendering(bb, kBlack);
 
     if (calib) {
         const float p[8] = {w, h, float(calib), power, level};
@@ -11624,12 +11636,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
         ui = d && d->TotalVtxCount > 0;
     }
     if (ui) {
-        SetTargets(hdr_ui_.get(), nullptr);
-        bound_rt_ = bound_ds_ = nullptr;
-        EnsureRendering();
-        VkClearAttachment none{VK_IMAGE_ASPECT_COLOR_BIT, 0};
-        none.clearValue.color = {{0, 0, 0, 0}};
-        vkCmdClearAttachments(cmd_, 1, &none, 1, &cr);
+        BeginClearedRendering(*hdr_ui_, kNone);
         DrawUi();
         Transition(*hdr_ui_, kRead);
     }
@@ -11640,9 +11647,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     Transition(bb, kRead);
     if (expand) Transition(*mask, kRead);
     Image& out = *bb_[bi];
-    SetTargets(&out, nullptr);
-    bound_rt_ = bound_ds_ = nullptr;
-    EnsureRendering();
+    BeginClearedRendering(out, kBlack);  // every pixel drawn: nothing to load
     SetFullViewport(bb_w_, bb_h_);
     Alloc cb = Upload(kPassCbBytes);
     const float p[16] = {paper / 10000.0f, gamma, std::max(float(app::HdrPeak()) / paper, 1.0f),
