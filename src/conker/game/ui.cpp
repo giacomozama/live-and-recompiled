@@ -683,17 +683,21 @@ const char* RunningRendererLabel() {
 }
 const char* ChosenRendererLabel(const std::string& r) {
 #if defined(__APPLE__)
-    return r == "moltenvk" ? "Vulkan" : r == "metal" ? "Metal" : "OpenGL";
+    return r == "moltenvk" ? "Vulkan" : r == "opengl" ? "OpenGL" : "Metal";
 #else
     return r == "opengl" ? "OpenGL" : r == "d3d11" ? "Direct3D 11" : "Vulkan";
 #endif
 }
 // a renderer picked in the menu that isn't running yet: the upscaling and frame generation rows list its choices, not
 // the running renderer's, none greyed by the running one's states (they say to restart)
-bool RendererPending() { return app::Get().renderer != StartRenderer(); }
+// (by the renderer the names start, an older settings file's "vulkan" being Metal on macOS)
+bool RendererPending() {
+    return std::strcmp(ChosenRendererLabel(app::Get().renderer), ChosenRendererLabel(StartRenderer())) != 0;
+}
 // the renderer whose choices those rows list: Metal's (MetalFX), Vulkan's (FSR 3, DLSS) or neither (OpenGL, D3D11)
 bool MetalRows() {
-    return RendererPending() ? app::Get().renderer == "metal" : gpu::g_metal.load(std::memory_order_relaxed);
+    return RendererPending() ? std::strcmp(ChosenRendererLabel(app::Get().renderer), "Metal") == 0
+                             : gpu::g_metal.load(std::memory_order_relaxed);
 }
 bool VulkanRows() {
     if (!RendererPending()) return !D3d11();
@@ -2611,7 +2615,7 @@ void Draw(double fps) {
                     {
                         // read once at launch (gpu::CreateBackend, the window made for it); D3D11 on Windows alone
 #if defined(__APPLE__)
-                        // macOS: OpenGL, Vulkan through MoltenVK ("moltenvk") or Metal (gpu::RendererName)
+                        // macOS: OpenGL, Vulkan through MoltenVK ("moltenvk") or Metal, the default (gpu::RendererName)
                         static const char* const kRenderers[] = {"opengl", "moltenvk", "metal"};
                         constexpr const char* kRendererHint = nullptr;
 #elif defined(_WIN32)
@@ -2621,7 +2625,11 @@ void Draw(double fps) {
                         static const char* const kRenderers[] = {"vulkan", "opengl"};
                         constexpr const char* kRendererHint = "hint_vulkan_is_the_default_opengl";
 #endif
+#if defined(__APPLE__)
+                        int renderer = 2;  // a name not listed is Metal there
+#else
                         int renderer = 0;
+#endif
                         for (int i = 0; i < int(std::size(kRenderers)); i++)
                             if (s.renderer == kRenderers[i]) renderer = i;
 #if defined(__APPLE__)

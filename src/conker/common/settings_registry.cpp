@@ -54,7 +54,11 @@ std::span<const app::Setting> Registry() {
         {"height", &s.height, 0, kNo},
         {"aspect", &s.aspect, "auto", kNo},
         {"gpu", &s.gpu, "", kNo},
+#ifdef __APPLE__
+        {"renderer", &s.renderer, "metal", kNo},  // gpu::RendererName: "opengl", "moltenvk" or Metal
+#else
         {"renderer", &s.renderer, "vulkan", kNo},
+#endif
 
         // tone and calibration
         {"hdr", &s.hdr, false, kNo},

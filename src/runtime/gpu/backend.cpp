@@ -26,11 +26,11 @@ std::string RendererName() {
     if (!g_forced.empty()) return g_forced;
     const char* override_name = diag::Env("XBE_RENDERER");
 #ifdef __APPLE__
-    // macOS: OpenGL 4.1 unless the settings pick Vulkan through MoltenVK ("moltenvk": the settings' default "vulkan"
-    // stays OpenGL here); XBE_RENDERER names either
+    // macOS: Metal unless the settings pick OpenGL 4.1 or Vulkan through MoltenVK ("moltenvk"; the other platforms'
+    // default "vulkan", an older settings file's, is Metal here); XBE_RENDERER names any
     if (override_name && *override_name) return override_name;
     if (app::Get().renderer == "moltenvk") return "vulkan";
-    return app::Get().renderer == "metal" ? "metal" : "opengl";
+    return app::Get().renderer == "opengl" ? "opengl" : "metal";
 #else
     return override_name && *override_name ? override_name : app::Get().renderer;
 #endif

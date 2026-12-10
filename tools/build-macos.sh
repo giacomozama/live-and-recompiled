@@ -177,7 +177,7 @@ if [ -n "$MOLTEN" ]; then
     done
     echo "      MoltenVK: $MOLTEN (Vulkan available under Graphics, Display)"
 else
-    echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): OpenGL alone"
+    echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): Metal and OpenGL alone"
 fi
 # the game's files: assets/ beside the executable, as the game looks for it (app/game_files.cpp)
 ln -s "$ASSETS" "$APP/Contents/MacOS/assets"
