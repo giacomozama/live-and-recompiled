@@ -2864,7 +2864,7 @@ void Draw(double fps) {
                     else if (pick == 4)
                         why = "hint_metalfx_spatial";
                     else if (pick == 5)
-                        why = s.frame_generation > 1 ? "hint_metalfx_temporal_needs_one" : "hint_metalfx_temporal";
+                        why = "hint_metalfx_temporal";
                     else if (pick == 1)
                         why = "hint_amd_fidelityfx_super_resolution_edge";
                     else

@@ -848,7 +848,8 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     void* hud_self_ = nullptr;
     uint32_t mfx_hud_n_ = 0, mfx_hud_from_ = UINT32_MAX, mfx_hud_at_ = 0;
     bool mfx_hud_unsafe_ = false, mfx_hud_off_ = false, hud_replay_ = false;
-    Image mfx_hudless_, mfx_prev_;
+    Image mfx_hudless_, mfx_prev_, mfx_fg_in_;
+    bool mfx_fg_scales_ = false;  // the interpolator was made from the temporal scaler (MfxScales)
     // with the game's frame generation (Pictures() over 1), each of the frame's pictures through the temporal scaler:
     // its jitter (mfx_jitter_ while it is drawn, advanced for each picture drawn again and for the next frame), its
     // depth and motion as its motion pass leaves them (MfxKeepSlot), and its picture scaled at Present in the order of
@@ -3614,10 +3615,15 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the picture's 3D moved by this much, in host pixels: the next point of Halton's (2, 3) a picture drawn (each
     // frame, and each picture frame generation draws again: MfxNextJitter), within half a pixel each way
     std::array<float, 2> MfxJitter() const { return mfx_jitter_; }
+    // none without the temporal scaler (MetalFX frame generation at the render size: the pictures shown as drawn)
     void MfxNextJitter() {
         const uint32_t i = ++mfx_jitter_i_ % mfx_phases_ + 1;
-        mfx_jitter_ = {Halton(i, 2) - 0.5f, Halton(i, 3) - 0.5f};
+        mfx_jitter_ = MfxScales() ? std::array<float, 2>{Halton(i, 2) - 0.5f, Halton(i, 3) - 0.5f}
+                                  : std::array<float, 2>{};
     }
+    // the temporal scaler upscales the pictures (the upscaler metalfx_temporal); else MetalFX frame generation
+    // interpolates the pictures as drawn, at the render size, and they are upscaled as any other
+    bool MfxScales() const { return app::Get().upscaler == "metalfx_temporal" && !mfx_t_failed_; }
     // a draw's place in the frame, noted: the 3D draws' target and depth, and the first 2D after them takes the depth
     void TrackMfx(const State& s, bool flat, const Image* rt, bool hud) {
         if (!rt || rt->guest.w != guest_frame_.w || rt->guest.h != guest_frame_.h) return;
@@ -4023,24 +4029,22 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // frame generation by MetalFX (app::Settings::frame_generator "metalfx"): two pictures a frame (it makes the one
     // between), the temporal scaler's pictures its input, so the 3D is jittered and its motion drawn whatever the
     // upscaler setting says. The game draws once a frame meanwhile (Pictures)
-    // a MetalFX scaler anti-aliases the picture itself (the temporal one by accumulating, and frame generation forces it
-    // on), so neither MSAA nor SMAA is added under any MetalFX upscaler
+    // a MetalFX scaler anti-aliases the picture itself (the temporal one by accumulating), so neither MSAA nor SMAA is
+    // added under any MetalFX upscaler (MetalFX frame generation without one leaves them to the settings)
 public:
     // (public: targets.h and post_effects.h ask it from outside the class, where a private one read as missing)
     bool UpscalerOwnsAa() {
         const std::string& u = app::Get().upscaler;
-        return u == "metalfx" || u == "metalfx_temporal" || MfxFgWanted();
+        return u == "metalfx" || u == "metalfx_temporal";
     }
-    // the render size where MetalFX's temporal scaler runs (its upscaler, or MetalFX frame generation, which runs on
-    // it), as a share of the screen: the quality setting's, as FSR 3's (app::Settings::upscaler_quality: Native AA 1x,
+    // the render size where MetalFX's temporal scaler runs (the upscaler metalfx_temporal, with frame generation by
+    // MetalFX or the game or without; MetalFX frame generation without it works at the render size setting's) as a
+    // share of the screen: the quality setting's, as FSR 3's (app::Settings::upscaler_quality: Native AA 1x,
     // Quality 1.5x, Balanced 1.7x, Performance 2x, Ultra performance 3x; Custom upscaler_percent). 0 elsewhere: the
     // render size setting. Settings only (not a capture or a minimised window), so the targets aren't remade by them
     float UpscalePercent() const {
         const app::Settings& set = app::Get();
-        const bool fg = set.frame_generator == "metalfx" && set.frame_generation == 2 && !mfx_fg_failed_ &&
-                        mfx_fg_supported_ != 0;
-        const bool temporal = set.upscaler == "metalfx_temporal" && !mfx_t_failed_;
-        if (!fg && !temporal) return 0.0f;
+        if (set.upscaler != "metalfx_temporal" || mfx_t_failed_) return 0.0f;
         if (set.upscaler_quality >= 5) return float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
         constexpr float kRatios[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
         return 100.0f / kRatios[set.upscaler_quality];
@@ -4241,16 +4245,23 @@ private:
             // (the interpolator's colour is the scaler's output, at the output's size: given the render size's, its picture
             // came out in the top left corner)
             Image& input = hud_native ? mfx_hudless_ : image;
-            if (!DrawMetalFxTemporal(input, vp))
+            // with the temporal scaler (the upscaler metalfx_temporal) the interpolator takes its output, at the
+            // screen's size; without, the picture as drawn, at the render size, and both pictures are upscaled as any
+            // other when shown. Its cost follows its pixels (an optical flow over them: 11 ms at 2922x1898 on an M3)
+            const bool scales = MfxScales();
+            if (scales && !DrawMetalFxTemporal(input, vp))
                 return MfxFgWhy("one picture: no motion or depth for the temporal scaler this frame (or the sizes differ)");
-            Image& cur = mfx_t_out_;
+            if (!scales && (mfx_velocity_frame_ != frame_ || !HasTexture(mfx_velocity_) || !HasTexture(mfx_depth_r32_) ||
+                            input.w != mfx_velocity_.w || input.h != mfx_velocity_.h))
+                return MfxFgWhy("one picture: no motion or depth this frame (or the sizes differ)");
             const uint32_t in_w = mfx_velocity_.w, in_h = mfx_velocity_.h;
+            const uint32_t out_w = scales ? mfx_t_out_.w : in_w, out_h = scales ? mfx_t_out_.h : in_h;
             const bool new_scaler = !mfx_fg_ || mfx_fg_in_w_ != in_w || mfx_fg_in_h_ != in_h ||
-                                    mfx_fg_out_w_ != cur.w || mfx_fg_out_h_ != cur.h;
+                                    mfx_fg_out_w_ != out_w || mfx_fg_out_h_ != out_h || mfx_fg_scales_ != scales;
             if (new_scaler) {
                 mfx_fg_ = nil;
                 MTLFXFrameInterpolatorDescriptor* d = [MTLFXFrameInterpolatorDescriptor new];
-                d.scaler = mfx_temporal_;
+                d.scaler = scales ? mfx_temporal_ : nil;
                 d.colorTextureFormat = kColorFormat;
                 d.outputTextureFormat = kColorFormat;
                 d.depthTextureFormat = MTLPixelFormatR32Float;
@@ -4258,14 +4269,14 @@ private:
                 d.uiTextureFormat = MTLPixelFormatInvalid;
                 d.inputWidth = in_w;
                 d.inputHeight = in_h;
-                d.outputWidth = cur.w;
-                d.outputHeight = cur.h;
+                d.outputWidth = out_w;
+                d.outputHeight = out_h;
                 const auto made_at = PerfClock::now();
                 id<MTLFXFrameInterpolator> made = [d newFrameInterpolatorWithDevice:device_];
                 LOGR("metal: MetalFX's frame interpolator made in %.1f ms", PerfMs(made_at));
                 if (!made) {
-                    LOGR("metal: MetalFX's frame interpolator could not be made for %ux%u to %ux%u", in_w, in_h, cur.w,
-                         cur.h);
+                    LOGR("metal: MetalFX's frame interpolator could not be made for %ux%u to %ux%u", in_w, in_h, out_w,
+                         out_h);
                     mfx_fg_failed_ = true;
                     g_mfx_fg_state = 2;
                     return;
@@ -4280,12 +4291,23 @@ private:
                 mfx_fg_ = made;
                 mfx_fg_in_w_ = in_w;
                 mfx_fg_in_h_ = in_h;
-                mfx_fg_out_w_ = cur.w;
-                mfx_fg_out_h_ = cur.h;
+                mfx_fg_out_w_ = out_w;
+                mfx_fg_out_h_ = out_h;
+                mfx_fg_scales_ = scales;
+                LOGR("metal: MetalFX's frame interpolator works at %ux%u (%s)", out_w, out_h,
+                     scales ? "the temporal scaler's output" : "the render size, the pictures upscaled when shown");
                 mfx_fg_frame_ = UINT64_MAX;
                 g_mfx_fg_state = 1;
             }
             id<MTLFXFrameInterpolator> fi = mfx_fg_;
+            // the picture as drawn, in a texture of the usage the interpolator's colour wants
+            if (!scales) {
+                if (!MfxFgImage(mfx_fg_in_, in_w, in_h, fi.colorTextureUsage))
+                    return MfxFgWhy("one picture: the picture's copy could not be made");
+                CopyWhole(input, mfx_fg_in_);
+                mfx_fg_in_.fur_frame = input.fur_frame;
+            }
+            Image& cur = scales ? mfx_t_out_ : mfx_fg_in_;
             const bool own = MfxFgImage(generated_[1], cur.w, cur.h, 0) &&
                              MfxFgImage(mfx_prev_, cur.w, cur.h, fi.colorTextureUsage);
             const bool out = MfxFgImage(generated_[0], cur.w, cur.h, fi.outputTextureUsage);
@@ -4295,7 +4317,7 @@ private:
             if (!(seconds > 0 && seconds < 1)) seconds = 1.0f / 60.0f;
             mfx_fg_last_ = now;
             // generated_[1] still holds the frame before's picture: the one before for this
-            const bool between = out && mfx_fg_frame_ + 1 == frame_ && mfx_scaled_frame_ == frame_;
+            const bool between = out && mfx_fg_frame_ + 1 == frame_ && (!scales || mfx_scaled_frame_ == frame_);
             if (between && !MfxSkip('f')) {
                 const char* flip = MfxFlip();
                 const auto jitter = MfxJitter();
@@ -4415,7 +4437,7 @@ private:
             const bool metalfx = temporal || app::Get().upscaler == "metalfx";
             // the temporal scaler where the frame's motion was drawn (MotionPass), else the spatial one; a picture
             // the game's frame generation kept, scaled at Present (MfxScaleKept)
-            bool prescaled = mfx_fg_shown_ && (picture == &generated_[0] || picture == &generated_[1]);
+            bool prescaled = mfx_fg_shown_ && mfx_fg_scales_ && (picture == &generated_[0] || picture == &generated_[1]);
             for (uint32_t k = 0; k < mfx_slot_out_.size(); k++)
                 if (picture == &generated_[k] && (mfx_scaled_mask_ >> k & 1)) {
                     picture = &mfx_slot_out_[k];
@@ -4850,7 +4872,7 @@ public:
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
                               &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_,
-                              &cap_depth_, &cap_scratch_, &hdr_frame_, &hdr_ui_, &hdr_3d_, &hdr_mask_, &mfx_out_, &mfx_depth_, &mfx_depth_r32_, &mfx_velocity_, &mfx_t_out_, &mfx_hudless_, &mfx_prev_})
+                              &cap_depth_, &cap_scratch_, &hdr_frame_, &hdr_ui_, &hdr_3d_, &hdr_mask_, &mfx_out_, &mfx_depth_, &mfx_depth_r32_, &mfx_velocity_, &mfx_t_out_, &mfx_hudless_, &mfx_prev_, &mfx_fg_in_})
                 *im = Image{};
             mfx_scaler_ = mfx_temporal_ = mfx_fg_ = nil;
         }
