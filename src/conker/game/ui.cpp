@@ -2759,12 +2759,21 @@ void Draw(double fps) {
                                             (pick != 2 && (fsr3_state != 1 || D3d11()) ? 4u : 0u);
                     // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
                     const bool metalfx = gpu::g_metal.load(std::memory_order_relaxed);
-                    if (metalfx ? Segmented("upscaling", &pick,
-                                            {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss",
-                                             "upscaler_metalfx", "upscaler_metalfx_temporal"}, greyed)
-                                : Segmented("upscaling", &pick,
-                                            {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"},
-                                            greyed)) {
+                    // Metal lists neither FSR 3.1 nor DLSS (not there); its row maps back to pick's values
+                    bool picked = false;
+                    if (metalfx) {
+                        static constexpr int kMetalPicks[] = {0, 1, 4, 5};
+                        int mi = 0;
+                        for (int i = 0; i < 4; i++)
+                            if (kMetalPicks[i] == pick) mi = i;
+                        picked = Segmented("upscaling", &mi,
+                                           {"upscaler_none", "upscaler_fsr1", "upscaler_metalfx", "upscaler_metalfx_temporal"});
+                        if (picked) pick = kMetalPicks[mi];
+                    } else {
+                        picked = Segmented("upscaling", &pick,
+                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"}, greyed);
+                    }
+                    if (picked) {
                         s.upscaler = pick == 5 ? "metalfx_temporal" : pick == 4 ? "metalfx" : pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
                         s.fsr = pick == 1;
                     }
