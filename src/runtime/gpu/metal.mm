@@ -3972,6 +3972,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                     LOGR("metal: MetalFX's temporal scaler could not be made for %ux%u to %ux%u", picture.w, picture.h,
                          out_w, out_h);
                     mfx_t_failed_ = true;
+                    g_metalfx_temporal_failed.store(true, std::memory_order_relaxed);
                     mfx_on_frame_ = UINT64_MAX;
                     return false;
                 }
@@ -3983,6 +3984,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                     !fits(picture.tex, scaler.colorTextureUsage)) {
                     LOGR("metal: MetalFX's temporal scaler wants other texture usage than the targets have");
                     mfx_t_failed_ = true;
+                    g_metalfx_temporal_failed.store(true, std::memory_order_relaxed);
                     mfx_on_frame_ = UINT64_MAX;
                     return false;
                 }
@@ -5536,8 +5538,6 @@ public:
     }
     void Present(const Surface& front) override {
         RollWorldFog();
-        g_metalfx_aa.store(UpscalerOwnsAa(), std::memory_order_relaxed);
-        g_metalfx_quality.store(UpscalePercent() > 0.0f, std::memory_order_relaxed);
         CheckWarmUp();
         Pool pool;
         if (g_mem_report.exchange(false)) ReportMemory();

@@ -2810,6 +2810,11 @@ void Draw(double fps) {
                 int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
                 bool dlss = pick == 3;
                 bool fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
+                // MetalFX's temporal scaler chosen (and not failed): it anti-aliases and sets the render size. From the
+                // setting, so the rows follow a change at once (the renderer's flags wait for a frame shown)
+                const auto metalfx_temporal = [&] {
+                    return MetalRows() && pick == 5 && !gpu::g_metalfx_temporal_failed.load(std::memory_order_relaxed);
+                };
                 if (Section("upscaling_and_sharpening")) {
                     // Upscaling, one setting: none, FSR 1.0 (app::Settings::fsr, over the render size), or FSR 3.1 or
                     // DLSS (app::Settings::upscaler), which set the render size themselves. A choice the GPU or
@@ -2913,7 +2918,7 @@ void Draw(double fps) {
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
                             Hint("hint_how_much_of_fsr_s", true);
                         }
-                    } else if (MetalRows() && !RendererPending() && gpu::g_metalfx_quality.load(std::memory_order_relaxed)) {
+                    } else if (!RendererPending() && metalfx_temporal()) {
                         // MetalFX's temporal scaler (its upscaler, or MetalFX frame generation, which runs on it):
                         // the screen its output, the quality the render size under it, as FSR 3's
                         int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
@@ -2958,7 +2963,7 @@ void Draw(double fps) {
                     constexpr uint32_t kAa[] = {0, 1, 2, 4, 8};  // 0 off, 1 SMAA, else MSAA samples
                     // DLSS anti-aliases the picture itself: the choice is kept for when it is off
                     int aa = s.smaa ? 1 : s.msaa >= 8 ? 4 : s.msaa >= 4 ? 3 : s.msaa >= 2 ? 2 : 0;
-                    const bool metalfx_aa = gpu::g_metalfx_aa.load(std::memory_order_relaxed);
+                    const bool metalfx_aa = metalfx_temporal();
                     ImGui::BeginDisabled(dlss || fsr3_runs || metalfx_aa);
                     if (Segmented("anti_aliasing", &aa, {"off", "SMAA", "MSAA 2x", "MSAA 4x", "MSAA 8x"})) {
                         s.smaa = aa == 1;
