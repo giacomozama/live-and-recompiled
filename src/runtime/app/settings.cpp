@@ -231,8 +231,17 @@ Scale RenderScale(uint32_t guest_width, uint32_t guest_height) {
     const float aspect = FrameAspect();
     const float w = std::min(float(m.width), float(m.height) * aspect);
     const float h = w / aspect;
-    const float k = Get().render_percent / 100.0f;
+    const float k = RenderPercent() / 100.0f;
     return {std::max(w * k / guest_width, 0.1f), std::max(h * k / guest_height, 0.1f)};
 }
+
+uint32_t RenderPercentMax() {
+#ifdef __APPLE__
+    if (PixelDensity() >= 1.5f) return 100;
+#endif
+    return uint32_t(SettingAt(&Get().render_percent).max);
+}
+
+uint32_t RenderPercent() { return std::min(Get().render_percent, RenderPercentMax()); }
 
 }  // namespace app

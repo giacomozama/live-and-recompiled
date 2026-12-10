@@ -143,7 +143,8 @@ protected:
         Self& self = Backend();
         const auto [picture_w, picture_h] = Self::ViewportSize(self.PictureViewport());
         const auto& set = app::Get();
-        const float percent = set.render_percent / 100.0f;
+        const uint32_t render_percent = app::RenderPercent();
+        const float percent = render_percent / 100.0f;
         const GuestExtent requested{self.RenderSize(picture_w * percent), self.RenderSize(picture_h * percent)};
         const uint32_t wanted = set.smaa || BackendOwnsAa(self) ? 1
                                 : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
@@ -157,7 +158,7 @@ protected:
         const app::Scale next{float(requested.w) / guest_frame_.w, float(requested.h) / guest_frame_.h};
         const auto log = [&] {
             LOGR("%s: render resolution %ux%u at %u%%, %ux MSAA", Self::kName, requested.w, requested.h,
-                 set.render_percent, samples);
+                 render_percent, samples);
         };
         if (next.x == render_scale_.x && next.y == render_scale_.y && samples == samples_) {
             log();

@@ -215,6 +215,10 @@ struct Scale {
     float x, y;
 };
 Scale RenderScale(uint32_t guest_width, uint32_t guest_height);
+// the render size's share of the shown size, render_percent as the renderer uses it: on a Retina screen (macOS, 2
+// pixels a point) at most 100 %, the screen's own pixels already being 4 times its points'
+uint32_t RenderPercent();
+uint32_t RenderPercentMax();
 // the display shape the aspect setting asks for, width over height: with "auto" the output's own
 float Aspect();
 // the display is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV

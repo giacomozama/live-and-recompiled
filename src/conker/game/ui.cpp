@@ -2842,7 +2842,11 @@ void Draw(double fps) {
                             Hint("hint_how_much_of_fsr_s", true);
                         }
                     } else {
-                        SettingSlider("render", &s.render_percent);
+                        // a Retina screen tops out at 100 % (RenderPercentMax), a larger size kept from before brought down
+                        const uint32_t render_max = app::RenderPercentMax();
+                        if (s.render_percent > render_max) s.render_percent = render_max;
+                        Slider("render", &s.render_percent, uint32_t(app::SettingAt(&s.render_percent).min), render_max,
+                               uint32_t(std::min<int64_t>(std::get<int64_t>(app::SettingAt(&s.render_percent).def.v), render_max)));
                         Hint("hint_the_size_the_game_is", pick != 1);
                         if (pick == 4 || pick == 5) {  // MetalFX: the size its scalers work at
                             DisplaySlider("metalfx_size", &s.metalfx_percent, app::kMetalFxMin, 100, app::MetalFxAutoPercent());
