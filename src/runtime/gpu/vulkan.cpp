@@ -11962,13 +11962,15 @@ void VulkanBackend::Show() {
 }
 
 // every held picture, now: a new frame is here, or the swap chain is about to go. Pictures still held when the next
-// frame comes are late, queued together: each passed over at once by the next but the last, which is up until the
-// next frame's first is done (without present waits the FPS counter counts that one)
+// frame comes are late, queued together. Without V-Sync each is passed over at once by the next but the last, which is
+// up until the next frame's first is done: without present waits the FPS counter counts that one. With V-Sync (FIFO)
+// none is passed over, each has a refresh of its own, and all count: MoltenVK's (no present waits, the pictures
+// submitted once their frame is done) came up together and the counter showed 60 of the 120 on screen
 void VulkanBackend::ShowHeld() {
     SubmitHeld();
     for (const Held& h : held_) QueuePresent(h.bi);
     pics_drawn_ += held_.size();
-    if (!held_.empty()) CountShown(1);
+    if (!held_.empty()) CountShown(swap_vsync_ ? uint32_t(held_.size()) : 1u);
     held_.clear();
 }
 
