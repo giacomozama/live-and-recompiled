@@ -1158,12 +1158,31 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         enc_color_ = enc_depth_ = nil;
         enc_resolve_ = nil;
     }
+    // the shortest time a picture stays on screen when the pictures a second (the fps cap times frame generation) are a
+    // whole number of the screen's refreshes, two or more (60 FPS on a 120 Hz ProMotion screen): each picture then shows
+    // for as many refreshes, where one finished a little early or late would show for one refresh or three in place of
+    // two. Half a millisecond short of it, so a picture on time isn't held a refresh more. 0, shown at the next refresh:
+    // with vsync off, no cap, the rate at or past the screen's, or not a whole number of refreshes (ProMotion would show
+    // the pictures at that rate, other screens round it up)
+    static double PresentMinimum() {
+        const auto& set = app::Get();
+        if (!app::Vsync(set) || !set.fps_cap) return 0.0;
+        const double rate = double(set.fps_cap) * double(std::max(set.frame_generation, 1u));
+        const double refreshes = app::MonitorHz() / rate;
+        if (refreshes < 1.9 || std::abs(refreshes - std::round(refreshes)) > 0.05) return 0.0;
+        return 1.0 / rate - 0.0005;
+    }
     // the command buffer to the GPU, shown on drawable if there is one
     void Commit(id<CAMetalDrawable> drawable = nil) {
         EndEncoder();
         if (!cmd_ && drawable) Cmd();
         if (!cmd_) return;
-        if (drawable) [cmd_ presentDrawable:drawable];
+        if (drawable) {
+            if (const double least = PresentMinimum(); least > 0.0)
+                [cmd_ presentDrawable:drawable afterMinimumDuration:least];
+            else
+                [cmd_ presentDrawable:drawable];
+        }
         const uint64_t serial = cmd_serial_;
         auto done = completed_;
         auto gpu = gpu_ns_;
