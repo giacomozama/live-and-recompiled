@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "app/app.h"
@@ -148,11 +149,26 @@ protected:
         if (!depth_write && SurfaceDepth(s, start, count, indices)) return g_surface_depth.alpha;
         return 0;
     }
+    // the fog constants of the last draw with the chip's fog on, kept for the frame after; zero once a frame had none
+    // (each backend's Present calls this)
+    void RollWorldFog() {
+        if (!std::exchange(world_fog_seen_, false)) std::memset(world_fog_, 0, sizeof(world_fog_));
+    }
+    float world_fog_[4] = {};
+    bool world_fog_seen_ = false;
     void FillDrawConstants(const State& s, const Assembled& a, const ShaderChoice& sh, const PixelKey& pk,
                            StageTextures& t, const Image& target, bool sprite, DrawConstants& c) {
         const GuestExtent extent = target.guest;
         FillSurfaceConstants(s, extent, c);
-        if (app::Get().fog != app::Fog::Disabled) FillFogConstants(s, sh.prog, c);
+        const bool fog_factor = app::Get().fog != app::Fog::Disabled;
+        if (fog_factor) FillFogConstants(s, sh.prog, c);
+        // draws with no fog of their own (ProgramShading::world_fog: distant grass) take the last fogged draw's
+        if (c.fog[3] >= 4 && s.chip_fog) {
+            std::memcpy(world_fog_, c.fog, sizeof(world_fog_));
+            world_fog_seen_ = true;
+        } else if (sh.shading && g_program_shading[sh.shading - 1].world_fog && c.fog[3] == 0 && fog_factor) {
+            std::memcpy(c.fog, world_fog_, sizeof(world_fog_));
+        }
         FillCombinerConstants(s, c);
         FillTextureConstants(s, t.is_rt, t.exact, t.scale, t.wide, t.box, c);
         if (sh.shading) FillShadingConstants(s, sh.shading, c);

@@ -1598,6 +1598,7 @@ public:
         CopySurfaces(src,dst,count,rects,points);
     }
     void Present(const Surface& front) override {
+        RollWorldFog();
         if(!ctx_)return;
         Image* image=FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image,hdr_mask_);

@@ -2170,6 +2170,7 @@ public:
         CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
+        RollWorldFog();
         if (!context_) return;
         Begin();
         Image* image = FrontPicture(front);

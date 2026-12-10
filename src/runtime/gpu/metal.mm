@@ -4467,6 +4467,7 @@ public:
         CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
+        RollWorldFog();
         Pool pool;
         if (!queue_) return;
         Begin();
