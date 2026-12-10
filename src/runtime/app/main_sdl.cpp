@@ -942,6 +942,14 @@ void Pace(uint32_t vblanks) {
         return;
     }
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
+    // with vsync, a cap of a whole number of refreshes a frame (60 on a 60 or 120 Hz screen) waits that many of the
+    // screen's measured refreshes: a screen of 119.88 Hz otherwise drifts against a 60.000 timer, a frame's present
+    // crossing a refresh every 15 s or so and showing for one refresh and three in place of two
+    if (Vsync(Get())) {
+        const double hz = MonitorHz(), refreshes = hz / cap, whole = std::round(refreshes);
+        if (whole >= 1.0 && std::abs(refreshes - whole) < 0.05)
+            period = std::chrono::nanoseconds(uint64_t(whole / hz * 1e9));
+    }
     next += period;
     if (next < now - period) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) std::this_thread::sleep_for(std::chrono::milliseconds(1));
