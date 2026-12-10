@@ -811,9 +811,9 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     std::mutex shader_cache_lock_;  // shader_cache_ and its file: the warm-up's threads compile too
     // The warm-up (StartWarmUp): the stages and pipelines shaders.rec, the shipped records (app::GameInfo::base_shaders)
     // and the disc's (gpu/shader_gen.h) name, made on threads under the title's while it boots, taken by CachedStage
-    // and Pipeline as a draw first needs them. Their pipelines are looked up in archives_ (MTLBinaryArchive,
-    // metal-pipelines-N.bin in app::CacheDir), and those they lacked put in new ones after, one at a time (no word
-    // that adding is safe from several threads), so a later run's are the GPU's code read back, nothing compiled
+    // and Pipeline as a draw first needs them. No MTLBinaryArchive: one read back took about 70 times its file's size
+    // of heap, never given back (15 of about 20 MB: 15.5 GB, 28 s), so a later run's pipelines come from the system's
+    // own cache of the GPU's code
     struct Warm {
         std::mutex lock;
         std::unordered_map<uint64_t, Stage> stages;                     // by SourceHash
@@ -831,12 +831,6 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     // VertexEntry, PixelKey and PipelineEntry: either renderer warms up from the other's), and each stage's record id
     shader_record::Recorder record_;
     std::unordered_map<const Stage*, uint64_t> record_ids_;
-    // the archive files read back, only ever looked in: an archive that was read or written once and then added to
-    // crashed in serializeToURL (macOS 15, MTLMetalScriptBuilder) or failed to write, so pipelines missing from them
-    // go to new ones, each written once (FillArchive)
-    NSArray<id<MTLBinaryArchive>>* archives_ = nil;
-    bool archives_open_ = false;
-    static constexpr size_t kArchivePipelines = 1024, kArchiveFiles = 32;
     // Metal 3 on macOS 14: a vertex stream's stride set as it is bound (MTLBufferLayoutStrideDynamic), not part of the
     // pipeline, as on Vulkan: records keep no strides, so the warm-up makes only such pipelines
     bool dyn_stride_ = false;
@@ -4147,109 +4141,23 @@ public:
         warm_.stop = true;
         if (warm_.thread.joinable()) warm_.thread.join();
     }
-    // the archive files: metal-pipelines-N.bin, N counting up from 1
-    static std::vector<std::pair<uint32_t, std::filesystem::path>> ArchiveFiles() {
-        std::vector<std::pair<uint32_t, std::filesystem::path>> files;
+    // the pipeline archives runs before wrote (metal-pipelines.bin, metal-pipelines-N.bin): no longer read
+    static void RemoveArchives() {
         std::error_code ec;
+        std::vector<std::filesystem::path> old;
         for (const auto& f : std::filesystem::directory_iterator(app::CacheDir(), ec)) {
             const std::string name = f.path().filename().string();
-            unsigned n = 0;
-            char tail[8] = {};
-            if (std::sscanf(name.c_str(), "metal-pipelines-%u.%7s", &n, tail) == 2 && std::string(tail) == "bin")
-                files.emplace_back(n, f.path());
+            if (name.rfind("metal-pipelines", 0) == 0) old.push_back(f.path());
         }
-        std::sort(files.begin(), files.end());
-        return files;
-    }
-    // the archive files read back; ones that can't be (another macOS, say) are removed, and all of them once there are
-    // kArchiveFiles (the settings changed often: a new set from what is drawn now)
-    void OpenArchives() {
-        if (std::exchange(archives_open_, true)) return;
-        std::error_code ec;
-        std::filesystem::remove(app::CacheDir() / "metal-pipelines.bin", ec);  // the single archive of before
-        auto files = ArchiveFiles();
-        if (files.size() >= kArchiveFiles) {
-            for (const auto& [n, path] : files) std::filesystem::remove(path, ec);
-            LOGR("metal: %zu pipeline archives, removed to start anew", files.size());
-            files.clear();
-        }
-        NSMutableArray<id<MTLBinaryArchive>>* list = [NSMutableArray array];
-        for (const auto& [n, path] : files) {
-            MTLBinaryArchiveDescriptor* ad = [MTLBinaryArchiveDescriptor new];
-            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.string().c_str()]];
-            NSError* error = nil;
-            id<MTLBinaryArchive> a = [device_ newBinaryArchiveWithDescriptor:ad error:&error];
-            if (a) {
-                [list addObject:a];
-            } else {
-                LOGR("metal: pipeline archive %s not read (%s), removed", path.filename().string().c_str(),
-                     error ? error.localizedDescription.UTF8String : "?");
-                std::filesystem::remove(path, ec);
-            }
-        }
-        archives_ = list.count ? [list copy] : nil;
-    }
-    // the pipelines the archives lacked, put in new ones of kArchivePipelines at most, one at a time, each written once
-    // (written beside, renamed over)
-    void FillArchive(std::vector<MTLRenderPipelineDescriptor*>& misses) {
-        if (misses.empty() || app::Instance() > 1) return;
-        const auto t = std::chrono::steady_clock::now();
-        const auto files = ArchiveFiles();
-        uint32_t next = files.empty() ? 1 : files.back().first + 1;
-        size_t added = 0, written = 0, archives = 0;
-        std::string why;
-        for (size_t at = 0; at < misses.size() && !warm_.stop; at += kArchivePipelines) {
-            @autoreleasepool {
-                NSError* error = nil;
-                id<MTLBinaryArchive> archive = [device_ newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new]
-                                                                                 error:&error];
-                if (!archive) {
-                    why = std::string(", no archive: ") + (error ? error.localizedDescription.UTF8String : "?");
-                    break;
-                }
-                size_t in = 0;
-                for (size_t i = at; i < std::min(at + kArchivePipelines, misses.size()) && !warm_.stop; i++) {
-                    MTLRenderPipelineDescriptor* d = misses[i];
-                    d.binaryArchives = nil;
-                    error = nil;
-                    if ([archive addRenderPipelineFunctionsWithDescriptor:d error:&error]) in++;
-                    else MLOG(4, "metal: pipeline not archived: %s", error ? error.localizedDescription.UTF8String : "?");
-                }
-                added += in;
-                if (!in || warm_.stop) continue;
-                const std::filesystem::path path = app::CacheDir() / ("metal-pipelines-" + std::to_string(next) + ".bin");
-                std::filesystem::path fresh = path;
-                fresh += ".new";
-                std::error_code ec;
-                error = nil;
-                if ([archive serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:fresh.string().c_str()]]
-                                      error:&error]) {
-                    std::filesystem::rename(fresh, path, ec);
-                    if (!ec) {
-                        written += in;
-                        archives++;
-                        next++;
-                        continue;
-                    }
-                    why = ", not written: " + ec.message();
-                } else {
-                    why = std::string(", not written: ") + (error ? error.localizedDescription.UTF8String : "?");
-                }
-                std::filesystem::remove(fresh, ec);
-            }
-        }
-        misses.clear();
-        LOGR("metal: %zu pipelines archived, %zu written in %zu new archives, in %.0f ms%s", added, written, archives,
-             SinceMs(t), why.c_str());
+        for (const auto& path : old) std::filesystem::remove(path, ec);
+        if (!old.empty()) LOGR("metal: %zu pipeline archives of runs before removed", old.size());
     }
     void WarmUp(std::vector<shader_record::Entry> entries, shader_record::Programs programs,
                 shader_gen::Context ctx) {
         struct Done {
             ~Done() { shader_record::SetWork(shader_record::Work::None); }
         } done;
-        @autoreleasepool {
-            OpenArchives();
-        }
+        if (app::Instance() <= 1) RemoveArchives();
         shader_record::AddDiscPrograms(programs);  // the recorded vertex programs this machine hasn't run yet
         // the disc's records beside the recorded ones: kept from a run before, or made after those are (a first run)
         std::unordered_set<uint64_t> ids;
@@ -4316,13 +4224,10 @@ public:
         const size_t before = made.size();
         shader_record::SetWork(shader_record::Work::Compiling, uint32_t(shaders.size() + pipelines.size()));
         WarmShaders(shaders, programs, made);
-        std::vector<MTLRenderPipelineDescriptor*> misses;
-        size_t from_archive = 0;
-        const size_t psos = WarmPipelines(pipelines, made, misses, from_archive);
-        LOGR("shaders: made %zu of %zu %s shaders and %zu of %zu pipelines ahead (%zu from the archive) in %.0f ms%s",
-             made.size() - before, shaders.size(), what, psos, pipelines.size(), from_archive, SinceMs(t),
+        const size_t psos = WarmPipelines(pipelines, made);
+        LOGR("shaders: made %zu of %zu %s shaders and %zu of %zu pipelines ahead in %.0f ms%s",
+             made.size() - before, shaders.size(), what, psos, pipelines.size(), SinceMs(t),
              warm_.stop ? ", stopped" : "");
-        FillArchive(misses);
     }
     // counted for the overlay however it ends; real: work done, not caches read back (shader_record::g_work_real)
     struct WarmTick {
@@ -4384,16 +4289,12 @@ public:
     // the pipelines whose shaders WarmShaders made, how many were made; with dynamic strides only (the records keep
     // none), not points (a point's vertex stage is vs_5_0p here, its sprite unknown) nor patches (made as drawn)
     size_t WarmPipelines(const std::vector<const shader_record::Entry*>& list,
-                         const std::unordered_map<uint64_t, WarmMade>& made,
-                         std::vector<MTLRenderPipelineDescriptor*>& misses, size_t& from_archive) {
+                         const std::unordered_map<uint64_t, WarmMade>& made) {
         if (!dyn_stride_) {
             shader_record::g_work_done.fetch_add(uint32_t(list.size()), std::memory_order_relaxed);
             return 0;
         }
-        std::atomic<size_t> n{0}, hits{0};
-        std::mutex miss_lock;
-        NSArray<id<MTLBinaryArchive>>* archives = archives_;
-        const bool archiving = app::Instance() <= 1;
+        std::atomic<size_t> n{0};
         ParallelFor(list.size(), warm_.stop, [&](size_t i) {
             WarmTick tick;
             const shader_record::Entry& e = *list[i];
@@ -4437,34 +4338,15 @@ public:
                 MTLRenderPipelineDescriptor* d = PipelineDescriptor(program, &layout, raster, k.has_rt != 0,
                                                                     k.has_ds != 0, topology, samples, kColorFormat);
                 NSError* error = nil;
-                id<MTLRenderPipelineState> pso = nil;
-                if (archives) {
-                    d.binaryArchives = archives;
-                    pso = [device_ newRenderPipelineStateWithDescriptor:d
-                                                                options:MTLPipelineOptionFailOnBinaryArchiveMiss
-                                                             reflection:nil
-                                                                  error:&error];
-                    if (pso) hits++;
-                }
+                id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
                 if (!pso) {
-                    tick.real = true;
-                    error = nil;
-                    pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
-                    if (!pso) {
-                        MLOG(16, "metal: warm-up pipeline: %s", error ? error.localizedDescription.UTF8String : "?");
-                        return;
-                    }
-                    if (archiving) {
-                        d.binaryArchives = nil;
-                        std::lock_guard<std::mutex> lock(miss_lock);
-                        misses.push_back(d);
-                    }
+                    MLOG(16, "metal: warm-up pipeline: %s", error ? error.localizedDescription.UTF8String : "?");
+                    return;
                 }
                 std::lock_guard<std::mutex> lock(warm_.lock);
                 if (warm_.psos.emplace(key, pso).second) n++;
             }
         });
-        from_archive = hits;
         return n;
     }
 
@@ -5096,11 +4978,58 @@ public:
         if (cap_) std::fprintf(cap_, "%04u copy %08X to %08X\n", cap_i_++, src.data, dst.data);
         CopySurfaces(src, dst, count, rects, points);
     }
+    // XBE_TRACE_MEM: the renderer's caches, their textures' bytes, the rings and the device's own count
+    void ReportMemory() {
+        auto mb = [](double b) { return b / 1048576.0; };
+        auto bytes = [](const Image& im) {
+            double b = 0;
+            if (im.tex) b += double(im.tex.allocatedSize);
+            if (im.ms && im.ms->tex) b += double(im.ms->tex.allocatedSize);
+            return b;
+        };
+        auto in = [&](const std::unordered_map<uint64_t, Image>& m) {
+            double b = 0;
+            for (const auto& [k, im] : m) b += bytes(im);
+            return b;
+        };
+        size_t idle = 0;
+        for (const auto& [k, im] : textures_) idle += im.frame + 600 < frame_;
+        LOGR("mem: metal device allocated %.0f MB (working set %.0f MB); textures %zu %.1f MB (%zu unused 600 "
+             "frames), replaced %zu, fonts %zu, lightmaps %zu, rasters %zu; targets %zu %.1f MB, feedback %zu %.1f MB, "
+             "depth bytes %zu %.1f MB",
+             mb(double(device_.currentAllocatedSize)), mb(double(device_.recommendedMaxWorkingSetSize)),
+             textures_.size(), mb(in(textures_)), idle, replaced_.size(), fonts_.size(), lightmaps_.size(),
+             rasters_.size(), targets_.size(), mb(in(targets_)), feedback_.size(), mb(in(feedback_)),
+             depth_bytes_.size(), mb(in(depth_bytes_)));
+        double gen = 0;
+        for (const Image& im : generated_) gen += bytes(im);
+        double side = bytes(hdr_frame_) + bytes(hdr_ui_) + bytes(hdr_3d_) + bytes(hdr_mask_) + bytes(mfx_out_) +
+                      bytes(mfx_depth_) + bytes(mfx_depth_r32_) + bytes(mfx_velocity_) + bytes(mfx_t_out_);
+        std::string rings;
+        const std::pair<const char*, const Ring*> named[] = {
+            {"vertices", &vertices_}, {"indices", &indices_}, {"uniforms", &uniforms_}, {"tess", &tess_ring_}};
+        for (const auto& [name, r] : named) {
+            char t[128];
+            std::snprintf(t, sizeof t, "%s %s %.1f MB + %zu spare", rings.empty() ? "" : ",", name,
+                          mb(double(r->capacity)), r->spare.size());
+            rings += t;
+        }
+        LOGR("mem: metal rings%s; frame pictures %.1f MB, HDR/MetalFX images %.1f MB; kept geometry %zu, depth uses "
+             "%zu, resolved %zu, reports %zu, counted %zu",
+             rings.c_str(), mb(gen), mb(side), kept_geometry_.size(), depth_use_.size(), resolved_.size(),
+             reports_.size(), counted_.size());
+        LOGR("mem: metal stages %zu, programs %zu, pipelines %zu, depth states %zu, samplers %zu, pass stages %zu, "
+             "shader cache %zu, record ids %zu, recorded %zu, frame %llu",
+             stages_.size(), programs_.size(), pipelines_.size(), depth_states_.size(), samplers_.size(),
+             pass_stages_.size(), shader_cache_.size(), record_ids_.size(), recorded_.size(),
+             (unsigned long long)frame_);
+    }
     void Present(const Surface& front) override {
         RollWorldFog();
         g_metalfx_aa.store(UpscalerOwnsAa(), std::memory_order_relaxed);
         CheckWarmUp();
         Pool pool;
+        if (g_mem_report.exchange(false)) ReportMemory();
         if (!queue_) return;
         Begin();
         Image* image = FrontPicture(front);

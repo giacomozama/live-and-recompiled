@@ -5,6 +5,12 @@
 #include <psapi.h>
 #else
 #include <dirent.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#include <unistd.h>
+#endif
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -13,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -116,6 +123,28 @@ Process ReadProcess() {
     }
     DWORD handles = 0;
     if (GetProcessHandleCount(GetCurrentProcess(), &handles)) p.files = long(handles);
+#elif defined(__APPLE__)
+    // resident, and the footprint the system's memory limit (jetsam) counts: what a leak grows, GPU memory included
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &n) == KERN_SUCCESS) {
+        p.resident = double(vm.resident_size) / 1048576.0;
+        p.anon = double(vm.phys_footprint) / 1048576.0;
+    }
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t thread_count = 0;
+    if (task_threads(mach_task_self(), &threads, &thread_count) == KERN_SUCCESS) {
+        p.threads = long(thread_count);
+        for (mach_msg_type_number_t i = 0; i < thread_count; i++) mach_port_deallocate(mach_task_self(), threads[i]);
+        vm_deallocate(mach_task_self(), vm_address_t(threads), thread_count * sizeof(thread_act_t));
+    }
+    const int fds = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, nullptr, 0);
+    if (fds > 0) p.files = fds / long(sizeof(proc_fdinfo));
+    malloc_statistics_t ms{};
+    malloc_zone_statistics(nullptr, &ms);
+    p.heap_used = double(ms.size_in_use) / 1048576.0;
+    p.heap_mapped = 0;
+    p.heap_kept = double(ms.size_allocated - ms.size_in_use) / 1048576.0;
 #else
     if (FILE* f = std::fopen("/proc/self/status", "r")) {
         char line[256];
@@ -167,14 +196,21 @@ bool MemFrame(uint32_t frame, double ms) {
         when = "load end";
     } else {
         if (now < due) return false;
-        due = now + std::chrono::minutes(2);
+        // XBE_TRACE_MEM=<seconds>: a line that often in place of every 2 minutes (a leak's rate between loads)
+        static const int every = [] {
+            const char* v = diag::Env("XBE_TRACE_MEM");
+            const int s = v ? std::atoi(v) : 0;
+            return s >= 1 ? s : 120;
+        }();
+        due = now + std::chrono::seconds(every);
         when = "settled";
     }
     Process p = ReadProcess();
     mem::Stats s = mem::Query();
     kernel::ObjectCounts o = kernel::CountObjects();
     constexpr double kPageMb = 4096.0 / 1048576.0;
-    LOGR("mem: load %u %s (frame %u): process resident %.0f MB, anonymous %.0f MB (Windows: committed private), "
+    LOGR("mem: load %u %s (frame %u): process resident %.0f MB, anonymous %.0f MB (Windows: committed private, macOS: "
+         "footprint), "
          "threads %ld, files %ld (Windows: handles)",
          loads, when, frame, p.resident, p.anon, p.threads, p.files);
     if (p.heap_used >= 0)
