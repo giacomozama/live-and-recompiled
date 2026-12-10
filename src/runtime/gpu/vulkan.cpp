@@ -2858,7 +2858,8 @@ bool VulkanBackend::PickDevice() {
 
 bool VulkanBackend::CreateDevice() {
     // the lightmap smoother's queue (LightmapSmoother), at the lowest priority: a family that computes and doesn't
-    // draw (the GPU's async compute) else a second queue of the drawing one, else none and baked shadows aren't smoothed
+    // draw (the GPU's async compute) else a second queue of the drawing one, else another family that computes, else
+    // none and baked shadows aren't smoothed
     const float priorities[2] = {1, 0};
     VkDeviceQueueCreateInfo qis[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     VkDeviceQueueCreateInfo& qi = qis[0];
@@ -2885,6 +2886,18 @@ bool VulkanBackend::CreateDevice() {
             lms_.family = int(qfam_);
             qi.queueCount = 2;
             lms_.index = 1;
+        } else {
+            // another family that computes, drawing too: MoltenVK lists four such families of one queue each (its
+            // compute-only one only with MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES), each queue a Metal command queue
+            for (uint32_t i = 0; i < qn && lms_.family < 0; i++)
+                if (i != qfam_ && (qs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qs[i].queueCount) lms_.family = int(i);
+            if (lms_.family >= 0) {
+                qis[1].queueFamilyIndex = uint32_t(lms_.family);
+                qis[1].queueCount = 1;
+                qis[1].pQueuePriorities = &priorities[1];
+                queue_infos = 2;
+                lms_.index = 0;
+            }
         }
     }
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border_have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
