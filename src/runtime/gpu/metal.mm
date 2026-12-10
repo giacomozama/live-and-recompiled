@@ -4029,13 +4029,13 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // frame generation by MetalFX (app::Settings::frame_generator "metalfx"): two pictures a frame (it makes the one
     // between), the temporal scaler's pictures its input, so the 3D is jittered and its motion drawn whatever the
     // upscaler setting says. The game draws once a frame meanwhile (Pictures)
-    // a MetalFX scaler anti-aliases the picture itself (the temporal one by accumulating), so neither MSAA nor SMAA is
-    // added under any MetalFX upscaler (MetalFX frame generation without one leaves them to the settings)
+    // MetalFX's temporal scaler anti-aliases the picture itself (by accumulating), so neither MSAA nor SMAA is added
+    // under it; the spatial scaler and MetalFX frame generation without the temporal one leave them to the settings
 public:
     // (public: targets.h and post_effects.h ask it from outside the class, where a private one read as missing)
     bool UpscalerOwnsAa() {
         const std::string& u = app::Get().upscaler;
-        return u == "metalfx" || u == "metalfx_temporal";
+        return u == "metalfx_temporal" && !mfx_t_failed_;  // (failed: the spatial one stands in)
     }
     // the render size where MetalFX's temporal scaler runs (the upscaler metalfx_temporal, with frame generation by
     // MetalFX or the game or without; MetalFX frame generation without it works at the render size setting's) as a

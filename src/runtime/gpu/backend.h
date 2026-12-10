@@ -226,7 +226,7 @@ inline std::atomic<bool> g_d3d11{false};
 inline std::atomic<bool> g_opengl{false};
 // the Metal renderer draws (g_opengl is set with it, for the menu's greying)
 inline std::atomic<bool> g_metal{false};
-// a MetalFX upscaler or MetalFX frame generation anti-aliases the picture (MetalBackend::UpscalerOwnsAa): the menu greys
+// MetalFX's temporal upscaler anti-aliases the picture (MetalBackend::UpscalerOwnsAa): the menu greys
 // out MSAA and SMAA, which the renderer leaves off then. Set each frame
 inline std::atomic<bool> g_metalfx_aa{false};
 // MetalFX's temporal scaler sets the render size (MetalBackend::UpscalePercent): the menu shows the quality row, as
