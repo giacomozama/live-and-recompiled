@@ -3125,7 +3125,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 mfx_z_ = true;
                 if (mfx_kept_) mfx_late_ = true;  // 3D after it was kept: kept again at the next 2D
             }
-        } else if (mfx_z_ && s.rt.data == mfx_rs_.data && (!mfx_kept_ || mfx_late_)) {
+        }
+        // the 2D begins at the first flat draw, or a perspective one without a depth test (a menu's title is geometry
+        // in the 3D's projection: left out, it was in the scaler's picture and the interpolator doubled it)
+        if ((flat || !(s.rs[kRsZEnable] && !hud)) && mfx_z_ && s.rt.data == mfx_rs_.data && (!mfx_kept_ || mfx_late_)) {
             MfxKeepDepth();
             if (mfx_kept_ && !mfx_late_) MfxKeepHudless();
         }
@@ -4460,6 +4463,10 @@ public:
         if (!queue_) return;
         Begin();
         Image* image = FrontPicture(front);
+        // the frame before's pictures left over were shown just now (FrontPicture); the frame's own overwrite the
+        // kept ones, and the HUD is drawn onto them after: none is due again until ShowFrame (the render thread's
+        // ShowDue, between the HUD's batches, showed a picture without its HUD)
+        next_picture_ = generated_count_;
         mfx_fg_shown_ = false;
         if (cap_) {
             static const char kAnchor[] = "-LMR";
