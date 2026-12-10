@@ -952,8 +952,10 @@ std::string RunConstantsHlsl(const std::string& s, const std::vector<uint16_t>& 
     const size_t at = out.find(head);
     if (at == std::string::npos) return {};
     out.replace(at, head.size(),
-                F("VOut main(%s, uint run_vid : SV_VertexID) {\n    uint run_n, run_stride;\n"
-                  "    rv.GetDimensions(run_n, run_stride);\n    rb = rv[min(run_vid, run_n - 1)] * %u;",
+                // each vertex's draw read as it is: the run's indices name its vertices only. No GetDimensions:
+                // MoltenVK's buffer length came short under push descriptors, the clamp gave a run's vertices its
+                // first draw's registers (the title's letters at their shadow's place in frame generation's pictures)
+                F("VOut main(%s, uint run_vid : SV_VertexID) {\n    rb = rv[run_vid] * %u;",
                   input.c_str(), uint32_t(regs.size())));
     return out;
 }
