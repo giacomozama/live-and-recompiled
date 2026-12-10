@@ -109,7 +109,10 @@ constexpr const char* kPreamble =
 constexpr uint32_t kBindSampler = 30;
 
 // the frame interpolation callbacks header with two declarations changed: the output's format given (AMD's leaves it
-// to shaderStorageImageWriteWithoutFormat) and the sampler's binding within a push descriptor set's reach
+// to shaderStorageImageWriteWithoutFormat) and the sampler's binding within a push descriptor set's reach. And the
+// inpainting pyramid's levels write-only but mip 5, the one SPD reads back: the loader's switch over all 13 (kept, the
+// optimizer being off) made each a read_write texture in Metal, and MoltenVK's pipeline of the game vector field
+// pyramid failed (-3) on macOS
 const std::string* PatchedFi() {
     static const std::string text = [] {
         const SourceFile* f = FindSource("frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h");
@@ -128,6 +131,21 @@ const std::string* PatchedFi() {
             }
             s.replace(at, std::strlen(from), to);
         }
+        // every level's declaration but mip 5's (coherent) uniform image2D
+        const std::string decl = "rgba16f)           uniform image2D  rw_inpainting_pyramid";
+        const std::string wo = "rgba16f) writeonly uniform image2D  rw_inpainting_pyramid";
+        int n = 0;
+        for (size_t at = s.find(decl); at != std::string::npos; at = s.find(decl, at + wo.size()), n++)
+            s.replace(at, decl.size(), wo);
+        const std::string loads = "        LOAD(0);\n        LOAD(1);\n        LOAD(2);\n        LOAD(3);\n        LOAD(4);\n"
+                                  "        LOAD(5);\n        LOAD(6);\n        LOAD(7);\n        LOAD(8);\n        LOAD(9);\n"
+                                  "        LOAD(10);\n        LOAD(11);\n        LOAD(12);\n";
+        const size_t at = s.find(loads);
+        if (n != 12 || at == std::string::npos) {
+            LOGE("fsr3 frame generation: the callbacks header's inpainting pyramid isn't as expected (%d levels)", n);
+            return std::string();
+        }
+        s.replace(at, loads.size(), "        LOAD(5);\n");
         return s;
     }();
     return text.empty() ? nullptr : &text;

@@ -2579,20 +2579,24 @@ bool VulkanBackend::CreateInstance() {
                 : loader >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2
                                                : VK_API_VERSION_1_1;
     std::vector<const char*> exts = app::VulkanExtensions();  // the SDL window's surface ones
+    bool messages = false;  // VK_EXT_debug_utils listed by the loader
     {
         // the HDR color spaces a surface may list (CreateSwapChain), where the loader has them
         uint32_t n = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> have(n);
         vkEnumerateInstanceExtensionProperties(nullptr, &n, have.data());
-        for (const VkExtensionProperties& e : have)
+        for (const VkExtensionProperties& e : have) {
             if (!std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
                 exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+            // the driver's own errors (MoltenVK's Metal compiler messages behind a pipeline's -3) into the log
+            if (!std::strcmp(e.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) messages = true;
+        }
     }
     AddDlssInstanceExtensions(exts);
     bool debug = diag::Env("XBE_VULKAN_DEBUG") != nullptr;
     const char* validation = "VK_LAYER_KHRONOS_validation";
-    if (debug) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (debug || messages) exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.pApplicationName = app::kGame.log;
     ai.pEngineName = "xbe_recomp";
@@ -2607,7 +2611,7 @@ bool VulkanBackend::CreateInstance() {
     if (r != VK_SUCCESS && debug) {
         LOGW("vulkan: no validation layer (%d), going on without it", int(r));
         debug = false;
-        exts.pop_back();
+        if (!messages) exts.pop_back();
         ci.enabledExtensionCount = uint32_t(exts.size());
         ci.enabledLayerCount = 0;
         r = vkCreateInstance(&ci, nullptr, &inst_);
@@ -2617,14 +2621,16 @@ bool VulkanBackend::CreateInstance() {
         return false;
     }
     volkLoadInstance(inst_);
-    if (debug) {
+    if (debug || messages) {
+        // without XBE_VULKAN_DEBUG errors only: the driver's own, there being no validation layer
         VkDebugUtilsMessengerCreateInfoEXT mi{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
-        mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        mi.messageSeverity = debug ? VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT
+                                   : VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
         mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
                          VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
         mi.pfnUserCallback = DebugMessage;
         vkCreateDebugUtilsMessengerEXT(inst_, &mi, nullptr, &messenger_);
-        LOGI("vulkan: validation on");
+        if (debug) LOGI("vulkan: validation on");
     }
     return true;
 }
