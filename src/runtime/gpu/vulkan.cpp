@@ -3027,7 +3027,10 @@ bool VulkanBackend::CreateDevice() {
 // the swap chain at the window's size, or none while it has no size; the old one is idle
 bool VulkanBackend::CreateSwapChain() {
     VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps) != VK_SUCCESS) return false;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps) != VK_SUCCESS) {
+        LOGE("vulkan: the surface's capabilities can't be read");
+        return false;
+    }
     VkExtent2D ext = caps.currentExtent.width == UINT32_MAX ? WindowExtent() : caps.currentExtent;
     swap_vsync_ = app::Vsync(app::Get());
     swap_gen_ = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
@@ -3042,7 +3045,10 @@ bool VulkanBackend::CreateSwapChain() {
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface_, &n, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(n);
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface_, &n, formats.data());
-    if (formats.empty()) return false;
+    if (formats.empty()) {
+        LOGE("vulkan: the surface offers no formats");
+        return false;
+    }
     VkSurfaceFormatKHR fmt = formats[0];
     for (VkFormat want : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
         auto it = std::find_if(formats.begin(), formats.end(), [&](const VkSurfaceFormatKHR& f) {
@@ -4658,8 +4664,17 @@ void VulkanBackend::OpenDiskCaches() {
     const uint32_t stamp_in[5] = {kSpirvRevision, (g_spirv_1_6 ? 1u : 0u) | (g_point_size ? 2u : 0u), uint32_t(gv.major),
                                   uint32_t(gv.minor), uint32_t(gv.patch)};
     spirv_.Open(dir, Hash(stamp_in, sizeof(stamp_in)), pcache_write_);
-    // pipelines.vkc: handed to the driver only when its header names this device, as some drivers trust it blindly
-    std::vector<uint8_t> b = shader_record::ReadFile(dir / "pipelines.vkc");
+    // pipelines.vkc: handed to the driver only when its header names this device, as some drivers trust it blindly.
+    // Not on MoltenVK (a portability implementation): its vkCreatePipelineCache sat over 12 s on a 28 MB one (a black
+    // window at start), and the system's Metal cache keeps the GPU's code; it is neither read nor saved there, and
+    // one from runs before is removed
+    std::vector<uint8_t> b;
+    if (portability_) {
+        std::error_code ec;
+        if (std::filesystem::remove(dir / "pipelines.vkc", ec)) LOGR("vulkan: pipelines.vkc of runs before removed (MoltenVK)");
+    } else {
+        b = shader_record::ReadFile(dir / "pipelines.vkc");
+    }
     bool usable = false;
     if (b.size() >= 16 + VK_UUID_SIZE) {
         uint32_t h[4];
@@ -4686,7 +4701,7 @@ void VulkanBackend::OpenDiskCaches() {
 
 // pipelines.vkc as the driver's cache now is; the warm-up's thread and the destructor, when it grew
 void VulkanBackend::SavePipelineCache() {
-    if (!pcache_ || !pcache_write_) return;
+    if (!pcache_ || !pcache_write_ || portability_) return;  // not on MoltenVK (OpenDiskCaches)
     std::lock_guard<std::mutex> g(pcache_save_);
     size_t n = 0;
     if (vkGetPipelineCacheData(dev_, pcache_, &n, nullptr) != VK_SUCCESS || !n || n == pcache_saved_) return;
