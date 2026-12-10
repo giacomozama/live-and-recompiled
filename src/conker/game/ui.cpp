@@ -2939,7 +2939,7 @@ void Draw(double fps) {
                         const uint32_t render_max = app::RenderPercentMax();
                         if (s.render_percent > render_max) s.render_percent = render_max;
                         Slider("render", &s.render_percent, uint32_t(app::SettingAt(&s.render_percent).min), render_max,
-                               uint32_t(std::min<int64_t>(std::get<int64_t>(app::SettingAt(&s.render_percent).def.v), render_max)));
+                               std::min(app::RenderPercentDefault(), render_max));
                         Hint("hint_the_size_the_game_is", pick != 1);
                         if (pick == 1 || pick == 4 || pick == 5) {
                             SettingSlider("fsr_sharpness", &s.fsr_sharpness);
@@ -3858,6 +3858,11 @@ bool Welcome() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // its lines are drawn below, as the segments' track has
         if (ImGui::Button(T("start"), ImVec2(-FLT_MIN, std::round(ImGui::GetFrameHeight() * 1.3f))) && start_at < 0.0) {
             presets::Apply(preset);
+            // a Retina screen starts at its points' size, upscaled (the Metal renderer's start-up skips it here)
+            if (app::PixelDensity() >= 1.5f) {
+                app::ApplyRetinaDefault(gpu::g_metal.load(std::memory_order_relaxed));
+                s.retina_default_done = true;
+            }
             display::SetFrameRate(std::min(kRates[rate], display::MostFrameRate()));
             s.aspect = shape == 1 ? "4:3" : "auto";
             fur::g_strands = fur_tech == 1;

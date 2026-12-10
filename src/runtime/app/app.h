@@ -216,6 +216,12 @@ float ResolutionShare();
 // pixels a point) at most 100 %, the screen's own pixels already being 4 times its points'
 uint32_t RenderPercent();
 uint32_t RenderPercentMax();
+// the render size a screen starts at: on a Retina screen its points' share of its pixels (50 % at 2 pixels a point),
+// the least that still draws a pixel for each point; elsewhere the setting's default
+uint32_t RenderPercentDefault();
+// on a Retina screen with the render size at 100 % and no upscaler but FSR 1.0: the size to RenderPercentDefault and
+// the picture brought to the window by MetalFX's spatial scaler (metal) or FSR 1.0. False where nothing changed
+bool ApplyRetinaDefault(bool metal);
 // the display shape the aspect setting asks for, width over height: with "auto" the output's own
 float Aspect();
 // the display is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV

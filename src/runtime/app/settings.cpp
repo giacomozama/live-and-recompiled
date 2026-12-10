@@ -251,4 +251,34 @@ uint32_t RenderPercentMax() {
 
 uint32_t RenderPercent() { return std::min(Get().render_percent, RenderPercentMax()); }
 
+uint32_t RenderPercentDefault() {
+    const Setting& setting = SettingAt(&Get().render_percent);
+#ifdef __APPLE__
+    if (const float d = PixelDensity(); d >= 1.5f)
+        return std::clamp(uint32_t(std::lround(100.0f / d)), uint32_t(setting.min), 100u);
+#endif
+    return uint32_t(std::get<int64_t>(setting.def.v));
+}
+
+bool ApplyRetinaDefault(bool metal) {
+#ifdef __APPLE__
+    Settings& s = Get();
+    const float density = PixelDensity();
+    if (density < 1.5f || s.render_percent != 100 || s.upscaler != "off") return false;
+    s.render_percent = RenderPercentDefault();
+    if (metal) {
+        s.upscaler = "metalfx";
+        s.fsr = false;
+    } else {
+        s.fsr = true;
+    }
+    LOGR("Retina screen (%.1f pixels a point): render size %u %%, %s upscaling, as a default", density,
+         s.render_percent, metal ? "MetalFX" : "FSR 1.0");
+    return true;
+#else
+    (void)metal;
+    return false;
+#endif
+}
+
 }  // namespace app
