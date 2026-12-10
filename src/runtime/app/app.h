@@ -208,6 +208,10 @@ struct Scale {
     float x, y;
 };
 Scale RenderScale(uint32_t guest_width, uint32_t guest_height);
+// borderless with a resolution set: the window covers the desktop, and the picture is made at the resolution's size,
+// this share of the window's picture each way, then stretched to it (as a fullscreen mode change has the display do).
+// 1 otherwise (fullscreen's window is the mode's size, windowed's its own)
+float ResolutionShare();
 // the render size's share of the shown size, render_percent as the renderer uses it: on a Retina screen (macOS, 2
 // pixels a point) at most 100 %, the screen's own pixels already being 4 times its points'
 uint32_t RenderPercent();

@@ -223,6 +223,19 @@ Scale RenderScale(uint32_t guest_width, uint32_t guest_height) {
     return {std::max(w * k / guest_width, 0.1f), std::max(h * k / guest_height, 0.1f)};
 }
 
+float ResolutionShare() {
+    const Settings& s = Get();
+    if (s.display_mode != DisplayMode::Borderless || !s.width || !s.height) return 1.0f;
+    const Mode desk = Desktop();
+    if (!desk.width || !desk.height) return 1.0f;
+    // the frame letterboxed in each, as the renderers place it: the chosen mode's height over the desktop's (the same
+    // units, points on a Retina screen, so the share holds for the window's pixels)
+    const float aspect = FrameAspect();
+    const float chosen = std::min(float(s.height), float(s.width) / aspect);
+    const float desktop = std::min(float(desk.height), float(desk.width) / aspect);
+    return std::clamp(chosen / desktop, 0.1f, 1.0f);
+}
+
 uint32_t RenderPercentMax() {
 #ifdef __APPLE__
     if (PixelDensity() >= 1.5f) return 100;

@@ -142,7 +142,10 @@ protected:
     // the render resolution and MSAA the settings ask for, the targets remade when they change
     void ApplyRenderScale() {
         Self& self = Backend();
-        const auto [picture_w, picture_h] = Self::ViewportSize(self.PictureViewport());
+        // the picture's size: its place in the window, or borderless at a resolution that resolution's (ResolutionShare)
+        const auto [place_w, place_h] = Self::ViewportSize(self.PictureViewport());
+        const float share = app::ResolutionShare();
+        const float picture_w = float(place_w) * share, picture_h = float(place_h) * share;
         const auto& set = app::Get();
         // a temporal upscaler's quality setting picks the render size under the screen (UpscalePercent, where the
         // backend has one and it runs), else the render size setting

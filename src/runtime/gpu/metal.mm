@@ -3213,7 +3213,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // MetalFX's spatial scaler: picture (smaller than the viewport) upscaled into mfx_out_, the viewport's size. False
     // (nothing done) where there is nothing to upscale, the device or system has no MetalFX, or it failed to start
     bool DrawMetalFx(Image& picture, const Viewport& vp) {
-        const uint32_t out_w = RenderSize(vp.w), out_h = RenderSize(vp.h);
+        // the screen (borderless at a resolution: its size, the picture then stretched to the window)
+        const float k = app::ResolutionShare();
+        const uint32_t out_w = RenderSize(vp.w * k), out_h = RenderSize(vp.h * k);
         if (mfx_failed_ || (picture.w >= out_w && picture.h >= out_h)) return false;
         if (@available(macOS 13.0, *)) {
             if (!mfx_scaler_ || mfx_in_w_ != picture.w || mfx_in_h_ != picture.h || mfx_out_.w != out_w ||
@@ -3426,8 +3428,9 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the temporal scaler's output: the screen (a game picture larger than it, the picture's size: anti-aliased, the
     // final pass bringing it down)
     bool MfxPlace(Image& picture, const Viewport& vp, uint32_t& out_w, uint32_t& out_h) {
-        out_w = std::max(RenderSize(vp.w * MfxOutScale()), picture.w);
-        out_h = std::max(RenderSize(vp.h * MfxOutScale()), picture.h);
+        const float k = MfxOutScale() * app::ResolutionShare();  // borderless at a resolution: its size
+        out_w = std::max(RenderSize(vp.w * k), picture.w);
+        out_h = std::max(RenderSize(vp.h * k), picture.h);
         return true;
     }
     // the frame's motion pass begins (on) or ends: the depth the 3D left, in the form the scaler reads, and a velocity

@@ -11482,10 +11482,13 @@ VkExtent2D VulkanBackend::PictureExtent() const {
 
 VkExtent2D VulkanBackend::UpscaleExtent() const {
     const VkExtent2D pic = PictureExtent();
+    // borderless at a resolution: that resolution's size (app::ResolutionShare), the picture then stretched to the
+    // window; a Retina screen's points
     const float density = app::PixelDensity();
-    if (density < 1.5f) return pic;
-    return {std::max(1u, uint32_t(std::lround(float(pic.width) / density))),
-            std::max(1u, uint32_t(std::lround(float(pic.height) / density)))};
+    const float k = app::ResolutionShare() / (density < 1.5f ? 1.0f : density);
+    if (k == 1.0f) return pic;
+    return {std::max(1u, uint32_t(std::lround(float(pic.width) * k))),
+            std::max(1u, uint32_t(std::lround(float(pic.height) * k)))};
 }
 
 // the overlay, once a frame: each of the frame's pictures draws it (DrawUi)
