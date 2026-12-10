@@ -378,8 +378,10 @@ size_t Loaded() { return g.loaded.load(std::memory_order_relaxed); }
 
 std::string Folder() { return (app::ConfigDir() / "textures").string(); }
 
-bool Eligible(const TextureDesc& d) {
-    if (!Active() || d.linear || d.cube || d.depth != 1) return false;
+bool Eligible(const TextureDesc& d) { return Active() && Keyable(d); }
+
+bool Keyable(const TextureDesc& d) {
+    if (d.linear || d.cube || d.depth != 1) return false;
     if (d.width < kMinSide || d.height < kMinSide || d.width > kMaxSide || d.height > kMaxSide) return false;
     const FormatInfo& fi = Format(d.format);
     if (fi.depth) return false;

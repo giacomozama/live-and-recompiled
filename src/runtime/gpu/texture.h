@@ -140,7 +140,7 @@ std::shared_ptr<const Replacement> ReplacementPicture(int index);
 // function for the texture's pack key (pack::Key, the key tools/dump_textures.py lists), which changes level 0's BGRA
 // texels in place, and the picture, with its levels made as a Replacement's are, is drawn in the texture's place. A
 // picture is made on a worker; asked again with RedrawAgain (what the functions draw has changed), the last one made
-// stays drawn until the new one is ready. Vulkan only
+// stays drawn until the new one is ready. Vulkan and Metal
 using RedrawFn = void (*)(int id, std::vector<uint8_t>& bgra, uint32_t w, uint32_t h);
 // the texture of this key drawn by fn from now on, null: as itself again; any thread
 void SetRedraw(uint64_t key, RedrawFn fn, int id);
@@ -153,6 +153,38 @@ enum class RedrawState : uint8_t { None, Pending, Ready };
 // RedrawGeneration while a newer one is made). Render thread
 RedrawState FindRedraw(uint64_t key, const TextureDesc& d, const uint8_t* guest, const uint32_t* palette,
                        std::shared_ptr<const Replacement>& out, uint64_t& made);
+// what a renderer keeps with a texture for its redrawn picture: the generation and key it was last looked up at, the
+// generation its picture was made for
+struct RedrawTrack {
+    uint64_t seen = 0, key = 0, made = 0;
+};
+// a texture's redrawn picture brought up to date at its bind, key its pack key (0: none, the picture let go): have
+// says whether the renderer holds a picture; drop() lets it go, make(r) makes it from r (false where it can't be: not
+// asked again until a change). The last picture made stays while a newer is made. Render thread
+template <class Drop, class Make>
+void TrackRedraw(RedrawTrack& t, uint64_t key, const TextureDesc& d, const uint8_t* guest, const uint32_t* palette,
+                 bool have, Drop&& drop, Make&& make) {
+    const uint64_t gen = RedrawGeneration();
+    if (t.seen == gen && t.key == key) return;
+    std::shared_ptr<const Replacement> r;
+    uint64_t made = 0;
+    const RedrawState st = key ? FindRedraw(key, d, guest, palette, r, made) : RedrawState::None;
+    if (st == RedrawState::None || (st == RedrawState::Ready && (t.key != key || made != t.made))) {
+        if (have) drop();
+        have = false;
+    }
+    if (st == RedrawState::Ready && !have) {
+        if (!make(*r)) made = gen;
+        t.made = made;
+    }
+    // Pending, or a picture older than gen: asked again at the next bind
+    if (st == RedrawState::None || (st == RedrawState::Ready && made == gen)) {
+        t.seen = gen;
+        t.key = key;
+    } else if (st == RedrawState::Ready) {
+        t.key = key;
+    }
+}
 
 // vertex declarations and pixel shader constant routing, both follow the XDK's definitions
 void ParseDeclaration(VertexShader& vs);

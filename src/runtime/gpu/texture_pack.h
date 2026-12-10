@@ -35,6 +35,8 @@ std::string Folder();
 
 // whether a texture of this layout is ever looked up: 2D, swizzled or compressed, a colour format, 16 to 1024 a side
 bool Eligible(const TextureDesc& d);
+// whether it has a key (Key), packs or not: Eligible's layout (a recolouring, gpu::SetRedraw, keys by it too)
+bool Keyable(const TextureDesc& d);
 // its key: the format, the size and the palette's hash, then level 0's bytes (tools/dump_textures.py pack_key)
 uint64_t Key(const TextureDesc& d, const uint8_t* guest, uint64_t palette_hash);
 

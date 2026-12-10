@@ -67,6 +67,7 @@
 #include "gpu/shader_record.h"
 #include "gpu/smaa_tex.h"
 #include "gpu/targets.h"
+#include "gpu/texture_pack.h"
 #include "kernel/memory.h"
 
 // the thread's autorelease pool: the render thread has no run loop to drain what Metal's calls hand back
@@ -1018,6 +1019,19 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         Image image;
     };
     std::unordered_map<uint64_t, Replaced> replaced_;
+    // a picture drawn from the texture's own texels changed (gpu::SetRedraw, a game's recolouring), found by the
+    // texels' pack key, worked out at a bind after each upload while a redraw is set; kept with the texture's entry in
+    // textures_ (its key)
+    struct Redrawn {
+        uint64_t key = 0;
+        bool key_due = true;   // uploaded since the key was worked out
+        bool dynamic = false;  // written again within seconds (a movie, a scrolling sign): never keyed
+        uint32_t uploads = 0;
+        uint64_t last_upload = 0;
+        RedrawTrack track;
+        Image image;
+    };
+    std::unordered_map<uint64_t, Redrawn> redrawn_;
     // a glyph atlas drawn again from the player's font (gpu::FontAtlas): its picture, made again when the atlas or
     // the title's texels changed
     struct FontPicture {
@@ -3077,12 +3091,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // the picture drawn in place of the guest texture own (the title's, found by its key), once made: the title's until
     // then
     Image* ReplacedTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, const TexInfo& info, int stage,
-                           Image* own, const uint32_t* colors, const State& s) {
+                           Image* own, const uint32_t* colors, uint64_t palette_hash, const State& s) {
         if (!own || info.sign || fi.depth || d.cube || d.depth > 1) return own;
         if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
         auto it = replaced_.find(key);
         if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0))
-            return LightmapOr(key, s, stage, d, fi, own, colors);
+            return RedrawnOr(key, s, stage, d, fi, own, colors, palette_hash);
         Replaced& r = it != replaced_.end() ? it->second : replaced_[key];
         if (const uint64_t tags = ReplacementTags(); !r.checked || r.tags != tags) {
             r.checked = true;
@@ -3096,6 +3110,26 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 if (MakeReplacement(r.image, *picture)) LOGI("textures: %08X drawn as its replacement, %ux%u", d.data, picture->w, picture->h);
                 else r.index = -1;  // the title's texture stays, until its bytes change
             }
+        if (!r.image.tex) return RedrawnOr(key, s, stage, d, fi, own, colors, palette_hash);
+        smooth_[stage] = true;
+        r.image.frame = frame_;
+        return &r.image;
+    }
+    // the texture's recoloured picture (Redrawn), once made; the last one made while a newer is, the title's until then
+    Image* RedrawnOr(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
+                     const uint32_t* colors, uint64_t palette_hash) {
+        auto it = redrawn_.find(key);
+        if (!AnyRedraw() && (it == redrawn_.end() || !it->second.image.tex))
+            return LightmapOr(key, s, stage, d, fi, own, colors);
+        Redrawn& r = it != redrawn_.end() ? it->second : redrawn_[key];
+        const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+        if (r.key_due && AnyRedraw()) {
+            r.key_due = false;
+            r.key = !r.dynamic && pack::Keyable(d) ? pack::Key(d, guest, palette_hash) : 0;
+        }
+        TrackRedraw(
+            r.track, r.dynamic ? 0 : r.key, d, guest, colors, r.image.tex != nil, [&] { r.image = Image{}; },
+            [&](const gpu::Replacement& picture) { return MakeReplacement(r.image, picture); });
         if (!r.image.tex) return LightmapOr(key, s, stage, d, fi, own, colors);
         smooth_[stage] = true;
         r.image.frame = frame_;
@@ -3163,7 +3197,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         auto& im = textures_[key];
         const uint64_t epoch = DirtyEpoch(d.data);
         if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash)
-            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
+            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash, s);
         im.frame = frame_;
         auto check_start = PerfClock::now();
         const uint32_t texture_bytes = TotalSize(d);
@@ -3172,10 +3206,16 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         g_perf.sigs++;
         g_perf.sig_bytes += texture_bytes;
         if (im.tex && im.signature == signature && im.epoch == epoch)
-            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
+            return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash, s);
         PerfScope uploading{g_perf.texup};
         // new bytes: the replacement looked up again, the smoothed lightmap made again
         if (auto r = replaced_.find(key); r != replaced_.end()) r->second.checked = false;
+        if (auto r = redrawn_.find(key); r != redrawn_.end()) {
+            constexpr uint64_t kRewriteFrames = 180;
+            if (r->second.uploads++ && frame_ - r->second.last_upload < kRewriteFrames) r->second.dynamic = true;
+            r->second.last_upload = frame_;
+            r->second.key_due = true;
+        }
         if (auto m = lightmaps_.find(key); m != lightmaps_.end()) {
             m->second.image = Image{};
             m->second.job.reset();
@@ -3262,7 +3302,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                             bytesPerImage:0];
                 }
             }
-        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, s);
+        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash, s);
     }
 
     // the draw's fixed state as the Vulkan renderer keys it (vs and regs 0: what the state takes alone)
@@ -4876,7 +4916,7 @@ public:
             targets_.clear();
             textures_.clear();
             replaced_.clear();
-            replaced_.clear();
+            redrawn_.clear();
             fonts_.clear();
             lightmaps_.clear();
             feedback_.clear();
@@ -5665,6 +5705,7 @@ public:
             for (auto it = textures_.begin(); it != textures_.end();)
                 if (it->second.frame + 120 < frame_) {
                     replaced_.erase(it->first);
+                    redrawn_.erase(it->first);
                     fonts_.erase(it->first);
                     lightmaps_.erase(it->first);
                     it = textures_.erase(it);

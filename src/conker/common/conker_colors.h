@@ -7,7 +7,7 @@
 // its yellow trim, the shorts' stripes with it, and its cords), shorts, shoes (their violet, their yellow tips, and the socks'
 // and soles' grey), fur (its orange, its cream and yellow, and its white:
 // the tail's tip) and irises, each recoloured in his textures as the renderer
-// draws them (gpu::SetRedraw). Vulkan only.
+// draws them (gpu::SetRedraw). Vulkan and Metal.
 namespace conker_colors {
 
 enum Part { kHoodie, kHood, kTrim, kCords, kShorts, kShoes, kShoeTip, kSole, kFur, kFurLight, kFurWhite, kIris, kParts };

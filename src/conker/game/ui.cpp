@@ -3279,11 +3279,12 @@ void Draw(double fps) {
                 }
 
                 if (Section("conker_colors")) {
-                    ImGui::BeginDisabled(D3d11());
+                    const bool no_colors = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    ImGui::BeginDisabled(no_colors);
                     Check("custom_colors", &conker_colors::g_on);
                     ImGui::EndDisabled();
-                    Hint(D3d11() ? NoVulkan() : "hint_conker_colors", true);
-                    if (conker_colors::g_on && !D3d11()) {
+                    Hint(no_colors ? NoVulkan() : "hint_conker_colors", true);
+                    if (conker_colors::g_on && !no_colors) {
                         using conker_colors::Part;
                         ConkerColorTable({
                             {"conker_clothing", {{"conker_hoodie", Part::kHoodie},

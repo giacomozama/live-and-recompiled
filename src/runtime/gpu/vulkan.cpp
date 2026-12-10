@@ -627,16 +627,16 @@ struct Tex {
     uint64_t repl_tags = 0;     // ReplacementTags when looked for
     ImageRef repl_img;
     uint32_t repl_levels = 1;
-    // a picture drawn from its own texels changed (RedrawFn), found by pack_key: its image once made, the generation
-    // looked up at (redraw_seen, with redraw_key) and the one its picture was made for
+    // a picture drawn from its own texels changed (RedrawFn), found by pack_key: its image once made
     ImageRef redraw_img;
     uint32_t redraw_levels = 1;
-    uint64_t redraw_seen = 0, redraw_key = 0, redraw_made = 0;
+    RedrawTrack redraw;
     // a texture pack's picture (gpu::pack), found by the texels' key at each upload: drawn in its place, shift levels
     // above the title's level 0
     ImageRef pack_img;
     uint32_t pack_levels = 1, pack_shift = 0;
     uint64_t pack_key = 0;
+    bool pack_key_due = false;  // uploaded without a pack: the key worked out at a bind while a redraw is set
     bool pack_wait = false;  // the pack is making it: asked again at each bind
     // one the title writes again within seconds plays something (a movie, a scrolling sign): never replaced
     bool pack_dynamic = false;
@@ -5393,13 +5393,17 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
             if (tx.pack_img) Retire(tx.pack_img);
             tx.pack_img.reset();
             tx.pack_wait = false;
-            if (!sign && pack::Eligible(d)) {
+            tx.pack_key = 0;
+            tx.pack_key_due = false;
+            if (!sign && pack::Keyable(d)) {
                 constexpr uint64_t kRewriteFrames = 180;
                 if (tx.uploads++ && presents_ - tx.last_upload < kRewriteFrames) tx.pack_dynamic = true;
                 tx.last_upload = presents_;
-                if (!tx.pack_dynamic) {
+                if (!tx.pack_dynamic && pack::Active()) {
                     tx.pack_key = pack::Key(d, p, palette.hash);
                     tx.pack_wait = true;
+                } else if (!tx.pack_dynamic) {
+                    tx.pack_key_due = true;  // a recolouring keys by it too, packs or not
                 }
             }
             // new bytes: the smoothed copy is of the old ones
@@ -5434,31 +5438,19 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
     // a picture drawn from its own texels changed (a game's recolouring), once made; the title's texture until then,
     // and the last one made while a newer is
     if ((AnyRedraw() || tx.redraw_img) && !sign && !fi.depth) {
-        const uint64_t gen = RedrawGeneration();
-        const uint64_t key = tx.pack_dynamic ? 0 : tx.pack_key;
-        if (tx.redraw_seen != gen || tx.redraw_key != key) {
-            std::shared_ptr<const Replacement> r;
-            uint64_t made = 0;
-            const RedrawState st =
-                key ? FindRedraw(key, d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)),
-                                 palette.va ? palette.colors : nullptr, r, made)
-                    : RedrawState::None;
-            if (st == RedrawState::None || (st == RedrawState::Ready && (tx.redraw_key != key || made != tx.redraw_made))) {
-                if (tx.redraw_img) Retire(tx.redraw_img);
-                tx.redraw_img.reset();
-            }
-            if (st == RedrawState::Ready && !tx.redraw_img) {
-                if (!UploadPicture(tx, *r, tx.redraw_img, tx.redraw_levels)) made = gen;  // not asked again until a change
-                tx.redraw_made = made;
-            }
-            // Pending, or a picture older than gen: asked again at the next bind
-            if (st == RedrawState::None || (st == RedrawState::Ready && made == gen)) {
-                tx.redraw_seen = gen;
-                tx.redraw_key = key;
-            } else if (st == RedrawState::Ready) {
-                tx.redraw_key = key;
-            }
+        const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+        if (tx.pack_key_due && AnyRedraw()) {
+            tx.pack_key = pack::Key(d, guest, palette.hash);
+            tx.pack_key_due = false;
         }
+        TrackRedraw(
+            tx.redraw, tx.pack_dynamic ? 0 : tx.pack_key, d, guest, palette.va ? palette.colors : nullptr,
+            bool(tx.redraw_img),
+            [&] {
+                Retire(tx.redraw_img);
+                tx.redraw_img.reset();
+            },
+            [&](const Replacement& r) { return UploadPicture(tx, r, tx.redraw_img, tx.redraw_levels); });
         if (tx.redraw_img) {
             stages.view[stage] = tx.redraw_img->view;
             stages.levels[stage] = tx.redraw_levels;
