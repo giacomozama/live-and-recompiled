@@ -849,6 +849,16 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     uint32_t mfx_hud_n_ = 0, mfx_hud_from_ = UINT32_MAX, mfx_hud_at_ = 0;
     bool mfx_hud_unsafe_ = false, mfx_hud_off_ = false, hud_replay_ = false;
     Image mfx_hudless_, mfx_prev_;
+    // with the game's frame generation (Pictures() over 1), each of the frame's pictures through the temporal scaler:
+    // its jitter (mfx_jitter_ while it is drawn, advanced for each picture drawn again and for the next frame), its
+    // depth and motion as its motion pass leaves them (MfxKeepSlot), and its picture scaled at Present in the order of
+    // their times (MfxScaleKept) into mfx_slot_out_, which Display shows for generated_'s slot (mfx_scaled_mask_)
+    std::array<float, 2> mfx_jitter_{};
+    uint32_t mfx_jitter_i_ = 0, mfx_scaled_mask_ = 0;
+    uint64_t mfx_multi_frame_ = UINT64_MAX;
+    std::array<Image, 4> mfx_slot_vel_, mfx_slot_z_, mfx_slot_out_;
+    std::array<std::array<float, 2>, 4> mfx_slot_jitter_{};
+    std::array<uint64_t, 4> mfx_slot_frame_{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
     uint32_t mfx_phases_ = 16;  // the jitter's cycle: 8 a pixel of the output each render pixel covers (as Vulkan's upscalers)
     float mfx_near_ = 1.0f, mfx_far_ = 1000.0f, mfx_fov_y_ = 1.0f, mfx_aspect_ = 16.0f / 9.0f;
     std::chrono::steady_clock::time_point mfx_fg_last_{};
@@ -3563,14 +3573,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // pixel (where it was in the picture before, less where it is, in pixels) and the sub-pixel jitter the 3D was drawn
     // with. The jitter moves the viewport of the frame's 3D draws (Draw); the depth is kept as the 3D leaves it, at the
     // first 2D drawn over it (TrackMfx); and the frame's draws come again from the render thread (Backend::Motion), each
-    // through DrawMotion into a velocity target, tested against that depth. Only with one picture a frame
-    // (Pictures() 1): with frame generation on, the spatial scaler stands in
+    // through DrawMotion into a velocity target, tested against that depth. With the game's frame generation each
+    // picture it draws again has a jitter, depth and motion of its own, and all go through the scaler at Present
+    // (MfxScaleKept)
     bool MfxOn() {
         if (mfx_on_frame_ == frame_) return mfx_on_;
         mfx_on_frame_ = frame_;
         mfx_on_ = false;
-        if (mfx_t_failed_ || !queue_ || Pictures() != 1 ||
-            (app::Get().upscaler != "metalfx_temporal" && !MfxFgWanted()))
+        if (mfx_t_failed_ || !queue_ || (app::Get().upscaler != "metalfx_temporal" && !MfxFgWanted()))
             return false;
         if (@available(macOS 13.0, *)) {
             if (mfx_t_supported_ < 0) {
@@ -3601,11 +3611,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         static const char* e = diag::Env("XBE_MFX_FLIP");
         return e ? e : "";
     }
-    // the picture's 3D moved by this much, in host pixels: the next point of Halton's (2, 3) a frame, within half a
-    // pixel each way
-    std::array<float, 2> MfxJitter() const {
-        const uint32_t i = uint32_t(frame_ % mfx_phases_) + 1;
-        return {Halton(i, 2) - 0.5f, Halton(i, 3) - 0.5f};
+    // the picture's 3D moved by this much, in host pixels: the next point of Halton's (2, 3) a picture drawn (each
+    // frame, and each picture frame generation draws again: MfxNextJitter), within half a pixel each way
+    std::array<float, 2> MfxJitter() const { return mfx_jitter_; }
+    void MfxNextJitter() {
+        const uint32_t i = ++mfx_jitter_i_ % mfx_phases_ + 1;
+        mfx_jitter_ = {Halton(i, 2) - 0.5f, Halton(i, 3) - 0.5f};
     }
     // a draw's place in the frame, noted: the 3D draws' target and depth, and the first 2D after them takes the depth
     void TrackMfx(const State& s, bool flat, const Image* rt, bool hud) {
@@ -3628,6 +3639,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
     // the frame's target as the 3D left it, kept at the draw about to begin its 2D (the one the HUD is drawn again from)
     void MfxKeepHudless() {
+        if (replaying_) return;  // (MetalFX frame generation's alone, which draws nothing again)
         mfx_hud_from_ = UINT32_MAX;
         mfx_hud_unsafe_ = false;
         static const bool off = [] {
@@ -3979,7 +3991,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             }
             id<MTLFXTemporalScaler> scaler = mfx_temporal_;
             // no picture scaled just before this one (a menu, a pause): no history
-            if (mfx_scaled_frame_ + 1 != frame_) mfx_reset_ = true;
+            if (mfx_scaled_frame_ != frame_ && mfx_scaled_frame_ + 1 != frame_) mfx_reset_ = true;
             const char* flip = MfxFlip();
             const auto jitter = MfxJitter();
             const int bucket_was = gpu_bucket_;
@@ -4027,7 +4039,7 @@ public:
         const app::Settings& set = app::Get();
         const bool fg = set.frame_generator == "metalfx" && set.frame_generation == 2 && !mfx_fg_failed_ &&
                         mfx_fg_supported_ != 0;
-        const bool temporal = set.upscaler == "metalfx_temporal" && PicturesWanted() == 1 && !mfx_t_failed_;
+        const bool temporal = set.upscaler == "metalfx_temporal" && !mfx_t_failed_;
         if (!fg && !temporal) return 0.0f;
         if (set.upscaler_quality >= 5) return float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
         constexpr float kRatios[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
@@ -4401,10 +4413,18 @@ private:
             // does, so its sharpness setting and the fade apply to both
             const bool temporal = app::Get().upscaler == "metalfx_temporal";
             const bool metalfx = temporal || app::Get().upscaler == "metalfx";
-            // the temporal scaler where the frame's motion was drawn (MotionPass), else the spatial one
-            const bool prescaled = mfx_fg_shown_ && (picture == &generated_[0] || picture == &generated_[1]);
+            // the temporal scaler where the frame's motion was drawn (MotionPass), else the spatial one; a picture
+            // the game's frame generation kept, scaled at Present (MfxScaleKept)
+            bool prescaled = mfx_fg_shown_ && (picture == &generated_[0] || picture == &generated_[1]);
+            for (uint32_t k = 0; k < mfx_slot_out_.size(); k++)
+                if (picture == &generated_[k] && (mfx_scaled_mask_ >> k & 1)) {
+                    picture = &mfx_slot_out_[k];
+                    prescaled = true;
+                    break;
+                }
             if (metalfx && !prescaled) {
-                if (temporal && DrawMetalFxTemporal(*picture, vp)) picture = &mfx_t_out_;
+                // (with several pictures a frame the scaler takes each at Present only, in their order)
+                if (temporal && Pictures() == 1 && DrawMetalFxTemporal(*picture, vp)) picture = &mfx_t_out_;
                 else if (DrawMetalFx(*picture, vp)) picture = &mfx_out_;
             }
             // (the pictures MetalFX frame generation made too, whatever the upscaler setting: they are smaller than the
@@ -4477,6 +4497,48 @@ private:
         }
         SetBucket(0);
         if (count) CountPicture();
+    }
+    // a kept picture's motion pass done: its motion, depth and jitter set aside for its slot, for MfxScaleKept (the
+    // next picture's pass makes or takes other targets)
+    void MfxKeepSlot(uint32_t slot) {
+        if (mfx_multi_frame_ != frame_ || slot >= mfx_slot_vel_.size()) return;
+        std::swap(mfx_velocity_, mfx_slot_vel_[slot]);
+        std::swap(mfx_depth_r32_, mfx_slot_z_[slot]);
+        mfx_slot_jitter_[slot] = mfx_jitter_;
+        mfx_slot_frame_[slot] = frame_;
+    }
+    // the frame's kept pictures through the temporal scaler in the order of their times (slots in turn, its own
+    // last), each with its own motion, depth and jitter, into mfx_slot_out_. A picture without them (no motion pass)
+    // is shown as before, through the spatial scaler, and the history starts over after it
+    void MfxScaleKept() {
+        mfx_scaled_mask_ = 0;
+        if (mfx_multi_frame_ != frame_ || !MfxOn()) return;
+        const auto vp = PictureViewport();
+        const auto jitter_was = mfx_jitter_;
+        const uint32_t n = std::min<uint32_t>(generated_count_, uint32_t(mfx_slot_out_.size()));
+        for (uint32_t k = 0; k < n; k++) {
+            if (!(taken_ >> k & 1)) continue;
+            bool ok = false;
+            if (mfx_slot_frame_[k] == frame_) {
+                std::swap(mfx_velocity_, mfx_slot_vel_[k]);
+                std::swap(mfx_depth_r32_, mfx_slot_z_[k]);
+                mfx_jitter_ = mfx_slot_jitter_[k];
+                ok = DrawMetalFxTemporal(generated_[k], vp);
+                std::swap(mfx_velocity_, mfx_slot_vel_[k]);
+                std::swap(mfx_depth_r32_, mfx_slot_z_[k]);
+            }
+            if (!ok || !MfxFgImage(mfx_slot_out_[k], mfx_t_out_.w, mfx_t_out_.h, 0)) {
+                mfx_reset_ = true;
+                continue;
+            }
+            const int bucket_was = gpu_bucket_;
+            SetBucket(6);
+            CopyWhole(mfx_t_out_, mfx_slot_out_[k]);
+            SetBucket(bucket_was);
+            mfx_slot_out_[k].fur_frame = mfx_t_out_.fur_frame;
+            mfx_scaled_mask_ |= 1u << k;
+        }
+        mfx_jitter_ = jitter_was;
     }
     void FinishPicture(Image& image) {
         FinishPost(image);
@@ -4782,6 +4844,9 @@ public:
             depth_bytes_.clear();
             fields_.clear();
             generated_ = {};
+            for (auto* a : {&mfx_slot_vel_, &mfx_slot_z_, &mfx_slot_out_})
+                for (Image& im : *a) im = Image{};
+            mfx_scaled_mask_ = 0;
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
                               &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_,
@@ -5088,7 +5153,7 @@ public:
             TrackMfx(s, flat, rt, hud);
             if (!flat && mfx_hud_from_ != UINT32_MAX && s.rt.data == mfx_rs_.data && s.rs[kRsZEnable])
                 mfx_hud_unsafe_ = true;
-            jittered = !flat && !hud && !replaying_ && rt->guest.w == guest_frame_.w && rt->guest.h == guest_frame_.h;
+            jittered = !flat && !hud && rt->guest.w == guest_frame_.w && rt->guest.h == guest_frame_.h;
         }
         sh.shading = DrawShading(s, sh);
         const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
@@ -5480,6 +5545,7 @@ public:
                 Record(*image, "the frame's own, alone", 1, 1);
             }
         }
+        if (last_picture_ >= 0) MfxScaleKept();
         PacePictures();
         {
             PerfScope timing{g_perf.present};
@@ -5546,6 +5612,7 @@ public:
         }
         mfx_z_ = mfx_kept_ = mfx_late_ = mfx_pass_ = false;
         frame_++;
+        MfxNextJitter();
         if (frame_ % 120 == 0) {
             for (auto it = textures_.begin(); it != textures_.end();)
                 if (it->second.frame + 120 < frame_) {
@@ -5575,9 +5642,11 @@ public:
     // no motion pass running (no depth kept, the draws left out): the render thread need not work out each draw's
     // constants before to have DrawMotion turn it away
     bool MotionSkips() override { return !mfx_pass_ || MfxSkip('m'); }
-    void MotionPass(bool on, uint32_t /*slot*/) override {
+    void MotionPass(bool on, uint32_t slot) override {
         Pool pool;
+        const bool drawn = mfx_pass_;
         MotionPassMfx(on);
+        if (!on && drawn) MfxKeepSlot(slot);
     }
     void DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
                     const uint8_t* indices) override {
@@ -5591,7 +5660,9 @@ public:
     // own is always true here: no frame is drawn light (Light) and the last picture time is the frame's own
     void Keep(const Surface& front, bool /*own*/) override {
         Pool pool;
-        KeepFirst(front);
+        KeepFirst(front);  // (what was left of the frame before shown first, scaled as it was)
+        mfx_scaled_mask_ = 0;
+        mfx_multi_frame_ = frame_;
     }
     void Between(const Surface& front, uint32_t pass) override {
         Pool pool;
@@ -5603,6 +5674,7 @@ public:
         if (replaying_) serial_++;
     }
     void Replaying(bool on) override {
+        if (on) MfxNextJitter();  // each picture drawn again a jitter of its own
         serial_ = 0;
         kept_next_ = 0;
         as_drawn_ = uncounted_ = false;
