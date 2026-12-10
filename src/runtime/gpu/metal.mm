@@ -848,6 +848,10 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     void* hud_self_ = nullptr;
     uint32_t mfx_hud_n_ = 0, mfx_hud_from_ = UINT32_MAX, mfx_hud_at_ = 0;
     bool mfx_hud_unsafe_ = false, mfx_hud_off_ = false, hud_replay_ = false;
+    // the 3D's depth of field composite was the 2D's first draw: the hudless copy is taken again after it, at the next
+    // draw or at Present (MfxKeepAfterDof), so its blur goes through the interpolator with the 3D. Drawn again over
+    // the pictures made, it covered what it blurs in black
+    bool mfx_dof_rekeep_ = false;
     Image mfx_hudless_, mfx_prev_, mfx_fg_in_;
     bool mfx_fg_scales_ = false;  // the interpolator was made from the temporal scaler (MfxScales)
     // with the game's frame generation (Pictures() over 1), each of the frame's pictures through the temporal scaler:
@@ -3662,6 +3666,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         CopyWhole(rt, mfx_hudless_);
         mfx_hud_from_ = mfx_hud_at_;
     }
+    // the hudless copy taken again after the depth of field composite (mfx_dof_rekeep_), the HUD drawn again from from
+    void MfxKeepAfterDof(uint32_t from) {
+        if (!std::exchange(mfx_dof_rekeep_, false)) return;
+        MfxKeepHudless();
+        if (mfx_hud_from_ != UINT32_MAX) mfx_hud_from_ = from;
+    }
     // the camera of a 3D draw, as Vulkan's TrackView reads it from the view constants (a perspective projection only)
     void MfxView(const State& s) {
         const ViewConstants& vc = g_view_constants;
@@ -5055,6 +5065,7 @@ public:
             mfx_kept_ = false;
             mfx_late_ = false;
             mfx_hud_from_ = UINT32_MAX;
+            mfx_dof_rekeep_ = false;
         }
         Image* rt = (flags & kClearTarget) ? Target(s.rt, false) : nullptr;
         Image* ds = (flags & (kClearZ | kClearStencil)) ? Target(s.zs, true) : nullptr;
@@ -5135,7 +5146,10 @@ public:
         const State& s = SpriteState(original, prim);
         const bool uncounted = std::exchange(uncounted_, false);
         if (!uncounted) serial_++;
-        if (!hud_replay_ && !uncounted) mfx_hud_at_ = mfx_hud_n_++;
+        if (!hud_replay_ && !uncounted) {
+            mfx_hud_at_ = mfx_hud_n_++;
+            MfxKeepAfterDof(mfx_hud_at_);
+        }
         const bool as_drawn = std::exchange(as_drawn_, false) && replaying_ && !uncounted;
         if (!reports_.empty() && (++poll_draws_ & 31) == 0) PollReports();
         if (!replaying_) WatchDraw(s, start, count, indices);
@@ -5322,11 +5336,16 @@ public:
         const GuestExtent extent = target.guest;
         FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
         // the title's depth of field composite, drawn as a lens blur in its place
-        if (rt && !sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes) &&
-            app::Get().smooth_depth_of_field && !hud_replay_) {
+        if (rt && !sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes) && !hud_replay_) {
             PsoKey blend_key{};
             KeyBlend(s, blend_key);
-            if (NoteDepthOfField(pk, c.pc, blend_key.dst) && SmoothDepthOfField(s, *rt)) return;
+            // part of the 3D for MetalFX frame generation: the hudless copy, kept at it, taken again after it
+            if (blend_key.dst == 0x303 && mfx_hud_from_ != UINT32_MAX && mfx_hud_from_ == mfx_hud_at_ &&
+                s.rt.data == mfx_rs_.data)
+                mfx_dof_rekeep_ = true;
+            if (app::Get().smooth_depth_of_field && NoteDepthOfField(pk, c.pc, blend_key.dst) &&
+                SmoothDepthOfField(s, *rt))
+                return;
         }
         // each stage's mip bias (the shaders' SampleBias): the game's own, and under a MetalFX scaler the textures (not
         // the targets) sharper as at the output's size
@@ -5550,9 +5569,11 @@ public:
             StartCapture();
         }
         if (image && last_picture_ < 0) {
+            MfxKeepAfterDof(mfx_hud_n_);
             FinishPicture(*image);
             MfxFrameGenerate(*image);
         }
+        mfx_dof_rekeep_ = false;
         mfx_hud_n_ = 0;
         mfx_hud_from_ = UINT32_MAX;
         mfx_hud_unsafe_ = false;
