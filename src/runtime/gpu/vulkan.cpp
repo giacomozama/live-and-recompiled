@@ -788,6 +788,33 @@ bool g_spirv_1_6 = true;
 // a GPU without geometry shaders (MoltenVK on macOS): points drawn as the API's own, sized by the vertex shader
 // (XBE_POINTSIZE) and their sprites' corners read from the point coordinate (XBE_POINTCOORD); PickDevice sets it
 bool g_point_size = false;
+// the vertex stage's position declared invariant (SPIR-V's Invariant on BuiltIn Position): MoltenVK, whose Metal compiles
+// with fast math and keeps two shaders' positions bit equal only for an invariant one ([[position, invariant]] and
+// preserveInvariance). The motion pass's vertex shaders are the draw's own program again, tested EQUAL against the depth
+// it wrote: without it the depths came a step apart over whole surfaces, in stripes and triangles, which kept no motion
+bool g_invariant_position = false;
+
+// Invariant after each BuiltIn Position decoration of a vertex or tessellation evaluation shader (glslang's HLSL has no
+// way to say it: precise only keeps a computation from being contracted)
+void MarkPositionInvariant(Spirv& spv) {
+    constexpr uint32_t kOpDecorate = 71, kOpMemberDecorate = 72, kBuiltIn = 11, kPosition = 0, kInvariant = 18;
+    Spirv out;
+    out.reserve(spv.size() + 8);
+    size_t i = 0;
+    for (; i < 5 && i < spv.size(); i++) out.push_back(spv[i]);
+    while (i < spv.size()) {
+        const uint32_t n = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        if (n == 0 || i + n > spv.size()) return;  // malformed: left as it is
+        out.insert(out.end(), spv.begin() + std::ptrdiff_t(i), spv.begin() + std::ptrdiff_t(i + n));
+        if (op == kOpDecorate && n == 4 && spv[i + 2] == kBuiltIn && spv[i + 3] == kPosition) {
+            out.insert(out.end(), {(3u << 16) | kOpDecorate, spv[i + 1], kInvariant});
+        } else if (op == kOpMemberDecorate && n == 5 && spv[i + 3] == kBuiltIn && spv[i + 4] == kPosition) {
+            out.insert(out.end(), {(4u << 16) | kOpMemberDecorate, spv[i + 1], spv[i + 2], kInvariant});
+        }
+        i += n;
+    }
+    spv = std::move(out);
+}
 // spirv.bin's stamp past the compiler's version and the target: bump it when CompileSpirv makes other SPIR-V of the
 // same source (its preamble, bindings, options)
 constexpr uint32_t kSpirvRevision = 1;
@@ -832,6 +859,7 @@ bool CompileSpirv(const std::string& src, const char* entry, const char* profile
     out.clear();
     glslang::GlslangToSpv(*prog.getIntermediate(stage), out, &opt);
     if (out.empty()) err = "no SPIR-V";
+    else if (g_invariant_position && (stage == EShLangVertex || stage == EShLangTessEvaluation)) MarkPositionInvariant(out);
     return !out.empty();
 }
 
@@ -2820,6 +2848,8 @@ bool VulkanBackend::PickDevice() {
 #endif
     g_spirv_1_6 = core13_;
     g_point_size = !geometry_;
+    g_invariant_position = portability_;
+    if (g_invariant_position) LOGR("vulkan: vertex positions invariant (MoltenVK: the motion pass's depths equal the draws')");
     if (g_point_size)
         LOGR("vulkan: no geometry shaders: points drawn at their own size%s", large_points_ ? "" : " (one pixel: no large points)");
     // the driver's name: core in 1.2, an extension before
@@ -4801,8 +4831,8 @@ void VulkanBackend::OpenDiskCaches() {
     pcache_write_ = app::Instance() <= 1;
     // spirv.bin: g_spirv_1_6 is set by now (PickDevice)
     const glslang::Version gv = glslang::GetVersion();
-    const uint32_t stamp_in[5] = {kSpirvRevision, (g_spirv_1_6 ? 1u : 0u) | (g_point_size ? 2u : 0u), uint32_t(gv.major),
-                                  uint32_t(gv.minor), uint32_t(gv.patch)};
+    const uint32_t flags = (g_spirv_1_6 ? 1u : 0u) | (g_point_size ? 2u : 0u) | (g_invariant_position ? 4u : 0u);
+    const uint32_t stamp_in[5] = {kSpirvRevision, flags, uint32_t(gv.major), uint32_t(gv.minor), uint32_t(gv.patch)};
     spirv_.Open(dir, Hash(stamp_in, sizeof(stamp_in)), pcache_write_);
     // pipelines.vkc: handed to the driver only when its header names this device, as some drivers trust it blindly.
     // Not on MoltenVK (a portability implementation): its vkCreatePipelineCache sat over 12 s on a 28 MB one (a black
