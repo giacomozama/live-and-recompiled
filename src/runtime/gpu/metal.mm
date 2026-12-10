@@ -2227,7 +2227,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             hdr_looked_ = now;
             NSView* view = [layer_.delegate isKindOfClass:[NSView class]] ? (NSView*)layer_.delegate : nil;
             NSScreen* screen = view.window.screen ?: NSScreen.mainScreen;
-            const float v = screen ? float(screen.maximumExtendedDynamicRangeColorComponentValue) : 1.0f;
+            float v = screen ? float(screen.maximumExtendedDynamicRangeColorComponentValue) : 1.0f;
+            // a window gets headroom only once it shows something above SDR white (exclusive fullscreen gets it at once),
+            // so while the system gives none and the display has some, a little is assumed to start it: the highlights
+            // then go above 1, and the real value takes over as the system raises it
+            if (v <= 1.01f && screen && screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0)
+                v = std::min(float(screen.maximumPotentialExtendedDynamicRangeColorComponentValue), 1.5f);
             if (std::fabs(v - hdr_headroom_) > 0.01f) LOGR("metal: HDR headroom %.2f times SDR white", v);
             hdr_headroom_ = std::max(v, 1.0f);
         }
@@ -3839,8 +3844,11 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             // into the drawable: white at the system's, highlights over the 3D as far as the display's headroom
             const float headroom = HdrHeadroom();
             const bool expand = hdr_mask_ok_ && HdrHighlights() && headroom > 1.01f && !calib;
+            // the whole headroom (up to 16 times white on an XDR display) made every clipped white a searing flat patch:
+            // the highlights setting also says how far above white they go, 1.0 + 3 * setting, 2.5 times at the default
+            const float peak = std::min(headroom, 1.0f + 3.0f * float(app::Get().hdr_highlights) / 100.0f);
             const float knee = 1.0f - 0.5f * float(app::Get().hdr_highlights) / 100.0f;
-            const float p[12] = {2.2f, 0.0f, headroom, knee,
+            const float p[12] = {2.2f, 0.0f, peak, knee,
                                  vp.x, vp.y, 1.0f / std::max(vp.w, 1.0f), 1.0f / std::max(vp.h, 1.0f),
                                  expand ? 1.0f : 0.0f, overlay ? 1.0f : 0.0f, float(frame_ % 1024), 0.0f};
             if (!FullScreenPass(kEdrHlsl, "ps", screen_, {0, 0, float(screen_.w), float(screen_.h)},
