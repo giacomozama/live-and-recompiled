@@ -36,6 +36,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <vector>
 #include <optional>
 #include <thread>
 #include <unordered_map>
@@ -582,7 +584,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     std::shared_ptr<std::atomic<uint64_t>> gpu_ns_ = std::make_shared<std::atomic<uint64_t>>(0);
     // XBE_PERF: the GPU time by what the command buffer held (SetBucket cuts them at the borders): 0 the rest, 1 the
     // motion pass, 2 the upscaler (MetalFX's), 3 the frame interpolator, 4 showing the pictures
-    static constexpr int kBuckets = 5;
+    static constexpr int kBuckets = 9;
     struct Buckets {
         std::atomic<uint64_t> ns[kBuckets]{};
         std::atomic<uint64_t> last_end{0};  // the latest end of a buffer, ns
@@ -596,6 +598,66 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     }
     uint32_t perf_passes_ = 0, perf_commands_ = 0;
     uint64_t perf_pixels_ = 0;
+    // XBE_PERF's 'metal gpu passes': a pair of GPU timestamps around each pass Encoder() begins (stage boundary
+    // samples in a ring), resolved when the command buffer that held them completes, summed by what the pass was
+    // (size, formats, its first draw's programs)
+    static constexpr NSUInteger kPassSamples = 4096;
+    struct PassNote {
+        NSUInteger index;
+        uint64_t vs = 0, ps = 0;
+        uint32_t w = 0, h = 0, fmt = 0, samples = 1, draws = 0;
+        bool depth_only = false;
+    };
+    struct PassSum {
+        double ticks = 0, passes = 0, draws = 0;
+    };
+    struct PassStats {
+        std::mutex lock;
+        std::unordered_map<std::string, PassSum> sums;
+        double all_ticks = 0;
+        uint64_t last_end = 0;  // the latest end of a pass already counted
+    };
+    id<MTLCounterSampleBuffer> pass_samples_ = nil;
+    NSUInteger pass_next_ = 0;
+    std::vector<PassNote> pass_notes_;  // those in the command buffer being encoded
+    std::shared_ptr<PassStats> pass_stats_ = std::make_shared<PassStats>();
+    uint64_t pass_cpu0_ = 0, pass_gpu0_ = 0;
+    void MakePassSamples() {
+        if (!diag::Perf() || pass_samples_) return;
+        if (![device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            LOGR("metal gpu passes: the device cannot sample timestamps at stage boundaries");
+            return;
+        }
+        id<MTLCounterSet> set = nil;
+        for (id<MTLCounterSet> c in device_.counterSets)
+            if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) set = c;
+        if (!set) {
+            LOGR("metal gpu passes: no timestamp counter set");
+            return;
+        }
+        MTLCounterSampleBufferDescriptor* d = [[MTLCounterSampleBufferDescriptor alloc] init];
+        d.counterSet = set;
+        d.storageMode = MTLStorageModeShared;
+        d.sampleCount = kPassSamples;
+        d.label = @"pass timestamps";
+        NSError* err = nil;
+        pass_samples_ = [device_ newCounterSampleBufferWithDescriptor:d error:&err];
+        if (!pass_samples_) {
+            LOGR("metal gpu passes: no sample buffer: %s", err ? err.localizedDescription.UTF8String : "?");
+            return;
+        }
+        MTLTimestamp cpu = 0, gpu = 0;
+        [device_ sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        pass_cpu0_ = cpu;
+        pass_gpu0_ = gpu;
+    }
+    // the first draw of the pass just begun names it
+    void NotePassDraw(uint64_t vs, uint64_t ps) {
+        if (pass_notes_.empty() || !enc_) return;
+        PassNote& n = pass_notes_.back();
+        if (!n.draws) n.vs = vs, n.ps = ps;
+        n.draws++;
+    }
     id<MTLRenderCommandEncoder> enc_ = nil;
     __unsafe_unretained id<MTLTexture> enc_color_ = nil, enc_depth_ = nil;
     // the targets the next draw is into, and what is to be cleared as their pass begins
@@ -1052,7 +1114,37 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         auto buckets = gpu_buckets_;
         const int bucket = gpu_bucket_;
         perf_commands_++;
+        auto notes = std::move(pass_notes_);
+        pass_notes_.clear();
+        auto stats = pass_stats_;
+        id<MTLCounterSampleBuffer> samples = pass_samples_;
         [cmd_ addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            if (samples && !notes.empty()) {
+                std::lock_guard<std::mutex> g(stats->lock);
+                for (const PassNote& n : notes) {
+                    NSData* data = [samples resolveCounterRange:NSMakeRange(n.index, 2)];
+                    if (!data || data.length < 2 * sizeof(MTLCounterResultTimestamp)) continue;
+                    const auto* t = static_cast<const MTLCounterResultTimestamp*>(data.bytes);
+                    if (t[0].timestamp == MTLCounterErrorValue || t[1].timestamp == MTLCounterErrorValue ||
+                        t[1].timestamp <= t[0].timestamp)
+                        continue;
+                    char key[160];
+                    std::snprintf(key, sizeof(key), "%ux%u fmt %u%s x%u vs %llX ps %llX", n.w, n.h, n.fmt,
+                                  n.depth_only ? " depth" : "", n.samples, (unsigned long long)n.vs,
+                                  (unsigned long long)n.ps);
+                    PassSum& sum = stats->sums[key];
+                    // passes overlap (the next one's vertex work runs under this one's fragment work, and a span
+                    // holds the wait for the one before): a pass is charged from the later of its start and the
+                    // end of the one counted before, so the kinds add up to the GPU's busy time
+                    const uint64_t from = std::max(t[0].timestamp, std::min(stats->last_end, t[1].timestamp));
+                    stats->last_end = std::max(stats->last_end, t[1].timestamp);
+                    const double ticks = double(t[1].timestamp - from);
+                    sum.ticks += ticks;
+                    sum.passes++;
+                    sum.draws += n.draws;
+                    stats->all_ticks += ticks;
+                }
+            }
             // busy time: from the later of its start and the end of the buffer before (a buffer's start can be when it
             // was queued, behind the one before, which counted twice and summed to more than the frame took)
             if (buffer.GPUEndTime > buffer.GPUStartTime) {
@@ -1137,6 +1229,23 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         }
         pass.visibilityResultBuffer = visibility_;
         clear_color_ = clear_z_ = clear_stencil_ = false;
+        if (pass_samples_) {
+            const NSUInteger index = pass_next_;
+            pass_next_ = (pass_next_ + 2) % kPassSamples;
+            MTLRenderPassSampleBufferAttachmentDescriptor* a = pass.sampleBufferAttachments[0];
+            a.sampleBuffer = pass_samples_;
+            a.startOfVertexSampleIndex = index;
+            a.endOfFragmentSampleIndex = index + 1;
+            PassNote n;
+            n.index = index;
+            id<MTLTexture> first = want_color_ ? want_color_ : want_depth_;
+            n.w = first ? uint32_t(first.width) : 0;
+            n.h = first ? uint32_t(first.height) : 0;
+            n.fmt = first ? uint32_t(first.pixelFormat) : 0;
+            n.samples = first ? uint32_t(first.sampleCount) : 1;
+            n.depth_only = !want_color_;
+            pass_notes_.push_back(n);
+        }
         enc_ = [Cmd() renderCommandEncoderWithDescriptor:pass];
         enc_color_ = want_color_;
         enc_depth_ = want_depth_;
@@ -1148,6 +1257,32 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         bound_ = Bound{};
         skip_draw_ = false;
         return enc_;
+    }
+    // XBE_PERF: the passes' GPU time by kind, the largest first
+    void LogPassTimes(double frames) {
+        MTLTimestamp cpu = 0, gpu = 0;
+        [device_ sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        double ns_per_tick = 0;
+        if (gpu > pass_gpu0_ && cpu > pass_cpu0_) ns_per_tick = double(cpu - pass_cpu0_) / double(gpu - pass_gpu0_);
+        std::unordered_map<std::string, PassSum> sums;
+        double all = 0;
+        {
+            std::lock_guard<std::mutex> g(pass_stats_->lock);
+            sums.swap(pass_stats_->sums);
+            all = std::exchange(pass_stats_->all_ticks, 0.0);
+        }
+        std::vector<std::pair<std::string, PassSum>> list(sums.begin(), sums.end());
+        std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+        std::string line;
+        for (size_t i = 0; i < list.size() && i < 16; i++) {
+            const auto& [k, v] = list[i];
+            char part[256];
+            std::snprintf(part, sizeof(part), "%s%s %.2f ms (%.1f passes, %.0f draws)", i ? ", " : "", k.c_str(),
+                          v.ticks * ns_per_tick / 1e6 / frames, v.passes / frames, v.draws / frames);
+            line += part;
+        }
+        LOGR("metal gpu passes: %.2f ms a frame in %zu kinds (ns per tick %.3f): %s", all * ns_per_tick / 1e6 / frames,
+             list.size(), ns_per_tick, line.c_str());
     }
     // the targets wanted cleared whole, as their pass begins
     void ClearTargets(bool color, const float* rgba, bool z, float depth, bool stencil, uint32_t stencil_value) {
@@ -1305,6 +1440,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         auto it = pass_stages_.find(name);
         if (it != pass_stages_.end()) return it->second;
         Stage* s = CachedStage(source, entry, "ps_5_0");
+        if (s && diag::Perf()) {
+            // what the hash in 'metal gpu passes' is: the entry and the source's first words
+            std::string head;
+            for (const char* c = source; *c && head.size() < 90; c++)
+                if (*c != '\n' && *c != '\r') head += *c;
+                else if (!head.empty() && head.back() != ' ') head += ' ';
+            LOGR("metal pass stage %llX: %s: %s", (unsigned long long)s->hash, entry, head.c_str());
+        }
         pass_stages_.emplace(std::move(name), s);
         return s;
     }
@@ -1852,6 +1995,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         // a plain full-target pass writes every pixel of a color target: nothing to load first
         Encoder(!state && !destination.depth && viewport.x <= 0 && viewport.y <= 0 &&
                 viewport.w >= float(destination.w) && viewport.h >= float(destination.h));
+        if (pass_samples_) NotePassDraw(1, ps->hash);  // 1: a full-screen pass (its program told in 'metal pass stage')
         id<MTLRenderPipelineState> pso = Pipeline(*p, nullptr, raster, !destination.depth, destination.depth,
                                                   MTLPrimitiveTopologyClassTriangle);
         if (!pso) return false;
@@ -1892,6 +2036,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (!p) return false;
         SetTargets(&destination, nullptr);
         Encoder();
+        if (pass_samples_) NotePassDraw(2, copy_ps_->hash);  // 2: a blit
         const Raster neutral;
         id<MTLRenderPipelineState> pso = Pipeline(*p, nullptr, neutral, true, false, MTLPrimitiveTopologyClassTriangle);
         if (!pso) return false;
@@ -2908,12 +3053,13 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if ((picture.tex.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage ||
                 picture.tex.pixelFormat != kColorFormat)
                 return false;
+            const int bucket_was = gpu_bucket_;
             SetBucket(2);
             EndEncoder();
             scaler.colorTexture = picture.tex;
             scaler.outputTexture = mfx_out_.tex;
             [scaler encodeToCommandBuffer:Cmd()];
-            SetBucket(0);
+            SetBucket(bucket_was);
             NoteMfxBias(picture, out_h);
             mfx_out_.fur_frame = picture.fur_frame;
             return true;
@@ -3342,6 +3488,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if (mfx_scaled_frame_ + 1 != frame_) mfx_reset_ = true;
             const char* flip = MfxFlip();
             const auto jitter = MfxJitter();
+            const int bucket_was = gpu_bucket_;
             SetBucket(2);
             EndEncoder();
             scaler.colorTexture = picture.tex;
@@ -3358,7 +3505,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             scaler.reset = mfx_reset_;
             scaler.depthReversed = NO;
             [scaler encodeToCommandBuffer:Cmd()];
-            SetBucket(0);
+            SetBucket(bucket_was);
             mfx_reset_ = false;
             mfx_scaled_frame_ = frame_;
             NoteMfxBias(picture, out_h);
@@ -3521,6 +3668,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if (between && !MfxSkip('f')) {
                 const char* flip = MfxFlip();
                 const auto jitter = MfxJitter();
+                const int bucket_was = gpu_bucket_;
                 SetBucket(3);
                 EndEncoder();
                 fi.colorTexture = cur.tex;
@@ -3545,20 +3693,24 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 fi.depthReversed = NO;
                 fi.shouldResetHistory = NO;  // (the frame before was scaled and kept: `between`)
                 [fi encodeToCommandBuffer:Cmd()];
-                SetBucket(0);
+                SetBucket(bucket_was);
             }
             MfxFgWhy(between                         ? "two pictures: the one between made"
                      : !out                          ? "one picture: the picture between could not be made"
                      : mfx_fg_frame_ + 1 != frame_   ? "one picture: no frame before this one (history reset)"
                                                      : "one picture: the interpolator is skipped (XBE_MFX_SKIP)");
             // the frame's own, kept as the one before for the next (without the HUD) and as the picture shown
+            SetBucket(6);
             CopyWhole(cur, mfx_prev_);
             CopyWhole(cur, generated_[1]);
+            SetBucket(0);
             generated_[1].fur_frame = cur.fur_frame;
             if (hud_native) {
                 // the HUD over each picture shown, at the output's size
+                SetBucket(5);
                 bool drawn = MfxDrawHud(generated_[1], 1);
                 if (drawn && between && !MfxSkip('f')) drawn = MfxDrawHud(generated_[0], 0);
+                SetBucket(0);
                 static bool told = false;
                 if (drawn && !std::exchange(told, true))
                     LOGR("metal: the HUD drawn again at the output's size over the upscaled pictures (from draw %u of %u)",
@@ -3636,7 +3788,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             }
             // (the pictures MetalFX frame generation made too, whatever the upscaler setting: they are smaller than the
             // window under Auto/the size setting, and the plain blit below would stretch them bilinearly, unsharpened)
-            if (!(app::Get().fsr || metalfx || prescaled) || !DrawFsr(*picture, canvas, vp)) {
+            SetBucket(7);
+            // (a picture MetalFX scaled isn't upscaled again by EASU: RCAS takes it at the window's pixels)
+            const bool scaled = prescaled || picture == &mfx_t_out_ || picture == &mfx_out_;
+            const bool fsr_done = (app::Get().fsr || metalfx || prescaled) && DrawFsr(*picture, canvas, vp, scaled);
+            SetBucket(4);
+            if (!fsr_done) {
                 const float constants[4] = {g_fade.load(), float(app::Get().gamma) / 220.0f,
                                             float(app::Get().brightness) / 100.0f, 0};
                 if (!Pass(blit_ps_, canvas, vp, {picture->view()}, constants, sizeof(constants)))
@@ -3773,6 +3930,7 @@ public:
         if (!queue_) return false;
         const char* name = device_.name.UTF8String;
         LOGR("metal: %s", name ? name : "?");
+        MakePassSamples();
         MfxFgSupported();  // the menu's choice of it
         if (name && std::find(Adapters().begin(), Adapters().end(), name) == Adapters().end())
             Adapters().push_back(name);
@@ -4217,6 +4375,7 @@ public:
         }
         SetTargets(color_target, depth_target);
         Encoder();
+        if (pass_samples_) NotePassDraw(vs->hash, ps->hash);
         id<MTLRenderPipelineState> pso = Pipeline(*program, tess.domain ? nullptr : &layout, raster,
                                                   color_target != nullptr, depth_target != nullptr, topology);
         if (!pso) return;
@@ -4362,12 +4521,18 @@ public:
                          double(gpu_buckets_->ns[1].exchange(0)) / 1e6 / n, double(gpu_buckets_->ns[2].exchange(0)) / 1e6 / n,
                          double(gpu_buckets_->ns[3].exchange(0)) / 1e6 / n, double(gpu_buckets_->ns[4].exchange(0)) / 1e6 / n,
                          double(gpu_buckets_->ns[0].exchange(0)) / 1e6 / n);
+                if (diag::Perf())
+                    LOGR("metal mfx gpu ms/frame (more): HUD drawn again %.2f, kept copies %.2f, EASU+RCAS (FSR) %.2f; "
+                         "showing is the rest of the display (HDR encode, overlay, a blit)",
+                         double(gpu_buckets_->ns[5].exchange(0)) / 1e6 / n, double(gpu_buckets_->ns[6].exchange(0)) / 1e6 / n,
+                         double(gpu_buckets_->ns[7].exchange(0)) / 1e6 / n);
                 LOGR("metal gpu: %.1f ms of GPU time a frame in %.1f command buffers, %.1f render passes of %.1f "
                      "megapixels in all",
                      double(gpu_ns_->exchange(0)) / 1e6 / n, perf_commands_ / n, perf_passes_ / n,
                      double(perf_pixels_) / 1e6 / n);
                 perf_commands_ = perf_passes_ = 0;
                 perf_pixels_ = 0;
+                if (pass_samples_) LogPassTimes(n);
                 LOGR("metal timing ms/frame: prepare %.2f targets %.2f vs %.2f textures/samplers %.2f ps/program %.2f "
                      "stream %.2f constants %.2f bind %.2f submit/queries %.2f",
                      driver_timing_[0] / n, driver_timing_[1] / n, driver_timing_[2] / n, driver_timing_[3] / n,

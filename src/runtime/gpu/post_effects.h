@@ -300,16 +300,19 @@ protected:
         ApplyPost(*target);
         self.KeepHdrWorld(*target);
     }
-    // FSR 1: the picture upscaled to the output (EASU) where it is smaller, then sharpened onto the screen (RCAS)
+    // FSR 1: the picture upscaled to the output (EASU) where it is smaller, then sharpened onto the screen (RCAS).
+    // already_scaled: the picture came out of an upscaler (MetalFX's) and is only a little smaller than the output:
+    // no second upscale pass, RCAS reads it through the linear sampler at the output's pixels (a bilinear step up,
+    // sharpened, in one pass)
     template <class Screen, class Viewport>
-    bool DrawFsr(Image& picture, Screen&& screen, const Viewport& viewport) {
+    bool DrawFsr(Image& picture, Screen&& screen, const Viewport& viewport, bool already_scaled = false) {
         Self& self = Backend();
         const auto& set = app::Get();
         const auto [screen_w, screen_h] = Self::ViewportSize(viewport);
         const uint32_t width = self.RenderSize(screen_w), height = self.RenderSize(screen_h);
         const float fur_sharpening = picture.fur_frame != UINT64_MAX ? set.fur_sharpness / 100.0f : 1.0f;
         Image* source = &picture;
-        if (picture.w < width || picture.h < height) {
+        if (!already_scaled && (picture.w < width || picture.h < height)) {
             const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
             const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;
             const float constants[] = {ratio_x,       ratio_y,        0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,
