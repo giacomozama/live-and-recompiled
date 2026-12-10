@@ -3665,6 +3665,18 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (!rt.tex || rt.tex.pixelFormat != kColorFormat) return;
         CopyWhole(rt, mfx_hudless_);
         mfx_hud_from_ = mfx_hud_at_;
+        // the post effects (SMAA, grain, occlusion, outlines) run over the copy where they haven't over the frame yet:
+        // TrackPost runs them at a flat draw reading no target, which can come after the 2D's start (or at Present),
+        // and the pictures shown are made from this copy. Not by taking it again once they ran: the 2D drawn by then
+        // went through the interpolator with the 3D (menu text ghosted). The frame's own run stays due
+        if (!post_done_ && PostWanted()) {
+            mfx_hudless_.data = rt.data;
+            mfx_hudless_.guest = rt.guest;
+            const bool post_was = post_done_, occlusion_was = occlusion_done_;
+            ApplyPost(mfx_hudless_);
+            post_done_ = post_was;
+            occlusion_done_ = occlusion_was;
+        }
     }
     // the hudless copy taken again after the depth of field composite (mfx_dof_rekeep_), the HUD drawn again from from
     void MfxKeepAfterDof(uint32_t from) {
