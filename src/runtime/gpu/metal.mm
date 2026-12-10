@@ -3227,8 +3227,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         // (a scaler only goes up: with the render size above the size setting its output is the render size, as a
         // temporal anti-aliaser, and the picture shown comes down to the window by the final pass; returning false
         // here left the scaler, and so frame generation, off)
-        out_w = std::max(RenderSize(vp.w * MfxOutScale()), picture.w);
-        out_h = std::max(RenderSize(vp.h * MfxOutScale()), picture.h);
+        out_w = RenderSize(vp.w * MfxOutScale());
+        out_h = RenderSize(vp.h * MfxOutScale());
+        // (a size at or under the render size would make the scaler an anti-aliaser only, with the picture then
+        // stretched by EASU as with no upscaler: it works at the window's size then, as the spatial scaler always does)
+        if (out_w <= picture.w || out_h <= picture.h) {
+            out_w = std::max(RenderSize(vp.w), picture.w);
+            out_h = std::max(RenderSize(vp.h), picture.h);
+        }
         return true;
     }
     // the frame's motion pass begins (on) or ends: the depth the 3D left, in the form the scaler reads, and a velocity
@@ -3453,7 +3459,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                 d.autoExposureEnabled = YES;
                 const auto made_at = PerfClock::now();
                 id<MTLFXTemporalScaler> scaler = [d newTemporalScalerWithDevice:device_];
-                LOGR("metal: MetalFX's temporal scaler made in %.1f ms", PerfMs(made_at));
+                LOGR("metal: MetalFX's temporal scaler made in %.1f ms: %ux%u in, %ux%u out (window picture %.0fx%.0f, MetalFX size %.0f%%)", PerfMs(made_at),
+                     picture.w, picture.h, out_w, out_h, vp.w, vp.h, MfxOutScale() * 100.0f);
                 if (!scaler) {
                     LOGR("metal: MetalFX's temporal scaler could not be made for %ux%u to %ux%u", picture.w, picture.h,
                          out_w, out_h);
@@ -3525,6 +3532,12 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     // frame generation by MetalFX (app::Settings::frame_generator "metalfx"): two pictures a frame (it makes the one
     // between), the temporal scaler's pictures its input, so the 3D is jittered and its motion drawn whatever the
     // upscaler setting says. The game draws once a frame meanwhile (Pictures)
+    // a MetalFX scaler anti-aliases the picture itself (the temporal one by accumulating, and frame generation forces it
+    // on), so neither MSAA nor SMAA is added under any MetalFX upscaler
+    bool UpscalerOwnsAa() {
+        const std::string& u = app::Get().upscaler;
+        return u == "metalfx" || u == "metalfx_temporal" || MfxFgWanted();
+    }
     bool MfxFgWanted() {
         const app::Settings& set = app::Get();
         if (mfx_fg_failed_ || !queue_ || set.frame_generator != "metalfx" || set.frame_generation != 2 ||

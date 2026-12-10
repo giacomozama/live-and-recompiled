@@ -54,9 +54,11 @@ protected:
                self.FullScreenPass(SmaaHlsl(2), "blend", destination, viewport,
                                    {self.In(source), self.In(post_weights_)}, params);
     }
-    bool PostWanted() const {
+    // SMAA, unless a temporal upscaler anti-aliases the picture itself (Backend::UpscalerOwnsAa, where there is one)
+    bool SmaaOn() { return app::Get().smaa && !BackendOwnsAa(Backend()); }
+    bool PostWanted() {
         const auto& set = app::Get();
-        return set.smaa || set.film_grain || set.chromatic_aberration ||
+        return SmaaOn() || set.film_grain || set.chromatic_aberration ||
                (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
                (set.motion_blur && g_view_constants.camera >= 0) || g_outlines.load(std::memory_order_relaxed);
     }
@@ -209,14 +211,15 @@ protected:
         Self& self = Backend();
         const auto& set = app::Get();
         const bool grade = set.film_grain || set.chromatic_aberration;
+        const bool smaa = SmaaOn();
         if (!occlusion_done_) ApplyOcclusion(target);
         Image* marks = OutlineMarks(target);
-        if (!set.smaa && !grade && !set.motion_blur && !marks) return;
+        if (!smaa && !grade && !set.motion_blur && !marks) return;
         Image* source = self.Snapshot(target);
         if (!source) return;
         // each effect reads what the one before wrote, the last writes the target
         if (set.motion_blur) {
-            if (!set.smaa && !grade && !marks) {
+            if (!smaa && !grade && !marks) {
                 if (ApplyMotion(*source, target, target)) self.MarkWritten(target);
                 return;
             }
@@ -224,14 +227,14 @@ protected:
                 source = &motion_blur_;
         }
         if (marks) {
-            if (!set.smaa && !grade) {
+            if (!smaa && !grade) {
                 if (ApplyOutline(*source, target, *marks, target)) self.MarkWritten(target);
                 return;
             }
             if (self.ScratchColor(outline_, target.w, target.h) && ApplyOutline(*source, outline_, *marks, target))
                 source = &outline_;
         }
-        if (set.smaa) {
+        if (smaa) {
             if (!grade) {
                 if (Smaa(*source, target)) self.MarkWritten(target);
                 return;

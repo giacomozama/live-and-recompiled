@@ -25,6 +25,13 @@
 
 namespace gpu {
 
+// a backend whose temporal upscaler anti-aliases the picture itself says so (UpscalerOwnsAa): no MSAA or SMAA then
+template <class B>
+bool BackendOwnsAa(B& backend) {
+    if constexpr (requires { backend.UpscalerOwnsAa(); }) return backend.UpscalerOwnsAa();
+    else return false;
+}
+
 // XDK surface headers store physical addresses; texture descriptions and locks use virtual addresses. Every resource
 // lookup must use the same canonical form.
 inline uint64_t ResourceKey(uint32_t address, bool depth) {
@@ -136,7 +143,8 @@ protected:
         const auto& set = app::Get();
         const float percent = set.render_percent / 100.0f;
         const GuestExtent requested{self.RenderSize(picture_w * percent), self.RenderSize(picture_h * percent)};
-        const uint32_t wanted = set.smaa ? 1 : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
+        const uint32_t wanted = set.smaa || BackendOwnsAa(self) ? 1
+                                : set.msaa >= 8 ? 8 : set.msaa >= 4 ? 4 : set.msaa >= 2 ? 2 : 1;
         if (requested.w == requested_frame_.w && requested.h == requested_frame_.h && wanted == requested_samples_)
             return;
         requested_frame_ = requested;
