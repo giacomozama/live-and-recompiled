@@ -2053,6 +2053,7 @@ private:
     std::chrono::steady_clock::time_point held_since_{};
     ImageRef menu_blur_[2];
     ImageRef fsr_easu_;
+    ImageRef fsr_rcas_;  // DrawFrame: an upscaler's picture smaller than the screen, sharpened at its own size
     uint32_t gen_taken_ = 0;
     // the frame's pictures came from Keep and Between (not the front buffer alone); the time between two of them, in
     // frames; in step with the refresh (InStep), the next picture's time from the start of the frame after this one
@@ -11481,8 +11482,13 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     const uint32_t calib = g_calibrate.load(std::memory_order_relaxed);
     if (calib) picture = nullptr;
     VkImageView final_src = picture ? picture->Sampled() : VK_NULL_HANDLE;
+    // an upscaler's picture smaller than the screen (UpscaleExtent's, at Retina sizes): sharpened at its own size, then
+    // brought to the screen by the blit. EASU and RCAS over the screen's pixels cost each picture's present two passes
+    // over 5.7 Mpx at 3024x1898, more on an M3 than drawing without an upscaler (present command buffers carry no GPU
+    // timestamps: no perf line showed them)
+    const bool sharpen_small = picture && fsr && upscaled && (picture->w < out_w || picture->h < out_h);
 
-    if (picture && fsr) {
+    if (picture && fsr && !sharpen_small) {
         if (picture->w < out_w || picture->h < out_h) {
             if (!fsr_easu_ || fsr_easu_->w != out_w || fsr_easu_->h != out_h) {
                 if (fsr_easu_) Retire(std::move(fsr_easu_));
@@ -11527,6 +11533,32 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     const float gamma = float(set.gamma) / 100.0f;
     const float power = swap_hdr_ ? 1.0f : gamma / 2.2f;
     const float level = float(set.brightness) / 100.0f;
+    const uint32_t cvd = g_cvd_sim.load(std::memory_order_relaxed);
+    // RCAS's constants: the texel of the image it reads, at the size it draws
+    auto rcas_params = [&](float* p, uint32_t tw, uint32_t th) {
+        const float q[12] = {1.0f / float(tw), 1.0f / float(th), sharpness, gamma_ ? 1.0f : 0.0f,
+                             fur_share, power, level, swap_hdr_ ? 0.0f : float(cvd),
+                             mark ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        std::copy_n(q, 12, p);
+    };
+    bool sharpened = false;  // fsr_rcas_ holds the picture as RCAS leaves it for the screen (gamma, level and all)
+    if (sharpen_small && final_src) {
+        if (!fsr_rcas_ || fsr_rcas_->w != picture->w || fsr_rcas_->h != picture->h) {
+            if (fsr_rcas_) Retire(std::move(fsr_rcas_));
+            fsr_rcas_ = NewImage({.fmt = kBgra, .w = picture->w, .h = picture->h,
+                                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        }
+        if (fsr_rcas_) {
+            float p[12];
+            rcas_params(p, picture->w, picture->h);
+            if (mark) Transition(*mark, kRead);
+            const VkImageView src_views[3] = {final_src, lut_->view, mark ? mark->Sampled() : VK_NULL_HANDLE};
+            Pass(kFsrHlsl, "rcas", kBgra, *fsr_rcas_, picture->w, picture->h, src_views, p, -1, 12);
+            Transition(*fsr_rcas_, kRead);
+            final_src = fsr_rcas_->view;
+            sharpened = true;
+        }
+    }
     SetTargets(&bb, nullptr);
     bound_rt_ = bound_ds_ = nullptr;
     EnsureRendering();
@@ -11557,20 +11589,16 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     }
 
     // a colour vision deficiency simulated over the finished picture, the settings menu left out (g_cvd_sim): in the
-    // HDR encode when the display takes HDR, else as the picture is put on screen
-    const uint32_t cvd = g_cvd_sim.load(std::memory_order_relaxed);
+    // HDR encode when the display takes HDR, else as the picture is put on screen (RCAS's or the blit's)
     if (final_src) {
         SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
         SetScissor(0, 0, int32_t(bb_w_), int32_t(bb_h_));
-        if (fsr) {
-            float p[12] = {
-                1.0f / float(out_w),
-                1.0f / float(out_h),
-                sharpness,
-                gamma_ ? 1.0f : 0.0f,
-                fur_share, power, level, swap_hdr_ ? 0.0f : float(cvd),
-                mark ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f
-            };
+        if (sharpened) {
+            float uv[4] = {0, 0, 1, 1};
+            Blit(final_src, uv, {.rtv = out_fmt});
+        } else if (fsr) {
+            float p[12];
+            rcas_params(p, out_w, out_h);
             if (mark) Transition(*mark, kRead);
             Alloc cb = Upload(kPassCbBytes);
             std::memcpy(cb.cpu, p, sizeof(p));
