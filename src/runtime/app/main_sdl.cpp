@@ -893,6 +893,21 @@ std::vector<Mode> DisplayModes() {
         SDL_free(modes);
     }
     if (v.empty()) v.push_back(Desktop());
+#ifdef __ANDROID__
+    // Android lists only the screen's own mode, as the surface is scaled by the system: the common heights below it,
+    // at the screen's shape
+    {
+        const Mode desk = v.front();
+        const uint32_t native = std::min(desk.width, desk.height), longer = std::max(desk.width, desk.height);
+        for (uint32_t h : {2160u, 1440u, 1080u, 900u, 720u, 540u, 480u}) {
+            if (h >= native) continue;
+            uint32_t w = uint32_t(std::lround(double(longer) * h / native)) & ~1u;
+            Mode m = desk.width >= desk.height ? Mode{w, h} : Mode{h, w};
+            if (std::find_if(v.begin(), v.end(), [&](const Mode& e) { return e.width == m.width && e.height == m.height; }) == v.end())
+                v.push_back(m);
+        }
+    }
+#endif
     std::sort(v.begin(), v.end(), [](const Mode& a, const Mode& b) {
         return a.width != b.width ? a.width > b.width : a.height > b.height;
     });
