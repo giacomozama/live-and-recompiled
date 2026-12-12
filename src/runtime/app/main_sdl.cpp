@@ -311,8 +311,16 @@ void PushUser(int32_t code, uintptr_t data) {
     SDL_PushEvent(&e);
 }
 
+// whether the mouse state is a finger's (SDL makes a mouse of touches, which ImGui's menus use, but the game's own
+// pointer reads must not: on Android every tap would be a left click, and an A press in the menus)
+std::atomic<bool> g_touch_mouse{false};
+
 // false once the window is to close
 bool Handle(const SDL_Event& e) {
+    if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP)
+        g_touch_mouse = e.button.which == SDL_TOUCH_MOUSEID || e.button.which == SDL_PEN_MOUSEID;
+    else if (e.type == SDL_EVENT_MOUSE_MOTION)
+        g_touch_mouse = e.motion.which == SDL_TOUCH_MOUSEID || e.motion.which == SDL_PEN_MOUSEID;
     {
         std::lock_guard lock(UiLock());
         ImGui_ImplSDL3_ProcessEvent(&e);
@@ -803,7 +811,7 @@ bool KeyDown(int vk) {
     if (vk <= 0 || vk > 0xFF) return false;
     // mouse buttons: 1 left, 2 right, 4 middle, 5 and 6 the side ones
     constexpr int kButton[7] = {0, SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, 0, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1, SDL_BUTTON_X2};
-    if (vk < 7) return kButton[vk] && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(kButton[vk]));
+    if (vk < 7) return kButton[vk] && !g_touch_mouse && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(kButton[vk]));
     const bool* keys = SDL_GetKeyboardState(nullptr);
     if (!keys) return false;
     if (vk == kVkShift) return keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
@@ -814,7 +822,7 @@ bool KeyDown(int vk) {
 }
 
 bool Cursor(float& x, float& y, float& w, float& h) {
-    if (!g_window || SDL_GetMouseFocus() != g_window) return false;
+    if (!g_window || g_touch_mouse || SDL_GetMouseFocus() != g_window) return false;
     int ww = 0, wh = 0;
     SDL_GetMouseState(&x, &y);
     SDL_GetWindowSize(g_window, &ww, &wh);
