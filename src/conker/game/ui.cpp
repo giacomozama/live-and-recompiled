@@ -2941,9 +2941,12 @@ void Draw(double fps) {
                 // the picture's size and what rebuilds it; hoisted so the quality section sees what runs even folded
                 const int dlss_state = gpu::g_dlss_state.load();
                 const int fsr3_state = gpu::g_fsr3_state.load();
-                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
+                const int asr_state = gpu::g_asr_state.load();
+                // pick: 0 none, 1 FSR 1.0, 2 FSR 3.1, 3 DLSS, 4 and 5 MetalFX's, 6 Arm's ASR
+                int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "asr" ? 6 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
                 bool dlss = pick == 3;
-                bool fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
+                // a temporal upscaler of the Vulkan renderer's that runs (FSR 3.1 or ASR): they share the quality and sharpening rows
+                bool fsr3_runs = ((pick == 2 && fsr3_state != 0) || (pick == 6 && asr_state != 0)) && !D3d11();
                 // MetalFX's temporal scaler chosen (and not failed): it anti-aliases and sets the render size. From the
                 // setting, so the rows follow a change at once (the renderer's flags wait for a frame shown)
                 const auto metalfx_temporal = [&] {
@@ -2965,7 +2968,9 @@ void Draw(double fps) {
                     const bool dlss_can = up_pending ? vk : dlss_state == 1;
 #endif
                     const bool fsr3_can = up_pending ? vk : fsr3_state == 1 && !D3d11();
-                    const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u);
+                    const bool asr_can = up_pending ? vk : asr_state == 1 && !D3d11();
+                    const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u) |
+                                            (pick != 6 && !asr_can ? 16u : 0u);
                     // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
                     const bool metalfx = MetalRows();
                     // Metal lists neither FSR 3.1 nor DLSS (not there); its row maps back to pick's values
@@ -2979,16 +2984,23 @@ void Draw(double fps) {
                                            {"upscaler_none", "upscaler_fsr1", "upscaler_metalfx", "upscaler_metalfx_temporal"});
                         if (picked) pick = kMetalPicks[mi];
                     } else {
-                        picked = Segmented("upscaling", &pick,
-                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"}, greyed);
+                        // the row's order is pick's, but for ASR (last, pick 6)
+                        static constexpr int kPicks[] = {0, 1, 2, 3, 6};
+                        int vi = 0;
+                        for (int i = 0; i < 5; i++)
+                            if (kPicks[i] == pick) vi = i;
+                        picked = Segmented("upscaling", &vi,
+                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss", "upscaler_asr"},
+                                           greyed);
+                        if (picked) pick = kPicks[vi];
                     }
                     if (picked) {
-                        s.upscaler = pick == 5 ? "metalfx_temporal" : pick == 4 ? "metalfx" : pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
+                        s.upscaler = pick == 6 ? "asr" : pick == 5 ? "metalfx_temporal" : pick == 4 ? "metalfx" : pick == 3 ? "dlss" : pick == 2 ? "fsr3" : "off";
                         s.fsr = pick == 1;
                     }
                     const char* why = nullptr;
                     if (up_pending && pick >= 2)
-                        why = (pick == 2 || pick == 3) && !vk ? NoVulkanRows() : "hint_restart_the_game_for_this";
+                        why = (pick == 2 || pick == 3 || pick == 6) && !vk ? NoVulkanRows() : "hint_restart_the_game_for_this";
                     else if (pick == 3)
                         why = dlss_state == 4   ? NoVulkan()
                               : dlss_state == 3 ? "hint_the_dlss_files_aren_t"
@@ -3000,6 +3012,11 @@ void Draw(double fps) {
                               : fsr3_state == 2   ? "hint_fsr_3_failed_to_start"
                               : fsr3_state == 1   ? "hint_dlss_renders_fewer_pixels_and"
                                                   : "hint_fsr_3_needs_more_of_the_gpu";
+                    else if (pick == 6)
+                        why = D3d11()             ? NoVulkan()
+                              : asr_state == 2   ? "hint_asr_failed_to_start"
+                              : asr_state == 1   ? "hint_dlss_renders_fewer_pixels_and"
+                                                 : "hint_asr_needs_more_of_the_gpu";
                     else if (pick == 4)
                         why = "hint_metalfx_spatial";
                     else if (pick == 5)
@@ -3012,19 +3029,19 @@ void Draw(double fps) {
                                                 : "hint_upscaling_none";
                     Hint(why, true);
                     dlss = pick == 3;
-                    fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
+                    fsr3_runs = ((pick == 2 && fsr3_state != 0) || (pick == 6 && asr_state != 0)) && !D3d11();
                     if (fsr3_runs) {
                         int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
-                        if (Segmented("fsr3_quality", &quality,
+                        if (Segmented(pick == 6 ? "asr_quality" : "fsr3_quality", &quality,
                                       {"native_aa", "quality", "balanced", "performance", "ultra_performance", "custom"}))
                             s.upscaler_quality = uint32_t(quality);
-                        Hint("hint_how_many_pixels_fsr_3_renders", quality != 5);
+                        Hint(pick == 6 ? "hint_how_many_pixels_asr_renders" : "hint_how_many_pixels_fsr_3_renders", quality != 5);
                         if (quality == 5) {  // Custom: the render size's share, past the modes' too
                             SettingSlider("render", &s.upscaler_percent);
                             Hint("hint_the_size_the_game_is", true);
                         }
                         SettingSlider("dlss_sharpness", &s.dlss_sharpness);
-                        Hint("hint_rcas_sharpening_over_fsr_3", true);
+                        Hint(pick == 6 ? "hint_rcas_sharpening_over_asr" : "hint_rcas_sharpening_over_fsr_3", true);
                         if (s.dlss_sharpness > 0) {
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
                             Hint("hint_how_much_of_fsr_s", true);
@@ -3104,7 +3121,7 @@ void Draw(double fps) {
                         s.msaa = aa >= 2 ? kAa[aa] : 1;
                     }
                     ImGui::EndDisabled();
-                    Hint(fsr3_runs ? "hint_fsr_3_anti_aliases_the_picture"
+                    Hint(fsr3_runs ? (pick == 6 ? "hint_asr_anti_aliases_the_picture" : "hint_fsr_3_anti_aliases_the_picture")
                          : dlss    ? "hint_dlss_anti_aliases_the_picture"
                          : metalfx_aa ? "hint_metalfx_anti_aliases_the_picture"
                                    : "hint_smooths_jagged_edges_smaa_is",
