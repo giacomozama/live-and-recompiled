@@ -17,7 +17,11 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifdef __ANDROID__
+#include <unwind.h>  // bionic declares backtrace() only from API 33
+#else
 #include <execinfo.h>
+#endif
 #endif
 
 namespace dispatch {
@@ -58,6 +62,26 @@ uintptr_t ModuleOf(const void* pc) {
     return dladdr(pc, &info) ? uintptr_t(info.dli_fbase) : 0;
 #endif
 }
+
+#ifdef __ANDROID__
+namespace {
+struct UnwindState {
+    void** frames;
+    int n, max;
+};
+_Unwind_Reason_Code UnwindStep(_Unwind_Context* ctx, void* arg) {
+    auto* st = static_cast<UnwindState*>(arg);
+    if (st->n >= st->max) return _URC_END_OF_STACK;
+    st->frames[st->n++] = reinterpret_cast<void*>(_Unwind_GetIP(ctx));
+    return _URC_NO_REASON;
+}
+int backtrace(void** frames, int max) {
+    UnwindState st{frames, 0, max};
+    _Unwind_Backtrace(UnwindStep, &st);
+    return st.n;
+}
+}  // namespace
+#endif
 
 // the host return addresses in the game's module as offsets, innermost first, without this file's own frames
 void HostChain(std::vector<uintptr_t>& out) {
