@@ -19,7 +19,14 @@ extern const size_t kUiFontJaSize;
 namespace {
 
 // a line of text a 67.5th of the window's height, 16 px at 1080p; never under ImGui's own 13
-constexpr float kLinesPerHeight = 67.5f, kMinPx = 13.0f, kDefaultPx = 13.0f;
+constexpr float kDefaultPx = 13.0f;
+#ifdef __ANDROID__
+// the window is in points (dp) there, a phone ~390 tall: a line a 21st of the height, never under 18, so a row is a
+// thumb-sized target; wider scrollbars to drag
+constexpr float kLinesPerHeight = 21.0f, kMinPx = 18.0f, kScrollbar = 26.0f, kWindowRound = 0.0f;
+#else
+constexpr float kLinesPerHeight = 67.5f, kMinPx = 13.0f, kScrollbar = 10.0f, kWindowRound = 12.0f;
+#endif
 
 // the accents the settings menu offers
 constexpr ImVec4 kAccents[] = {
@@ -93,7 +100,7 @@ static void Colors(ImGuiStyle& st) {
 static void Look() {
     ImGuiStyle& st = ImGui::GetStyle();
     st.WindowBorderSize = st.ChildBorderSize = st.PopupBorderSize = st.FrameBorderSize = st.TabBorderSize = 0.0f;
-    st.WindowRounding = 12.0f;
+    st.WindowRounding = kWindowRound;
     st.PopupRounding = 9.0f;
     st.ChildRounding = 8.0f;
     st.FrameRounding = 6.0f;
@@ -102,7 +109,7 @@ static void Look() {
     st.TabBarBorderSize = 0.0f;   // no line under the tabs
     st.TabBarOverlineSize = 0.0f;
     st.ScrollbarRounding = 12.0f;
-    st.ScrollbarSize = 10.0f;
+    st.ScrollbarSize = kScrollbar;
     st.WindowPadding = ImVec2(20.0f, 16.0f);
     st.SeparatorTextBorderSize = 1.0f;
     st.SeparatorTextPadding = ImVec2(10.0f, 4.0f);

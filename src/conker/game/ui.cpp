@@ -91,6 +91,11 @@ namespace {
 constexpr uint32_t kTitle = app::kMsgApp + 0x40;
 
 // virtual-key codes the menu reads
+#ifdef __ANDROID__
+constexpr float kRowPad = 2.0f, kRowGap = 1.6f, kTabAir = 0.0f;  // fingertip-sized rows
+#else
+constexpr float kRowPad = 1.5f, kRowGap = 1.25f, kTabAir = 0.6f;
+#endif
 constexpr int kMouse1 = 0x01, kEscape = 0x1B, kF1 = 0x70, kF5 = 0x74, kF6 = 0x75;
 
 std::atomic<bool> g_open{false};
@@ -109,6 +114,47 @@ std::atomic<int> g_calib_step{-1};
 // (Debug, the one before Quit, only in a build with the debug features: core/diag.h)
 constexpr int kMainTabs = diag::kDebugFeatures ? 10 : 9, kControlsTab = 4, kMultiplayerTab = 5, kQuitTab = kMainTabs - 1;
 // the Debug tab's option; its saved value is ignored by a build without it
+#ifdef __ANDROID__
+float g_tab_gap = 0.0f;  // the space over and under the tab row, each half of it (ItemSpacing the bar and the air use)
+bool g_touch_scrolling = false;  // a finger's drag is scrolling the page (TouchScroll), so a header it began on stays as it was
+// a finger's drag scrolls the page under it, as on a phone: a mostly vertical drag past a small slop takes over from
+// the widget it began on (a slider still gets the sideways ones), then the page coasts on after the lift
+static void TouchScroll() {
+    static ImVec2 start;
+    static bool armed = false, scrolling = false;
+    static float vel = 0.0f;
+    ImGuiIO& io = ImGui::GetIO();
+    const float slop = ImGui::GetFontSize() * 0.6f;
+    if (ImGui::IsMouseClicked(0)) {
+        const float bar = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize * 1.5f;
+        armed = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MousePos.x < bar;
+        scrolling = false;
+        vel = 0.0f;
+        start = io.MousePos;
+    }
+    if (armed && ImGui::IsMouseDown(0)) {
+        const ImVec2 d(io.MousePos.x - start.x, io.MousePos.y - start.y);
+        if (!scrolling && std::fabs(d.y) > slop && std::fabs(d.y) > std::fabs(d.x)) scrolling = true;
+        if (scrolling) {
+            ImGui::ClearActiveID();  // the press under the finger is no click or drag of its widget now
+            ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+            vel = io.MouseDelta.y / std::max(io.DeltaTime, 1e-3f);
+        }
+    } else {
+        armed = false;
+        if (std::fabs(vel) > 20.0f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+            ImGui::SetScrollY(ImGui::GetScrollY() - vel * io.DeltaTime);
+            vel *= std::exp(-io.DeltaTime * 4.0f);
+            if (ImGui::GetScrollY() <= 0.0f || ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) vel = 0.0f;
+        } else {
+            vel = 0.0f;
+        }
+        scrolling = false;
+    }
+    g_touch_scrolling = scrolling;
+}
+#endif
+
 bool MenuResizable() { return diag::kDebugFeatures && g_menu_resizable; }
 // the Quit tab's color
 constexpr ImVec4 kDanger(0.93f, 0.33f, 0.33f, 1.0f);
@@ -512,7 +558,28 @@ bool Section(const char* name, bool collapsible = true, bool default_open = true
         g_card_r = w->WorkRect.Max.x;
     }
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // its lines are the card's and its bottom edge's
-    const bool open = collapsible ? ImGui::CollapsingHeader(T(name), default_open ? ImGuiTreeNodeFlags_DefaultOpen : 0) : true;
+    bool open = true;
+    if (collapsible) {
+#ifdef __ANDROID__
+        // a finger on the header may be the start of a scroll: it folds or opens on the lift, if the page was not
+        // dragged (ImGui toggles on the press). The state is kept here and forced on the header every frame
+        const ImGuiID o_id = ImHashStr("section_o", 0, id);
+        bool logical = w->StateStorage.GetInt(o_id, default_open ? 1 : 0) != 0;
+        ImGui::SetNextItemOpen(logical, ImGuiCond_Always);
+        const bool shown_open = ImGui::CollapsingHeader(T(name));
+        static ImGuiID pending = 0;
+        if (shown_open != logical) pending = id;  // pressed
+        if (pending == id && ImGui::IsMouseReleased(0)) {
+            if (!g_touch_scrolling && ImGui::IsItemHovered()) logical = !logical;
+            pending = 0;
+        }
+        if (pending == id && g_touch_scrolling) pending = 0;
+        w->StateStorage.SetInt(o_id, logical);
+        open = logical;
+#else
+        open = ImGui::CollapsingHeader(T(name), default_open ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+#endif
+    }
     ImGui::PopStyleVar();
     // open, the header keeps the card's black and translucent white lines along its bottom edge and round its lower corners, setting it off from the
     // rows (the rest of its outline is the card's own)
@@ -846,7 +913,11 @@ void SettingGap() {
 
 // a setting's label to the left of its widget, in a column as wide for every setting (wrapped if it is longer): draws
 // it, sizes the widget that follows it (to the row's end, less `after` for a button beside it) and returns the widget's hidden label
+#ifdef __ANDROID__
+float LabelWidth() { return ImGui::GetContentRegionAvail().x * 0.5f; }  // half and half on a phone: the controls need the room
+#else
 float LabelWidth() { return std::min(ImGui::GetFontSize() * 28.0f, ImGui::GetContentRegionAvail().x * 0.65f); }  // less in a narrow column
+#endif
 // on to the value column on the same line, `start` the label's screen x (SameLine's offset would be off in a table cell)
 void ToValueColumn(float start, float width) {
     ImGui::SameLine(0.0f, 0.0f);
@@ -2378,7 +2449,11 @@ void Draw(double fps) {
     // then stays where it is dragged or sized to (by its edges, or the empty space in it), for the session
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float scale = ImGui::GetFontSize() / 13.0f;  // the minimums were set with ImGui's 13 px font
+#ifdef __ANDROID__
+    const float margin = 0.0f;  // a phone's screen is all it has: the window is all of it, square, with no frame
+#else
     const float margin = std::max(std::round(std::min(display.x, display.y) * 0.04f), 12.0f * scale);
+#endif
     const ImGuiCond place = MenuResizable() ? ImGuiCond_Once : ImGuiCond_Always;
     ImGui::SetNextWindowPos(ImVec2(margin, margin), place);
     ImGui::SetNextWindowSize(ImVec2(std::max(display.x - margin * 2.0f, 1.0f), std::max(display.y - margin * 2.0f, 1.0f)),
@@ -2394,19 +2469,45 @@ void Draw(double fps) {
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, fade);
     bool keep_open = true;
     const ImGuiWindowFlags fixed = MenuResizable() ? 0 : ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize;
-    if (ImGui::Begin("Settings", &keep_open,
-                     fixed | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
-                         ImGuiWindowFlags_NoSavedSettings)) {
+#ifdef __ANDROID__
+    // no padding above or below the tabs and the page, no scrollbar of the window's own (the pages scroll by finger)
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetStyle().WindowPadding.x, 0.0f));
+    const ImGuiWindowFlags own = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+#else
+    const ImGuiWindowFlags own = 0;
+#endif
+    const bool settings_open = ImGui::Begin("Settings", &keep_open,
+                     own | fixed | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
+                         ImGuiWindowFlags_NoSavedSettings);
+#ifdef __ANDROID__
+    ImGui::PopStyleVar();
+#endif
+    if (settings_open) {
         // roomier rows, so the pad's cursor is easy to follow and a thumb-sized target is easy to hit
         const ImGuiStyle& base = ImGui::GetStyle();
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(base.FramePadding.x * 1.25f, base.FramePadding.y * 1.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(base.ItemSpacing.x, base.ItemSpacing.y * 1.25f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(base.FramePadding.x * 1.25f, base.FramePadding.y * kRowPad));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(base.ItemSpacing.x, base.ItemSpacing.y * kRowGap));
         bool keys_shown = false;
+#ifdef __ANDROID__
+        // as much room over the tab row as under it (the bar's item spacing, the air, the spacing after that)
+        g_tab_gap = std::round((ImGui::GetStyle().ItemSpacing.y + ImGui::GetFontSize() * 0.125f) * 0.27f);
+        ImGui::SetCursorPosY(g_tab_gap * 2.0f + std::round(ImGui::GetFontSize() * 0.1f));  // a hair more over it: it read high
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 0.4f);  // the bar is as tall as its tabs
+        ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, g_tab_gap * 0.67f);  // the space under the row measured half as much again as over it
+#endif
         const float row_y = ImGui::GetCursorPosY();
-        if (ImGui::BeginTabBar("##tabs")) {
+        const bool tab_bar = ImGui::BeginTabBar("##tabs");
+#ifdef __ANDROID__
+        ImGui::PopStyleVar(2);
+#endif
+        if (tab_bar) {
             // each tab scrolls on its own above the footer line
             // the footer: its separator right under the page (the page ends on it, its own padding at its bottom), then the line
+        #ifdef __ANDROID__
+            const float footer = 0.0f;  // no footer line there: the version is at the General tab's end
+#else
             const float footer = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y + 2.0f;
+#endif
             const int target = g_tab_target.exchange(-1);
             int index = 0;
             // the tabs' pills: the selected one's, and the hovered or pad-focused one's, drawn together so that a tab that
@@ -2426,8 +2527,14 @@ void Draw(double fps) {
                 const std::string label = std::string(T(name)) + "##" + name;  // the English name is the ID
                 // roomier tabs: ImGui sizes a tab from the frame padding as it is begun
                 ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.x * 1.4f);
+#ifdef __ANDROID__
+                ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 0.4f);  // a slimmer tab row
+#endif
                 const bool selected =
                     ImGui::BeginTabItem(label.c_str(), nullptr, target == mine ? ImGuiTabItemFlags_SetSelected : 0);
+#ifdef __ANDROID__
+                ImGui::PopStyleVar();
+#endif
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor(2);
                 // ImGui picks the first item to hold the cursor from the first press of a direction, which then moves
@@ -2450,7 +2557,13 @@ void Draw(double fps) {
                 if (!selected && (arrived || target == mine || ImGui::IsItemClicked())) pending = mine;
                 if (!selected) return false;
                 g_tab_now = mine;
-                ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.6f));  // air under the tabs, above their separator
+#ifdef __ANDROID__
+                ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, g_tab_gap * 0.67f);  // the space under the row measured half as much again as over it
+#endif
+                ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * kTabAir));  // air under the tabs, above their separator
+#ifdef __ANDROID__
+                ImGui::PopStyleVar();
+#endif
                 {
                     // the separator under the tab row, the window's whole width
                     ImGuiWindow* w = ImGui::GetCurrentWindow();
@@ -2470,7 +2583,13 @@ void Draw(double fps) {
                 // from the window's left edge to its right, with no padding of its own (InsetOn gives the rows theirs)
                 ImGui::SetCursorPosX(0.0f);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-                ImGui::BeginChild("##page", ImVec2(ImGui::GetWindowWidth(), -footer), ImGuiChildFlags_NavFlattened);
+                ImGui::BeginChild("##page", ImVec2(ImGui::GetWindowWidth(), -footer), ImGuiChildFlags_NavFlattened,
+#ifdef __ANDROID__
+                                  ImGuiWindowFlags_NoScrollbar  // dragged by the finger
+#else
+                                  0
+#endif
+                );
                 ImGui::PopStyleVar();
                 g_inset_on = false;
                 InsetOn();
@@ -2485,6 +2604,9 @@ void Draw(double fps) {
                 g_first_row = true;
                 ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 1.5f));  // space below the last row when scrolled to the end
                 InsetOff();
+#ifdef __ANDROID__
+                TouchScroll();
+#endif
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
                 ImGui::EndTabItem();
@@ -2538,6 +2660,10 @@ void Draw(double fps) {
                     Hint("hint_a_fine_light_and_dark", true);
                 }
                 if (Section("save_states")) DrawSaveState();
+                EndSection();  // the version is under the last card, not in it
+                InsetOn();
+                ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.25f));
+                ImGui::TextDisabled("%s", XBE_VERSION);  // the build's version (git describe, cmake/version.cmake)
                 end_tab();
             }
 
@@ -3664,12 +3790,18 @@ void Draw(double fps) {
             const float width = ImGui::CalcTextSize(T("close")).x + pad_x * 2.0f;
             ImGui::SetCursorPos(ImVec2(after.x + ImGui::GetContentRegionAvail().x - width, row_y));
             ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, pad_x);
+#ifdef __ANDROID__
+            ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, st.FramePadding.y * 0.4f);  // as tall as the tabs
+#endif
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.07f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
             ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ImGui::GetFrameHeight() * 0.5f);  // a pill like the tabs
             if (ImGui::Button(T("close"))) Close();
+#ifdef __ANDROID__
+            ImGui::PopStyleVar();
+#endif
             ImGui::PopStyleVar(2);
             ImGui::PopItemFlag();
             ImGui::PopStyleColor(3);
@@ -3677,6 +3809,7 @@ void Draw(double fps) {
         }
         if (!keys_shown) g_rebind = -1;  // leaving the Controls tab cancels a rebind
 
+#ifndef __ANDROID__
         {
             // the footer's separator, the window's whole width, right where the page ends
             ImGuiWindow* w = ImGui::GetCurrentWindow();
@@ -3698,8 +3831,13 @@ void Draw(double fps) {
         ImGui::PopClipRect();
         ImGui::SameLine(version_x);
         ImGui::TextDisabled("%s", XBE_VERSION);
+#else
+        ImGui::Dummy(ImVec2(0.0f, 0.0f));  // the cursor was moved (the close pill): an item after it, or the window's bounds assert
+#endif
         ImGui::PopStyleVar(2);
+#ifndef __ANDROID__
         DrawWindowFrame(g_fade);
+#endif
     }
     ImGui::End();
     ImGui::PopStyleVar();
@@ -3789,7 +3927,7 @@ bool Welcome() {
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_AlwaysAutoResize)) {
         // the menu's roomier rows
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(base.FramePadding.x * 1.25f, base.FramePadding.y * 1.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(base.FramePadding.x * 1.25f, base.FramePadding.y * kRowPad));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(base.ItemSpacing.x, base.ItemSpacing.y * 1.25f));
         auto gap = [&](float lines) { ImGui::Dummy(ImVec2(0.0f, std::round(font * lines))); };
         // a part's title: no bold face, so drawn twice a pixel apart (as SubHeading)
