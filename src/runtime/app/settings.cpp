@@ -225,7 +225,13 @@ Scale RenderScale(uint32_t guest_width, uint32_t guest_height) {
 
 float ResolutionShare() {
     const Settings& s = Get();
+#ifdef __ANDROID__
+    // the surface is the screen's whatever the mode (the system scales it, so the display's mode is never changed): the
+    // chosen resolution is always a share of it, as borderless on a desktop
+    if (!s.width || !s.height) return 1.0f;
+#else
     if (s.display_mode != DisplayMode::Borderless || !s.width || !s.height) return 1.0f;
+#endif
     const Mode desk = Desktop();
     if (!desk.width || !desk.height) return 1.0f;
     // the frame letterboxed in each, as the renderers place it: the chosen mode's height over the desktop's. The
