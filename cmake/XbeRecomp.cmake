@@ -92,7 +92,7 @@ FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_
 if(ANDROID)
     FetchContent_MakeAvailable(tomlplusplus imgui roboto SDL3 vulkan_headers volk vma glslang spirv_cross stb)
 else()
-    FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz vulkan_headers volk vma glslang spirv_cross fltk stb)
+    FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz uecc vulkan_headers volk vma glslang spirv_cross fltk stb)
 endif()
 if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
     # cross built: Apple's CoreFoundation headers (FLTK's C++ includes them through ApplicationServices) declare enums
@@ -477,6 +477,8 @@ set(XBE_HOST_DEFINITIONS UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 # what the host links besides SDL
 if(WIN32)
     set(XBE_HOST_SYSTEM_LIBS d3d11 dxgi d3dcompiler_47 dxguid ole32 shell32 dbghelp winmm dwmapi ws2_32)
+elseif(ANDROID)
+    set(XBE_HOST_SYSTEM_LIBS ${CMAKE_DL_LIBS})  # bionic's libc has the threads: there is no libpthread to link
 else()
     set(XBE_HOST_SYSTEM_LIBS ${CMAKE_DL_LIBS} pthread)
 endif()
