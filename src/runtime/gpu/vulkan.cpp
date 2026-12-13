@@ -12582,20 +12582,42 @@ void VulkanBackend::XrPresent(XrJob& job) {
         std::lock_guard lock(queue_lock_);
         submitted = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence) == VK_SUCCESS;
     }
+    if (!submitted) LOG_FIRST(8, "vulkan: the VR screen's submit failed; the image as it came is shown");
+    // handed over as soon as its commands are in, not once the GPU is done: the runtime's lead time is what the
+    // compositor has to distort and encode it in, and at 120 Hz that is 8.3 ms (the image is sampled at its display
+    // time, ms later, as the frame's own did before the presenter)
+    xr::EndFrame(bi);
     if (!submitted) {
-        // nothing will signal the fence: wait on it and the thread never comes back
-        LOG_FIRST(8, "vulkan: the VR screen's submit failed; the image as it came is shown");
-        vkResetFences(dev_, 1, &xr_presenter_.fence);
+        vkResetFences(dev_, 1, &xr_presenter_.fence);  // nothing will signal it: waiting would hang the thread
     } else {
-        // the image is complete before the frame is handed over (the runtime may read it on another queue)
+        // the pool's reset and the constants' rewrite for the next picture, only once the GPU is past this one
         vkWaitForFences(dev_, 1, &xr_presenter_.fence, VK_TRUE, UINT64_MAX);
         vkResetFences(dev_, 1, &xr_presenter_.fence);
     }
-    xr::EndFrame(bi);
     // a picture should take the display's 8.3 ms at 120 Hz; longer says the runtime or the GPU is behind it
     if (const double ms = SinceMs(t0); ms > 12.0)
         LOG_FIRST(8, "openxr: a VR picture took %.1f ms to present (the display's frame is %.1f)", ms,
-                  double(xr::FramePeriodMs()));
+                  xr::FramePeriodMs());
+    // once every 2 s, whatever XBE_PERF says: the pictures a second actually handed over, and how far ahead of the
+    // display the game is. 120 with the game's ticks at 60 is the target; more than the display takes is a flood
+    {
+        static std::chrono::steady_clock::time_point last{};
+        static uint32_t shown = 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (last == std::chrono::steady_clock::time_point{}) last = now;
+        shown++;
+        if (const double s = std::chrono::duration<double>(now - last).count(); s >= 2.0) {
+            size_t ahead = 0;
+            {
+                std::lock_guard lock(xr_presenter_.lock);
+                ahead = xr_presenter_.jobs.size();
+            }
+            LOGR("openxr: VR pictures %.1f a second (the display's frame %.2f ms, %zu ahead)", double(shown) / s,
+                 xr::FramePeriodMs(), ahead);
+            last = now;
+            shown = 0;
+        }
+    }
 }
 
 // the pictures the presenter draws: the frame's rendered size, in the screen's format (render_percent and all)
