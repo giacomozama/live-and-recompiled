@@ -1726,6 +1726,7 @@ private:
     bool XrTakeSlot(uint32_t& slot);
     void XrReleaseSlot(uint32_t slot);
     void XrQueue(uint32_t slot, uint64_t ready, bool right);
+    void XrQueueImages(Image* left, Image* right, uint64_t ready);
     void XrCompose(uint32_t slot, Image* left, Image* right, Image* mask, Image* right_mask, bool fsr = true);
     // XBE_EYE_DUMP=n: the first n of a pair (tag: left, right) to xrdump/, to see whether they are a stereo pair
     void DumpPair(Image* left, Image* right, const char* tag);
@@ -2266,6 +2267,16 @@ private:
     bool BuildSbsMotion(Image& depth, Image& velocity);
     ImageRef xr_sbs_color_, xr_sbs_prev_, xr_sbs_depth_, xr_sbs_motion_;
     std::array<ImageRef, fsr3::kMaxBetween> xr_sbs_outs_;
+    // FSR 3's pictures between in VR, an eye each: its own history, its own colour, and the frame's depth and motion
+    // (the left eye's, the only ones the renderer draws: what a surface's motion is, is the same for both eyes to within
+    // the eye separation). The pictures are the slot's, so they live as long as the picture that made them
+    std::unique_ptr<fsr3::FrameGenerator> xr_fg_gen_[2];
+    std::array<uint32_t, 4> xr_fg_made_[2] = {};  // render and display sizes each was made for (0: none)
+    ImageRef xr_fg_prev_[2];                       // the eye's picture before, a copy of the one made last
+    ImageRef xr_fg_out_[kXrSlots][2][fsr3::kMaxBetween];
+    bool XrPrepareFrameGen(uint32_t w, uint32_t h);
+    bool XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot);
+    void ReleaseXrFrameGen();
     bool xr_fg_reset_ = true;
     std::chrono::steady_clock::time_point xr_fg_last_{};
     ImageRef shown_;  // the picture Present showed last, for Redisplay
@@ -2731,6 +2742,7 @@ VulkanBackend::~VulkanBackend() {
     pw_.wake.notify_all();
     if (pw_.thread.joinable()) pw_.thread.join();
     StopXrPresenter();
+    ReleaseXrFrameGen();
     if (dev_) vkDeviceWaitIdle(dev_);
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
     fsr3_.reset();
@@ -3651,6 +3663,8 @@ void VulkanBackend::DropSwapChain() {
     DropSrFramebuffers();  // before the images' views they hold
 #endif
     StopXrPresenter();  // its thread's pictures are views of the images this drops
+    ReleaseXrFrameGen();
+
     bb_.clear();
     for (auto& eye : xr_color_) eye.clear();
     for (auto& eye : xr_depth_) eye.clear();
@@ -9758,6 +9772,7 @@ void VulkanBackend::UpdateFrameGen() {
     if (between != fg_between_) {
         fg_between_ = between;
         fg_reset_ = true;
+        xr_fg_reset_ = true;
     }
     if (want != fg_on_ || (want && ngx != fg_ngx_)) {
         fg_on_ = want;
@@ -12538,7 +12553,7 @@ void VulkanBackend::XrPresentLoop() {
             xr_presenter_.jobs.pop_front();
         }
         if (xr::Active()) XrPresent(job);
-        XrReleaseSlot(job.slot);
+        if (job.slot < kXrSlots) XrReleaseSlot(job.slot);  // the made pictures are their slot's, which the picture after
     }
 }
 
@@ -12755,6 +12770,15 @@ void VulkanBackend::DumpPair(Image* left, Image* right, const char* tag) {
         WriteBmp(dir / name, px, im->w, im->h);
     }
     if (++n == want) LOGR("vulkan: %s eye pictures written to %s", tag, dir.string().c_str());
+}
+
+// pictures the generator made, which belong to the slot the picture after them holds: none of their own to give back
+void VulkanBackend::XrQueueImages(Image* left, Image* right, uint64_t ready) {
+    {
+        std::lock_guard lock(xr_presenter_.lock);
+        xr_presenter_.jobs.push_back({left, right, ready, kXrSlots});
+    }
+    xr_presenter_.wake.notify_all();
 }
 
 // the frame's picture into the slot's two, the overlay over it: what the presenter projects onto the screen
@@ -13004,6 +13028,124 @@ bool VulkanBackend::BuildSbsMotion(Image& depth, Image& velocity) {
         Transition(target, kRead);
     }
     return true;
+}
+
+// the generator an eye's pictures between are made with, made for this size (the device idle, so it is done outside a
+// recorded frame: before Present records the picture's)
+bool VulkanBackend::XrPrepareFrameGen(uint32_t w, uint32_t h) {
+    const std::array<uint32_t, 4> want{w, h, w, h};
+    bool ok = true;
+    for (int eye = 0; eye < 2; eye++) {
+        if (!xr_fg_gen_[eye]) xr_fg_gen_[eye] = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
+        if (!xr_fg_gen_[eye]) return false;
+        if (want == xr_fg_made_[eye]) continue;
+        if (xr_fg_made_[eye][0]) {
+            Flush();
+            vkDeviceWaitIdle(dev_);
+            xr_fg_gen_[eye]->Release();
+        }
+        xr_fg_made_[eye] = {};
+        EndRendering();
+        if (!xr_fg_gen_[eye]->Create(cmd_, w, h, w, h)) {
+            ok = false;
+            continue;
+        }
+        xr_fg_made_[eye] = want;
+        xr_fg_reset_ = true;
+    }
+    return ok;
+}
+
+// the pictures between this eye's picture and the one before, into the slot's, which the picture after holds
+bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot) {
+    if (eye > 1 || !xr_fg_gen_[eye] || !xr_fg_made_[eye][0]) return false;
+    MotionSlot& m = motion_[pic_slot % kMaxGen];
+    if (!m.depth || !m.velocity || m.depth->w != m.velocity->w || m.depth->h != m.velocity->h) return false;
+    const uint32_t rw = m.depth->w, rh = m.depth->h;
+    const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
+    for (uint32_t k = 0; k < between; k++) {
+        ImageRef& out = xr_fg_out_[out_slot][eye][k];
+        if (out && out->w == rw && out->h == rh) continue;
+        if (out) Retire(std::exchange(out, nullptr));
+        out = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = rw, .h = rh,
+                        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!out) return false;
+    }
+    if (!xr_fg_prev_[eye] || xr_fg_prev_[eye]->w != rw || xr_fg_prev_[eye]->h != rh ||
+        xr_fg_prev_[eye]->format != current.format) {
+        if (xr_fg_prev_[eye]) Retire(std::exchange(xr_fg_prev_[eye], nullptr));
+        xr_fg_prev_[eye] = NewImage({.fmt = current.format, .w = rw, .h = rh,
+                                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!xr_fg_prev_[eye]) return false;
+        xr_fg_reset_ = true;
+    }
+    Transition(current, kRead);
+    Transition(*m.depth, kRead);
+    Transition(*m.velocity, kRead);
+    Transition(*xr_fg_prev_[eye], kRead);
+    for (uint32_t k = 0; k < between; k++) Transition(*xr_fg_out_[out_slot][eye][k], VK_IMAGE_LAYOUT_GENERAL);
+    Barrier();
+    auto color = [](Image& im) {
+        return XbeDlssImage{im.image, im.view, im.format, VK_IMAGE_ASPECT_COLOR_BIT, im.w, im.h};
+    };
+    fsr3::Generate g;
+    g.previous = color(*xr_fg_prev_[eye]);
+    g.current = color(current);
+    g.depth = XbeDlssImage{m.depth->image, m.depth->Sampled(), m.depth->format, VK_IMAGE_ASPECT_DEPTH_BIT, m.depth->w,
+                           m.depth->h};
+    g.motion = color(*m.velocity);
+    g.count = between;
+    for (uint32_t k = 0; k < between; k++) g.output[k] = color(*xr_fg_out_[out_slot][eye][k]);
+    const auto now = std::chrono::steady_clock::now();
+    float picture_ms = std::chrono::duration<float, std::milli>(now - xr_fg_last_).count();
+    if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
+    xr_fg_last_ = now;
+    const std::array<float, 2> jitter = Jitter(pic_slot);
+    g.jitter[0] = jitter[0];
+    g.jitter[1] = jitter[1];
+    // the vectors are in this eye's render pixels
+    g.motion_scale[0] = float(rw);
+    g.motion_scale[1] = float(rh);
+    g.frame_ms = picture_ms;
+    g.reset = xr_fg_reset_;
+    fsr3::Evaluate cam;
+    cam.color = g.depth;
+    Fsr3Camera(cam, pic_slot);
+    std::copy_n(cam.depth_to_view, 4, g.depth_to_view);
+    g.meters_per_unit = cam.meters_per_unit;
+    EndRendering();
+    const bool made = xr_fg_gen_[eye]->Run(cmd_, g);
+    ForgetDrawCmd();
+    // this picture kept for the next
+    SetBlitTarget(*xr_fg_prev_[eye], rw, rh);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(current.view, uv, {.alpha = true});
+    Transition(*xr_fg_prev_[eye], kRead);
+    for (uint32_t k = 0; k < between; k++) Transition(*xr_fg_out_[out_slot][eye][k], kRead);
+    static bool told = false;
+    if (!told) {
+        told = true;
+        if (made) LOGR("frame generation: VR %ux%u an eye, %u between, FSR 3, an eye each", rw, rh, between);
+        else LOGE("frame generation: FSR 3 refused the VR %ux%u eye pictures", rw, rh);
+    }
+    return made;
+}
+
+void VulkanBackend::ReleaseXrFrameGen() {
+    for (int eye = 0; eye < 2; eye++) {
+        if (xr_fg_gen_[eye] && xr_fg_made_[eye][0] && dev_) {
+            vkDeviceWaitIdle(dev_);  // its pictures are the last frames', done
+            xr_fg_gen_[eye]->Release();
+        }
+        xr_fg_gen_[eye].reset();
+        xr_fg_made_[eye] = {};
+        xr_fg_prev_[eye].reset();
+        for (auto& by_slot : xr_fg_out_)
+            for (auto& out : by_slot[eye]) out.reset();
+    }
+    xr_fg_reset_ = true;
 }
 
 // FSR 3's pictures between the game's frame and the one before, made from the two eyes side by side: one history, and
@@ -14127,10 +14269,15 @@ void VulkanBackend::Present(const Surface& front) {
     bool xr_fg = false;
     uint32_t xr_between = 0;
     if (fg_on_ && !MotionView() && sources.size() == 1) {
-        if (xr::Active() && !xr_show) {  // the presenter needs the game's own pictures: the SBS path records them here
-            // made in the loop, after the overlay is drawn: the eyes it generates between are the game's own pictures
+        if (xr::Active()) {
+            // made in the loop, after the overlay is drawn: the pictures it generates between are the game's own
             xr_fg = true;
             xr_between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
+            // the presenter's side makes them an eye each, the generator's images made here, the device idle
+            if (xr_show && !shows.empty() && shows[0] && !XrPrepareFrameGen(shows[0]->w, shows[0]->h)) {
+                LOGE("frame generation: no FSR 3 for the VR pictures, the game's own instead");
+                xr_fg = false;
+            }
         } else {
             fg_made = FrameGenerate(shows, masks, copies, sources, slots);
         }
@@ -14222,6 +14369,39 @@ void VulkanBackend::Present(const Surface& front) {
             // VR: the picture composed into a slot here and handed over; the presenter draws it into the headset's
             // image on the display's frame, so this tick's drawing is not held back by that wait
             uint32_t slot = 0;
+            if (xr_fg) {
+                // the pictures between are made from this one: it and they go over together, in the order the display
+                // shows them (the pictures first, the frame's own last, the slot held by that one)
+                if (i != 0) {
+                    SubmitPicture(0, f.acquired[i]);  // its commands were the first picture's
+                    continue;
+                }
+                if (xr_slots && XrTakeSlot(slot)) {
+                    XrCompose(slot, at(shows), at(rights), at(masks), at(right_masks));
+                    bool made = true;
+                    const uint32_t pic_slot = slots.empty() ? 0 : slots[0];
+                    for (uint32_t eye = 0; eye < 2 && made; eye++)
+                        made = XrGenerateEye(eye, *xr_slot_pic_[slot][eye], slot, pic_slot);
+                    // the picture before is this one now: no reset the frame after (both eyes saw the same reset)
+                    if (made) xr_fg_reset_ = false;
+                    const double pp_draw = PerfLap(perf_t);
+                    g_perf.p_frame += pp_draw;
+                    SubmitPicture(0, f.acquired[i]);
+                    const double pp_sub = PerfLap(perf_t);
+                    g_perf.p_submit += pp_sub;
+                    uint32_t n = 1;
+                    if (made) {
+                        for (uint32_t k = 0; k < xr_between; k++, n++)
+                            XrQueueImages(xr_fg_out_[slot][0][k].get(), xr_fg_out_[slot][1][k].get(), fence_value_);
+                    }
+                    XrQueue(slot, fence_value_, at(rights) != nullptr);
+                    pics_drawn_ += n;
+                    CountShown(n);
+                } else {
+                    SubmitPicture(0, f.acquired[i]);
+                }
+                continue;
+            }
             if (xr_slots && XrTakeSlot(slot)) {
                 XrCompose(slot, at(shows), at(rights), at(masks), at(right_masks));
                 const double pp_draw = PerfLap(perf_t);
