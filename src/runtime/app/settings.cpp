@@ -223,6 +223,14 @@ float Aspect() {
 // the aspect setting picks the TV the console reports; the title reads it once at boot
 bool Widescreen() { return Aspect() >= 1.5f - 1e-4f; }  // 3:2 or wider
 
+namespace {
+// bumped by the game when the level changes; the renderer's temporal state reads it (frame generation)
+std::atomic<uint32_t> g_scene_generation{0};
+}  // namespace
+
+void NoteSceneChange() { g_scene_generation.fetch_add(1, std::memory_order_relaxed); }
+uint32_t SceneGeneration() { return g_scene_generation.load(std::memory_order_relaxed); }
+
 float FrameAspect() {
     if (kGame.aspect) return std::clamp(kGame.aspect(Aspect()), 0.5f, 4.0f);
     return Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;

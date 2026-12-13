@@ -244,6 +244,11 @@ bool Widescreen();
 // draw any, else 16:9 on a widescreen TV and 4:3 on a 4:3 one
 float FrameAspect();
 
+// A new scene: a level warped to, the frontend's menu, a cutscene. The game says so when it sees the level change
+// (warp's Poll); the renderer's temporal state, whose pictures between are the scene before's, starts over on it
+void NoteSceneChange();
+uint32_t SceneGeneration();
+
 std::filesystem::path ExeDir();
 // this executable run again with args (UTF-8), waited for: its exit code, -1 when it couldn't start or stop was set
 // (the run killed then). Any thread

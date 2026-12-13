@@ -21,6 +21,7 @@
 // level alone: the hook asks once the cutscene's level is the running one. From the frontend that kind 1 load stops
 // on the missing-data screen as a level load does (docs/conker.md), so there the level is started from its first
 // checkpoint instead and the cutscene waits until it runs.
+#include "app/app.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -389,6 +390,7 @@ void Poll(X86Context& ctx) {
         for (int i = 0; i < kMaxCutscene; i++)
             if (HasCutscene(ctx, level, i)) found.push_back(i);
         LOGR("warp: in level %s, %zu cutscenes", LevelLabel(level).c_str(), found.size());
+        app::NoteSceneChange();  // the renderer's temporal state (frame generation) is the level before's
         // A on a picture in the frontend starts its zoom into it: [0x776220] how far, [0x776224] its speed. The level
         // it opens leaves both as they were, and the frontend it quits back to zooms on into the picture in front on
         // its own (and opens it); stopped here, in a single player level. Not in the frontend's levels: the

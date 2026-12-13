@@ -14184,6 +14184,16 @@ void VulkanBackend::CountFps(uint32_t pictures) {
 // The frame's draws go to the GPU first; the swap chain image is acquired after, and only its picture and the overlay
 // wait for it
 void VulkanBackend::Present(const Surface& front) {
+    // a new scene (a warp, the frontend's menu): the pictures between made so far are the one before's, and their
+    // history has no place in this one -- without the reset they keep being mixed in, garbage that never goes away
+    {
+        static uint32_t scene_seen = app::SceneGeneration();
+        if (const uint32_t scene = app::SceneGeneration(); scene != scene_seen) {
+            scene_seen = scene;
+            fg_reset_ = true;
+            xr_fg_reset_ = true;
+        }
+    }
     held_since_ = {};
     ReadShot();
     light_ = false;  // foreseen again at the end for the next frame
