@@ -20,6 +20,7 @@ struct Options {
     bool keep = false;                // leave the generated code, the objects and the unpacked kit in the work folder
     bool shortcut = false;            // add a desktop icon (Windows) or applications menu launcher (Linux)
     bool debug_features = false;      // link the host with the debug features (XBE_* variables, F3-F8, the Debug tab)
+    std::string stereo;               // the 3D display's output the game is started with (kStereo's key), empty: its own
     bool launcher = false;            // start the game, building it first when it is missing or from another kit
 };
 
@@ -32,6 +33,20 @@ struct KitInfo {
 
 KitInfo ReadKit();
 
+// the game's stereoscopic 3D outputs (gpu/stereo.h kOutputs), as --stereo takes them, and what the window calls them
+struct Stereo {
+    const char *key, *label;
+};
+constexpr Stereo kStereo[] = {
+    {"", "As set in the game"},
+    {"off", "Off"},
+    {"sbs", "Side by side (half width)"},
+    {"sbs_full", "Side by side (full width)"},
+    {"over_under", "Over-under (half height)"},
+    {"over_under_full", "Over-under (full height)"},
+    {"leiasr", "LeiaSR display (Acer SpatialLabs, Samsung Odyssey 3D)"},
+};
+
 // the default of every choice but the game: the working folder (work) and the game folder (game), both beside Setup
 Options Defaults(const std::filesystem::path& root);
 
@@ -41,7 +56,7 @@ std::filesystem::path BuiltGame(const Options& opt);
 
 // runs the game from its folder; on Linux in place of Setup, on Windows waiting for it. Returns its exit code (or 1
 // when it cannot be started)
-int Launch(const std::filesystem::path& game);
+int Launch(const std::filesystem::path& game, const std::string& stereo);
 
 // where the Microsoft Store installed the game (Windows), for the window to start with; empty when it isn't found
 std::filesystem::path FindStoreInstall();

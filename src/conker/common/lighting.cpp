@@ -364,7 +364,8 @@ std::string Format(const char* fmt, int r, const char* s) {
 // The three groups' shapes go first: their programs read c[149] too. The view the shading undoes oPos by is the
 // ambient occlusion's and the motion blur's too, the blur's camera handed over by display::SendCamera.
 void lighting::Init() {
-    gpu::g_view_constants = {.viewport = 58, .projection = 99, .camera = int(display::kCameraRegister)};
+    gpu::g_view_constants = {.viewport = 58, .projection = 99, .camera = int(display::kCameraRegister),
+                             .shell = 156};  // c60
     struct Shape {
         int groups;
         bool key_in_d0;
