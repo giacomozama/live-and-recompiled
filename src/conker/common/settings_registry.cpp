@@ -60,6 +60,13 @@ std::span<const app::Setting> Registry() {
         {"renderer", &s.renderer, "vulkan", kNo},
 #endif
 
+        // stereoscopic 3D (gpu/stereo.h): "off", "sbs", "sbs_full", "over_under", "over_under_full" or "leiasr"
+        {"stereo_output", &s.stereo_output, "off", kNo},
+        Setting{"stereo_depth", &s.stereo_depth, 35, kNo}.Range(0, 100),
+        Setting{"stereo_convergence", &s.stereo_convergence, 300, kNo}.Range(20, 2000),
+        {"stereo_auto_convergence", &s.stereo_auto_convergence, true, kNo},
+        {"stereo_swap_eyes", &s.stereo_swap_eyes, false, kNo},
+
         // tone and calibration
         {"hdr", &s.hdr, false, kNo},
         Setting{"hdr_paper_white", &s.hdr_paper_white, 0, kNo}.Range(kPaperWhiteMin, kPaperWhiteMax).OrZero(),

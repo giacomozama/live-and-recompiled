@@ -64,6 +64,7 @@
 #include "common/warp.h"
 #include "common/water.h"
 #include "gpu/shader_record.h"
+#include "gpu/stereo.h"
 #include "core/diag.h"
 #include "core/input.h"
 #include "gpu/backend.h"
@@ -717,6 +718,9 @@ const char* NoVulkanRows() {
                           : "hint_not_available_with_opengl";
 }
 
+// the stereoscopic 3D output's choices (gpu/stereo.h kOutputs, in its order), here and on the welcome screen
+void StereoCombo(const char* label, app::Settings& s);
+
 void Hint(const char* text, bool checkbox = false) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const bool inline_hint = g_row.open && g_row.frame == ImGui::GetFrameCount();
@@ -1132,6 +1136,17 @@ bool Check(const char* label, bool* v) {
     const float gap = ImGui::GetStyle().ItemSpacing.x * 2.0f;  // the least between a label's end and its box, besides the usual
     const float room = ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x * 2.0f;
     return ImGui::Checkbox(Beside(label, 0.0f, std::min(ImGui::CalcTextSize(T(label)).x + gap, room)), v);
+}
+
+void StereoCombo(const char* label, app::Settings& s) {
+    static const char* const kNames[] = {"off",        "stereo_sbs",             "stereo_sbs_full",
+                                         "stereo_over_under", "stereo_over_under_full", "stereo_leiasr"};
+    static_assert(std::size(kNames) == std::size(gpu::stereo::kOutputs));
+    const int at = int(gpu::stereo::Parse(s.stereo_output));
+    if (!ImGui::BeginCombo(label[0] == '#' ? label : Beside(label), T(kNames[at]))) return;
+    for (int i = 0; i < int(std::size(kNames)); i++)
+        if (ImGui::Selectable(T(kNames[i]), i == at)) s.stereo_output = gpu::stereo::kOutputs[i].key;
+    ImGui::EndCombo();
 }
 
 // Conker's colours (conker_colors) by group, a row each with the group's label: a table of cells all as wide, as many a
@@ -2654,6 +2669,34 @@ void Draw(double fps) {
 
                 }
 
+                if (Section("stereo_3d")) {
+                    const bool can = VulkanRows();  // the Vulkan renderer's
+                    ImGui::BeginDisabled(!can && s.stereo_output == "off");
+                    StereoCombo("stereo_output", s);
+                    ImGui::EndDisabled();
+                    const gpu::stereo::Output out = gpu::stereo::Parse(s.stereo_output);
+                    Hint(!can                                            ? NoVulkanRows()
+                         : out == gpu::stereo::Output::kSideBySideFull   ? "hint_stereo_sbs_full"
+                         : out == gpu::stereo::Output::kOverUnderFull    ? "hint_stereo_over_under_full"
+                         : out == gpu::stereo::Output::kLeiaSr           ? "hint_stereo_leiasr"
+                                                                         : "hint_stereo_output", true);
+                    if (out == gpu::stereo::Output::kLeiaSr && can) {
+                        if (const int state = gpu::stereo::g_sr_state.load(); state == 2) WarningCard("hint_stereo_sr_no_display");
+                        else if (state == 3) WarningCard("hint_stereo_sr_no_runtime");
+                    }
+                    if (out != gpu::stereo::Output::kOff && can) {
+                        SettingSlider("stereo_depth", &s.stereo_depth);
+                        Hint("hint_stereo_depth", true);
+                        SettingSlider("stereo_convergence", &s.stereo_convergence);
+                        Hint("hint_stereo_convergence", true);
+                        Check("stereo_auto_convergence", &s.stereo_auto_convergence);
+                        Hint("hint_stereo_auto_convergence", true);
+                        Check("stereo_swap_eyes", &s.stereo_swap_eyes);
+                        Hint("hint_stereo_swap_eyes", true);
+                        WarningCard("hint_stereo_goes_without");
+                    }
+                }
+
                 if (Section("tone_and_calibration")) {
                     {
                         // offered once the swap chain found an HDR10 format; kept clickable while on, to turn it off
@@ -3846,6 +3889,14 @@ bool Welcome() {
 
         heading("aspect_ratio");
         Segmented("##shape", &shape, {"fill_the_screen", "4_3_original"});
+        gap(0.8f);
+
+        heading("stereo_3d");
+        ImGui::BeginDisabled(D3d11());
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        StereoCombo("##stereo", s);
+        ImGui::EndDisabled();
+        Hint(D3d11() ? NoVulkan() : "hint_stereo_welcome");
         gap(0.8f);
 
         heading("hud_and_text");
