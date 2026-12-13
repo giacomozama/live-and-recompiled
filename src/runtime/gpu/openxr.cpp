@@ -456,6 +456,12 @@ bool BeginFrame() {
         return false;
     }
     g_frame_begun = true;
+    static bool logged_period = false;
+    if (!logged_period && g_frame.predictedDisplayPeriod > 0) {
+        logged_period = true;
+        LOGR("openxr: the headset's frame %.2f ms (%.1f Hz)", double(g_frame.predictedDisplayPeriod) / 1e6,
+             1e9 / double(g_frame.predictedDisplayPeriod));
+    }
     return true;
 }
 

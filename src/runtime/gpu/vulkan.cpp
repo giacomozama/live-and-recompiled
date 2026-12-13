@@ -3278,8 +3278,10 @@ bool VulkanBackend::CreateXrChain() {
     swap_stereo_ = app::Get().stereo_output;
     // the XR screen holds the two eyes side by side at their own width: sbs_full, whatever the setting said
     stereo_out_ = stereo::Output::kSideBySideFull;
-    swap_gen_ = 1;
-    interp_pics_ = 1;
+    // the game's interpolated pictures a frame: 2 at frame_rate 120, each drawn for both eyes and submitted as its own
+    // XR frame (the headset's 120 Hz paces them, the game's ticks stay 60)
+    swap_gen_ = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
+    interp_pics_ = swap_gen_;
     swap_hdr_want_ = swap_hdr_ = false;
     swap_fmt_ = VkFormat(format);
     bb_w_ = made_w;
@@ -3311,8 +3313,8 @@ bool VulkanBackend::CreateXrChain() {
         xr::Stop();
         return false;
     }
-    LOGR("vulkan: XR screen %ux%u, %zu images (format %d), an eye %ux%u", bb_w_, bb_h_, bb_.size(), int(swap_fmt_),
-         view_w_, view_h_);
+    LOGR("vulkan: XR screen %ux%u, %zu images (format %d), an eye %ux%u, %u pictures a frame", bb_w_, bb_h_,
+         bb_.size(), int(swap_fmt_), view_w_, view_h_, swap_gen_);
     return true;
 }
 
@@ -13353,6 +13355,14 @@ void VulkanBackend::Present(const Surface& front) {
         SubmitPicture(bi, f.acquired[i]);
         g_perf.p_submit += PerfLap(perf_t);
         if (AcquireTrace()) trace_images_ += std::to_string(bi) + "@" + std::to_string(fence_value_) + " ";
+        if (xr::Active()) {
+            // VR: each of the frame's pictures is a frame of the headset's own, released and ended now; the next one's
+            // xrWaitFrame paces it (two at 120 Hz fill a 60 Hz game tick). Nothing is held for a later show.
+            xr::EndFrame(bi);
+            pics_drawn_++;
+            CountShown(1);
+            continue;
+        }
         if (!i) first = fence_value_;
         // timed from the GPU finishing the first with V-Sync too: a GPU slower than the pictures' spacing (Lab, 11 ms a
         // frame at 120) had both ready in one refresh, and the compositor showed the later alone (present trace: done
@@ -13524,6 +13534,15 @@ void VulkanBackend::RemakeTargets(app::Scale scale, app::Scale aside, uint32_t s
 }
 
 void VulkanBackend::ApplySettings() {
+    // VR theater mode: the setting's pictures a frame may have moved since the screen was made (the menu's frame rate)
+    if (xr::Active()) {
+        const uint32_t gen = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
+        if (gen != swap_gen_) {
+            swap_gen_ = gen;
+            interp_pics_ = gen;
+            LOGR("vulkan: XR screen now %u pictures a frame", swap_gen_);
+        }
+    }
     UpdateUpscaler();
     UpdateFrameGen();
     const app::Scale upscaled = UpscaleScale();
