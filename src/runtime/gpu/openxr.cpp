@@ -3,14 +3,14 @@
 // The loader is opened at run time and its entry points looked up by name (XR_NO_PROTOTYPES), so a build without the
 // OpenXR headers, or a machine without the loader, still starts the game on the monitor.
 //
-// The runtime is XR_KHR_vulkan_enable (not enable2): its instance and device extensions are known from the instance
-// and system alone, before the backend's Vulkan instance is made, which is the order the backend's creation has.
+// The runtime is XR_KHR_vulkan_enable2: it makes the Vulkan instance and device itself, adding the extensions and
+// features it needs, and picks the GPU. The screen is one XrCompositionLayerProjection with two views (an eye each),
+// a color image and, with XR_KHR_composition_layer_depth, a depth image; the runtime reprojects and motion smooths it.
 #include "gpu/openxr.h"
 
 #if defined(__linux__) && defined(XBE_OPENXR)
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -32,10 +32,6 @@
 namespace gpu::xr {
 namespace {
 
-// a virtual cinema screen about three metres ahead: 3.2 m across, its height the eye's shape
-constexpr float kScreenDistance = 3.0f;
-constexpr float kScreenWidth = 3.2f;
-
 void* g_lib = nullptr;
 
 // the loader's entry point, then everything loaded through it
@@ -51,6 +47,8 @@ PFN_xrCreateSession g_createSession = nullptr;
 PFN_xrDestroySession g_destroySession = nullptr;
 PFN_xrCreateReferenceSpace g_createReferenceSpace = nullptr;
 PFN_xrDestroySpace g_destroySpace = nullptr;
+PFN_xrEnumerateViewConfigurationViews g_enumerateViewConfigurationViews = nullptr;
+PFN_xrLocateViews g_locateViews = nullptr;
 PFN_xrCreateSwapchain g_createSwapchain = nullptr;
 PFN_xrDestroySwapchain g_destroySwapchain = nullptr;
 PFN_xrEnumerateSwapchainFormats g_enumerateSwapchainFormats = nullptr;
@@ -70,9 +68,21 @@ XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
 XrSession g_session = XR_NULL_HANDLE;
 XrSpace g_space = XR_NULL_HANDLE;
-XrSwapchain g_swapchain = XR_NULL_HANDLE;
-uint32_t g_swap_w = 0, g_swap_h = 0;
-std::vector<XrSwapchainImageVulkanKHR> g_images;
+
+// the screen: a color image and a depth image, two layers an eye each
+XrSwapchain g_color = XR_NULL_HANDLE;
+XrSwapchain g_depth = XR_NULL_HANDLE;
+std::vector<XrSwapchainImageVulkanKHR> g_color_images, g_depth_images;
+uint32_t g_render_w = 0, g_render_h = 0;  // the projection layer's eye image
+uint32_t g_eye_w = 0, g_eye_h = 0;        // the game's eye picture
+int g_color_format = 0, g_depth_format = 0;
+bool g_have_depth = false;
+
+// the eyes' views for the frame being drawn
+XrView g_views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+uint32_t g_view_count = 0;
+
+uint32_t g_acquired_color = 0, g_acquired_depth = 0;
 
 bool g_enabled = false;       // --vr, until the runtime says it can't
 bool g_instance_ready = false;
@@ -121,6 +131,8 @@ bool LoadInstanceFns() {
            Load(g_instance, "xrDestroySession", g_destroySession) &&
            Load(g_instance, "xrCreateReferenceSpace", g_createReferenceSpace) &&
            Load(g_instance, "xrDestroySpace", g_destroySpace) &&
+           Load(g_instance, "xrEnumerateViewConfigurationViews", g_enumerateViewConfigurationViews) &&
+           Load(g_instance, "xrLocateViews", g_locateViews) &&
            Load(g_instance, "xrCreateSwapchain", g_createSwapchain) &&
            Load(g_instance, "xrDestroySwapchain", g_destroySwapchain) &&
            Load(g_instance, "xrEnumerateSwapchainFormats", g_enumerateSwapchainFormats) &&
@@ -182,13 +194,81 @@ void EndFrameWithNoImage() {
     g_frame_begun = false;
 }
 
+// the color and depth swapchains' formats, from the runtime's list
+bool PickFormats(int& color, int& depth, bool& haveDepth) {
+    uint32_t n = 0;
+    if (g_enumerateSwapchainFormats(g_session, 0, &n, nullptr) != XR_SUCCESS || !n) return false;
+    std::vector<int64_t> formats(n);
+    if (g_enumerateSwapchainFormats(g_session, n, &n, formats.data()) != XR_SUCCESS) return false;
+    auto listed = [&](int64_t f) { return std::find(formats.begin(), formats.end(), f) != formats.end(); };
+    color = 0;
+    for (int64_t candidate : {int64_t(VK_FORMAT_B8G8R8A8_UNORM), int64_t(VK_FORMAT_R8G8B8A8_UNORM),
+                              int64_t(VK_FORMAT_B8G8R8A8_SRGB), int64_t(VK_FORMAT_R8G8B8A8_SRGB)}) {
+        if (listed(candidate)) {
+            color = int(candidate);
+            break;
+        }
+    }
+    depth = 0;
+    for (int64_t candidate : {int64_t(VK_FORMAT_D24_UNORM_S8_UINT), int64_t(VK_FORMAT_D32_SFLOAT),
+                              int64_t(VK_FORMAT_D32_SFLOAT_S8_UINT), int64_t(VK_FORMAT_D16_UNORM)}) {
+        if (listed(candidate)) {
+            depth = int(candidate);
+            break;
+        }
+    }
+    haveDepth = depth != 0;
+    return color != 0;
+}
+
+bool MakeSwapchain(XrSwapchain& out, int64_t format, uint32_t w, uint32_t h, XrSwapchainUsageFlags usage,
+                   std::vector<XrSwapchainImageVulkanKHR>& images) {
+    XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    create.usageFlags = usage;
+    create.format = format;
+    create.sampleCount = 1;
+    create.width = w;
+    create.height = h;
+    create.faceCount = 1;
+    create.arraySize = 2;  // an eye each
+    create.mipCount = 1;
+    XrResult r = g_createSwapchain(g_session, &create, &out);
+    if (r != XR_SUCCESS && usage != XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+        // some runtimes take a color image only as drawn into
+        create.usageFlags = usage & ~XrSwapchainUsageFlags(XR_SWAPCHAIN_USAGE_SAMPLED_BIT);
+        r = g_createSwapchain(g_session, &create, &out);
+    }
+    if (r != XR_SUCCESS) {
+        LOGE("openxr: no %ux%u swapchain, format %d, usage %llu (%d)", w, h, int(format),
+             (unsigned long long)usage, int(r));
+        out = XR_NULL_HANDLE;
+        return false;
+    }
+    uint32_t count = 0;
+    if (g_enumerateSwapchainImages(out, 0, &count, nullptr) != XR_SUCCESS || !count) {
+        g_destroySwapchain(out);
+        out = XR_NULL_HANDLE;
+        return false;
+    }
+    images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+    if (g_enumerateSwapchainImages(out, count, &count,
+                                   reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())) != XR_SUCCESS) {
+        g_destroySwapchain(out);
+        out = XR_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 void Enable() { g_enabled = true; }
 bool Wanted() { return g_enabled; }
-bool Active() { return g_active && g_swapchain != XR_NULL_HANDLE; }
-uint32_t EyeWidth() { return g_swap_w / 2; }
-uint32_t EyeHeight() { return g_swap_h; }
+bool Active() { return g_active && g_color != XR_NULL_HANDLE; }
+bool Projection() { return g_have_depth; }
+uint32_t EyeWidth() { return g_eye_w; }
+uint32_t EyeHeight() { return g_eye_h; }
+uint32_t ImageCount() { return uint32_t(g_color_images.size()); }
 
 bool CreateVulkanInstance(void* getInstanceProcAddr, const void* createInfo, void** instance) {
     if (!g_instance_ready || !g_createVulkanInstanceKHR) return false;
@@ -283,20 +363,23 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
-    bool vulkan = false;
-    for (uint32_t i = 0; i < n; i++)
+    bool vulkan = false, depth = false;
+    for (uint32_t i = 0; i < n; i++) {
         if (!std::strcmp(props[i].extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) vulkan = true;
+        if (!std::strcmp(props[i].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) depth = true;
+    }
     if (!vulkan) {
         LOGE("openxr: the runtime has no %s: VR theater mode is off", XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
         g_enabled = false;
         return false;
     }
+    std::vector<const char*> extensions = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    if (depth) extensions.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
     XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(create.applicationInfo.applicationName, "Conker", XR_MAX_APPLICATION_NAME_SIZE - 1);
     create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    const char* extensions[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
-    create.enabledExtensionCount = 1;
-    create.enabledExtensionNames = extensions;
+    create.enabledExtensionCount = uint32_t(extensions.size());
+    create.enabledExtensionNames = extensions.data();
     r = g_createInstance(&create, &g_instance);
     if (r != XR_SUCCESS) {
         LOGE("openxr: no instance (%d): is SteamVR running? VR theater mode is off", int(r));
@@ -334,6 +417,7 @@ bool StartInstance() {
          XR_VERSION_MINOR(requirements.minApiVersionSupported), XR_VERSION_MAJOR(requirements.maxApiVersionSupported),
          XR_VERSION_MINOR(requirements.maxApiVersionSupported));
     g_instance_ready = true;
+    g_have_depth = depth;
     return true;
 }
 
@@ -370,72 +454,71 @@ bool StartSession(void* vkInstance, void* vkPhysicalDevice, void* vkDevice, uint
     return true;
 }
 
-bool CreateSwapchain(uint32_t width, uint32_t height, uint32_t& madeWidth, uint32_t& madeHeight, int& format,
-                     uint32_t& imageCount) {
-    if (!g_active) return false;
-    uint32_t n = 0;
-    if (g_enumerateSwapchainFormats(g_session, 0, &n, nullptr) != XR_SUCCESS || !n) {
-        LOGE("openxr: the runtime lists no swapchain formats");
+bool RecommendedEyeSize(uint32_t& width, uint32_t& height) {
+    if (!g_instance_ready || !g_enumerateViewConfigurationViews) return false;
+    uint32_t count = 0;
+    if (g_enumerateViewConfigurationViews(g_instance, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &count,
+                                          nullptr) != XR_SUCCESS ||
+        !count)
         return false;
-    }
-    std::vector<int64_t> formats(n);
-    if (g_enumerateSwapchainFormats(g_session, n, &n, formats.data()) != XR_SUCCESS) return false;
-    int64_t want = 0;
-    for (int64_t candidate : {int64_t(VK_FORMAT_B8G8R8A8_UNORM), int64_t(VK_FORMAT_R8G8B8A8_UNORM),
-                              int64_t(VK_FORMAT_B8G8R8A8_SRGB), int64_t(VK_FORMAT_R8G8B8A8_SRGB)}) {
-        if (std::find(formats.begin(), formats.end(), candidate) != formats.end()) {
-            want = candidate;
-            break;
-        }
-    }
-    if (!want) {
+    std::vector<XrViewConfigurationView> views(count, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+    if (g_enumerateViewConfigurationViews(g_instance, g_system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, count,
+                                          &count, views.data()) != XR_SUCCESS)
+        return false;
+    width = views[0].recommendedImageRectWidth;
+    height = views[0].recommendedImageRectHeight;
+    return width && height;
+}
+
+bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& madeWidth, uint32_t& madeHeight,
+                     int& colorFormat, int& depthFormat, uint32_t& imageCount) {
+    if (!g_active) return false;
+    g_eye_w = contentWidth ? contentWidth : 1920;
+    g_eye_h = contentHeight ? contentHeight : 1080;
+    uint32_t w = 0, h = 0;
+    if (!RecommendedEyeSize(w, h)) w = g_eye_w, h = g_eye_h;
+    g_render_w = std::clamp<uint32_t>(w, 256, 4096);
+    g_render_h = std::clamp<uint32_t>(h, 256, 4096);
+    int color = 0, depth = 0;
+    bool haveDepth = false;
+    if (!PickFormats(color, depth, haveDepth)) {
         LOGE("openxr: no 8 bit RGBA swapchain format the renderer can draw");
         return false;
     }
-    XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    create.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-    create.format = want;
-    create.sampleCount = 1;
-    create.width = width;
-    create.height = height;
-    create.faceCount = 1;
-    create.arraySize = 1;
-    create.mipCount = 1;
-    XrSwapchain swapchain = XR_NULL_HANDLE;
-    LOGR("openxr: making the screen swapchain %ux%u, format %lld", width, height, (long long)want);
-    XrResult r = g_createSwapchain(g_session, &create, &swapchain);
-    LOGR("openxr: screen swapchain made (%d)", int(r));
-    if (r != XR_SUCCESS) {
-        LOGE("openxr: no screen swapchain %ux%u (%d)", width, height, int(r));
+    g_have_depth = haveDepth;
+    if (!MakeSwapchain(g_color, int64_t(color), g_render_w, g_render_h,
+                       XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT, g_color_images))
         return false;
+    if (g_have_depth) {
+        if (!MakeSwapchain(g_depth, int64_t(depth), g_render_w, g_render_h,
+                           XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT,
+                           g_depth_images)) {
+            LOGE("openxr: no depth swapchain: the screen is drawn without one");
+            g_have_depth = false;
+            g_depth_images.clear();
+        }
     }
-    uint32_t count = 0;
-    if (g_enumerateSwapchainImages(swapchain, 0, &count, nullptr) != XR_SUCCESS || !count) {
-        LOGE("openxr: the screen swapchain has no images");
-        g_destroySwapchain(swapchain);
-        return false;
-    }
-    g_images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
-    if (g_enumerateSwapchainImages(swapchain, count, &count,
-                                   reinterpret_cast<XrSwapchainImageBaseHeader*>(g_images.data())) != XR_SUCCESS) {
-        g_destroySwapchain(swapchain);
-        return false;
-    }
-    g_swapchain = swapchain;
-    g_swap_w = width;
-    g_swap_h = height;
-    madeWidth = width;
-    madeHeight = height;
-    format = int(want);
-    imageCount = count;
-    LOGR("openxr: screen swapchain %ux%u, %u images, format %d", width, height, count, int(want));
+    g_color_format = color;
+    g_depth_format = g_have_depth ? depth : 0;
+    madeWidth = g_render_w;
+    madeHeight = g_render_h;
+    colorFormat = g_color_format;
+    depthFormat = g_depth_format;
+    imageCount = uint32_t(g_color_images.size());
+    LOGR("openxr: screen swapchain %ux%u, %u images, color %d, depth %d%s", g_render_w, g_render_h, imageCount,
+         g_color_format, g_depth_format, g_have_depth ? "" : " (none)");
     return true;
 }
 
 void* SwapchainImage(uint32_t index) {
-    if (index >= g_images.size()) return nullptr;
-    return g_images[index].image;
+    return index < g_color_images.size() ? g_color_images[index].image : nullptr;
 }
+
+void* DepthSwapchainImage(uint32_t index) {
+    return index < g_depth_images.size() ? g_depth_images[index].image : nullptr;
+}
+
+uint32_t DepthImageIndex() { return g_acquired_depth; }
 
 bool BeginFrame() {
     if (!g_active) return false;
@@ -456,6 +539,18 @@ bool BeginFrame() {
         return false;
     }
     g_frame_begun = true;
+    XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
+    locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    locate.displayTime = g_frame.predictedDisplayTime;
+    locate.space = g_space;
+    XrViewState state{XR_TYPE_VIEW_STATE};
+    for (XrView& view : g_views) view = {XR_TYPE_VIEW};
+    g_view_count = 2;
+    r = g_locateViews(g_session, &locate, &state, 2, &g_view_count, g_views);
+    if (r != XR_SUCCESS) {
+        LOG_FIRST(8, "openxr: xrLocateViews failed (%d)", int(r));
+        g_view_count = 0;
+    }
     static bool logged_period = false;
     if (!logged_period && g_frame.predictedDisplayPeriod > 0) {
         logged_period = true;
@@ -465,32 +560,65 @@ bool BeginFrame() {
     return true;
 }
 
+bool EyeViews(EyeView* out, uint32_t count) {
+    if (!out || g_view_count < 2) return false;
+    for (uint32_t i = 0; i < count && i < g_view_count; i++) {
+        const XrView& v = g_views[i];
+        out[i].position[0] = v.pose.position.x;
+        out[i].position[1] = v.pose.position.y;
+        out[i].position[2] = v.pose.position.z;
+        out[i].orientation[0] = v.pose.orientation.x;
+        out[i].orientation[1] = v.pose.orientation.y;
+        out[i].orientation[2] = v.pose.orientation.z;
+        out[i].orientation[3] = v.pose.orientation.w;
+        out[i].angleLeft = v.fov.angleLeft;
+        out[i].angleRight = v.fov.angleRight;
+        out[i].angleUp = v.fov.angleUp;
+        out[i].angleDown = v.fov.angleDown;
+    }
+    return true;
+}
+
 bool AcquireImage(uint32_t& index) {
-    if (!g_frame_begun) return false;
+    if (!g_frame_begun || !g_view_count) {
+        EndFrameWithNoImage();
+        return false;
+    }
     if (g_frame.shouldRender == XR_FALSE) {
         EndFrameWithNoImage();
         return false;
     }
     XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    uint32_t image = 0;
-    XrResult r = g_acquireSwapchainImage(g_swapchain, &acquire, &image);
-    if (r != XR_SUCCESS) {
-        LOG_FIRST(8, "openxr: xrAcquireSwapchainImage failed (%d)", int(r));
-        EndFrameWithNoImage();
-        return false;
-    }
     XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wait.timeout = XR_INFINITE_DURATION;
-    r = g_waitSwapchainImage(g_swapchain, &wait);
+    uint32_t color = 0;
+    XrResult r = g_acquireSwapchainImage(g_color, &acquire, &color);
+    if (r == XR_SUCCESS) r = g_waitSwapchainImage(g_color, &wait);
     if (r != XR_SUCCESS) {
-        LOG_FIRST(8, "openxr: xrWaitSwapchainImage failed (%d)", int(r));
-        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        g_releaseSwapchainImage(g_swapchain, &release);
+        LOG_FIRST(8, "openxr: the screen image failed (%d)", int(r));
+        if (color) {
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            g_releaseSwapchainImage(g_color, &release);
+        }
         EndFrameWithNoImage();
         return false;
     }
+    g_acquired_color = color;
+    if (g_have_depth) {
+        uint32_t depth = 0;
+        r = g_acquireSwapchainImage(g_depth, &acquire, &depth);
+        if (r == XR_SUCCESS) r = g_waitSwapchainImage(g_depth, &wait);
+        if (r != XR_SUCCESS) {
+            LOG_FIRST(8, "openxr: the depth image failed (%d)", int(r));
+            XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            g_releaseSwapchainImage(g_color, &release);
+            EndFrameWithNoImage();
+            return false;
+        }
+        g_acquired_depth = depth;
+    }
     g_image_acquired = true;
-    index = image;
+    index = color;
     return true;
 }
 
@@ -498,48 +626,57 @@ void EndFrame(uint32_t) {
     if (!g_frame_begun) return;
     if (g_image_acquired) {
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        XrResult r = g_releaseSwapchainImage(g_swapchain, &release);
-        if (r != XR_SUCCESS) LOG_FIRST(8, "openxr: xrReleaseSwapchainImage failed (%d)", int(r));
+        g_releaseSwapchainImage(g_color, &release);
+        if (g_have_depth) g_releaseSwapchainImage(g_depth, &release);
         g_image_acquired = false;
     }
-    // the screen's shape: each eye's half of the SBS image
-    const float eye_aspect = g_swap_h ? float(g_swap_w / 2) / float(g_swap_h) : 16.0f / 9.0f;
-    XrPosef pose{};
-    pose.orientation.w = 1.0f;
-    pose.position.x = 0.0f;
-    pose.position.y = 0.0f;
-    pose.position.z = -kScreenDistance;
-    XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-    for (int eye = 0; eye < 2; eye++) {
-        XrCompositionLayerQuad& quad = quads[eye];
-        quad.space = g_space;
-        quad.eyeVisibility = eye ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT;
-        quad.subImage.swapchain = g_swapchain;
-        quad.subImage.imageRect.offset.x = eye ? int32_t(g_swap_w / 2) : 0;
-        quad.subImage.imageRect.offset.y = 0;
-        quad.subImage.imageRect.extent.width = int32_t(g_swap_w / 2);
-        quad.subImage.imageRect.extent.height = int32_t(g_swap_h);
-        quad.subImage.imageArrayIndex = 0;
-        quad.pose = pose;
-        quad.size.width = kScreenWidth;
-        quad.size.height = kScreenWidth / eye_aspect;
+    if (!g_view_count) {
+        // no eyes: a black frame, the session kept alive
+        EndFrameWithNoImage();
+        return;
     }
-    const XrCompositionLayerBaseHeader* layers[2] = {
-        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[0]),
-        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[1]),
+    XrCompositionLayerDepthInfoKHR depth[2] = {{XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR},
+                                               {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}};
+    XrCompositionLayerProjectionView views[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+    for (int eye = 0; eye < 2; eye++) {
+        const uint32_t i = std::min<uint32_t>(uint32_t(eye), g_view_count - 1);
+        views[eye].pose = g_views[i].pose;
+        views[eye].fov = g_views[i].fov;
+        views[eye].subImage.swapchain = g_color;
+        views[eye].subImage.imageRect.offset = {0, 0};
+        views[eye].subImage.imageRect.extent = {int32_t(g_render_w), int32_t(g_render_h)};
+        views[eye].subImage.imageArrayIndex = uint32_t(eye);
+        views[eye].next = g_have_depth ? &depth[eye] : nullptr;
+        if (g_have_depth) {
+            depth[eye].subImage.swapchain = g_depth;
+            depth[eye].subImage.imageRect = views[eye].subImage.imageRect;
+            depth[eye].subImage.imageArrayIndex = uint32_t(eye);
+            depth[eye].minDepth = 0.0f;
+            depth[eye].maxDepth = 1.0f;
+            depth[eye].nearZ = kNear;
+            depth[eye].farZ = kFar;
+        }
+    }
+    XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+    projection.space = g_space;
+    projection.viewCount = 2;
+    projection.views = views;
+    const XrCompositionLayerBaseHeader* layers[1] = {
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection),
     };
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = g_frame.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end.layerCount = 2;
+    end.layerCount = 1;
     end.layers = layers;
     XrResult r = g_endFrame(g_session, &end);
     if (r != XR_SUCCESS) LOG_FIRST(8, "openxr: xrEndFrame failed (%d)", int(r));
     static bool logged = false;
     if (r == XR_SUCCESS && !logged) {
         logged = true;
-        LOGR("openxr: first screen submitted, quads %.2f x %.2f m at %.2f m", kScreenWidth, kScreenWidth / eye_aspect,
-             kScreenDistance);
+        LOGR("openxr: first screen submitted, a projection layer %.0fx%.0f an eye", float(g_render_w),
+             float(g_render_h));
     }
     g_frame_begun = false;
 }
@@ -547,18 +684,24 @@ void EndFrame(uint32_t) {
 void Stop() {
     g_frame_begun = false;
     g_image_acquired = false;
-    if (g_swapchain != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_swapchain);
-    g_swapchain = XR_NULL_HANDLE;
+    if (g_depth != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_depth);
+    g_depth = XR_NULL_HANDLE;
+    if (g_color != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_color);
+    g_color = XR_NULL_HANDLE;
+    g_depth_images.clear();
+    g_color_images.clear();
     if (g_space != XR_NULL_HANDLE && g_destroySpace) g_destroySpace(g_space);
     g_space = XR_NULL_HANDLE;
     if (g_session != XR_NULL_HANDLE && g_destroySession) g_destroySession(g_session);
     g_session = XR_NULL_HANDLE;
     if (g_instance != XR_NULL_HANDLE && g_destroyInstance) g_destroyInstance(g_instance);
     g_instance = XR_NULL_HANDLE;
-    g_images.clear();
     g_active = g_running = g_instance_ready = false;
     g_enabled = false;
-    g_swap_w = g_swap_h = 0;
+    g_view_count = 0;
+    g_render_w = g_render_h = g_eye_w = g_eye_h = 0;
+    g_color_format = g_depth_format = 0;
+    g_have_depth = false;
     if (g_lib) dlclose(g_lib);
     g_lib = nullptr;
     g_getInstanceProcAddr = nullptr;
@@ -573,17 +716,23 @@ namespace gpu::xr {
 void Enable() {}
 bool Wanted() { return false; }
 bool Active() { return false; }
+bool Projection() { return false; }
 uint32_t EyeWidth() { return 0; }
 uint32_t EyeHeight() { return 0; }
+uint32_t ImageCount() { return 0; }
 bool CreateVulkanInstance(void*, const void*, void**) { return false; }
 bool CreateVulkanDevice(void*, void*, const void*, void**) { return false; }
 void* RuntimeDevice(void*) { return nullptr; }
 bool StartInstance() { return false; }
 bool StartSession(void*, void*, void*, uint32_t, uint32_t) { return false; }
-bool CreateSwapchain(uint32_t, uint32_t, uint32_t&, uint32_t&, int&, uint32_t&) { return false; }
+bool RecommendedEyeSize(uint32_t&, uint32_t&) { return false; }
+bool CreateSwapchain(uint32_t, uint32_t, uint32_t&, uint32_t&, int&, int&, uint32_t&) { return false; }
 void* SwapchainImage(uint32_t) { return nullptr; }
+void* DepthSwapchainImage(uint32_t) { return nullptr; }
 bool BeginFrame() { return false; }
+bool EyeViews(EyeView*, uint32_t) { return false; }
 bool AcquireImage(uint32_t&) { return false; }
+uint32_t DepthImageIndex() { return 0; }
 void EndFrame(uint32_t) {}
 void Stop() {}
 

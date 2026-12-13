@@ -222,6 +222,27 @@ void main() {
 #endif
 )";
 
+// VR theater mode's screen: the eye's picture onto the screen's four corners, already in clip space, with the eye
+// picture's texture coordinates. b1: clip[4] (x, y, z, w), uv[4] (u, v in .xy)
+const char* kXrScreenGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 corners[4]; vec4 texuv[4]; };
+layout(TEXB(0)) uniform texture2D img;
+layout(SMPB(0)) uniform sampler ls;
+#ifdef XBE_STAGE_VS
+layout(location = 0) out vec2 uv;
+void main() {
+    int id = gl_VertexIndex;
+    int i = id < 3 ? id : (id == 3 ? 0 : (id == 4 ? 2 : 3));
+    gl_Position = corners[i];
+    uv = texuv[i].xy;
+}
+#else
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 frag;
+void main() { frag = vec4(SAMPLE(img, ls, uv).rgb, 1.0); }
+#endif
+)";
+
 // the display calibration's test patterns (g_calibrate) in the picture's place, as a signal put through the brightness
 // and gamma settings as the picture is (kBlitGlsl). p: the window's size, the pattern, the power; q.x the black level.
 // 1 black level: squares a little above black; 2 gamma: a square at the grey that has half of white's light against
@@ -467,6 +488,7 @@ struct Image : std::enable_shared_from_this<Image> {
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     uint32_t w = 1, h = 1, d = 1;
     uint32_t layers = 1;  // an array's: rendered to all at once (EnsureRendering), a shader picking the layer
+    uint32_t base_layer = 0;  // the first layer a view of an array's covers (the XR screen's eye)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     // the last time it was made writable (Transition), no two images' alike: a copy made of it since is still its
@@ -735,6 +757,7 @@ ConstReads ReadsOf(const std::string& src) {
 struct FullScreenDesc {
     VkFormat color = VK_FORMAT_UNDEFINED;  // none: depth only
     bool depth = false;                    // a depth attachment
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;  // where not the renderer's own
     uint32_t samples = 1;
     int blend = 0;        // 1 premultiplied over the target, which keeps its alpha; 2 by the blend constant
     int ds = 0;           // 1 depth written, always passing; 2 stencil bit stencil_bit set where the shader keeps
@@ -1135,7 +1158,10 @@ private:
     // the target's color started as clear's, not loaded: a whole picture drawn over it (DrawFrame). On a tile-based GPU
     // (MoltenVK) LOAD reads the image back in and a clear drawn after is a pass over every pixel more
     void BeginClearedRendering(Image& target, const VkClearColorValue& clear);
+    // the color and its depth cleared to 1, 0 (the VR screen: the void behind it is far)
+    void BeginClearedRendering(Image& color, Image& depth, const VkClearColorValue& clear);
     const VkClearColorValue* clear_next_ = nullptr;
+    bool clear_depth_next_ = false;
     void EndRendering();
     void SetViewport(float x, float y, float w, float h);
     void SetScissor(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -1156,7 +1182,7 @@ private:
     void Blit(VkImageView src, const float uvrect[4], const BlitOptions& o);
     // smp3: stage 3's sampler in place of blit_[3] (a repeating one for a tiling texture)
     void DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3 = VK_NULL_HANDLE,
-                        uint64_t cb_bytes = kPassCbBytes);
+                        uint64_t cb_bytes = kPassCbBytes, uint32_t vertices = 3);
     Image* Feedback(Target& t);
     Image* WideSource(Target& t, DrawTextures& stages, int stage);
     uint64_t write_clock_ = 0;  // Image::wrote
@@ -1165,6 +1191,8 @@ private:
               const VkImageView src[3], const float* p, float blend, uint32_t floats = 8,
               VkImageView src3 = VK_NULL_HANDLE, VkSampler smp3 = VK_NULL_HANDLE, const VkRect2D* box = nullptr);
     VkPipeline EnsurePassPipeline(const char* glsl, const char* entry, VkFormat rtv, float blend);
+    // the VR screen's: the eye picture on the screen's clip corners, with a depth attachment when there is one
+    VkPipeline EnsureXrScreenPipeline(VkFormat color, VkFormat depth);
     // the effects over the 3D picture (kPostGlsl): once a frame, at the first screen space draw onto the frame-sized
     // target after a 3D one, else at Present
     bool PostWanted() const;
@@ -1674,6 +1702,10 @@ private:
     const char* swap_why_ = "first";  // why the swap chain is made (again), for the log
     bool minimised_ = false;
     std::vector<ImageRef> bb_;
+    // VR theater mode's projection layer: the color and depth image of each acquired image, an eye's view each
+    std::vector<ImageRef> xr_color_[2], xr_depth_[2];
+    uint32_t xr_render_w_ = 0, xr_render_h_ = 0;
+    VkFormat xr_depth_fmt_ = VK_FORMAT_UNDEFINED;
     std::vector<VkSemaphore> present_sem_;  // per swap chain image: its picture is drawn
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     uint64_t fence_value_ = 0;
@@ -2177,6 +2209,11 @@ private:
     stereo::View near_view_{};             // the camera of the last frame read
     bool near_view_seen_ = false;
     void ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask);
+    // the eye pictures drawn into eye_pics_ (stereoscopic 3D), false when they couldn't be made
+    bool RenderEyePictures(Image* left, Image* right, bool fsr, Image* mask, Image* right_mask);
+    // VR theater mode: the eye pictures on the virtual screen, a projection layer's eye each
+    void ShowProjection(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask);
+    void DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view);
     ImageRef shown_;  // the picture Present showed last, for Redisplay
     // Redisplay blurs it more the longer the title is held, from kBlurSeconds after the first; the half size targets
     // it goes through
@@ -2651,6 +2688,8 @@ VulkanBackend::~VulkanBackend() {
     late_.clear();
     cap_tex_.clear();
     bb_.clear();
+    for (auto& eye : xr_color_) eye.clear();
+    for (auto& eye : xr_depth_) eye.clear();
     xr::Stop();  // the session and its swapchain's images, after the views the backend made of them
     for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_, &shown_right_, &shown_right_mask_})
         im->reset();
@@ -3269,52 +3308,79 @@ bool VulkanBackend::CreateXrChain() {
     // Init makes this before the frames and command buffers exist: no Flush (Submit) here, the device is idle
     vkDeviceWaitIdle(dev_);
     DropSwapChain();
+    // the game's eye picture: the setting's height at 16:9; the projection layer is at the runtime's recommended eye
+    // size, the screen projected into it
     const uint32_t eye_h = std::clamp<uint32_t>(app::Get().height ? app::Get().height : 1080, 360, 2160);
     const uint32_t eye_w = std::max<uint32_t>(uint32_t(float(eye_h) * (16.0f / 9.0f) + 0.5f), 1u);
     uint32_t made_w = 0, made_h = 0, count = 0;
-    int format = 0;
-    if (!xr::CreateSwapchain(eye_w * 2, eye_h, made_w, made_h, format, count)) return false;
+    int color_format = 0, depth_format = 0;
+    if (!xr::CreateSwapchain(eye_w, eye_h, made_w, made_h, color_format, depth_format, count)) return false;
     swap_vsync_ = false;
     swap_stereo_ = app::Get().stereo_output;
-    // the XR screen holds the two eyes side by side at their own width: sbs_full, whatever the setting said
+    // the eye pictures are two side by side at their own width: sbs_full, whatever the setting said
     stereo_out_ = stereo::Output::kSideBySideFull;
     // the game's interpolated pictures a frame: 2 at frame_rate 120, each drawn for both eyes and submitted as its own
     // XR frame (the headset's 120 Hz paces them, the game's ticks stay 60)
     swap_gen_ = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
     interp_pics_ = swap_gen_;
     swap_hdr_want_ = swap_hdr_ = false;
-    swap_fmt_ = VkFormat(format);
-    bb_w_ = made_w;
-    bb_h_ = made_h;
-    view_w_ = std::max(bb_w_ / 2, 1u);
-    view_h_ = std::max(bb_h_, 1u);
+    swap_fmt_ = VkFormat(color_format);
+    xr_depth_fmt_ = VkFormat(depth_format);
+    xr_render_w_ = made_w;
+    xr_render_h_ = made_h;
+    bb_w_ = eye_w * 2;
+    bb_h_ = eye_h;
+    view_w_ = eye_w;
+    view_h_ = eye_h;
     minimised_ = false;
     swap_stale_ = false;
     for (ImageRef* im : {&hdr_frame_, &hdr_ui_})
         if (*im) Retire(std::exchange(*im, nullptr));
     hdr_meta_sent_ = 0;
     SetUiFormat();
-    for (uint32_t i = 0; i < count; i++) {
-        auto im = std::make_shared<Image>();
-        im->image = static_cast<VkImage>(xr::SwapchainImage(i));
-        im->format = swap_fmt_;
-        im->w = bb_w_;
-        im->h = bb_h_;
-        if (!im->image) continue;
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = im->image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = swap_fmt_;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCreateImageView(dev_, &vi, nullptr, &im->view);
-        bb_.push_back(std::move(im));
+    // the projection layer's images: a view of each layer of the color and depth arrays, an eye's each
+    VkImageAspectFlags depth_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (xr_depth_fmt_ != VK_FORMAT_UNDEFINED && HasStencil(xr_depth_fmt_))
+        depth_aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    for (int eye = 0; eye < 2; eye++) {
+        xr_color_[eye].clear();
+        xr_depth_[eye].clear();
+        for (uint32_t i = 0; i < count; i++) {
+            auto make = [&](void* image, VkFormat fmt, VkImageAspectFlags aspect) -> ImageRef {
+                if (!image) return nullptr;
+                auto im = std::make_shared<Image>();
+                im->image = static_cast<VkImage>(image);
+                im->format = fmt;
+                im->w = xr_render_w_;
+                im->h = xr_render_h_;
+                im->aspect = aspect;
+                im->layers = 1;
+                im->base_layer = uint32_t(eye);
+                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vi.image = im->image;
+                vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vi.format = fmt;
+                vi.subresourceRange = {aspect, 0, 1, uint32_t(eye), 1};
+                if (vkCreateImageView(dev_, &vi, nullptr, &im->view) != VK_SUCCESS) return nullptr;
+                return im;
+            };
+            if (ImageRef c = make(xr::SwapchainImage(i), swap_fmt_, VK_IMAGE_ASPECT_COLOR_BIT))
+                xr_color_[eye].push_back(std::move(c));
+            if (xr_depth_fmt_ != VK_FORMAT_UNDEFINED) {
+                if (ImageRef d = make(xr::DepthSwapchainImage(i), xr_depth_fmt_, depth_aspect))
+                    xr_depth_[eye].push_back(std::move(d));
+            }
+        }
+        if (xr_color_[eye].size() != count ||
+            (xr_depth_fmt_ != VK_FORMAT_UNDEFINED && xr_depth_[eye].size() != count)) {
+            LOGE("vulkan: the XR screen's %s images could not be viewed", eye ? "right eye's" : "left eye's");
+            DropSwapChain();
+            xr::Stop();
+            return false;
+        }
     }
-    if (bb_.empty()) {
-        xr::Stop();
-        return false;
-    }
-    LOGR("vulkan: XR screen %ux%u, %zu images (format %d), an eye %ux%u, %u pictures a frame", bb_w_, bb_h_,
-         bb_.size(), int(swap_fmt_), view_w_, view_h_, swap_gen_);
+    LOGR("vulkan: XR screen %ux%u, %u images (color %d, depth %d), an eye %ux%u, %u pictures a frame", xr_render_w_,
+         xr_render_h_, count, int(swap_fmt_), int(xr_depth_fmt_), view_w_, view_h_, swap_gen_);
     return true;
 }
 
@@ -3525,6 +3591,8 @@ void VulkanBackend::DropSwapChain() {
     DropSrFramebuffers();  // before the images' views they hold
 #endif
     bb_.clear();
+    for (auto& eye : xr_color_) eye.clear();
+    for (auto& eye : xr_depth_) eye.clear();
     for (VkSemaphore s : present_sem_)
         if (s) vkDestroySemaphore(dev_, s, nullptr);
     present_sem_.clear();
@@ -4114,7 +4182,7 @@ void VulkanBackend::Transition(Image& im, VkImageLayout want) {
     b.newLayout = want;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = im.image;
-    b.subresourceRange = {im.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    b.subresourceRange = {im.aspect, 0, VK_REMAINING_MIP_LEVELS, im.base_layer, im.layers};
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                          nullptr, 1, &b);
     im.layout = want;
@@ -4176,6 +4244,10 @@ void VulkanBackend::EnsureRendering() {
         ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         ca[0].clearValue.color = *clear;
     }
+    if (std::exchange(clear_depth_next_, false) && z) {
+        za.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        za.clearValue.depthStencil = {1.0f, 0};
+    }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     uint32_t w = c ? c->w : z->w;
     uint32_t h = c ? c->h : z->h;
@@ -4226,6 +4298,16 @@ void VulkanBackend::BeginClearedRendering(Image& target, const VkClearColorValue
     bound_rt_ = bound_ds_ = nullptr;
     EndRendering();
     clear_next_ = &clear;
+    EnsureRendering();
+    clear_next_ = nullptr;
+}
+
+void VulkanBackend::BeginClearedRendering(Image& color, Image& depth, const VkClearColorValue& clear) {
+    SetTargets(&color, &depth);
+    bound_rt_ = bound_ds_ = nullptr;
+    EndRendering();
+    clear_next_ = &clear;
+    clear_depth_next_ = true;
     EnsureRendering();
     clear_next_ = nullptr;
 }
@@ -4999,7 +5081,7 @@ void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
 
 // the full screen triangle: cb at b0 and b1, views at t0 to t3 (a 2D dummy for none), the blit samplers
 void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3,
-                                   uint64_t cb_bytes) {
+                                   uint64_t cb_bytes, uint32_t vertices) {
     if (!pso) return;
     EnsureRendering();
     ForgetDrawCmd();
@@ -5012,7 +5094,7 @@ void VulkanBackend::DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<V
     }
     if (smp3) b.smp[3] = smp3;
     Push(b);
-    vkCmdDraw(cmd_, 3, 1, 0, 0);
+    vkCmdDraw(cmd_, vertices, 1, 0, 0);
 }
 
 void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptions& o) {
@@ -5150,8 +5232,9 @@ VkPipeline VulkanBackend::CreateFullScreenPipeline(const Spirv& vs, const Spirv&
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = d.color ? 1 : 0;
     ri.pColorAttachmentFormats = &d.color;
-    ri.depthAttachmentFormat = d.depth ? depth_fmt_ : VK_FORMAT_UNDEFINED;
-    ri.stencilAttachmentFormat = d.depth && HasStencil(depth_fmt_) ? depth_fmt_ : VK_FORMAT_UNDEFINED;
+    const VkFormat depth = d.depth_format != VK_FORMAT_UNDEFINED ? d.depth_format : depth_fmt_;
+    ri.depthAttachmentFormat = d.depth ? depth : VK_FORMAT_UNDEFINED;
+    ri.stencilAttachmentFormat = d.depth && HasStencil(depth) ? depth : VK_FORMAT_UNDEFINED;
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
     ci.pVertexInputState = &vi;
     ci.pInputAssemblyState = &ia;
@@ -5189,6 +5272,23 @@ VkPipeline VulkanBackend::EnsurePassPipeline(const char* glsl, const char* entry
     const Spirv* ps = Compile(glsl, entry, "ps_5_0", h);
     if (!vs || !ps) return VK_NULL_HANDLE;
     pso = CreateFullScreenPipeline(*vs, *ps, {.color = rtv, .blend = blend >= 0 ? 2 : 0});
+    return pso;
+}
+
+VkPipeline VulkanBackend::EnsureXrScreenPipeline(VkFormat color, VkFormat depth) {
+    // a key off the blit pipelines' (which keep their formats in the low bits)
+    const uint64_t key = 0x8000000000000000ull | uint64_t(color) << 20 | uint64_t(depth);
+    auto& pso = blit_psos_[key];
+    if (pso) return pso;
+    uint64_t h;
+    const Spirv* vs = Compile(kXrScreenGlsl, "vs", "vs_5_0", h);
+    const Spirv* ps = Compile(kXrScreenGlsl, "ps", "ps_5_0", h);
+    if (!vs || !ps) return VK_NULL_HANDLE;
+    pso = CreateFullScreenPipeline(*vs, *ps, {.color = color,
+                                              .depth = depth != VK_FORMAT_UNDEFINED,
+                                              .depth_format = depth,
+                                              .samples = 1,
+                                              .ds = depth != VK_FORMAT_UNDEFINED ? 1 : 0});
     return pso;
 }
 
@@ -11837,7 +11937,11 @@ bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
     if (!HaveChain() || minimised_) return false;
     if (xr::Active()) {  // the frame's screen image, waited for on the host (the acquire semaphore is unused)
         if (!xr::BeginFrame() || !xr::AcquireImage(bi)) return false;
-        if (bi < bb_.size()) bb_[bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        const uint32_t di = xr::DepthImageIndex();
+        for (int eye = 0; eye < 2; eye++) {
+            if (bi < xr_color_[eye].size()) xr_color_[eye][bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (di < xr_depth_[eye].size()) xr_depth_[eye][di]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
         return true;
     }
 #ifdef _WIN32
@@ -12194,18 +12298,24 @@ void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after
 
 // a picture of the frame onto swap chain image bi: as it is, or in stereoscopic 3D both eyes' (right null: the left's
 // for both, what has no 3D), each with the overlay over it, put together as the display takes them
-void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask) {
-    Image& bb = *bb_[bi];
-    if (!StereoOn()) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
+bool VulkanBackend::RenderEyePictures(Image* left, Image* right, bool fsr, Image* mask, Image* right_mask) {
     for (ImageRef& im : eye_pics_) {
         if (im && im->w == view_w_ && im->h == view_h_ && im->format == swap_fmt_) continue;
         if (im) Retire(std::exchange(im, nullptr));
         im = NewImage({.fmt = swap_fmt_, .w = view_w_, .h = view_h_,
                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
-        if (!im) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
+        if (!im) return false;
     }
     DrawFrame(left, *eye_pics_[0], kRead, fsr, mask, true);
     if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask, true);
+    return true;
+}
+
+void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask) {
+    Image& bb = *bb_[bi];
+    if (!StereoOn()) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
+    if (!RenderEyePictures(left, right, fsr, mask, right_mask))
+        return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
     // the eyes side by side into the swap chain image, or on Linux into the weaver's picture of both
     Image* out = &bb;
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -12239,8 +12349,69 @@ void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr
         return;
     }
 #endif
-    // an XR screen image is the compositor's to sample, not a presentable swap chain one
-    Transition(bb, xr::Active() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+}
+
+// VR theater mode: each eye's picture on the virtual screen, projected with the eye's pose and frustum, into its layer
+// of the projection layer's color and depth images. The runtime reprojects/motion smooths the screen.
+void VulkanBackend::ShowProjection(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask) {
+    if (!RenderEyePictures(left, right, fsr, mask, right_mask)) return;
+    xr::EyeView views[2];
+    if (!xr::EyeViews(views, 2)) return;
+    const uint32_t di = xr::DepthImageIndex();
+    for (int eye = 0; eye < 2; eye++) {
+        if (bi >= xr_color_[eye].size()) continue;
+        Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
+        DrawScreen(*xr_color_[eye][bi], depth, eye_pics_[eye && right ? 1 : 0].get(), views[eye]);
+        Transition(*xr_color_[eye][bi], kRead);
+    }
+}
+
+// the screen three metres ahead, 3.2 m across, its height the eye picture's shape; the four corners' clip positions and
+// the picture's texture coordinates, the perspective divide left to the rasterizer
+void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view) {
+    if (!picture || !picture->view) return;
+    constexpr float kDistance = 3.0f, kWidth = 3.2f;
+    const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
+    const float hw = kWidth * 0.5f, hh = kWidth / aspect * 0.5f;
+    const float corner[4][3] = {
+        {-hw, hh, -kDistance}, {hw, hh, -kDistance}, {hw, -hh, -kDistance}, {-hw, -hh, -kDistance}};
+    // the eye's pose: local to world is R, p; world to view is R^T (world - p)
+    const float qx = view.orientation[0], qy = view.orientation[1], qz = view.orientation[2], qw = view.orientation[3];
+    const float r[3][3] = {
+        {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)},
+        {2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)},
+        {2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)}};
+    const float tl = std::tan(view.angleLeft), tr = std::tan(view.angleRight);
+    const float tu = std::tan(view.angleUp), td = std::tan(view.angleDown);
+    const float near = xr::kNear, far = xr::kFar;
+    float cb[32] = {};
+    for (int c = 0; c < 4; c++) {
+        const float dx = corner[c][0] - view.position[0];
+        const float dy = corner[c][1] - view.position[1];
+        const float dz = corner[c][2] - view.position[2];
+        // view = R^T d: R^T's rows are R's columns
+        const float vx = r[0][0] * dx + r[1][0] * dy + r[2][0] * dz;
+        const float vy = r[0][1] * dx + r[1][1] * dy + r[2][1] * dz;
+        const float vz = r[0][2] * dx + r[1][2] * dy + r[2][2] * dz;
+        const float w = -vz;
+        const float iw = w != 0.0f ? 1.0f / w : 1e6f;  // behind the eye: the hardware clips it
+        cb[c * 4 + 0] = (2 * (vx * iw - tl) / (tr - tl) - 1) * w;
+        cb[c * 4 + 1] = (2 * (vy * iw - td) / (tu - td) - 1) * w;
+        cb[c * 4 + 2] = ((vz + near) / (near - far)) * w;
+        cb[c * 4 + 3] = w;
+        cb[16 + c * 4 + 0] = (c == 1 || c == 2) ? 1.0f : 0.0f;  // u
+        cb[16 + c * 4 + 1] = (c >= 2) ? 1.0f : 0.0f;            // v
+    }
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    if (depth) BeginClearedRendering(color, *depth, kBlack);
+    else BeginClearedRendering(color, kBlack);
+    SetFullViewport(color.w, color.h);
+    Alloc a = Upload(kPassCbBytes);
+    std::memcpy(a.cpu, cb, sizeof(cb));
+    VkPipeline pso = EnsureXrScreenPipeline(color.format, depth ? depth->format : VK_FORMAT_UNDEFINED);
+    DrawFullScreen(pso, a, {picture->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}, VK_NULL_HANDLE,
+                   kPassCbBytes, 6);
 }
 
 // the front buffer's picture done: the effects under the 2D, when no 2D came to draw them, samples resolved, readable;
@@ -13335,7 +13506,10 @@ void VulkanBackend::Present(const Surface& front) {
         BeginCommands(f.present[i]);
         auto at = [i](const std::vector<Image*>& v) { return i < v.size() ? v[i] : nullptr; };
         shot_wait_ = i + 1 < pictures.size();
-        ShowPicture(at(shows), at(rights), bi, true, at(masks), at(right_masks));
+        if (xr::Active())
+            ShowProjection(at(shows), at(rights), bi, true, at(masks), at(right_masks));
+        else
+            ShowPicture(at(shows), at(rights), bi, true, at(masks), at(right_masks));
         shot_wait_ = false;
         g_perf.p_frame += PerfLap(perf_t);
         const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -13473,7 +13647,10 @@ void VulkanBackend::Redisplay(bool blur) {
         };
         Image* pic = blurred(shown_, 0);
         Image* right = StereoOn() ? blurred(shown_right_, 1) : nullptr;
-        ShowPicture(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
+        if (xr::Active())
+            ShowProjection(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
+        else
+            ShowPicture(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
         SubmitPicture(bi, f.acquired[0]);
         QueuePresent(bi);
         shown = 1;
