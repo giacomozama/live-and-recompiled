@@ -1164,22 +1164,40 @@ void UiNewFrame() {
     const float ox = gpu::stereo::OverlayShareX(out), oy = gpu::stereo::OverlayShareY(out);
     const float ex = gpu::stereo::EyeShareX(out), ey = gpu::stereo::EyeShareY(out);
     io.MouseDrawCursor = out != gpu::stereo::Output::kOff && g_window && !g_mouse_held.load(std::memory_order_relaxed);
+    // where the pointer's window coordinates land on the overlay
+    float mouse_x = ox, mouse_y = oy;
+    const ImVec2 fb = io.DisplayFramebufferScale;
+    if (gpu::xr::Active()) {
+        // VR theater mode: each eye's picture is the XR screen's half, laid out on the overlay 1:1. The window's own
+        // size is not the SBS output's (it is not twice an eye), so the shares above would lay the menu out at half
+        // the eye's width and cut it off.
+        const float w = float(gpu::xr::EyeWidth()), h = float(gpu::xr::EyeHeight());
+        mouse_x = io.DisplaySize.x > 0 ? w / io.DisplaySize.x : 1.0f;
+        mouse_y = io.DisplaySize.y > 0 ? h / io.DisplaySize.y : 1.0f;
+        io.DisplaySize = ImVec2(w, h);
+        io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+        static bool logged = false;
+        if (!logged && w > 0) {
+            logged = true;
+            LOGR("overlay: VR eye %.0fx%.0f, the pointer's window position scaled %.3fx%.3f", w, h, mouse_x, mouse_y);
+        }
+    } else {
+        // the overlay is laid out on the eye's shape as the display shows it (the overlay share) and put into the eye's
+        // picture (the eye's share): the frame buffer scale carries the layout the rest of the way, so the backend's
+        // viewport and clip rectangles land in the eye's picture and not the whole window, which cut the menu in half
+        io.DisplaySize.x *= ox;
+        io.DisplaySize.y *= oy;
+        io.DisplayFramebufferScale.x = fb.x * ex / ox;
+        io.DisplayFramebufferScale.y = fb.y * ey / oy;
+    }
     static ImGuiID seen = 0;
     for (ImGuiInputEvent& e : ImGui::GetCurrentContext()->InputEventsQueue) {
         if (e.EventId <= seen) continue;
         seen = e.EventId;
         if (e.Type != ImGuiInputEventType_MousePos || e.MousePos.PosX == -FLT_MAX) continue;
-        e.MousePos.PosX *= ox;
-        e.MousePos.PosY *= oy;
+        e.MousePos.PosX *= mouse_x;
+        e.MousePos.PosY *= mouse_y;
     }
-    // the overlay is laid out on the eye's shape as the display shows it (the overlay share) and put into the eye's
-    // picture (the eye's share): the frame buffer scale carries the layout the rest of the way, so the backend's
-    // viewport and clip rectangles land in the eye's picture and not the whole window, which cut the menu in half
-    const ImVec2 fb = io.DisplayFramebufferScale;
-    io.DisplaySize.x *= ox;
-    io.DisplaySize.y *= oy;
-    io.DisplayFramebufferScale.x = fb.x * ex / ox;
-    io.DisplayFramebufferScale.y = fb.y * ey / oy;
 }
 
 #ifdef __ANDROID__
