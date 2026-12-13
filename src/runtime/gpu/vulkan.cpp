@@ -12547,9 +12547,16 @@ void VulkanBackend::XrPresent(XrJob& job) {
         if (di < xr_depth_[eye].size()) xr_depth_[eye][di]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     VkCommandBuffer cmd = xr_presenter_.cmd;
+    // the frame before this one is done with the pool (its fence was waited on), and a one-time command buffer may not
+    // be begun again until it is reset
+    vkResetCommandPool(dev_, xr_presenter_.pool, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &begin);
+    if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+        LOG_FIRST(8, "openxr: the VR picture's commands could not begin; the image as it came is shown");
+        xr::EndFrame(bi);
+        return;
+    }
     for (int eye = 0; eye < 2; eye++) {
         if (bi >= xr_color_[eye].size()) continue;
         Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
@@ -12570,14 +12577,20 @@ void VulkanBackend::XrPresent(XrJob& job) {
     si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
+    bool submitted = true;
     {
         std::lock_guard lock(queue_lock_);
-        if (VkResult r = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence); r != VK_SUCCESS)
-            LOG_FIRST(4, "vulkan: the VR screen's submit failed (%d)", int(r));
+        submitted = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence) == VK_SUCCESS;
     }
-    // the image is complete before the frame is handed over (the runtime may read it on another queue)
-    vkWaitForFences(dev_, 1, &xr_presenter_.fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(dev_, 1, &xr_presenter_.fence);
+    if (!submitted) {
+        // nothing will signal the fence: wait on it and the thread never comes back
+        LOG_FIRST(8, "vulkan: the VR screen's submit failed; the image as it came is shown");
+        vkResetFences(dev_, 1, &xr_presenter_.fence);
+    } else {
+        // the image is complete before the frame is handed over (the runtime may read it on another queue)
+        vkWaitForFences(dev_, 1, &xr_presenter_.fence, VK_TRUE, UINT64_MAX);
+        vkResetFences(dev_, 1, &xr_presenter_.fence);
+    }
     xr::EndFrame(bi);
     // a picture should take the display's 8.3 ms at 120 Hz; longer says the runtime or the GPU is behind it
     if (const double ms = SinceMs(t0); ms > 12.0)
@@ -12731,7 +12744,8 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth
     }
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth ? xr_presenter_.pso : xr_presenter_.pso_flat);
-    VkViewport vp{0.0f, 0.0f, float(color.w), float(color.h), 0.0f, 1.0f};
+    // the backend's own convention: y down, the projection's NDC y up (SetViewport's y + h, -h)
+    VkViewport vp{0.0f, float(color.h), float(color.w), -float(color.h), 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     VkRect2D sc{{0, 0}, {color.w, color.h}};
     vkCmdSetScissor(cmd, 0, 1, &sc);
