@@ -95,6 +95,37 @@ std::span<const app::Setting> Registry() {
         },
 #endif
 
+        // stereoscopic 3D (gpu/stereo.h): "off", "sbs", "sbs_full", "over_under", "over_under_full" or "leiasr"
+        {
+            .key = "stereo_output",
+            .storage = &s.stereo_output,
+            .def = "off",
+        },
+        {
+            .key = "stereo_depth",
+            .storage = &s.stereo_depth,
+            .def = 35,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "stereo_convergence",
+            .storage = &s.stereo_convergence,
+            .def = 300,
+            .min = 20,
+            .max = 2000,
+        },
+        {
+            .key = "stereo_auto_convergence",
+            .storage = &s.stereo_auto_convergence,
+            .def = true,
+        },
+        {
+            .key = "stereo_swap_eyes",
+            .storage = &s.stereo_swap_eyes,
+            .def = false,
+        },
+
         // tone and calibration
         {
             .key = "hdr",

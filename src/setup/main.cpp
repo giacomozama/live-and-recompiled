@@ -900,10 +900,12 @@ fs::path BuiltGame(const Options& opt) {
     return game;
 }
 
-int Launch(const fs::path& game) {
+// stereo: one of kStereo's keys, or empty
+int Launch(const fs::path& game, const std::string& stereo) {
     std::fflush(stdout);
 #ifdef _WIN32
     std::wstring cmd = L"\"" + game.wstring() + L"\"";
+    if (!stereo.empty()) cmd += L" --stereo " + std::wstring(stereo.begin(), stereo.end());
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -924,7 +926,8 @@ int Launch(const fs::path& game) {
 #else
     std::string path = game.string();
     if (chdir(game.parent_path().c_str()) == 0) {
-        char* args[] = {path.data(), nullptr};
+        std::string flag = "--stereo", key = stereo;
+        char* args[] = {path.data(), key.empty() ? nullptr : flag.data(), key.data(), nullptr};
         execv(path.c_str(), args);
     }
     Say("Could not start %s: %s\n", path.c_str(), std::strerror(errno));
@@ -1358,6 +1361,9 @@ const char kOptions[] =
     "  --key FILE         with --android: another signing key (default: android-signing.toml in the settings folder,\n"
     "                     made with the default key when there is none)\n"
     "  --unsigned         with --android: leave the APK unsigned, to sign with apksigner\n"
+    "  --stereo OUTPUT    with --launcher, start the game in stereoscopic 3D, which it then keeps as its setting: off,\n"
+    "                     sbs, sbs_full (side by side, half or full width), over_under, over_under_full, leiasr\n"
+    "                     (Acer SpatialLabs, Samsung Odyssey 3D). In the window, the choice it starts with\n"
     "  --root DIR         the folder the game folder is in by default\n"
 #ifdef _WIN32
     "                     (default: Setup's own folder)\n"
@@ -1396,6 +1402,14 @@ int main(int argc, char** argv) {
         else if (a == "--unsigned") opt.sign = false;
         else if (a == "--out" && more) opt.out_dir = fs::absolute(argv[++i]);
         else if (a == "--key" && more) opt.key = fs::absolute(argv[++i]);
+        else if (a == "--stereo" && more) {
+            opt.stereo = argv[++i];
+            if (std::none_of(std::begin(setup::kStereo), std::end(setup::kStereo),
+                             [&](const setup::Stereo& o) { return opt.stereo == o.key; })) {
+                std::fprintf(stderr, "setup: --stereo takes off, sbs, sbs_full, over_under, over_under_full or leiasr\n");
+                return 2;
+            }
+        }
         else if (a == "--cli") cli = true;
         else if (a == "--gui") gui = true;
         else if (a == "--unpack" && i + 2 < argc) {
@@ -1444,7 +1458,7 @@ int main(int argc, char** argv) {
             if (opt.shortcut) AddShortcut(game);
         }
         Say("Starting %s\n", game.string().c_str());
-        return setup::Launch(game);
+        return setup::Launch(game, opt.stereo);
     }
     if (gui || (!cli && setup::WindowAvailable())) {
 #ifdef _WIN32

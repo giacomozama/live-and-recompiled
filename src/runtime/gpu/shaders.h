@@ -289,10 +289,13 @@ inline SurfaceDepthHook g_surface_depth;  // set before the title boots, unchang
 // camera, for the motion blur: the camera's view (the level's space to view space) in camera to camera + 2, a row for
 // each of view space's x y z (view = row . (p, 1)), and camera + 3 = (the frame it was handed over in, 0, 0, 1), in
 // registers no program of the game reads, which the game sets as its draws go through a camera. -1: none
+// shell, for stereoscopic 3D: where a program that draws a box round a point keeps the point, as (p, 1) in shell and
+// (size, p) in shell + 1. One round the camera (the mist) is all round the player, not a thing that near. -1: none
 struct ViewConstants {
     int viewport = -1;
     int projection = -1;
     int camera = -1;
+    int shell = -1;
 };
 inline ViewConstants g_view_constants;  // set before the title boots, unchanged after
 

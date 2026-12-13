@@ -50,6 +50,7 @@
 #include <vector>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <backends/imgui_impl_sdl3.h>
 
 #include "app/app.h"
@@ -61,6 +62,7 @@
 #include "gpu/backend.h"
 #include "gpu/opengl_glsl.h"
 #include "gpu/shader_gen.h"
+#include "gpu/stereo.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
 #include "xdk/dsound.h"
@@ -77,6 +79,7 @@ namespace app {
 
 namespace {
 
+std::atomic<bool> g_mouse_held{false};  // HoldMouse: the pointer hidden, the mouse the game's
 std::atomic<bool> g_background{false};  // Background(): set by the window's focus messages
 
 SDL_Window* g_window = nullptr;
@@ -973,7 +976,15 @@ bool Focused() {
 
 // relative mode: the cursor hidden and held, the motion unaccelerated
 void HoldMouse(bool hold) {
+    g_mouse_held = hold;
     if (g_window) SDL_SetWindowRelativeMouseMode(g_window, hold);
+}
+// window thread: the desktop's pointer hidden over the game while the overlay draws one for both eyes (UiNewFrame)
+void MatchCursor() {
+    const bool hide = gpu::stereo::Wanted() != gpu::stereo::Output::kOff;
+    if (hide == !SDL_CursorVisible()) return;
+    if (hide) SDL_HideCursor();
+    else SDL_ShowCursor();
 }
 
 bool Alert(const std::wstring& text, bool ask) {
@@ -1129,7 +1140,24 @@ void UiNewFrame() {
     ImGui_ImplSDL3_NewFrame();
     // the backend, opening no pads of its own (Manual), says there are none: ImGui would drop the pad keys the menu
     // feeds it (ui.cpp)
-    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    ImGuiIO& io = ImGui::GetIO();
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    // stereoscopic 3D: the overlay is laid out on an eye's picture and drawn over both, the pointer with it (the
+    // desktop's is in one of them alone, MatchCursor). Where that picture is half the window (EyeShareX), the pointer
+    // goes over the whole of it as the mouse goes over the window
+    const gpu::stereo::Output out = gpu::stereo::Wanted();
+    const float sx = gpu::stereo::EyeShareX(out), sy = gpu::stereo::EyeShareY(out);
+    io.MouseDrawCursor = out != gpu::stereo::Output::kOff && g_window && !g_mouse_held.load(std::memory_order_relaxed);
+    static ImGuiID seen = 0;
+    for (ImGuiInputEvent& e : ImGui::GetCurrentContext()->InputEventsQueue) {
+        if (e.EventId <= seen) continue;
+        seen = e.EventId;
+        if (e.Type != ImGuiInputEventType_MousePos || e.MousePos.PosX == -FLT_MAX) continue;
+        e.MousePos.PosX *= sx;
+        e.MousePos.PosY *= sy;
+    }
+    io.DisplaySize.x *= sx;
+    io.DisplaySize.y *= sy;
 }
 
 #ifdef __ANDROID__
@@ -1278,6 +1306,7 @@ void AttachParentConsole() {
 
 int Run(int argc, char** argv) {
     bool relaunched = false;
+    std::string stereo;   // --stereo KEY (gpu/stereo.h kOutputs), Setup's choice: the setting from here on
     std::string gen_out;  // --make-shader-records PATH (gpu/shader_gen.h), the renderer's state with --gen-*
     gpu::shader_gen::Context gen;
     for (int i = 1; i < argc; i++) {
@@ -1289,6 +1318,7 @@ int Run(int argc, char** argv) {
         else if (const char* v = ArgValue(argc, argv, i, "--instance")) app::g_instance = std::clamp(std::atoi(v), 0, 8);
         else if (const char* v = ArgValue(argc, argv, i, "--port")) app::g_port = std::clamp(std::atoi(v), 0, 65535);
         else if (const char* v = ArgValue(argc, argv, i, "--join")) app::g_join = v;
+        else if (const char* v = ArgValue(argc, argv, i, "--stereo")) stereo = v;
         else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
     }
 #ifdef _WIN32
@@ -1306,6 +1336,13 @@ int Run(int argc, char** argv) {
     logx::Init((app::StateDir() / "logs").string(), log, relaunched);
     if (gen_out.empty()) app::MoveOldData();
     app::Load();
+    // not again in an image relaunched into, which starts with these arguments: the menu may have changed it since. On a
+    // first run nothing is saved before the welcome screen, whose absence of a settings file it goes by
+    if (!stereo.empty() && (!relaunched || app::FirstRun())) {
+        const gpu::stereo::Output o = gpu::stereo::Parse(stereo);
+        app::Get().stereo_output = gpu::stereo::kOutputs[int(o)].key;
+        if (!app::FirstRun()) app::Save();
+    }
     if (app::kGame.init) app::kGame.init();
     // the records the disc's static push buffers make, written to gen_out, and no more: no window, no title
     if (!gen_out.empty()) {
@@ -1470,6 +1507,7 @@ int Run(int argc, char** argv) {
     for (;;) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 100) && !app::Handle(e)) break;
+        app::MatchCursor();
     }
     logx::Flush();
     kernel::Shutdown(0);

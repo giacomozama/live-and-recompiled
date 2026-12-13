@@ -790,6 +790,15 @@ bool g_text_hidden = false;      // the text entry being drawn is hidden
 // span that made them, and some are made once and kept, their words changed in place (a match's clock)
 std::unordered_set<uint32_t> g_hud_text;
 
+// a span of the HUD's own drawing, at the screen's depth in stereoscopic 3D (the air meter's head is a model)
+int g_flat_depth = 0;
+void FlatBegin() {
+    if (g_flat_depth++ == 0) d3d::FlatDraws(true);
+}
+void FlatEnd() {
+    if (g_flat_depth > 0 && --g_flat_depth == 0) d3d::FlatDraws(false);
+}
+
 void HideBegin() {
     if (g_hide_depth++ == 0) d3d::HideDraws(true);
 }
@@ -825,9 +834,20 @@ X86_FUNC(sub_0037C020) {
     const bool hide = display::HudHidden();
     if (hide) HideBegin();
     g_hud_depth++;
+    FlatBegin();
     __imp__sub_0037C020(ctx, base);
+    FlatEnd();
     g_hud_depth--;
     if (hide) HideEnd();
+}
+
+// 0x317780, the HUD's models drawn over the finished picture, the depth cleared, through a camera of their own (from
+// 0x2A5DB0 in the frame's drawing): Conker's head over the air left under water
+X86_EXTERN_FUNC(__imp__sub_00317780);
+X86_FUNC(sub_00317780) {
+    FlatBegin();
+    __imp__sub_00317780(ctx, base);
+    FlatEnd();
 }
 
 // 0x347330, a match's tags over the players for a view (from 0x2A5CDA): names or markers, rank emblems, team icons and
@@ -872,6 +892,7 @@ void ConkerHudLayerObject(X86Context& ctx, uint8_t* base) {
     if (hud) {
         g_hud_depth++;
         g_layer_hud = true;
+        FlatBegin();
         if (display::HudHidden()) {
             HideBegin();
             g_layer_hidden = true;
@@ -900,7 +921,10 @@ void ConkerHudLayerObject(X86Context& ctx, uint8_t* base) {
 void ConkerHudLayerObjectEnd(X86Context& ctx, uint8_t* base) {
     (void)ctx, (void)base;
     if (std::exchange(g_layer_hidden, false)) HideEnd();
-    if (std::exchange(g_layer_hud, false) && g_hud_depth > 0) g_hud_depth--;
+    if (std::exchange(g_layer_hud, false)) {
+        if (g_hud_depth > 0) g_hud_depth--;
+        FlatEnd();
+    }
     if (!std::exchange(g_layer_scoped, false)) return;
     d3d::HudScopeEnd();
     g_hud_object = 0;
