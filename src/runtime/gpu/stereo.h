@@ -96,5 +96,7 @@ private:
 // has no perspective (the 2D) or draws somewhere other than onto a picture of the frame's shape (shadow silhouettes,
 // light maps, environment maps: the same for both eyes)
 bool ToEye(State& s, const Cameras& cameras, int eye, uint32_t guest_w, uint32_t guest_h, interp::Undo& undo);
+// a frame's start: the shifted rows ToEye caches (the scene's draws share a projection) begin again
+void ResetEyeCache();
 
 }  // namespace gpu::stereo

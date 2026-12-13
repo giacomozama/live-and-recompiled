@@ -1,10 +1,12 @@
 #include "gpu/stereo.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <utility>
 #include <vector>
+#include <cstring>
 
 #include "app/app.h"
 #include "core/diag.h"
@@ -165,7 +167,26 @@ bool AroundCamera(const State& s) {
     return off < b[0];
 }
 
+// the shifted rows ToEye made this frame: the scene's draws share a projection, so the camera's x row is shifted once
+// and found again. A frame's start clears them (ResetEyeCache).
+struct EyeRow {
+    uint32_t x = ~0u;
+    std::array<float, 4> in{}, w{}, out{};
+    float shift = 0, converge = 0, len = 0;
+    bool around = false;
+};
+struct EyeMatrix {
+    std::array<float, 16> in{}, out{};
+    float shift = 0, converge = 0, len = 0;
+};
+thread_local std::array<EyeRow, 16> g_eye_rows;
+thread_local uint32_t g_eye_rows_n = 0;
+thread_local std::array<EyeMatrix, 8> g_eye_mats;
+thread_local uint32_t g_eye_mats_n = 0;
+
 }  // namespace
+
+void ResetEyeCache() { g_eye_rows_n = g_eye_mats_n = 0; }
 
 bool ToEye(State& s, const Cameras& cameras, int eye, uint32_t gw, uint32_t gh, interp::Undo& undo) {
     if (!cameras.on || interp::g_run_tag.flat || !FrameShaped(s, gw, gh)) return false;
@@ -180,21 +201,47 @@ bool ToEye(State& s, const Cameras& cameras, int eye, uint32_t gw, uint32_t gh, 
         const std::array<float, 4>& rw = s.vsc[size_t(w)];
         const float len = std::sqrt(rw[0] * rw[0] + rw[1] * rw[1] + rw[2] * rw[2]);
         if (!(len > 1e-6f) || !std::isfinite(len)) return false;  // w constant: 2D
-        std::array<float, 4> row = s.vsc[x];
-        undo.vsc.emplace_back(x, row);
-        for (int i = 0; i < 4; i++) row[size_t(i)] += shift * rw[size_t(i)];
         // what is all round the camera is as far as can be, not at its walls' distance
-        if (!AroundCamera(s)) row[3] -= shift * cameras.converge * len;
+        const bool around = AroundCamera(s);
+        for (uint32_t i = 0; i < g_eye_rows_n; i++) {
+            const EyeRow& e = g_eye_rows[i];
+            if (e.x != x || e.shift != shift || e.converge != cameras.converge || e.around != around ||
+                e.len != len || std::memcmp(e.in.data(), s.vsc[x].data(), sizeof(float) * 4) != 0 ||
+                std::memcmp(e.w.data(), rw.data(), sizeof(float) * 4) != 0)
+                continue;
+            undo.vsc.emplace_back(x, s.vsc[x]);
+            s.vsc.v[x] = e.out;
+            return true;
+        }
+        const std::array<float, 4> orig = s.vsc[x];
+        std::array<float, 4> row = orig;
+        undo.vsc.emplace_back(x, orig);
+        for (int i = 0; i < 4; i++) row[size_t(i)] += shift * rw[size_t(i)];
+        if (!around) row[3] -= shift * cameras.converge * len;
         s.vsc.v[x] = row;
+        if (g_eye_rows_n < g_eye_rows.size())
+            g_eye_rows[g_eye_rows_n++] = {x, orig, rw, row, shift, cameras.converge, len, around};
         return true;
     }
     // row vectors: clip = view position * projection, x from the first column, w from the last
     std::array<float, 16>& m = s.transforms[3];
     const float len = std::sqrt(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
     if (!(len > 1e-6f) || !std::isfinite(len)) return false;
+    for (uint32_t i = 0; i < g_eye_mats_n; i++) {
+        const EyeMatrix& e = g_eye_mats[i];
+        if (e.shift != shift || e.converge != cameras.converge || e.len != len ||
+            std::memcmp(e.in.data(), m.data(), sizeof(float) * 16) != 0)
+            continue;
+        undo.xf.emplace_back(3, m);
+        m = e.out;
+        return true;
+    }
+    const std::array<float, 16> orig = m;
     undo.xf.emplace_back(3, m);
     for (size_t i = 0; i < 4; i++) m[i * 4] += shift * m[i * 4 + 3];
     m[12] -= shift * cameras.converge * len;
+    if (g_eye_mats_n < g_eye_mats.size())
+        g_eye_mats[g_eye_mats_n++] = {orig, m, shift, cameras.converge, len};
     return true;
 }
 

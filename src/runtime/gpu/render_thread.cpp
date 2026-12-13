@@ -837,6 +837,7 @@ private:
         // after to find them by their tags (interp::Previous)
         in_draw_motion_ = inner_->MotionInDraw();
         stereo_ = inner_->Stereo();
+        stereo::ResetEyeCache();  // the shifted rows a frame's draws share, its own
         matching_ = app::Get().frame_generation > 1 || in_draw_motion_;
         keeping_ = matching_ || stereo_.on;
         holding_ = keeping_ || g_freeze.load();  // a frame frozen on is kept whole
@@ -884,7 +885,7 @@ private:
                                 inner_->Draw(rs, c.a, c.b, c.c, c.d ? data : nullptr);
                                 break;
                             }
-                            ToEye(rs, eye, eye_undo);
+                            if (!c.tag.flat) ToEye(rs, eye, eye_undo);
                             if (!plain || eye) inner_->AsDrawn(true);
                             inner_->Draw(rs, c.a, c.b, c.c, c.d ? data : nullptr);
                             eye_undo.Restore(rs);
@@ -902,7 +903,7 @@ private:
                             if (c.d && interp::Extra(n - 1, interp::Blended::kYes, extra_prim, extra, extra_count)) {
                                 const interp::Blended how = interp::Blend(n - 1, t, rs, undo);
                                 if (how == interp::Blended::kYes || how == interp::Blended::kBorrowed) {
-                                    ToEye(rs, eye, eye_undo);
+                                    if (!c.tag.flat) ToEye(rs, eye, eye_undo);
                                     inner_->Uncounted();
                                     inner_->Draw(rs, extra_prim, c.b, extra_count, extra);
                                     eye_undo.Restore(rs);
@@ -925,7 +926,7 @@ private:
                             gen_blended_++;
                         }
                         if (!interp::Hidden(how)) {
-                            ToEye(rs, eye, eye_undo);
+                            if (!c.tag.flat) ToEye(rs, eye, eye_undo);
                             inner_->Changed(changed);
                             changed = false;
                             // the frame's own draw but for its constants, unless its vertices were moved
@@ -1280,7 +1281,7 @@ private:
                     const bool paired = interp::Previous(state_, c.tag, was_, c.c);
                     inner_->DrawWas(paired, was_);
                 }
-                ToEye(state_, 0, live_undo_);
+                if (!c.tag.flat) ToEye(state_, 0, live_undo_);
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                 live_undo_.Restore(state_);
                 break;
