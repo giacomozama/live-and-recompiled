@@ -12,6 +12,7 @@
 #include "app/app.h"
 #include "core/input.h"
 #include "core/log.h"
+#include "gpu/openxr.h"
 #include "gpu/stereo.h"
 
 namespace app {
@@ -193,6 +194,8 @@ Mode Output() {
 namespace {
 // the output an eye's picture has in stereoscopic 3D: half of it across or down where two full pictures share it
 Mode EyeOutput() {
+    // VR theater mode: the XR screen's own eye size, not the window's
+    if (gpu::xr::Active()) return {gpu::xr::EyeWidth(), gpu::xr::EyeHeight()};
     Mode m = Output();
     const gpu::stereo::Output o = gpu::stereo::Wanted();
     m.width = uint32_t(float(m.width) * gpu::stereo::EyeShareX(o));

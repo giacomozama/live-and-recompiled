@@ -429,6 +429,17 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan.cpp PROPERTIE
 # the frame generation's shaders compiled (gpu/fsr3_fg_shaders.cpp), without any Vulkan: glslang's headers alone
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg_shaders.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include")
+# VR theater mode (gpu/openxr.cpp): OpenXR's headers, where the system has them, and its Vulkan binding's types from
+# the same headers as the renderer's. Without them the file is a stub and the mode is off (XBE_OPENXR not defined).
+find_path(XBE_OPENXR_INCLUDE_DIR openxr/openxr.h)
+if(XBE_OPENXR_INCLUDE_DIR)
+    set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/openxr.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_DEFINITIONS "VK_NO_PROTOTYPES;XBE_OPENXR"
+        COMPILE_OPTIONS "-isystem;${XBE_OPENXR_INCLUDE_DIR};-Wno-nullability-completeness")
+    message(STATUS "OpenXR headers: ${XBE_OPENXR_INCLUDE_DIR} (VR theater mode)")
+else()
+    message(STATUS "no OpenXR headers: VR theater mode is off")
+endif()
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_OPTIONS -Wno-nullability-completeness)

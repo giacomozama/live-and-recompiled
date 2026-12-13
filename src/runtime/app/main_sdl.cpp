@@ -61,6 +61,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/opengl_glsl.h"
+#include "gpu/openxr.h"
 #include "gpu/shader_gen.h"
 #include "gpu/stereo.h"
 #include "image_symbols.h"
@@ -1340,6 +1341,7 @@ int Run(int argc, char** argv) {
         else if (const char* v = ArgValue(argc, argv, i, "--port")) app::g_port = std::clamp(std::atoi(v), 0, 65535);
         else if (const char* v = ArgValue(argc, argv, i, "--join")) app::g_join = v;
         else if (const char* v = ArgValue(argc, argv, i, "--stereo")) stereo = v;
+        else if (!std::strcmp(argv[i], "--vr")) gpu::xr::Enable();  // VR theater mode through OpenXR
         else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
     }
 #ifdef _WIN32

@@ -77,6 +77,7 @@
 #include "gpu/step_times.h"
 #include "gpu/interp.h"
 #include "core/simd.h"
+#include "gpu/openxr.h"
 #include "gpu/sr_present.h"
 #include "gpu/stereo.h"
 #include "gpu/vulkan_win32.h"
@@ -1398,6 +1399,8 @@ private:
     bool PickDevice();
     bool CreateDevice();
     bool CreateSwapChain();
+    // VR theater mode's: the XR swapchain in place of the window's, bb_ its images
+    bool CreateXrChain();
     bool CreateLayout();
     bool CreateFrames();
     bool CreateDummies();
@@ -2126,6 +2129,7 @@ private:
 #ifdef _WIN32
         if (sr_) return true;
 #endif
+        if (xr::Active()) return true;
         return swap_ != VK_NULL_HANDLE;
     }
 #ifdef _WIN32
@@ -2596,6 +2600,10 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     OpenDiskCaches();
     pack::Start();
     stereo::g_supported = true;
+    // VR theater mode: the session on the device and queue just made; its swapchain is the screen below
+    if (xr::Wanted() && !xr::StartSession(inst_, phys_, dev_, qfam_, 0)) {
+        LOGE("vulkan: no OpenXR session, drawing to the window");
+    }
     if (!CreateSwapChain() || !CreateLayout() || !CreateFrames()) return false;
     BeginCommands(frames_[0].cmd);
     Begin();
@@ -2643,6 +2651,7 @@ VulkanBackend::~VulkanBackend() {
     late_.clear();
     cap_tex_.clear();
     bb_.clear();
+    xr::Stop();  // the session and its swapchain's images, after the views the backend made of them
     for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_, &shown_right_, &shown_right_mask_})
         im->reset();
     eye_pics_ = {};
@@ -2729,7 +2738,10 @@ bool VulkanBackend::CreateInstance() {
     inst_api_ = loader >= VK_API_VERSION_1_3   ? VK_API_VERSION_1_3
                 : loader >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2
                                                : VK_API_VERSION_1_1;
+    // VR theater mode: the XR instance before the Vulkan one, its instance extensions added below
+    if (xr::Wanted() && !xr::StartInstance()) xr::Stop();
     std::vector<const char*> exts = app::VulkanExtensions();  // the SDL window's surface ones
+    xr::AppendInstanceExtensions(exts);
     bool messages = false;  // VK_EXT_debug_utils listed by the loader
     {
         // the HDR color spaces a surface may list (CreateSwapChain), where the loader has them
@@ -2809,7 +2821,17 @@ bool VulkanBackend::PickDevice() {
     vkEnumeratePhysicalDevices(inst_, &n, devs.data());
     int best_score = 0;
     Adapters().clear();
+    // VR theater mode: the GPU the runtime composites on, whichever one the renderer would have picked
+    VkPhysicalDevice xr_dev = VK_NULL_HANDLE;
+    if (xr::Wanted()) {
+        xr_dev = static_cast<VkPhysicalDevice>(xr::RuntimeDevice(inst_));
+        if (!xr_dev) {
+            LOGE("vulkan: the OpenXR runtime's GPU isn't here, VR theater mode is off");
+            xr::Stop();
+        }
+    }
     for (VkPhysicalDevice d : devs) {
+        if (xr_dev && d != xr_dev) continue;
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(d, &p);
         uint32_t en = 0;
@@ -3063,6 +3085,7 @@ bool VulkanBackend::CreateDevice() {
     f.features.tessellationShader = tess_;
     f.features.occlusionQueryPrecise = precise_;
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    xr::AppendDeviceExtensions(exts);  // the OpenXR runtime's, when VR theater mode is on
     // a portability implementation (MoltenVK) must be told the application knows it is one
     if (portability_) exts.push_back("VK_KHR_portability_subset");
     // a pipeline's own shading rate (ProgramShading::coarse): 1.2 for the render pass 2 it needs, without the extension
@@ -3221,8 +3244,67 @@ bool VulkanBackend::CreateDevice() {
     return vkCreateSemaphore(dev_, &si, nullptr, &timeline_) == VK_SUCCESS;
 }
 
+// VR theater mode: the XR swapchain the runtime's screen is made of, its images drawn into as the window's would be.
+// The picture is two eye pictures side by side (kSideBySideFull), each the eye target's size; the screen's height is
+// the setting's, its width 16:9 like the frame.
+bool VulkanBackend::CreateXrChain() {
+    // Init makes this before the frames and command buffers exist: no Flush (Submit) here, the device is idle
+    vkDeviceWaitIdle(dev_);
+    DropSwapChain();
+    const uint32_t eye_h = std::clamp<uint32_t>(app::Get().height ? app::Get().height : 1080, 360, 2160);
+    const uint32_t eye_w = std::max<uint32_t>(uint32_t(float(eye_h) * (16.0f / 9.0f) + 0.5f), 1u);
+    uint32_t made_w = 0, made_h = 0, count = 0;
+    int format = 0;
+    if (!xr::CreateSwapchain(eye_w * 2, eye_h, made_w, made_h, format, count)) return false;
+    swap_vsync_ = false;
+    swap_stereo_ = app::Get().stereo_output;
+    // the XR screen holds the two eyes side by side at their own width: sbs_full, whatever the setting said
+    stereo_out_ = stereo::Output::kSideBySideFull;
+    swap_gen_ = 1;
+    interp_pics_ = 1;
+    swap_hdr_want_ = swap_hdr_ = false;
+    swap_fmt_ = VkFormat(format);
+    bb_w_ = made_w;
+    bb_h_ = made_h;
+    view_w_ = std::max(bb_w_ / 2, 1u);
+    view_h_ = std::max(bb_h_, 1u);
+    minimised_ = false;
+    swap_stale_ = false;
+    for (ImageRef* im : {&hdr_frame_, &hdr_ui_})
+        if (*im) Retire(std::exchange(*im, nullptr));
+    hdr_meta_sent_ = 0;
+    SetUiFormat();
+    for (uint32_t i = 0; i < count; i++) {
+        auto im = std::make_shared<Image>();
+        im->image = static_cast<VkImage>(xr::SwapchainImage(i));
+        im->format = swap_fmt_;
+        im->w = bb_w_;
+        im->h = bb_h_;
+        if (!im->image) continue;
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = im->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = swap_fmt_;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(dev_, &vi, nullptr, &im->view);
+        bb_.push_back(std::move(im));
+    }
+    if (bb_.empty()) {
+        xr::Stop();
+        return false;
+    }
+    LOGR("vulkan: XR screen %ux%u, %zu images (format %d), an eye %ux%u", bb_w_, bb_h_, bb_.size(), int(swap_fmt_),
+         view_w_, view_h_);
+    return true;
+}
+
 // the swap chain at the window's size, or none while it has no size; the old one is idle
 bool VulkanBackend::CreateSwapChain() {
+    if (xr::Wanted()) {
+        if (CreateXrChain()) return true;
+        LOGE("vulkan: no XR screen swapchain, the window's");
+        xr::Stop();
+    }
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps) != VK_SUCCESS) {
         LOGE("vulkan: the surface's capabilities can't be read");
@@ -11567,11 +11649,16 @@ void VulkanBackend::SubmitPicture(uint32_t bi, VkSemaphore acquired) {
         return;
     }
 #endif
+    if (xr::Active()) {  // no acquire or present semaphore: the XR image is waited for on the host
+        Submit(false, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        return;
+    }
     Submit(false, acquired, present_sem_[bi]);
 }
 
 // a new swap chain when the window's size, vsync or the surface changed; none while minimised
 void VulkanBackend::ResizeSwap() {
+    if (xr::Active()) return;  // the XR screen's size is the headset's, not the window's
 #ifndef _WIN32
     // Android: none while the app is in the background, a new surface once the window has one again
     if (app::SurfacePaused()) {
@@ -11728,6 +11815,11 @@ void VulkanBackend::UploadGammaRamp() {
 // false when there is no image to draw this frame into (minimised, or the swap chain is out of date)
 bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
     if (!HaveChain() || minimised_) return false;
+    if (xr::Active()) {  // the frame's screen image, waited for on the host (the acquire semaphore is unused)
+        if (!xr::BeginFrame() || !xr::AcquireImage(bi)) return false;
+        if (bi < bb_.size()) bb_[bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return true;
+    }
 #ifdef _WIN32
     if (sr_) {  // in turn: there are enough that the next is past its Present, waited for when the display is behind
         bi = sr_next_++ % uint32_t(bb_.size());
@@ -12127,7 +12219,8 @@ void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr
         return;
     }
 #endif
-    Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    // an XR screen image is the compositor's to sample, not a presentable swap chain one
+    Transition(bb, xr::Active() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
 // the front buffer's picture done: the effects under the 2D, when no 2D came to draw them, samples resolved, readable;
@@ -12493,6 +12586,10 @@ void VulkanBackend::QueuePresent(uint32_t bi) {
         return;
     }
 #endif
+    if (xr::Active()) {  // the runtime's screen: the image released and the frame ended
+        xr::EndFrame(bi);
+        return;
+    }
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &present_sem_[bi];

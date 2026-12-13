@@ -9,6 +9,7 @@
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "gpu/openxr.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
 
@@ -28,7 +29,11 @@ Output Parse(const std::string& key) {
     return Output::kOff;
 }
 
-Output Wanted() { return g_supported.load(std::memory_order_relaxed) ? Parse(app::Get().stereo_output) : Output::kOff; }
+Output Wanted() {
+    // VR theater mode's screen is the two eyes side by side at their own width, whatever the monitor's setting says
+    if (xr::Active()) return Output::kSideBySideFull;
+    return g_supported.load(std::memory_order_relaxed) ? Parse(app::Get().stereo_output) : Output::kOff;
+}
 
 float EyeShareX(Output o) { return o == Output::kSideBySide || o == Output::kSideBySideFull ? 0.5f : 1.0f; }
 float EyeShareY(Output o) { return o == Output::kOverUnder || o == Output::kOverUnderFull ? 0.5f : 1.0f; }
