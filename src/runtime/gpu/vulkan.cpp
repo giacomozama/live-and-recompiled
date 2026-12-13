@@ -12325,15 +12325,28 @@ void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after
 // a picture of the frame onto swap chain image bi: as it is, or in stereoscopic 3D both eyes' (right null: the left's
 // for both, what has no 3D), each with the overlay over it, put together as the display takes them
 bool VulkanBackend::RenderEyePictures(Image* left, Image* right, bool fsr, Image* mask, Image* right_mask) {
+    // in VR the eye picture is the frame's own rendered size (render_percent and all), not the output's: the screen
+    // only shows that picture, and composing it at 1920x1080 was a fixed cost lowering the render scale never touched
+    const bool vr = xr::Active() && left;
+    const uint32_t ew = vr ? left->w : view_w_;
+    const uint32_t eh = vr ? left->h : view_h_;
     for (ImageRef& im : eye_pics_) {
-        if (im && im->w == view_w_ && im->h == view_h_ && im->format == swap_fmt_) continue;
+        if (im && im->w == ew && im->h == eh && im->format == swap_fmt_) continue;
         if (im) Retire(std::exchange(im, nullptr));
-        im = NewImage({.fmt = swap_fmt_, .w = view_w_, .h = view_h_,
+        im = NewImage({.fmt = swap_fmt_, .w = ew, .h = eh,
                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!im) return false;
     }
+    const uint32_t vw = view_w_, vh = view_h_;
+    if (vr) {
+        xr::SetEyeSize(ew, eh);
+        view_w_ = ew;
+        view_h_ = eh;
+    }
     DrawFrame(left, *eye_pics_[0], kRead, fsr, mask, true);
     if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask, true);
+    view_w_ = vw;
+    view_h_ = vh;
     return true;
 }
 
@@ -12457,7 +12470,8 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
 // the two eye pictures side by side, what FSR 3's frame generation reads and what the screen shows
 bool VulkanBackend::BuildSbs() {
     if (!eye_pics_[0]) return false;
-    const uint32_t w = std::max(view_w_ * 2, 1u), h = std::max(view_h_, 1u);
+    const uint32_t ew = eye_pics_[0]->w, eh = eye_pics_[0]->h;
+    const uint32_t w = std::max(ew * 2, 1u), h = std::max(eh, 1u);
     if (!xr_sbs_color_ || xr_sbs_color_->w != w || xr_sbs_color_->h != h || xr_sbs_color_->format != swap_fmt_) {
         if (xr_sbs_color_) Retire(std::exchange(xr_sbs_color_, nullptr));
         xr_sbs_color_ = NewImage({.fmt = swap_fmt_, .w = w, .h = h,
@@ -12468,8 +12482,8 @@ bool VulkanBackend::BuildSbs() {
     BeginClearedRendering(*xr_sbs_color_, kBlack);
     for (int eye = 0; eye < 2; eye++) {
         Image* src = (eye && eye_pics_[1]) ? eye_pics_[1].get() : eye_pics_[0].get();
-        SetViewport(float(eye) * float(view_w_), 0, float(view_w_), float(view_h_));
-        SetScissor(int32_t(eye) * int32_t(view_w_), 0, int32_t(eye + 1) * int32_t(view_w_), int32_t(view_h_));
+        SetViewport(float(eye) * float(ew), 0, float(ew), float(eh));
+        SetScissor(int32_t(eye) * int32_t(ew), 0, int32_t(eye + 1) * int32_t(ew), int32_t(eh));
         const float uv[4] = {0, 0, 1, 1};
         Blit(src->view, uv, {.rtv = xr_sbs_color_->format});
     }
@@ -13533,6 +13547,14 @@ void VulkanBackend::Present(const Surface& front) {
     ReadShot();
     light_ = false;  // foreseen again at the end for the next frame
     if (!std::exchange(world_fog_seen_, false)) std::memset(world_fog_, 0, sizeof(world_fog_));
+    // XBE_PERF: the VR present's phases, where its time goes (the perf's "the rest")
+    auto ph_t = PerfClock::now();
+    double ph[6] = {};
+    double xr_end = 0;
+    auto ph_next = [&](int i) {
+        ph[i] = PerfMs(ph_t);
+        ph_t = PerfClock::now();
+    };
     FlushRun();
     if (!std::exchange(hud_.rolled, false)) hud_.Roll(guest_w_);
     PerfScope perf_present{g_perf.present};
@@ -13560,6 +13582,7 @@ void VulkanBackend::Present(const Surface& front) {
     auto perf_t = PerfClock::now();
     CarryHeld();
     g_perf.p_held += PerfLap(perf_t);
+    ph_next(0);
     if (g_record_dump.exchange(false)) SaveRecorded();
     // frame generation: the pictures Keep and Between took, in turn, its own last; else the front buffer alone. With
     // their notes for XBE_INTERP_RECORD
@@ -13670,12 +13693,16 @@ void VulkanBackend::Present(const Surface& front) {
     if (ramp_dirty_) UploadGammaRamp();
     perf_t = PerfClock::now();
     Submit(false);
+    ph_next(1);
     trace_main_ = fence_value_;
     trace_images_.clear();
     g_perf.p_submit += PerfLap(perf_t);
 
+    // the overlay is laid out at the picture the frame composes (the render scale), as the eye pass draws it
+    if (xr::Active() && !sources.empty() && sources[0]) xr::SetEyeSize(sources[0]->w, sources[0]->h);
     BuildUi();
     g_perf.p_ui += PerfLap(perf_t);
+    ph_next(2);
     Frame& f = CurrentFrame();
     uint64_t first = 0;  // the first picture's timeline value
     for (size_t i = 0; i < pictures.size(); i++) {
@@ -13738,7 +13765,9 @@ void VulkanBackend::Present(const Surface& front) {
         if (xr::Active()) {
             // VR: each of the frame's pictures is a frame of the headset's own, released and ended now; the next one's
             // xrWaitFrame paces it (two at 120 Hz fill a 60 Hz game tick). Nothing is held for a later show.
+            auto xr_end_t = PerfClock::now();
             xr::EndFrame(bi);
+            xr_end += PerfMs(xr_end_t);
             pics_drawn_++;
             CountShown(1);
             continue;
@@ -13761,12 +13790,14 @@ void VulkanBackend::Present(const Surface& front) {
              (unsigned long long)presents_, pictures.size(), Pictures(), held_.size(), upscale_ ? (fsr3_on_ ? "FSR 3.1" : "DLSS") : "no upscaler",
              (unsigned long long)fence_value_, (unsigned long long)trace_main_, (unsigned long long)Completed(),
              trace_images_.c_str());
+    ph_next(3);
     DeliverReports();
     {
         auto perf_swap = PerfClock::now();
         Show();
         g_perf.swap += PerfMs(perf_swap);
     }
+    ph_next(4);
 
     presents_++;
     app::g_heartbeat.fetch_add(1, std::memory_order_relaxed);
@@ -13791,6 +13822,11 @@ void VulkanBackend::Present(const Surface& front) {
     ApplySettings();
     pic_slot_ = Pictures() - 1;  // frame generation by FSR 3 may have changed the count
     light_ = LightAhead();
+    ph_next(5);
+    static uint32_t ph_n = 0;
+    if (xr::Active() && diag::Perf() && ++ph_n % 30 == 0)
+        LOGR("perf: VR present ms: prologue %.2f, sources+submit %.2f, ui %.2f, pictures %.2f (xr end %.2f), show "
+             "%.2f, end %.2f", ph[0], ph[1], ph[2], ph[3], xr_end, ph[4], ph[5]);
 }
 
 // the title held: its last picture again under the overlay, a frame with no draws of its own, blurred a little more as

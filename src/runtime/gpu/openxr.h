@@ -65,9 +65,13 @@ bool AcquireImage(uint32_t& index);
 uint32_t DepthImageIndex();  // the depth swapchain's image taken with the color one
 void EndFrame(uint32_t index);
 
-// the eye picture's size the overlay is laid out on (the game's, not the projection layer's)
+// the picture the frame is composed/laid out at (the game's rendered size, which follows render_percent)
 uint32_t EyeWidth();
 uint32_t EyeHeight();
+void SetEyeSize(uint32_t width, uint32_t height);
+// the output the render scale is asked for (the setting's height at 16:9), not the composed picture's
+uint32_t ContentWidth();
+uint32_t ContentHeight();
 
 void Stop();
 

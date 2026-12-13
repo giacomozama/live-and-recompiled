@@ -194,8 +194,8 @@ Mode Output() {
 namespace {
 // the output an eye's picture has in stereoscopic 3D: half of it across or down where two full pictures share it
 Mode EyeOutput() {
-    // VR theater mode: the XR screen's own eye size, not the window's
-    if (gpu::xr::Active()) return {gpu::xr::EyeWidth(), gpu::xr::EyeHeight()};
+    // VR theater mode: the output the render scale is asked for, not the window's (the composed picture follows it)
+    if (gpu::xr::Active()) return {gpu::xr::ContentWidth(), gpu::xr::ContentHeight()};
     Mode m = Output();
     const gpu::stereo::Output o = gpu::stereo::Wanted();
     m.width = uint32_t(float(m.width) * gpu::stereo::EyeShareX(o));

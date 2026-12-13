@@ -74,7 +74,8 @@ XrSwapchain g_color = XR_NULL_HANDLE;
 XrSwapchain g_depth = XR_NULL_HANDLE;
 std::vector<XrSwapchainImageVulkanKHR> g_color_images, g_depth_images;
 uint32_t g_render_w = 0, g_render_h = 0;  // the projection layer's eye image
-uint32_t g_eye_w = 0, g_eye_h = 0;        // the game's eye picture
+uint32_t g_eye_w = 0, g_eye_h = 0;        // the picture the frame is composed/laid out at
+uint32_t g_content_w = 0, g_content_h = 0;  // the output the render scale is asked for
 int g_color_format = 0, g_depth_format = 0;
 bool g_have_depth = false;
 
@@ -268,6 +269,9 @@ bool Active() { return g_active && g_color != XR_NULL_HANDLE; }
 bool Projection() { return g_have_depth; }
 uint32_t EyeWidth() { return g_eye_w; }
 uint32_t EyeHeight() { return g_eye_h; }
+void SetEyeSize(uint32_t width, uint32_t height) { g_eye_w = width; g_eye_h = height; }
+uint32_t ContentWidth() { return g_content_w; }
+uint32_t ContentHeight() { return g_content_h; }
 uint32_t ImageCount() { return uint32_t(g_color_images.size()); }
 
 bool CreateVulkanInstance(void* getInstanceProcAddr, const void* createInfo, void** instance) {
@@ -473,8 +477,10 @@ bool RecommendedEyeSize(uint32_t& width, uint32_t& height) {
 bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& madeWidth, uint32_t& madeHeight,
                      int& colorFormat, int& depthFormat, uint32_t& imageCount) {
     if (!g_active) return false;
-    g_eye_w = contentWidth ? contentWidth : 1920;
-    g_eye_h = contentHeight ? contentHeight : 1080;
+    g_content_w = contentWidth ? contentWidth : 1920;
+    g_content_h = contentHeight ? contentHeight : 1080;
+    g_eye_w = g_content_w;
+    g_eye_h = g_content_h;
     uint32_t w = 0, h = 0;
     if (!RecommendedEyeSize(w, h)) w = g_eye_w, h = g_eye_h;
     g_render_w = std::clamp<uint32_t>(w, 256, 4096);
@@ -699,7 +705,7 @@ void Stop() {
     g_active = g_running = g_instance_ready = false;
     g_enabled = false;
     g_view_count = 0;
-    g_render_w = g_render_h = g_eye_w = g_eye_h = 0;
+    g_render_w = g_render_h = g_eye_w = g_eye_h = g_content_w = g_content_h = 0;
     g_color_format = g_depth_format = 0;
     g_have_depth = false;
     if (g_lib) dlclose(g_lib);
@@ -719,6 +725,9 @@ bool Active() { return false; }
 bool Projection() { return false; }
 uint32_t EyeWidth() { return 0; }
 uint32_t EyeHeight() { return 0; }
+void SetEyeSize(uint32_t, uint32_t) {}
+uint32_t ContentWidth() { return 0; }
+uint32_t ContentHeight() { return 0; }
 uint32_t ImageCount() { return 0; }
 bool CreateVulkanInstance(void*, const void*, void**) { return false; }
 bool CreateVulkanDevice(void*, void*, const void*, void**) { return false; }
