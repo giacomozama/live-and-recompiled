@@ -1729,8 +1729,8 @@ private:
     void XrCompose(uint32_t slot, Image* left, Image* right, Image* mask, Image* right_mask, bool fsr = true);
     // XBE_EYE_DUMP=n: the first n of a pair (tag: left, right) to xrdump/, to see whether they are a stereo pair
     void DumpPair(Image* left, Image* right, const char* tag);
-    void XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth, Image* picture, const xr::EyeView& view,
-                      float u0 = 0.0f, float u1 = 1.0f);
+    void XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color, Image* depth, Image* picture,
+                      const xr::EyeView& view, float u0 = 0.0f, float u1 = 1.0f);
     struct XrPresenter {
         std::thread thread;
         std::mutex lock;
@@ -12599,7 +12599,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
         Image* picture = eye && job.right ? job.right : job.left;
         if (!picture) continue;
-        XrDrawScreen(cmd, *xr_color_[eye][bi], depth, picture, views[eye]);
+        XrDrawScreen(cmd, uint32_t(eye), *xr_color_[eye][bi], depth, picture, views[eye]);
     }
     vkEndCommandBuffer(cmd);
     const auto after_record = now();
@@ -12777,7 +12777,7 @@ void VulkanBackend::XrCompose(uint32_t slot, Image* left, Image* right, Image* m
 
 // the presenter's own pass, the eye's picture on the screen: the same as DrawScreen, on its command buffer and with its
 // pipeline and constants (the frame's thread is recording its own). The screen's shape is the picture's.
-void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth, Image* picture,
+void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color, Image* depth, Image* picture,
                                  const xr::EyeView& view, float u0, float u1) {
     if (!picture || !picture->view) return;
     auto to_layout = [cmd](Image& im, VkImageLayout want) {
@@ -12859,8 +12859,9 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth
     const float zero[4] = {};
     vkCmdSetBlendConstants(cmd, zero);
     vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
-    std::memcpy(xr_presenter_.cb->map, cb, sizeof(cb));
-    VkDescriptorBufferInfo cbi{xr_presenter_.cb->buf, 0, kPassCbBytes};
+    const uint64_t at = uint64_t(eye) * kPassCbBytes;
+    std::memcpy(xr_presenter_.cb->map + at, cb, sizeof(cb));
+    VkDescriptorBufferInfo cbi{xr_presenter_.cb->buf, at, kPassCbBytes};
     VkDescriptorImageInfo ii[kBindViews] = {};
     VkDescriptorImageInfo si[kBindViews] = {};
     VkWriteDescriptorSet w[kBindings] = {};
@@ -12907,7 +12908,9 @@ bool VulkanBackend::StartXrPresenter() {
     ai.commandBufferCount = 1;
     ok = ok && vkAllocateCommandBuffers(dev_, &ai, &p.cmd) == VK_SUCCESS;
     ok = ok && vkCreateFence(dev_, &fi, nullptr, &p.fence) == VK_SUCCESS;
-    p.cb = ok ? NewBuffer(kPassCbBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false) : nullptr;
+    // an eye's constants each: both eyes are recorded into one command buffer, and a single slot's would be the
+    // second eye's by the time the GPU ran the first's draw
+    p.cb = ok ? NewBuffer(2 * kPassCbBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false) : nullptr;
     p.pso = ok ? EnsureXrScreenPipeline(swap_fmt_, xr_depth_fmt_) : VK_NULL_HANDLE;
     p.pso_flat = ok ? EnsureXrScreenPipeline(swap_fmt_, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     if (!ok || !p.cb || !p.pso || !p.pso_flat) {
