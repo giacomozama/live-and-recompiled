@@ -8,6 +8,8 @@
 // a color image and, with XR_KHR_composition_layer_depth, a depth image; the runtime reprojects and motion smooths it.
 #include "gpu/openxr.h"
 
+#include "core/diag.h"
+
 #if defined(__linux__) && defined(XBE_OPENXR)
 
 #include <algorithm>
@@ -654,7 +656,9 @@ void EndFrame(uint32_t) {
         views[eye].subImage.imageRect.offset = {0, 0};
         views[eye].subImage.imageRect.extent = {int32_t(g_render_w), int32_t(g_render_h)};
         views[eye].subImage.imageArrayIndex = uint32_t(eye);
-        views[eye].next = g_have_depth ? &depth[eye] : nullptr;
+        // XBE_XR_NO_DEPTH=1: no depth layer, to tell a compositor's reprojection from the picture's own 3D
+        static const bool want_depth = !(diag::Env("XBE_XR_NO_DEPTH") && *diag::Env("XBE_XR_NO_DEPTH") == '1');
+        views[eye].next = g_have_depth && want_depth ? &depth[eye] : nullptr;
         if (g_have_depth) {
             depth[eye].subImage.swapchain = g_depth;
             depth[eye].subImage.imageRect = views[eye].subImage.imageRect;

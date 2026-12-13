@@ -12644,9 +12644,16 @@ void VulkanBackend::XrPresent(XrJob& job) {
             ahead = xr_presenter_.jobs.size();
         }
         const double n = double(shown);
+        // the two eyes' poses, in degrees: a parallax far past the eyes' 6.3 cm on a 3.2 m screen doubles the picture
+        constexpr double kDeg = 57.2957795;
         LOGR("openxr: VR pictures %.1f a second (the display's frame %.2f ms, %zu ahead): wait %.2f, acquire %.2f, "
-             "record %.2f, end %.2f, fence %.2f ms", n / s, xr::FramePeriodMs(), ahead, ph[0] / n, ph[1] / n,
-             ph[2] / n, ph[3] / n, ph[4] / n);
+             "record %.2f, end %.2f, fence %.2f ms | eye L p %.3f %.3f %.3f fov %.1f %.1f %.1f %.1f R p %.3f %.3f %.3f "
+             "fov %.1f %.1f %.1f %.1f%s", n / s, xr::FramePeriodMs(), ahead, ph[0] / n, ph[1] / n, ph[2] / n,
+             ph[3] / n, ph[4] / n, views[0].position[0], views[0].position[1], views[0].position[2],
+             views[0].angleLeft * kDeg, views[0].angleRight * kDeg, views[0].angleUp * kDeg, views[0].angleDown * kDeg,
+             views[1].position[0], views[1].position[1], views[1].position[2], views[1].angleLeft * kDeg,
+             views[1].angleRight * kDeg, views[1].angleUp * kDeg, views[1].angleDown * kDeg,
+             job.right ? "" : " | right eye the left's");
         for (double& v : ph) v = 0.0;
         shown = 0;
         window = now();
