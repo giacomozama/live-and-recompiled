@@ -23,9 +23,11 @@ bool Active();
 
 // The XR instance and system, before the Vulkan instance. False when the runtime can't (the mode is then off).
 bool StartInstance();
-// the Vulkan instance and device extensions the runtime asks for, into the backend's lists
-void AppendInstanceExtensions(std::vector<const char*>& exts);
-void AppendDeviceExtensions(std::vector<const char*>& exts);
+// The Vulkan instance and device through the runtime (XR_KHR_vulkan_enable2): it adds the extensions and features it
+// needs to the backend's own. getInstanceProcAddr is the Vulkan loader's, as the runtime calls it to make them.
+// createInfo is a VkInstanceCreateInfo or VkDeviceCreateInfo; *instance/*device takes the handle made.
+bool CreateVulkanInstance(void* getInstanceProcAddr, const void* createInfo, void** instance);
+bool CreateVulkanDevice(void* getInstanceProcAddr, void* physicalDevice, const void* createInfo, void** device);
 // after the Vulkan instance: the GPU the runtime wants (null when not wanted)
 void* RuntimeDevice(void* vkInstance);
 // after the Vulkan device: the session and its local reference space

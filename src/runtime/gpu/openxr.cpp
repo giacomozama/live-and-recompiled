@@ -43,10 +43,10 @@ PFN_xrGetInstanceProcAddr g_getInstanceProcAddr = nullptr;
 PFN_xrCreateInstance g_createInstance = nullptr;
 PFN_xrEnumerateInstanceExtensionProperties g_enumerateInstanceExtensionProperties = nullptr;
 PFN_xrGetSystem g_getSystem = nullptr;
-PFN_xrGetVulkanGraphicsRequirementsKHR g_getVulkanGraphicsRequirementsKHR = nullptr;
-PFN_xrGetVulkanInstanceExtensionsKHR g_getVulkanInstanceExtensionsKHR = nullptr;
-PFN_xrGetVulkanDeviceExtensionsKHR g_getVulkanDeviceExtensionsKHR = nullptr;
-PFN_xrGetVulkanGraphicsDeviceKHR g_getVulkanGraphicsDeviceKHR = nullptr;
+PFN_xrGetVulkanGraphicsRequirements2KHR g_getVulkanGraphicsRequirements2KHR = nullptr;
+PFN_xrCreateVulkanInstanceKHR g_createVulkanInstanceKHR = nullptr;
+PFN_xrGetVulkanGraphicsDevice2KHR g_getVulkanGraphicsDevice2KHR = nullptr;
+PFN_xrCreateVulkanDeviceKHR g_createVulkanDeviceKHR = nullptr;
 PFN_xrCreateSession g_createSession = nullptr;
 PFN_xrDestroySession g_destroySession = nullptr;
 PFN_xrCreateReferenceSpace g_createReferenceSpace = nullptr;
@@ -73,9 +73,6 @@ XrSpace g_space = XR_NULL_HANDLE;
 XrSwapchain g_swapchain = XR_NULL_HANDLE;
 uint32_t g_swap_w = 0, g_swap_h = 0;
 std::vector<XrSwapchainImageVulkanKHR> g_images;
-
-std::vector<std::string> g_instance_ext_storage, g_device_ext_storage;
-std::vector<const char*> g_instance_exts, g_device_exts;
 
 bool g_enabled = false;       // --vr, until the runtime says it can't
 bool g_instance_ready = false;
@@ -116,10 +113,10 @@ bool LoadLoader() {
 
 bool LoadInstanceFns() {
     return Load(g_instance, "xrGetSystem", g_getSystem) &&
-           Load(g_instance, "xrGetVulkanGraphicsRequirementsKHR", g_getVulkanGraphicsRequirementsKHR) &&
-           Load(g_instance, "xrGetVulkanInstanceExtensionsKHR", g_getVulkanInstanceExtensionsKHR) &&
-           Load(g_instance, "xrGetVulkanDeviceExtensionsKHR", g_getVulkanDeviceExtensionsKHR) &&
-           Load(g_instance, "xrGetVulkanGraphicsDeviceKHR", g_getVulkanGraphicsDeviceKHR) &&
+           Load(g_instance, "xrGetVulkanGraphicsRequirements2KHR", g_getVulkanGraphicsRequirements2KHR) &&
+           Load(g_instance, "xrCreateVulkanInstanceKHR", g_createVulkanInstanceKHR) &&
+           Load(g_instance, "xrGetVulkanGraphicsDevice2KHR", g_getVulkanGraphicsDevice2KHR) &&
+           Load(g_instance, "xrCreateVulkanDeviceKHR", g_createVulkanDeviceKHR) &&
            Load(g_instance, "xrCreateSession", g_createSession) &&
            Load(g_instance, "xrDestroySession", g_destroySession) &&
            Load(g_instance, "xrCreateReferenceSpace", g_createReferenceSpace) &&
@@ -135,27 +132,6 @@ bool LoadInstanceFns() {
            Load(g_instance, "xrEndSession", g_endSession) && Load(g_instance, "xrWaitFrame", g_waitFrame) &&
            Load(g_instance, "xrBeginFrame", g_beginFrame) && Load(g_instance, "xrEndFrame", g_endFrame) &&
            Load(g_instance, "xrDestroyInstance", g_destroyInstance);
-}
-
-// a space separated extension list the runtime asks the Vulkan instance or device for
-bool VulkanExtensionList(PFN_xrGetVulkanInstanceExtensionsKHR fn, std::vector<std::string>& storage,
-                         std::vector<const char*>& list) {
-    uint32_t n = 0;
-    if (fn(g_instance, g_system, 0, &n, nullptr) != XR_SUCCESS || !n) return true;  // none
-    std::string text(n, '\0');
-    if (fn(g_instance, g_system, n, &n, text.data()) != XR_SUCCESS) return false;
-    storage.clear();
-    size_t at = 0;
-    while (at < text.size()) {
-        while (at < text.size() && text[at] == ' ') at++;
-        size_t end = at;
-        while (end < text.size() && text[end] != ' ' && text[end] != '\0') end++;
-        if (end > at) storage.emplace_back(text.substr(at, end - at));
-        at = end;
-    }
-    list.clear();
-    for (const std::string& s : storage) list.push_back(s.c_str());
-    return true;
 }
 
 void PollEvents() {
@@ -214,20 +190,54 @@ bool Active() { return g_active && g_swapchain != XR_NULL_HANDLE; }
 uint32_t EyeWidth() { return g_swap_w / 2; }
 uint32_t EyeHeight() { return g_swap_h; }
 
-void AppendInstanceExtensions(std::vector<const char*>& exts) {
-    if (!g_instance_ready) return;
-    exts.insert(exts.end(), g_instance_exts.begin(), g_instance_exts.end());
+bool CreateVulkanInstance(void* getInstanceProcAddr, const void* createInfo, void** instance) {
+    if (!g_instance_ready || !g_createVulkanInstanceKHR) return false;
+    XrVulkanInstanceCreateInfoKHR xci{XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
+    xci.systemId = g_system;
+    xci.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
+    xci.vulkanCreateInfo = static_cast<const VkInstanceCreateInfo*>(createInfo);
+    VkInstance vkInstance = VK_NULL_HANDLE;
+    VkResult vkResult = VK_SUCCESS;
+    LOGR("openxr: making the Vulkan instance through the runtime");
+    XrResult r = g_createVulkanInstanceKHR(g_instance, &xci, &vkInstance, &vkResult);
+    LOGR("openxr: Vulkan instance %p (%d, %d)", reinterpret_cast<void*>(vkInstance), int(r), int(vkResult));
+    if (r != XR_SUCCESS || vkResult != VK_SUCCESS) {
+        LOGE("openxr: no Vulkan instance (%d, %d)", int(r), int(vkResult));
+        return false;
+    }
+    *instance = vkInstance;
+    return true;
 }
 
-void AppendDeviceExtensions(std::vector<const char*>& exts) {
-    if (!g_instance_ready) return;
-    exts.insert(exts.end(), g_device_exts.begin(), g_device_exts.end());
+bool CreateVulkanDevice(void* getInstanceProcAddr, void* physicalDevice, const void* createInfo, void** device) {
+    if (!g_instance_ready || !g_createVulkanDeviceKHR) return false;
+    XrVulkanDeviceCreateInfoKHR xci{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
+    xci.systemId = g_system;
+    xci.pfnGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
+    xci.vulkanPhysicalDevice = static_cast<VkPhysicalDevice>(physicalDevice);
+    xci.vulkanCreateInfo = static_cast<const VkDeviceCreateInfo*>(createInfo);
+    VkDevice vkDevice = VK_NULL_HANDLE;
+    VkResult vkResult = VK_SUCCESS;
+    LOGR("openxr: making the Vulkan device through the runtime");
+    XrResult r = g_createVulkanDeviceKHR(g_instance, &xci, &vkDevice, &vkResult);
+    LOGR("openxr: Vulkan device %p (%d, %d)", reinterpret_cast<void*>(vkDevice), int(r), int(vkResult));
+    if (r != XR_SUCCESS || vkResult != VK_SUCCESS) {
+        LOGE("openxr: no Vulkan device (%d, %d)", int(r), int(vkResult));
+        return false;
+    }
+    *device = vkDevice;
+    return true;
 }
 
 void* RuntimeDevice(void* vkInstance) {
-    if (!g_instance_ready || !g_getVulkanGraphicsDeviceKHR) return nullptr;
+    if (!g_instance_ready || !g_getVulkanGraphicsDevice2KHR) return nullptr;
+    XrVulkanGraphicsDeviceGetInfoKHR info{XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR};
+    info.systemId = g_system;
+    info.vulkanInstance = static_cast<VkInstance>(vkInstance);
     VkPhysicalDevice physical = VK_NULL_HANDLE;
-    XrResult r = g_getVulkanGraphicsDeviceKHR(g_instance, g_system, static_cast<VkInstance>(vkInstance), &physical);
+    LOGR("openxr: asking for the runtime's GPU");
+    XrResult r = g_getVulkanGraphicsDevice2KHR(g_instance, &info, &physical);
+    LOGR("openxr: GPU %p (%d)", reinterpret_cast<void*>(physical), int(r));
     if (r != XR_SUCCESS || physical == VK_NULL_HANDLE) {
         LOGE("openxr: no Vulkan device for the runtime (%d): VR theater mode is off", int(r));
         return nullptr;
@@ -275,16 +285,16 @@ bool StartInstance() {
     }
     bool vulkan = false;
     for (uint32_t i = 0; i < n; i++)
-        if (!std::strcmp(props[i].extensionName, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME)) vulkan = true;
+        if (!std::strcmp(props[i].extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) vulkan = true;
     if (!vulkan) {
-        LOGE("openxr: the runtime has no %s: VR theater mode is off", XR_KHR_VULKAN_ENABLE_EXTENSION_NAME);
+        LOGE("openxr: the runtime has no %s: VR theater mode is off", XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
         g_enabled = false;
         return false;
     }
     XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(create.applicationInfo.applicationName, "Conker", XR_MAX_APPLICATION_NAME_SIZE - 1);
     create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
-    const char* extensions[] = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
+    const char* extensions[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
     create.enabledExtensionCount = 1;
     create.enabledExtensionNames = extensions;
     r = g_createInstance(&create, &g_instance);
@@ -294,12 +304,14 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
+    LOGR("openxr: instance made");
     if (!LoadInstanceFns()) {
         LOGE("openxr: the runtime lacks a function the mode needs: off");
         Stop();
         g_enabled = false;
         return false;
     }
+    LOGR("openxr: instance functions loaded");
     XrSystemGetInfo system{XR_TYPE_SYSTEM_GET_INFO};
     system.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     r = g_getSystem(g_instance, &system, &g_system);
@@ -309,24 +321,19 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
+    LOGR("openxr: system %llu", (unsigned long long)g_system);
     XrGraphicsRequirementsVulkanKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
-    r = g_getVulkanGraphicsRequirementsKHR(g_instance, g_system, &requirements);
+    r = g_getVulkanGraphicsRequirements2KHR(g_instance, g_system, &requirements);
     if (r != XR_SUCCESS) {
         LOGE("openxr: the runtime has no Vulkan requirements (%d): off", int(r));
         Stop();
         g_enabled = false;
         return false;
     }
-    if (!VulkanExtensionList(g_getVulkanInstanceExtensionsKHR, g_instance_ext_storage, g_instance_exts) ||
-        !VulkanExtensionList(g_getVulkanDeviceExtensionsKHR, g_device_ext_storage, g_device_exts)) {
-        LOGE("openxr: the runtime's Vulkan extensions can't be read: off");
-        Stop();
-        g_enabled = false;
-        return false;
-    }
+    LOGR("openxr: Vulkan %u.%u to %u.%u wanted", XR_VERSION_MAJOR(requirements.minApiVersionSupported),
+         XR_VERSION_MINOR(requirements.minApiVersionSupported), XR_VERSION_MAJOR(requirements.maxApiVersionSupported),
+         XR_VERSION_MINOR(requirements.maxApiVersionSupported));
     g_instance_ready = true;
-    LOGR("openxr: runtime %s, %zu instance and %zu device Vulkan extensions", "", g_instance_exts.size(),
-         g_device_exts.size());
     return true;
 }
 
@@ -341,7 +348,9 @@ bool StartSession(void* vkInstance, void* vkPhysicalDevice, void* vkDevice, uint
     XrSessionCreateInfo create{XR_TYPE_SESSION_CREATE_INFO};
     create.next = &binding;
     create.systemId = g_system;
+    LOGR("openxr: making the session");
     XrResult r = g_createSession(g_instance, &create, &g_session);
+    LOGR("openxr: session made (%d)", int(r));
     if (r != XR_SUCCESS) {
         LOGE("openxr: no session (%d): VR theater mode is off", int(r));
         Stop();
@@ -393,7 +402,9 @@ bool CreateSwapchain(uint32_t width, uint32_t height, uint32_t& madeWidth, uint3
     create.arraySize = 1;
     create.mipCount = 1;
     XrSwapchain swapchain = XR_NULL_HANDLE;
+    LOGR("openxr: making the screen swapchain %ux%u, format %lld", width, height, (long long)want);
     XrResult r = g_createSwapchain(g_session, &create, &swapchain);
+    LOGR("openxr: screen swapchain made (%d)", int(r));
     if (r != XR_SUCCESS) {
         LOGE("openxr: no screen swapchain %ux%u (%d)", width, height, int(r));
         return false;
@@ -518,6 +529,12 @@ void EndFrame(uint32_t) {
     end.layers = layers;
     XrResult r = g_endFrame(g_session, &end);
     if (r != XR_SUCCESS) LOG_FIRST(8, "openxr: xrEndFrame failed (%d)", int(r));
+    static bool logged = false;
+    if (r == XR_SUCCESS && !logged) {
+        logged = true;
+        LOGR("openxr: first screen submitted, quads %.2f x %.2f m at %.2f m", kScreenWidth, kScreenWidth / eye_aspect,
+             kScreenDistance);
+    }
     g_frame_begun = false;
 }
 
@@ -552,8 +569,8 @@ bool Wanted() { return false; }
 bool Active() { return false; }
 uint32_t EyeWidth() { return 0; }
 uint32_t EyeHeight() { return 0; }
-void AppendInstanceExtensions(std::vector<const char*>&) {}
-void AppendDeviceExtensions(std::vector<const char*>&) {}
+bool CreateVulkanInstance(void*, const void*, void**) { return false; }
+bool CreateVulkanDevice(void*, void*, const void*, void**) { return false; }
 void* RuntimeDevice(void*) { return nullptr; }
 bool StartInstance() { return false; }
 bool StartSession(void*, void*, void*, uint32_t, uint32_t) { return false; }

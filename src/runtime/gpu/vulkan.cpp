@@ -2738,10 +2738,9 @@ bool VulkanBackend::CreateInstance() {
     inst_api_ = loader >= VK_API_VERSION_1_3   ? VK_API_VERSION_1_3
                 : loader >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2
                                                : VK_API_VERSION_1_1;
-    // VR theater mode: the XR instance before the Vulkan one, its instance extensions added below
+    // VR theater mode: the XR instance before the Vulkan one; enable2 makes the Vulkan instance through the runtime
     if (xr::Wanted() && !xr::StartInstance()) xr::Stop();
     std::vector<const char*> exts = app::VulkanExtensions();  // the SDL window's surface ones
-    xr::AppendInstanceExtensions(exts);
     bool messages = false;  // VK_EXT_debug_utils listed by the loader
     {
         // the HDR color spaces a surface may list (CreateSwapChain), where the loader has them
@@ -2770,14 +2769,25 @@ bool VulkanBackend::CreateInstance() {
     ci.ppEnabledExtensionNames = exts.data();
     ci.enabledLayerCount = debug ? 1 : 0;
     ci.ppEnabledLayerNames = &validation;
-    VkResult r = vkCreateInstance(&ci, nullptr, &inst_);
+    // VR theater mode's instance comes from the runtime (XR_KHR_vulkan_enable2 adds its extensions); without it, the
+    // app's own, as ever
+    auto makeInstance = [&]() -> VkResult {
+        if (xr::Wanted()) {
+            if (xr::CreateVulkanInstance(reinterpret_cast<void*>(vkGetInstanceProcAddr), &ci,
+                                         reinterpret_cast<void**>(&inst_)))
+                return VK_SUCCESS;
+            xr::Stop();
+        }
+        return vkCreateInstance(&ci, nullptr, &inst_);
+    };
+    VkResult r = makeInstance();
     if (r != VK_SUCCESS && debug) {
         LOGW("vulkan: no validation layer (%d), going on without it", int(r));
         debug = false;
         if (!messages) exts.pop_back();
         ci.enabledExtensionCount = uint32_t(exts.size());
         ci.enabledLayerCount = 0;
-        r = vkCreateInstance(&ci, nullptr, &inst_);
+        r = makeInstance();
     }
     if (r != VK_SUCCESS) {
         LOGE("vulkan: no instance (%d)", int(r));
@@ -3085,7 +3095,6 @@ bool VulkanBackend::CreateDevice() {
     f.features.tessellationShader = tess_;
     f.features.occlusionQueryPrecise = precise_;
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
-    xr::AppendDeviceExtensions(exts);  // the OpenXR runtime's, when VR theater mode is on
     // a portability implementation (MoltenVK) must be told the application knows it is one
     if (portability_) exts.push_back("VK_KHR_portability_subset");
     // a pipeline's own shading rate (ProgramShading::coarse): 1.2 for the render pass 2 it needs, without the extension
@@ -3174,9 +3183,18 @@ bool VulkanBackend::CreateDevice() {
     ci.pQueueCreateInfos = qis;
     ci.enabledExtensionCount = uint32_t(exts.size());
     ci.ppEnabledExtensionNames = exts.data();
-    if (VkResult r = vkCreateDevice(phys_, &ci, nullptr, &dev_); r != VK_SUCCESS) {
-        LOGE("vulkan: no device (%d)", int(r));
-        return false;
+    // VR theater mode's device comes from the runtime too (enable2 adds its extensions and features); when it can't,
+    // the monitor's own device is made as ever
+    if (xr::Wanted() && !xr::CreateVulkanDevice(reinterpret_cast<void*>(vkGetInstanceProcAddr), phys_, &ci,
+                                                reinterpret_cast<void**>(&dev_))) {
+        LOGE("vulkan: the OpenXR runtime made no Vulkan device, VR theater mode is off");
+        xr::Stop();
+    }
+    if (!dev_) {
+        if (VkResult r = vkCreateDevice(phys_, &ci, nullptr, &dev_); r != VK_SUCCESS) {
+            LOGE("vulkan: no device (%d)", int(r));
+            return false;
+        }
     }
     volkLoadDevice(dev_);
     if (!core13_) {
