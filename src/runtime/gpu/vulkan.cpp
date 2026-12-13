@@ -12541,13 +12541,27 @@ void VulkanBackend::XrPresent(XrJob& job) {
     static auto window = Clock::now();
     const auto t0 = now();
     uint32_t bi = 0;
-    // the frame the runtime paces: xrWaitFrame, the image's acquire (waiting for the compositor's), the views
-    if (!xr::BeginFrame()) return;
+    // the frame the runtime paces: xrWaitFrame, the image's acquire (waiting for the compositor's), the views.
+    // SteamVR submits to the app's own VkQueue from inside these calls (a core dump has vrclient.so in vkQueueSubmit
+    // under xrWaitFrame), so every frame call is serialized with the frame thread's submissions: one VkQueue, one
+    // thread at a time. Without that the driver crashed under the two at once
+    bool began = false;
+    {
+        std::lock_guard lock(queue_lock_);
+        began = xr::BeginFrame();
+    }
+    if (!began) return;
     const auto after_wait = now();
-    if (!xr::AcquireImage(bi)) return;  // the frame ended with no image (shouldRender false, or none made free)
+    bool acquired = false;
+    {
+        std::lock_guard lock(queue_lock_);
+        acquired = xr::AcquireImage(bi);
+    }
+    if (!acquired) return;  // the frame ended with no image (shouldRender false, or none made free)
     const auto after_acquire = now();
     xr::EyeView views[2];
     if (!xr::EyeViews(views, 2)) {
+        std::lock_guard lock(queue_lock_);
         xr::EndFrame(bi);
         return;
     }
@@ -12563,7 +12577,8 @@ void VulkanBackend::XrPresent(XrJob& job) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
-        LOG_FIRST(8, "openxr: the VR picture's commands could not begin; the image as it came is shown");
+        LOGE("openxr: the VR picture's commands could not begin; the image as it came is shown");
+        std::lock_guard lock(queue_lock_);
         xr::EndFrame(bi);
         return;
     }
@@ -12593,11 +12608,14 @@ void VulkanBackend::XrPresent(XrJob& job) {
         std::lock_guard lock(queue_lock_);
         submitted = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence) == VK_SUCCESS;
     }
-    if (!submitted) LOG_FIRST(8, "vulkan: the VR screen's submit failed; the image as it came is shown");
+    if (!submitted) LOGE("vulkan: the VR screen's submit failed; the image as it came is shown");
     // handed over as soon as its commands are in, not once the GPU is done: the runtime's lead time is what the
     // compositor has to distort and encode it in, and at 120 Hz that is 8.3 ms (the image is sampled at its display
     // time, ms later, as the frame's own did before the presenter)
-    xr::EndFrame(bi);
+    {
+        std::lock_guard lock(queue_lock_);
+        xr::EndFrame(bi);
+    }
     const auto after_end = now();
     if (!submitted) {
         vkResetFences(dev_, 1, &xr_presenter_.fence);  // nothing will signal it: waiting would hang the thread
