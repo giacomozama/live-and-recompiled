@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "gpu/state.h"
+#include "gpu/stereo.h"
 
 namespace gpu {
 
@@ -78,6 +79,13 @@ public:
     virtual bool Light() const { return false; }
     virtual void Between(const Surface& /*front*/, uint32_t /*i*/) {}
     virtual void Replaying(bool /*on*/) {}
+    // stereoscopic 3D (gpu/stereo.h): Stereo, asked as a frame starts, is the cameras it is drawn with (on false: one
+    // picture, as ever). The frame and its pictures drawn again are then the left eye's, and each picture is drawn once
+    // more for the right: Eye says whose the draws to come are (0 left, 1 right, 0 again after), and BetweenRight
+    // takes the right eye's picture from the front buffer, slot numbered as Keep (Pictures() - 1) and Between (i - 1) do
+    virtual stereo::Cameras Stereo() { return {}; }
+    virtual void Eye(int /*eye*/) {}
+    virtual void BetweenRight(const Surface& /*front*/, uint32_t /*slot*/) {}
     // drawing again: Skips, the next Draw is one a run drawn again took with it, so blending it is wasted; Pass, a draw
     // left out of the picture, counted all the same so the draws after it keep the places the frame gave them
     virtual bool Skips() const { return false; }
@@ -176,8 +184,9 @@ std::string RendererName();
 // the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK; Android: no
 // GPU for Vulkan)
 void ForceRenderer(const std::string& name);
-// the same backend driven from a thread of its own: calls return once recorded
-std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
+// the same backend, initialised for the title's width x height, driven from a thread of its own: calls return once
+// recorded
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, uint32_t width, uint32_t height);
 
 // perf diagnostic: the title's thread recording for the render thread, and waiting on it
 // how much of the picture reaches the window, 0 black to 1 whole: a load fades through black (d3d8.cpp

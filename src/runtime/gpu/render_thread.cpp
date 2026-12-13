@@ -215,7 +215,15 @@ public:
         if (!done_cv_.wait_for(lock, std::chrono::milliseconds(500), [&] { return exited_; })) (void)inner_.release();
     }
 
-    bool Init(uint32_t width, uint32_t height) override { return inner_->Init(width, height); }
+    bool Init(uint32_t width, uint32_t height) override {
+        SetFrameSize(width, height);
+        return inner_->Init(width, height);
+    }
+    // the title's back buffer size, for stereo::ToEye: before anything is drawn
+    void SetFrameSize(uint32_t width, uint32_t height) {
+        frame_w_ = width;
+        frame_h_ = height;
+    }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         auto t = PerfClock::now();
@@ -680,7 +688,7 @@ private:
 
     // the commands of b before its Present (all of them without one) to the recorder; false when it takes none
     bool PostRecord(const Batch* b) {
-        if (!keeping_ || !RecordAside() || interp::Tracing()) return false;
+        if (!matching_ || !RecordAside() || interp::Tracing()) return false;
         size_t end = 0;
         while (end < b->cmds.size() && b->cmds[end].op != Op::Present) end++;
         if (!end) return false;
@@ -826,15 +834,18 @@ private:
     }
 
     // a frame starts: kept for drawing again, from the state it starts with; frame generation draws it again between
-    // frames when it is on, and the motion passes draw it again for the motion vectors
+    // frames when it is on, the motion passes draw it again for the motion vectors, and stereoscopic 3D for the other
+    // eye, which needs nothing matched to the frame before
     void BeginFrame() {
         // a backend that writes the motion as it draws (MotionInDraw) has its draws recorded all the same, for the frame
         // after to find them by their tags (interp::Previous)
         in_draw_motion_ = inner_->MotionInDraw();
-        keeping_ = app::Get().frame_generation > 1 || in_draw_motion_;
+        stereo_ = inner_->Stereo();
+        matching_ = app::Get().frame_generation > 1 || in_draw_motion_;
+        keeping_ = matching_ || stereo_.on;
         holding_ = keeping_ || g_freeze.load();  // a frame frozen on is kept whole
         frame_start_ = state_;
-        if (keeping_) {
+        if (matching_) {
             // the recorder starts the frame where the render thread is (idle: the Present waited for it)
             WaitRecord();
             rec_state_ = state_;
@@ -845,10 +856,13 @@ private:
 
     // the frame's commands again, up to its Present in last, with the draws' constants at t from the frame before's;
     // only what draws: clears, copies, state, draws. Plain: the frozen frame (held_frame_, its Present in its last
-    // batch) as it was drawn, nothing blended
-    void Replay(const Batch* last, float t, bool plain = false) {
+    // batch) as it was drawn, nothing blended. eye: whose the picture is in stereoscopic 3D (0 without). t 1: the
+    // frame's own constants, nothing blended either
+    void Replay(const Batch* last, float t, bool plain = false, int eye = 0) {
         State& rs = replay_state_;
         rs = plain ? held_start_ : frame_start_;
+        const bool own = plain || (t >= 1.0f && !matching_) || (t >= 1.0f && eye);
+        interp::Undo eye_undo;
         uint32_t n = 0;
         // what changed between draws, as Execute tells the backend: the blended constants don't count, so a run of
         // draws in one state keeps the backend's fast path as the frame did
@@ -867,10 +881,17 @@ private:
                         // a draw a run drawn again took with it (most of the bloodbath's): nothing to blend, the
                         // backend only counts it
                         interp::g_run_tag = c.tag;  // the HUD's placement reads it (gpu::g_hud_split)
-                        if (plain) {
+                        if (own) {
                             inner_->Changed(changed);
                             changed = false;
+                            if (inner_->Skips()) {
+                                inner_->Draw(rs, c.a, c.b, c.c, c.d ? data : nullptr);
+                                break;
+                            }
+                            ToEye(rs, eye, eye_undo);
+                            if (!plain || eye) inner_->AsDrawn(true);
                             inner_->Draw(rs, c.a, c.b, c.c, c.d ? data : nullptr);
+                            eye_undo.Restore(rs);
                             break;
                         }
                         if (inner_->Skips()) {
@@ -885,8 +906,10 @@ private:
                             if (c.d && interp::Extra(n - 1, interp::Blended::kYes, extra_prim, extra, extra_count)) {
                                 const interp::Blended how = interp::Blend(n - 1, t, rs, undo);
                                 if (how == interp::Blended::kYes || how == interp::Blended::kBorrowed) {
+                                    ToEye(rs, eye, eye_undo);
                                     inner_->Uncounted();
                                     inner_->Draw(rs, extra_prim, c.b, extra_count, extra);
+                                    eye_undo.Restore(rs);
                                     changed = true;
                                 }
                                 undo.Restore(rs);
@@ -906,6 +929,7 @@ private:
                             gen_blended_++;
                         }
                         if (!interp::Hidden(how)) {
+                            ToEye(rs, eye, eye_undo);
                             inner_->Changed(changed);
                             changed = false;
                             // the frame's own draw but for its constants, unless its vertices were moved
@@ -933,6 +957,7 @@ private:
                             inner_->Pass();  // the frame drew it: the backend's count of draws stays the frame's
                         }
                         auto undo_start = perf ? PerfClock::now() : PerfClock::time_point{};
+                        eye_undo.Restore(rs);
                         undo.Restore(rs);  // the draw's own constants and transforms, for the commands after
                         if (perf) gen_undo_ns_ += Ns(undo_start);
                         break;
@@ -945,9 +970,10 @@ private:
                         changed = true;
                         inner_->Copy(c.s1, c.s2, c.a, c.b, c.c);
                         break;
-                    case Op::PausePicture:  // the kept picture back under the pause drawn again; no keeping twice
+                    case Op::PausePicture:  // the kept picture back under the pause drawn again; no keeping twice, but
+                                            // the right eye has one of its own, kept as its picture of the frame is drawn
                         changed = true;
-                        if (!c.a) inner_->PausePicture(false, c.s1, c.b != 0);
+                        if (!c.a || (eye && own)) inner_->PausePicture(c.a != 0, c.s1, c.b != 0);
                         break;
                     default: changed = true; break;
                 }
@@ -1075,12 +1101,37 @@ private:
             refreshed_ = false;
             return;
         }
+        const stereo::Cameras was = std::exchange(stereo_, inner_->Stereo());
         Replay(nullptr, 1.0f, true);
+        if (stereo_.on) {
+            inner_->Keep(held_front_, true);
+            DrawRight(nullptr, held_front_, 1.0f, std::max(inner_->Pictures(), 1u) - 1, true);
+        }
+        stereo_ = was;
         inner_->Present(held_front_);
         changed_ = true;  // the backend's state is the frozen frame's end
         refreshed_ = true;
     }
 
+    // the draw's projection in s moved to the eye's, in stereoscopic 3D; undo puts it back after the draw
+    void ToEye(State& s, int eye, interp::Undo& undo) {
+        if (stereo_.on) stereo::ToEye(s, stereo_, eye, frame_w_, frame_h_, undo);
+    }
+
+    // the frame drawn again at t for the right eye, its picture slot's
+    void DrawRight(const Batch* last, const Surface& front, float t, uint32_t slot, bool held = false) {
+        inner_->Eye(1);
+        inner_->Replaying(true);
+        if (!held) ShadingReplay(true, t);
+        const bool blend = !held && t < 1.0f && matching_;
+        if (blend) interp::BeginPass(t);
+        Replay(last, t, held, 1);
+        if (blend) interp::EndPass(slot);
+        if (!held) ShadingReplay(false);
+        inner_->Replaying(false);
+        inner_->BetweenRight(front, slot);
+        inner_->Eye(0);
+    }
     // a frame's Present: with frame generation, the pictures between the frame before and it drawn first; with motion
     // vectors, each picture's after it is drawn
     void Present(const Batch& b, const Cmd& c) {
@@ -1096,11 +1147,11 @@ private:
         // (Pictures) and end short of the frame's own (t 1)
         float times[Backend::kMostPictures] = {1.0f};
         float step = 1.0f;
-        uint32_t pictures = keeping_ ? std::clamp(inner_->PictureTimes(times, step), 1u, Backend::kMostPictures) : 1;
+        uint32_t pictures = matching_ ? std::clamp(inner_->PictureTimes(times, step), 1u, Backend::kMostPictures) : 1;
         // a frame drawn light shows no picture of its own: one at 1 (its own foreseen wrongly) is drawn again too
         const bool light = inner_->Light() && frame_draws_;
         const bool own = times[pictures - 1] >= 1.0f && !light;
-        const bool gen = (pictures > 1 || !own) && frame_draws_;
+        const bool gen = (pictures > 1 || !own || stereo_.on) && frame_draws_;
         gen_light_ += light;
         // the time of the picture shown before picture i (from 0): the one before in this frame, or the frame before's
         // last, before this frame's start (below 0: the blend, linear, carries the frame's motion back to it). In
@@ -1108,7 +1159,7 @@ private:
         const float last_t = shown_t_;
         auto before = [&](uint32_t i) { return i ? times[i - 1] : last_t - 1.0f; };
         shown_t_ = times[pictures - 1];
-        if (gen && frame_draws_) {
+        if (gen && matching_ && frame_draws_) {
             auto match_start = PerfClock::now();
             interp::Match();
             gen_match_ns_ += Ns(match_start);
@@ -1128,6 +1179,7 @@ private:
             const uint32_t own_slot = std::max(inner_->Pictures(), 1u) - 1;
             if (in_draw_motion_) inner_->MotionScale(own_slot, 1.0f - before(pictures - 1));
             inner_->Keep(c.s1, own);
+            if (stereo_.on && own) DrawRight(&b, c.s1, 1.0f, own_slot);
             const uint32_t again = own ? pictures - 1 : pictures;
             for (uint32_t i = 1; i <= again; i++) {
                 float t = times[i - 1];
@@ -1143,6 +1195,7 @@ private:
                 auto between_start = PerfClock::now();
                 inner_->Between(c.s1, i);
                 gen_between_ns_ += Ns(between_start);
+                if (stereo_.on) DrawRight(&b, c.s1, t, i - 1);
             }
             changed_ = true;
         } else if (in_draw_motion_) {
@@ -1216,7 +1269,7 @@ private:
             case Op::State: Apply(state_, b, c, &changed_); break;
             case Op::Draw:
                 if (keeping_ || interp::Tracing()) {
-                    if (exec_at_ >= rec_end_) {  // not the recorder's: after the Present, or recorded here
+                    if (exec_at_ >= rec_end_ && (matching_ || interp::Tracing())) {  // not the recorder's: after the Present, or recorded here
                         auto t = PerfClock::now();
                         interp::Draw(state_, !changed_, c.tag, c.a, c.b, c.c, c.d ? data : nullptr);
                         gen_match_ns_ += Ns(t);
@@ -1231,7 +1284,9 @@ private:
                     const bool paired = interp::Previous(state_, c.tag, was_, c.c);
                     inner_->DrawWas(paired, was_);
                 }
+                ToEye(state_, 0, live_undo_);
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
+                live_undo_.Restore(state_);
                 break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
             case Op::Copy: inner_->Copy(c.s1, c.s2, c.a, c.b, c.c); break;
@@ -1283,6 +1338,11 @@ private:
     bool keeping_ = false, frame_over_ = false;
     bool in_draw_motion_ = false;  // the backend writes the motion as it draws (Backend::MotionInDraw), from was_
     Before was_;
+    // keeping_ for the frame's draws to be matched to the frame before's (frame generation, in-draw motion)
+    bool matching_ = false;
+    stereo::Cameras stereo_;   // the frame's two cameras (Backend::Stereo), off without stereoscopic 3D
+    interp::Undo live_undo_;   // Execute's draw moved to the left eye
+    uint32_t frame_w_ = 0, frame_h_ = 0;
     // ReplayHud: the Present's batch while the backend presents, and each picture slot's time
     const Batch* hud_last_ = nullptr;
     float hud_t_[Backend::kMostPictures + 1] = {};
@@ -1337,6 +1397,10 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner) { return std::make_unique<Threaded>(std::move(inner)); }
+std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner, uint32_t width, uint32_t height) {
+    auto t = std::make_unique<Threaded>(std::move(inner));
+    t->SetFrameSize(width, height);
+    return t;
+}
 
 }  // namespace gpu

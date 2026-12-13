@@ -113,6 +113,9 @@ void HideDraws(bool on);
 // The draws the title pushes next, until a false, are the game's HUD or menus (tagged hud_span), whatever the HUD split.
 // The commands pushed before are read first. Game thread
 void HudSpan(bool on);
+// The draws the title pushes next, until a false, are its HUD's: at the screen's depth in stereoscopic 3D, models among
+// them too (gpu::stereo::ToEye). The commands pushed before are read first. Game thread
+void FlatDraws(bool on);
 
 // While gpu::g_outlines is on, the draws the title pushes next carry this outline mark (1 green, 2 red, 3 light
 // blue, 0 none): each that tests and writes depth writes it into the stencil's top two bits where it passes, and every
