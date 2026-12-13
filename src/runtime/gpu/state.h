@@ -138,6 +138,9 @@ struct VertexShader {
     // ProgramCopiesTexcoords of program, -1 until UnitTexcoords first asks: a program's walk at every draw was a
     // tenth of a microsecond of the bloodbath's thousands of small draws
     int8_t copies_texcoords = -1;
+    // PositionWSource of program, kPosWUnasked until stereo::ToEye first asks
+    static constexpr int kPosWUnasked = -100;
+    int pos_w = kPosWUnasked;
     // stream layout parsed from the declaration: register -> stream, offset, type
     struct Input {
         int stream = -1;

@@ -4,6 +4,7 @@
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Check_Button.H>
+#include <FL/Fl_Choice.H>
 #include <FL/Fl_Double_Window.H>
 #include <FL/fl_draw.H>
 #include <FL/Fl_Input.H>
@@ -66,6 +67,8 @@ struct Window {
     Fl_Check_Button* keep = nullptr;
     Fl_Check_Button* debug = nullptr;
     Fl_Check_Button* shortcut = nullptr;
+    Fl_Choice* stereo = nullptr;
+    Fl_Button* play = nullptr;  // the game that is there already, beside Update or Repair
     Fl_Button* install = nullptr;
     Fl_Button* close = nullptr;
     Fl_Progress* bar = nullptr;
@@ -105,6 +108,21 @@ void OutlineRounded(int x, int y, int w, int h, int, Fl_Color c) {
 }
 
 const int kRadius = 6;
+
+// a list to pick from, flat like the rest: FLTK's own draws its scheme's raised box whatever box it is given
+class FlatChoice : public Fl_Choice {
+public:
+    using Fl_Choice::Fl_Choice;
+    void draw() override {
+        draw_box(FL_FLAT_BOX, color());
+        fl_font(textfont(), textsize());
+        fl_color(textcolor());
+        if (mvalue()) fl_draw(mvalue()->label(), x() + 8, y(), w() - 40, h(), FL_ALIGN_LEFT | FL_ALIGN_CLIP);
+        const int cx = x() + w() - 18, cy = y() + h() / 2;
+        fl_polygon(cx - 5, cy - 3, cx + 5, cy - 3, cx, cy + 3);
+        if (Fl::focus() == this) draw_focus(FL_FLAT_BOX, x(), y(), w(), h());
+    }
+};
 
 // a flat button with rounded corners that lightens under the pointer and darkens when pressed; grayed out when it
 // can't be used
@@ -306,6 +324,7 @@ Options Read(Window& u) {
     o.keep = u.keep->value();
     o.debug_features = u.debug->value();
     o.shortcut = u.shortcut->value();
+    o.stereo = kStereo[std::max(u.stereo->value(), 0)].key;
     return o;
 }
 
@@ -325,6 +344,8 @@ void Refresh(Window& u) {
     u.status->redraw();
     u.install->activate();
     if ((!p.ok && !u.built) || u.running) u.install->deactivate();
+    if (u.existing.game && !u.built && !u.running) u.play->show();
+    else u.play->hide();
 }
 
 void Lock(Window& u, bool busy) {
@@ -354,9 +375,10 @@ void Finished(void*) {
 }
 
 // the finished game, on its own: it keeps running after this window closes
-void Launch(const fs::path& exe) {
+void Launch(const fs::path& exe, const std::string& stereo) {
 #ifdef _WIN32
     std::wstring cmd = L"\"" + exe.wstring() + L"\"", dir = exe.parent_path().wstring();
+    if (!stereo.empty()) cmd += L" --stereo " + std::wstring(stereo.begin(), stereo.end());
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
@@ -367,7 +389,10 @@ void Launch(const fs::path& exe) {
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
-        if (chdir(exe.parent_path().c_str()) == 0) execl(exe.c_str(), exe.c_str(), (char*)nullptr);
+        if (chdir(exe.parent_path().c_str()) == 0) {
+            if (stereo.empty()) execl(exe.c_str(), exe.c_str(), (char*)nullptr);
+            else execl(exe.c_str(), exe.c_str(), "--stereo", stereo.c_str(), (char*)nullptr);
+        }
         _exit(127);
     }
     if (pid > 0) {
@@ -380,7 +405,7 @@ void Start(Fl_Widget*, void*) {
     Window& u = *g_ui;
     if (u.running) return;
     if (u.built) {
-        Launch(u.exe);
+        Launch(u.exe, Read(u).stereo);
         u.win->hide();
         return;
     }
@@ -396,6 +421,12 @@ void Start(Fl_Widget*, void*) {
         g_ui->build_ok = Build(o);
         Fl::awake(Finished, nullptr);
     });
+}
+
+void Play(Fl_Widget*, void*) {
+    const Options o = Read(*g_ui);
+    Launch(o.game_dir / g_ui->kit.game, o.stereo);
+    g_ui->win->hide();
 }
 
 // a folder or file into the input beside the button
@@ -446,7 +477,7 @@ int RunWindow(const Options& defaults) {
     Fl::set_color(FL_SELECTION_COLOR, 0x4c, 0x8d, 0xff);
     Fl::set_boxtype(kInsetBox, DrawInset, 8, 4, 16, 8);
 
-    const int W = 780, H = 806, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int W = 780, H = 846, M = 22, label_h = 22, row_h = 32, browse_w = 100;
     static const char* const kTitle = "Live & Recompiled Setup";
     u.win = new Fl_Double_Window(W, H, kTitle);
     u.win->color(kBackground);
@@ -523,6 +554,22 @@ int RunWindow(const Options& defaults) {
     u.game.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->game, false); });
     y += 20;
 
+    // what Play starts the game with; the game's own menu has the same choice, with the depth's settings
+    auto* stereo_label = new Fl_Box(M - 3, y, 150, row_h, "Stereoscopic 3D");
+    stereo_label->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    stereo_label->labelcolor(kMuted);
+    stereo_label->labelsize(13);
+    u.stereo = new FlatChoice(M + 150, y, W - 2 * M - 150, row_h);
+    for (const Stereo& o : kStereo) {
+        u.stereo->add(o.label);
+        if (defaults.stereo == o.key) u.stereo->value(u.stereo->size() - 2);  // size counts the list's end too
+    }
+    u.stereo->color(kField);
+    u.stereo->textcolor(kText);
+    u.stereo->labelcolor(kText);
+    u.stereo->textsize(13);
+    y += row_h + 8;
+
 #ifdef _WIN32
     const char* shortcut_label = "Add a desktop icon";
 #elif defined(__APPLE__)
@@ -555,6 +602,11 @@ int RunWindow(const Options& defaults) {
     u.debug->labelsize(13);
     y += row_h + 12;
 
+    u.play = new FlatButton(W - M - browse_w - 8 - 150 - 8 - 150, y, 150, row_h, "Play");
+    u.play->callback(Play);
+    u.play->color(kButton);
+    u.play->labelcolor(kText);
+    u.play->labelfont(FL_HELVETICA_BOLD);
     u.install = new FlatButton(W - M - browse_w - 8 - 150, y, 150, row_h, "Start");
     u.install->callback(Start);
     u.install->color(kAccent);

@@ -22,6 +22,7 @@ trademarks of their respective owners.
 - **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30.
 - **Any aspect ratio** - Play the game at any aspect ratio.
 - **Better graphics** - Vulkan rendering at any resolution (with D3D11 on Windows and OpenGL 4.0+ renderers as options for weaker machines, picked under Graphics, Display), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS, per-pixel lighting, ambient occlusion, smooth baked and character shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
+- **Stereoscopic 3D** - The game drawn from two cameras, one for each eye, for side-by-side and over-under displays and headsets (half or full size) and for glasses-free LeiaSR displays such as Acer SpatialLabs and Samsung Odyssey 3D, with their own runtime installed. Vulkan renderer; without DLSS and FSR 3 (their frame generation too). Set under Graphics, Stereoscopic 3D, on the first launch, or in Setup.
 - **Redone fur** - Optional strand-based fur with hair lighting, tuned per character.
 - **Redrawn HUD and text** - Vector-drawn sights, menu and multiplayer HUD art, redrawn speech bubbles or subtitles, and high-quality fonts.
 - **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons.

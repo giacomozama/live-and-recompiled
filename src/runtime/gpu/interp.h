@@ -42,6 +42,8 @@ struct Tag {
     std::array<uint32_t, 4> hud{};
     uint32_t hud_depth = 0;
     uint8_t hud_mode = 0;
+    // d3d::FlatDraws: part of the HUD, at the screen's depth in stereoscopic 3D even where it is a model
+    bool flat = false;
     // d3d::OutlinesAgain: the player outlines drawn over the frame again before this draw (g_outlines)
     bool outlines = false;
     // hardware constant registers under 64 the draw reads beyond its program's own list (ProgramReads): a draw watch

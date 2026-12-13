@@ -73,6 +73,9 @@
 #include "gpu/draw.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
+#include "gpu/sr_present.h"
+#include "gpu/stereo.h"
+#include "gpu/vulkan_win32.h"
 #include "gpu/shader_gen.h"
 #include "gpu/shader_record.h"
 #include "gpu/shaders.h"
@@ -524,6 +527,7 @@ struct Handles {
 struct Image : std::enable_shared_from_this<Image> {
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;              // null: the swap chain's
+    VkDeviceMemory memory = VK_NULL_HANDLE;     // a texture of another device's, imported (win32::ImportTexture)
     VkImageView view = VK_NULL_HANDLE;          // every aspect: a color image sampled, any image as an attachment
     VkImageView depth_view = VK_NULL_HANDLE;    // a depth and stencil image's depth, sampled
     VkImageView stencil_view = VK_NULL_HANDLE;  // and its stencil
@@ -538,6 +542,10 @@ struct Image : std::enable_shared_from_this<Image> {
             if (v) vkDestroyImageView(g_vk.dev, v, nullptr);
         }
         if (alloc) vmaDestroyImage(g_vk.vma, image, alloc);
+        if (memory) {
+            vkDestroyImage(g_vk.dev, image, nullptr);
+            vkFreeMemory(g_vk.dev, memory, nullptr);
+        }
     }
     // the view a shader samples
     VkImageView Sampled() const { return depth_view ? depth_view : view; }
@@ -1051,7 +1059,7 @@ public:
     // the pictures the frame's draws are drawn again for: one with FSR 3's frame generation (fg_on_), which makes the
     // picture between from the frame's own and the one before (FrameGenerate)
     uint32_t Pictures() override {
-        return cap_ || !swap_ || minimised_ || fg_on_ ? 1 : std::clamp(interp_pics_, 1u, swap_gen_);
+        return cap_ || !HaveChain() || minimised_ || fg_on_ ? 1 : std::clamp(interp_pics_, 1u, swap_gen_);
     }
     uint32_t PictureTimes(float* t, float& step) override;
     double InStep();
@@ -1059,6 +1067,9 @@ public:
     bool LightAhead();
     void Keep(const Surface& front, bool own) override;
     void Between(const Surface& front, uint32_t i) override;
+    stereo::Cameras Stereo() override;
+    void Eye(int eye) override { eye_ = eye; }
+    void BetweenRight(const Surface& front, uint32_t slot) override;
     void Replaying(bool on) override {
         FlushRun();
         if (on && !hud_.rolled) {  // the frame's draws again take its own boxes
@@ -1241,7 +1252,7 @@ private:
     void HudLost(const char* why);
     void KeepHdr3d(Target& t);
     // PausePicture: the picture kept, and a keep asked for this frame
-    ImageRef pause_pic_;
+    std::array<ImageRef, 2> pause_pics_;  // each eye's in stereoscopic 3D, else the first
     bool pause_keep_ = false;
     void KeepPause(Target& t);
     void MakeHdrMask(Target& t, ImageRef& mask, ImageRef* copy = nullptr);
@@ -1453,7 +1464,8 @@ private:
     void EndPicture();
     bool KeepPicture(const Surface& front, uint32_t slot);
     bool AcquireImage(uint32_t& bi, VkSemaphore acquired);
-    void DrawFrame(Image* picture, uint32_t bi, bool fsr = true, Image* mask = nullptr);
+    // into out, left in the layout after
+    void DrawFrame(Image* picture, Image& out, VkImageLayout after, bool fsr = true, Image* mask = nullptr);
     void BuildUi();
     void DrawUi();
     void QueuePresent(uint32_t bi);
@@ -1963,6 +1975,8 @@ private:
     uint32_t guest_h_ = 480;
     uint32_t bb_w_ = 0;
     uint32_t bb_h_ = 0;
+    // what DrawFrame draws in: the window, or in stereoscopic 3D an eye's picture of it
+    uint32_t view_w_ = 0, view_h_ = 0;
     app::Scale scale_{1, 1};  // host pixels per console pixel across and down (app::RenderScale)
     // a target not of the frame's size (a menu's text panel, glow buffers, shadow silhouettes, lighting maps): under an
     // upscaler, the output's scale, as without one (AsideScale). The upscaler rebuilds the frame from its jitter and
@@ -2079,11 +2093,55 @@ private:
     // bit for each taken this frame; whether the draws are the frame's again (Replaying); the pictures past a frame's
     // first, held until their time (Due, Show); the time between frames, smoothed, which the pictures share out
     std::vector<ImageRef> gen_pics_;
+    // stereoscopic 3D (gpu/stereo.h): the output the swap chain was made for (off when LeiaSR's failed), whose eye the
+    // draws are, the right eye's picture in each slot of gen_pics_ (which then holds the left's) with its highlights'
+    // mask and a bit for each taken, and the last one shown. EyeFrame draws each eye's picture and the overlay into
+    // eye_pics_, ShowPicture puts them on screen
+    stereo::Output stereo_out_ = stereo::Output::kOff;
+    std::string swap_stereo_;  // the setting as the swap chain was made
+    int eye_ = 0;
+    std::vector<ImageRef> right_pics_, right_masks_;
+    uint32_t right_taken_ = 0;
+    ImageRef shown_right_, shown_right_mask_;
+    std::array<ImageRef, 2> eye_pics_;
+    bool StereoOn() const { return stereo_out_ != stereo::Output::kOff; }
+    // the frame's draws are drawn again: for the pictures between two frames, or for the other eye
+    bool DrawnAgain() { return Pictures() > 1 || StereoOn(); }
+    bool HaveChain() const {
+#ifdef _WIN32
+        if (sr_) return true;
+#endif
+        return swap_ != VK_NULL_HANDLE;
+    }
+#ifdef _WIN32
+    // LeiaSR: the runtime's side, in place of swap_; bb_ then holds its shared textures, both eyes side by side in each
+    std::unique_ptr<SrPresenter> sr_;
+    uint32_t sr_next_ = 0;
+    int sr_turn_ = -1;  // the next submission draws into this one of them
+    bool CreateSrChain(VkExtent2D ext);
+    bool sr_sharing_ = false;  // the device has the extensions its textures need
+#endif
+    void DropSwapChain();
+    void SetUiFormat();
+    void SubmitPicture(uint32_t bi, VkSemaphore acquired);
+    // the automatic convergence (stereo::FromSettings): how far from the camera the nearest of the picture is, read
+    // off the depth the 3D leaves, a few frames late and eased in; 0 until one was read
+    void ReadNearest();
+    struct NearRead {
+        BufferRef buf;
+        bool ready = false;
+    };
+    std::array<NearRead, kFrames> near_reads_;
+    ImageRef near_img_;
+    float nearest_ = 0;
+    std::chrono::steady_clock::time_point near_at_{};
+    float NearestSeen() const { return nearest_; }
+    void ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask);
     ImageRef shown_;  // the picture Present showed last, for Redisplay
     // Redisplay blurs it more the longer the title is held, from kBlurSeconds after the first; the half size targets
     // it goes through
     std::chrono::steady_clock::time_point held_since_{};
-    ImageRef menu_blur_[2];
+    ImageRef menu_blur_[3];  // the pass between, and each eye's (the first the one picture's)
     ImageRef fsr_easu_;
     ImageRef fsr_rcas_;  // DrawFrame: an upscaler's picture smaller than the screen, sharpened at its own size
     uint32_t gen_taken_ = 0;
@@ -2527,6 +2585,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     if (!CreateInstance() || !CreateSurface() || !PickDevice() || !CreateDevice()) return false;
     OpenDiskCaches();
     pack::Start();
+    stereo::g_supported = true;
     if (!CreateSwapChain() || !CreateLayout() || !CreateFrames()) return false;
     BeginCommands(frames_[0].cmd);
     Begin();
@@ -2543,6 +2602,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
 }
 
 VulkanBackend::~VulkanBackend() {
+    stereo::g_supported = false;
     g_lightmap_smoothing = false;
     DestroyLightmapSmoother();
     warm_.stop = true;
@@ -2573,7 +2633,17 @@ VulkanBackend::~VulkanBackend() {
     late_.clear();
     cap_tex_.clear();
     bb_.clear();
-    for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_}) im->reset();
+    for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_, &shown_right_, &shown_right_mask_})
+        im->reset();
+    eye_pics_ = {};
+    pause_pics_ = {};
+    right_pics_.clear();
+    right_masks_.clear();
+    near_img_.reset();
+    near_reads_ = {};
+#ifdef _WIN32
+    sr_.reset();  // after the images of its textures
+#endif
     gen_masks_.clear();
     gen_3d_.clear();
     dummy_2d_.reset();
@@ -3004,6 +3074,18 @@ bool VulkanBackend::CreateDevice() {
     }
     if (custom_border_) exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (hdr_metadata_) exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+#ifdef _WIN32
+    {
+        uint32_t en = 0;
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, nullptr);
+        std::vector<VkExtensionProperties> list(en);
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, list.data());
+        sr_sharing_ = true;
+        for (const char* e : win32::SharingExtensions()) sr_sharing_ = sr_sharing_ && HasExtension(list, e);
+        if (sr_sharing_)
+            for (const char* e : win32::SharingExtensions()) exts.push_back(e);
+    }
+#endif
     // ImGui looks its functions up by the extension's names
     if (dynamic_rendering_ext_) exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
     if (!core13_) {
@@ -3127,6 +3209,8 @@ bool VulkanBackend::CreateSwapChain() {
     }
     VkExtent2D ext = caps.currentExtent.width == UINT32_MAX ? WindowExtent() : caps.currentExtent;
     swap_vsync_ = app::Vsync(app::Get());
+    swap_stereo_ = app::Get().stereo_output;
+    stereo_out_ = stereo::Wanted();
     swap_gen_ = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
     interp_pics_ = swap_gen_;  // the setting's count again, adaptive interpolation stepping down from there
     pace_window_.clear();
@@ -3135,6 +3219,14 @@ bool VulkanBackend::CreateSwapChain() {
     swap_stale_ = false;
     minimised_ = !ext.width || !ext.height;
     if (minimised_) return true;
+#ifdef _WIN32
+    if (stereo_out_ == stereo::Output::kLeiaSr && CreateSrChain(ext)) return true;
+    if (sr_) DropSwapChain();  // its swap chain off the window before another is made for it
+#endif
+    if (stereo_out_ == stereo::Output::kLeiaSr) {  // the runtime isn't there: one picture, the menu says why
+        stereo_out_ = stereo::Output::kOff;
+        stereo::g_sr_state = 3;
+    }
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface_, &n, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(n);
@@ -3212,37 +3304,24 @@ bool VulkanBackend::CreateSwapChain() {
         LOGE("vulkan: no swap chain (%d)", int(r));
         return false;
     }
-    bb_.clear();
-    for (VkSemaphore s : present_sem_) vkDestroySemaphore(dev_, s, nullptr);
-    present_sem_.clear();
-    WatchSwap(VK_NULL_HANDLE);  // the watch off the old one before it goes
-    if (swap_) vkDestroySwapchainKHR(dev_, swap_, nullptr);
+    DropSwapChain();
     swap_ = sc;
     if (present_wait_) WatchSwap(sc);
     swap_fmt_ = fmt.format;
     bb_w_ = ci.imageExtent.width;
     bb_h_ = ci.imageExtent.height;
+    view_w_ = std::max(uint32_t(float(bb_w_) * stereo::EyeShareX(stereo_out_)), 1u);
+    view_h_ = std::max(uint32_t(float(bb_h_) * stereo::EyeShareY(stereo_out_)), 1u);
     for (ImageRef* im : {&hdr_frame_, &hdr_ui_})
         if (*im) Retire(std::exchange(*im, nullptr));
     hdr_meta_sent_ = 0;
     if (swap_hdr_) {
         for (ImageRef* im : {&hdr_frame_, &hdr_ui_})
-            *im = NewImage({.fmt = kBgra, .w = bb_w_, .h = bb_h_,
+            *im = NewImage({.fmt = kBgra, .w = view_w_, .h = view_h_,
                             .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!hdr_frame_ || !hdr_ui_) swap_hdr_ = false;
     }
-    // the overlay draws where the frame is drawn: the 8 bit picture HDR encodes from, else the swap chain image
-    if (VkFormat ui = swap_hdr_ ? kBgra : swap_fmt_; ui != ui_fmt_) {
-        ui_fmt_ = ui;
-        if (ui_) {
-            ImGui_ImplVulkan_PipelineInfo pi{};
-            pi.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-            pi.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-            pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-            pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &ui_fmt_;
-            ImGui_ImplVulkan_CreateMainPipeline(&pi);
-        }
-    }
+    SetUiFormat();
     vkGetSwapchainImagesKHR(dev_, swap_, &n, nullptr);
     std::vector<VkImage> images(n);
     vkGetSwapchainImagesKHR(dev_, swap_, &n, images.data());
@@ -3266,6 +3345,83 @@ bool VulkanBackend::CreateSwapChain() {
     }
     return true;
 }
+
+// the swap chain gone, whichever it is, the device idle
+void VulkanBackend::DropSwapChain() {
+    bb_.clear();
+    for (VkSemaphore s : present_sem_)
+        if (s) vkDestroySemaphore(dev_, s, nullptr);
+    present_sem_.clear();
+    WatchSwap(VK_NULL_HANDLE);  // the watch off it before it goes
+    if (swap_) vkDestroySwapchainKHR(dev_, swap_, nullptr);
+    swap_ = VK_NULL_HANDLE;
+#ifdef _WIN32
+    sr_.reset();
+#endif
+}
+
+void VulkanBackend::SetUiFormat() {
+    // the overlay draws where the frame is drawn: the 8 bit picture HDR encodes from, else the swap chain image
+    if (VkFormat ui = swap_hdr_ ? kBgra : swap_fmt_; ui != ui_fmt_) {
+        ui_fmt_ = ui;
+        if (ui_) {
+            ImGui_ImplVulkan_PipelineInfo pi{};
+            pi.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+            pi.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+            pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &ui_fmt_;
+            ImGui_ImplVulkan_CreateMainPipeline(&pi);
+        }
+    }
+}
+
+#ifdef _WIN32
+// LeiaSR's in place of a swap chain (gpu/sr_present.h): as many of its shared textures as a swap chain would have
+// images, an eye's picture the window's size in each half. False when the runtime or the device can't
+bool VulkanBackend::CreateSrChain(VkExtent2D ext) {
+    if (!sr_sharing_) {
+        LOGR("vulkan: LeiaSR needs shared textures, which this GPU's driver has none of");
+        return false;
+    }
+    DropSwapChain();
+    VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
+    vkGetPhysicalDeviceProperties2(phys_, &p2);
+    const uint32_t count = kFrames + 1 + 2 * (swap_gen_ - 1);
+    if (id.deviceLUIDValid) sr_ = SrPresenter::Make(app::NativeWindow(), id.deviceLUID, ext.width, ext.height, count);
+    if (!sr_) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        auto im = std::make_shared<Image>();
+        im->format = VK_FORMAT_R8G8B8A8_UNORM;
+        im->w = 2 * ext.width;
+        im->h = ext.height;
+        if (!win32::ImportTexture(phys_, dev_, sr_->Image(i), im->w, im->h, im->image, im->memory)) {
+            DropSwapChain();
+            return false;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = im->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = im->format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCreateImageView(dev_, &vi, nullptr, &im->view);
+        bb_.push_back(std::move(im));
+    }
+    present_sem_.assign(count, VK_NULL_HANDLE);  // the textures' keyed mutexes do their work
+    sr_next_ = 0;
+    sr_turn_ = -1;
+    swap_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
+    swap_hdr_ = false;  // the weaver takes 8 bit pictures
+    swap_hdr_want_ = app::Get().hdr;
+    bb_w_ = view_w_ = ext.width;
+    bb_h_ = view_h_ = ext.height;
+    for (ImageRef* im : {&hdr_frame_, &hdr_ui_})
+        if (*im) Retire(std::exchange(*im, nullptr));
+    SetUiFormat();
+    LOGR("vulkan: LeiaSR output (%ux%u, %u images, %s)", ext.width, ext.height, count, swap_why_);
+    return true;
+}
+#endif
 
 // one push descriptor set for every pipeline: b0 b1, t0 to t5, s0 to s5
 bool VulkanBackend::CreateLayout() {
@@ -3392,8 +3548,9 @@ bool VulkanBackend::InitUi() {
     ii.Queue = queue_;
     ii.DescriptorPool = ui_pool_;
     ii.MinImageCount = 2;
-    // its vertex buffers go round per draw: one per picture, kMaxGen a frame with frame generation, kFrames in flight
-    ii.ImageCount = std::max<uint32_t>(uint32_t(bb_.size()), kFrames * kMaxGen + 1);
+    // its vertex buffers go round per draw: one per picture, kMaxGen a frame with frame generation, kFrames in flight,
+    // and each picture twice in stereoscopic 3D
+    ii.ImageCount = std::max<uint32_t>(uint32_t(bb_.size()), 2 * kFrames * kMaxGen + 1);
     ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.UseDynamicRendering = true;
     ii.PipelineInfoMain.PipelineRenderingCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -3547,6 +3704,16 @@ uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkS
         si.signalSemaphoreCount = signal_sem ? 1 : 0;
         si.pSignalSemaphores = &signals[1];
     }
+#ifdef _WIN32
+    win32::TextureTurn turn{};
+    if (const int i = std::exchange(sr_turn_, -1); i >= 0 && size_t(i) < bb_.size()) {
+        turn.memory = bb_[size_t(i)]->memory;
+        turn.acquire = SrPresenter::kRenderKey;
+        turn.release = SrPresenter::kWeaveKey;
+        turn.timeout = 1000;
+        si.pNext = turn.Chain(si.pNext);
+    }
+#endif
     if (VkResult r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE); r != VK_SUCCESS) {
         LOG_FIRST(4, "vulkan: submit failed (%d)", int(r));
     }
@@ -7745,10 +7912,86 @@ bool OldAoFold() {
 }
 }  // namespace
 
+namespace {
+// the nearest of 8 x 8 points of each cell of the picture, as the distance along the view (A + B / distance = depth, as
+// in kOcclusionHlsl); the sky far off
+constexpr uint32_t kNearW = 32, kNearH = 18;
+constexpr const char* kNearestHlsl = R"(
+cbuffer B : register(b1) { float4 k; };
+Texture2D a : register(t0);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+float4 nearest(O i) : SV_Target {
+    float d = 1;
+    [loop] for (int n = 0; n < 64; n++)
+        d = min(d, a.SampleLevel(ps, (floor(i.p.xy) + (float2(n % 8, n / 8) + 0.5) / 8) * k.zw, 0).r);
+    return k.y / min(d - k.x, -1e-7);
+}
+)";
+}  // namespace
+
+void VulkanBackend::ReadNearest() {
+    if (!StereoOn() || !app::Get().stereo_auto_convergence) {
+        nearest_ = 0;
+        for (NearRead& r : near_reads_) r.ready = false;
+        return;
+    }
+    if (eye_ || replay_ || !view_ok_ || post_zscale_ == 0) return;
+    NearRead& rd = near_reads_[frame_ % kFrames];
+    // this frame slot's last one: the GPU was waited for when the slot came round
+    if (rd.ready) {
+        rd.ready = false;
+        vmaInvalidateAllocation(vma_, rd.buf->alloc, 0, VK_WHOLE_SIZE);
+        std::array<float, kNearW * kNearH> w;
+        std::memcpy(w.data(), rd.buf->map, sizeof(w));
+        for (float& v : w)
+            if (!(v > 0)) v = 1e9f;
+        // a few cells may come nearer than what counts: a blade of grass, a wall's edge sliding past
+        auto at = w.begin() + w.size() / 32;
+        std::nth_element(w.begin(), at, w.end());
+        const float seen = std::clamp(*at, 1.0f, 1e6f);
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now - near_at_).count(), 0.0f, 0.1f);
+        near_at_ = now;
+        // in log distance, faster in than out
+        if (nearest_ <= 0) nearest_ = seen;
+        else nearest_ *= std::pow(seen / nearest_, 1.0f - std::exp(-dt * (seen < nearest_ ? 8.0f : 3.0f)));
+    }
+    Target* z = FindTarget(post_zs_, true);
+    if (!z || !z->res || !z->res->depth_view) return;
+    if (!near_img_)
+        near_img_ = NewImage({.fmt = VK_FORMAT_R32_SFLOAT, .w = kNearW, .h = kNearH,
+                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+    if (!rd.buf) rd.buf = NewBuffer(sizeof(float) * kNearW * kNearH, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    if (!near_img_ || !rd.buf) return;
+    ResolveSamples(*z);
+    Transition(*z->res, kRead);
+    const auto &s = view_vp_[0], &o = view_vp_[1], &zr = view_pr_[2];
+    const float p[8] = {(o[2] - s[2] * zr[2]) / post_zscale_, s[2] * zr[3] / post_zscale_, 1.0f / kNearW, 1.0f / kNearH};
+    const VkImageView views[3] = {z->res->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
+    Pass(kNearestHlsl, "nearest", VK_FORMAT_R32_SFLOAT, *near_img_, kNearW, kNearH, views, p, -1);
+    Transition(*near_img_, kSrc);
+    Barrier();
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {kNearW, kNearH, 1};
+    vkCmdCopyImageToBuffer(cmd_, near_img_->image, kSrc, rd.buf->buf, 1, &r);
+    HostBarrier();
+    rd.ready = true;
+}
+
 // the occlusion's passes over the frame, by the depth buffer its last 3D draw with a view tested
 void VulkanBackend::ApplyOcclusion() {
     occlusion_done_ = true;
     KeepMotionDepth();
+    ReadNearest();
     if (fsr3_on_) Fsr3Reactive();
     const app::Settings& set = app::Get();
     if (!set.ambient_occlusion || !view_ok_ || (light_ && !replay_)) return;
@@ -7838,7 +8081,7 @@ void VulkanBackend::ApplyWorldEffect() {
         return !(v && *v == '0');
     }();
     const uint32_t vw = (t->w + 1) / 2, vh = (t->h + 1) / 2;
-    const bool quarter = replay_ && light_between;
+    const bool quarter = replay_ && light_between && !StereoOn();  // in 3D both eyes' alike
     const uint32_t hw = quarter ? (t->w + 3) / 4 : vw, hh = quarter ? (t->h + 3) / 4 : vh;
     const float head[20] = {1.0f / t->w, 1.0f / t->h, float(hw), float(hh), float(t->gw), float(t->gh),
                             (o[2] - s[2] * zr[2]) / post_zscale_, s[2] * zr[3] / post_zscale_,
@@ -9065,7 +9308,9 @@ bool VulkanBackend::EnsureNgx() {
 // whether the frame to come is upscaled, and by which: DLSS asked for and there, NGX started the first time, or FSR
 // 3.1 asked for and its shaders compiled the first time; the LOD bias and the jitter's cycle for the sizes it takes
 void VulkanBackend::UpdateUpscaler() {
-    const std::string& asked = app::Get().upscaler;
+    // in stereoscopic 3D none: each keeps one history of the pictures before, and the eyes' would be mixed in it
+    static const std::string kNone = "off";
+    const std::string& asked = StereoOn() ? kNone : app::Get().upscaler;
     bool want = asked == "dlss" && dlss_ && dlss_device_ && dlss_init_ >= 0 && !minimised_;
     if (want) want = EnsureNgx();
     bool fsr3 = false;
@@ -9346,7 +9591,8 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
 // started and asked whether it has frame generation here
 void VulkanBackend::UpdateFrameGen() {
     const app::Settings& set = app::Get();
-    const bool usable = set.frame_generation >= 2 && set.frame_generation <= 1 + fsr3::kMaxBetween && swap_ && !minimised_ && !cap_;
+    const bool usable = set.frame_generation >= 2 && set.frame_generation <= 1 + fsr3::kMaxBetween && HaveChain() &&
+                        !minimised_ && !cap_ && !StereoOn();
     bool want = usable && set.frame_generator == "fsr3" && fg_ && !fg_failed_;
     if (want && !fg_ready_) {
         fg_ready_ = fg_->Prepare();
@@ -10293,25 +10539,26 @@ void VulkanBackend::SmaaAgain(Target& t) {
     same_state_ = false;
 }
 
-// PausePicture(true): the frame target's picture as the 2D comes to draw over it, once, into pause_pic_
+// PausePicture(true): the frame target's picture as the 2D comes to draw over it, once, into pause_pics_
 void VulkanBackend::KeepPause(Target& t) {
     if (!pause_keep_ || !t.res) return;
+    ImageRef& pic = pause_pics_[size_t(eye_)];
     pause_keep_ = false;
-    if (!pause_pic_ || pause_pic_->w != t.w || pause_pic_->h != t.h || pause_pic_->format != t.fmt) {
-        if (pause_pic_) Retire(std::exchange(pause_pic_, nullptr));
-        pause_pic_ = NewImage({.fmt = t.fmt, .w = t.w, .h = t.h,
+    if (!pic || pic->w != t.w || pic->h != t.h || pic->format != t.fmt) {
+        if (pic) Retire(std::exchange(pic, nullptr));
+        pic = NewImage({.fmt = t.fmt, .w = t.w, .h = t.h,
                                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
-        if (!pause_pic_) return;
+        if (!pic) return;
     }
     ResolveSamples(t);
     Transition(*t.res, kSrc);
-    Transition(*pause_pic_, kDst);
+    Transition(*pic, kDst);
     Barrier();
     VkImageCopy r{};
     r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.extent = {t.w, t.h, 1};
-    vkCmdCopyImage(cmd_, t.res->image, kSrc, pause_pic_->image, kDst, 1, &r);
+    vkCmdCopyImage(cmd_, t.res->image, kSrc, pic->image, kDst, 1, &r);
     if (cap_) fprintf(cap_, "     note pause picture kept from %08X (%ux%u)\n", t.data, t.w, t.h);
 }
 
@@ -10320,29 +10567,30 @@ void VulkanBackend::KeepPause(Target& t) {
 // frame). shown: it is the frame's 3D as it shows, the effects in it. The title's buffers take turns as the back buffer: the one the picture came from is the front every
 // other frame, and writing there showed the pause screen one frame in two
 void VulkanBackend::PausePicture(bool keep, const Surface& target, bool shown) {
+    ImageRef& pic = pause_pics_[size_t(eye_)];
     if (keep) {
         pause_keep_ = true;
-        if (pause_pic_) Retire(std::exchange(pause_pic_, nullptr));  // never the picture of an earlier pause
+        if (pic) Retire(std::exchange(pic, nullptr));  // never the picture of an earlier pause
         return;
     }
     FlushRun();
-    Target* t = pause_pic_ ? FindTarget(target, false) : nullptr;
-    if (!pause_pic_ || !t || !t->res || t->w != pause_pic_->w || t->h != pause_pic_->h || t->fmt != pause_pic_->format) {
-        LOG_FIRST(4, "vulkan: pause picture not written back (%s)", !pause_pic_ ? "none kept" : "its target changed");
+    Target* t = pic ? FindTarget(target, false) : nullptr;
+    if (!pic || !t || !t->res || t->w != pic->w || t->h != pic->h || t->fmt != pic->format) {
+        LOG_FIRST(4, "vulkan: pause picture not written back (%s)", !pic ? "none kept" : "its target changed");
         return;
     }
     if (hud_copies_) HudLost("the pause picture after the copy");
     hud_unsafe_ = true;
     writes_++;
     WriteRes(*t, true);
-    Transition(*pause_pic_, kSrc);
+    Transition(*pic, kSrc);
     Transition(*t->res, kDst);
     Barrier();
     VkImageCopy r{};
     r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.extent = {t->w, t->h, 1};
-    vkCmdCopyImage(cmd_, pause_pic_->image, kSrc, t->res->image, kDst, 1, &r);
+    vkCmdCopyImage(cmd_, pic->image, kSrc, t->res->image, kDst, 1, &r);
     t->drawn = true;
     bound_rt_ = bound_ds_ = nullptr;
     if (cap_) fprintf(cap_, "%04u pause picture written back to %08X\n", cap_i_++, t->data);
@@ -10850,7 +11098,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         kept_.jitter = jitter_;
         // for the frame's drawing again (ReuseDraw): a draw kept (a plain shading's too: per-pixel lighting, the
         // bloodbath's soldiers), its geometry bound as DrawGeometry left it
-        if (!replay_ && !hud_replay_ && !bound && !cap_ && Pictures() > 1 && !hud) {
+        if (!replay_ && !hud_replay_ && !bound && !cap_ && DrawnAgain() && !hud) {
             KeptOne& one = kept_draws_.emplace_back();
             one.serial = pass_serial_;
             one.flat = flat;
@@ -10860,7 +11108,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             one.sh = sh;
             one.g = geom_;
         }
-    } else if (&s != &sprite_ && !hud && !replay_ && !hud_replay_ && !cap_ && Pictures() > 1 && FurReuse()) {
+    } else if (&s != &sprite_ && !hud && !replay_ && !hud_replay_ && !cap_ && DrawnAgain() && FurReuse()) {
         // drawn again whole (ReuseDraw), its shells and depth pass with it
         KeptOne& one = kept_draws_.emplace_back();
         one.serial = pass_serial_;
@@ -11317,6 +11565,18 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
     }
 }
 
+// a picture's commands, drawn into swap chain image bi
+void VulkanBackend::SubmitPicture(uint32_t bi, VkSemaphore acquired) {
+#ifdef _WIN32
+    if (sr_) {
+        sr_turn_ = int(bi);
+        Submit(false);
+        return;
+    }
+#endif
+    Submit(false, acquired, present_sem_[bi]);
+}
+
 // a new swap chain when the window's size, vsync or the surface changed; none while minimised
 void VulkanBackend::ResizeSwap() {
     VkSurfaceCapabilitiesKHR caps;
@@ -11326,13 +11586,15 @@ void VulkanBackend::ResizeSwap() {
     if (minimised_) return;
     bool vsync = app::Vsync(app::Get());
     uint32_t gen = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
-    if (swap_ && !swap_stale_ && ext.width == bb_w_ && ext.height == bb_h_ && vsync == swap_vsync_ && gen == swap_gen_ &&
-        app::Get().hdr == swap_hdr_want_)
+    const std::string& stereo_key = app::Get().stereo_output;
+    if (HaveChain() && !swap_stale_ && ext.width == bb_w_ && ext.height == bb_h_ && vsync == swap_vsync_ && gen == swap_gen_ &&
+        app::Get().hdr == swap_hdr_want_ && stereo_key == swap_stereo_)
         return;
     if (!swap_stale_) {
-        swap_why_ = !swap_                                           ? "no swap chain"
+        swap_why_ = !HaveChain()                                           ? "no swap chain"
                     : ext.width != bb_w_ || ext.height != bb_h_ ? "window size"
                     : app::Get().hdr != swap_hdr_want_          ? "HDR setting"
+                    : stereo_key != swap_stereo_                ? "stereoscopic 3D setting"
                                                                 : "vsync or frame generation";
     }
     Flush();
@@ -11449,7 +11711,14 @@ void VulkanBackend::UploadGammaRamp() {
 
 // false when there is no image to draw this frame into (minimised, or the swap chain is out of date)
 bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
-    if (!swap_ || minimised_) return false;
+    if (!HaveChain() || minimised_) return false;
+#ifdef _WIN32
+    if (sr_) {  // in turn: there are enough that the next is past its Present
+        bi = sr_next_++ % uint32_t(bb_.size());
+        bb_[bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return true;
+    }
+#endif
     VkResult r = vkAcquireNextImageKHR(dev_, swap_, UINT64_MAX, acquired, VK_NULL_HANDLE, &bi);
     if (r == VK_SUBOPTIMAL_KHR) {
         swap_stale_ = true;
@@ -11468,7 +11737,7 @@ bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
 // 4:3, or the shape a patched title draws, as large as fits
 VkExtent2D VulkanBackend::PictureExtent() const {
     const float aspect = app::FrameAspect();
-    const float vw = std::min(float(bb_w_), float(bb_h_) * aspect);
+    const float vw = std::min(float(view_w_), float(view_h_) * aspect);
     return {std::max(1u, uint32_t(std::round(vw))), std::max(1u, uint32_t(std::round(vw / aspect)))};
 }
 
@@ -11504,9 +11773,9 @@ void VulkanBackend::DrawUi() {
     ForgetDrawCmd();
 }
 
-// a picture of the frame, readable (null: none), into the swap chain image bi, the overlay over it; fsr false draws
+// a picture of the frame, readable (null: none), into screen (a swap chain image, or an eye's), the overlay over it; fsr false draws
 // it without FSR's upscaling and sharpening whatever the settings (the menu's blurred picture)
-void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask) {
+void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after, bool fsr, Image* mask) {
     const app::Settings& set = app::Get();
     // DLSS's picture, already at the output's size: RCAS alone over it, at its own sharpness. Its alpha isn't the fur
     // mark (DLSS doesn't carry it through): the mark is read from the picture DLSS made it from, when that is still
@@ -11527,8 +11796,8 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     const float fur_share = upscaled && !mark ? 1.0f : float(set.fur_sharpness) / 100.0f;
     // 16:9 when the console reports a widescreen display, else 4:3, or the shape a patched title draws
     float aspect = app::FrameAspect();
-    float w = float(bb_w_);
-    float h = float(bb_h_);
+    float w = float(view_w_);
+    float h = float(view_h_);
     float vw = std::min(w, h * aspect);
     float vh = vw / aspect;
     uint32_t out_w = std::max(1u, uint32_t(std::round(vw)));
@@ -11583,7 +11852,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
         }
     }
 
-    Image& bb = swap_hdr_ ? *hdr_frame_ : *bb_[bi];
+    Image& bb = swap_hdr_ ? *hdr_frame_ : screen;
     const VkFormat out_fmt = swap_hdr_ ? kBgra : swap_fmt_;
     // the gamma setting: SDR shows the picture as a display of that gamma would, against 2.2; HDR decodes with it
     const float gamma = float(set.gamma) / 100.0f;
@@ -11621,7 +11890,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     if (calib) {
         const float p[8] = {w, h, float(calib), power, level};
         SetViewport(0, 0, w, h);
-        SetScissor(0, 0, int32_t(bb_w_), int32_t(bb_h_));
+        SetScissor(0, 0, int32_t(view_w_), int32_t(view_h_));
         Alloc cb = Upload(kPassCbBytes);
         std::memcpy(cb.cpu, p, sizeof(p));
         DrawFullScreen(EnsurePassPipeline(kCalibHlsl, "ps", out_fmt, -1), cb, {});
@@ -11633,7 +11902,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
         const float p[8] = {std::chrono::duration<float>(std::chrono::steady_clock::now() - since).count(), w / std::max(h, 1.0f),
                             std::clamp(g_welcome_fade.load(std::memory_order_relaxed), 0.0f, 1.0f)};
         SetViewport(0, 0, w, h);
-        SetScissor(0, 0, int32_t(bb_w_), int32_t(bb_h_));
+        SetScissor(0, 0, int32_t(view_w_), int32_t(view_h_));
         Alloc cb = Upload(kPassCbBytes);
         std::memcpy(cb.cpu, p, sizeof(p));
         DrawFullScreen(EnsurePassPipeline(kWelcomeHlsl, "ps", out_fmt, -1), cb, {});
@@ -11643,7 +11912,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     // HDR encode when the display takes HDR, else as the picture is put on screen (RCAS's or the blit's)
     if (final_src) {
         SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
-        SetScissor(0, 0, int32_t(bb_w_), int32_t(bb_h_));
+        SetScissor(0, 0, int32_t(view_w_), int32_t(view_h_));
         if (sharpened) {
             float uv[4] = {0, 0, 1, 1};
             Blit(final_src, uv, {.rtv = out_fmt});
@@ -11664,7 +11933,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
 
     if (!swap_hdr_) {
         DrawUi();
-        Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        Transition(bb, after);
         return;
     }
     // HDR: the overlay on its own, so that its white stays at paper white over the highlights
@@ -11685,9 +11954,9 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     const float paper = float(app::HdrPaperWhite());
     Transition(bb, kRead);
     if (expand) Transition(*mask, kRead);
-    Image& out = *bb_[bi];
+    Image& out = screen;
     BeginClearedRendering(out, kBlack);  // every pixel drawn: nothing to load
-    SetFullViewport(bb_w_, bb_h_);
+    SetFullViewport(view_w_, view_h_);
     Alloc cb = Upload(kPassCbBytes);
     const float p[16] = {paper / 10000.0f, gamma, std::max(float(app::HdrPeak()) / paper, 1.0f),
                          1.0f - 0.5f * float(set.hdr_highlights) / 100.0f,
@@ -11698,7 +11967,41 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     DrawFullScreen(EnsurePassPipeline(kHdrHlsl, "encode", swap_fmt_, -1), cb,
                    {bb.view, expand ? mask->view : VK_NULL_HANDLE, ui ? hdr_ui_->view : VK_NULL_HANDLE,
                     VK_NULL_HANDLE});
-    Transition(out, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    Transition(out, after);
+}
+
+// a picture of the frame onto swap chain image bi: as it is, or in stereoscopic 3D both eyes' (right null: the left's
+// for both, what has no 3D), each with the overlay over it, put together as the display takes them
+void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask) {
+    Image& bb = *bb_[bi];
+    if (!StereoOn()) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
+    for (ImageRef& im : eye_pics_) {
+        if (im && im->w == view_w_ && im->h == view_h_ && im->format == swap_fmt_) continue;
+        if (im) Retire(std::exchange(im, nullptr));
+        im = NewImage({.fmt = swap_fmt_, .w = view_w_, .h = view_h_,
+                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!im) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
+    }
+    DrawFrame(left, *eye_pics_[0], kRead, fsr, mask);
+    if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask);
+    const bool over = stereo_out_ == stereo::Output::kOverUnder || stereo_out_ == stereo::Output::kOverUnderFull;
+    const float w = float(bb.w) * (over ? 1.0f : 0.5f), h = float(bb.h) * (over ? 0.5f : 1.0f);
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    BeginClearedRendering(bb, kBlack);
+    for (int eye = 0; eye < 2; eye++) {
+        const float x = over ? 0.0f : w * float(eye), y = over ? h * float(eye) : 0.0f;
+        SetViewport(x, y, w, h);
+        SetScissor(int32_t(x), int32_t(y), int32_t(x + w), int32_t(y + h));
+        // a half of the picture's size: the linear filter's one tap is the mean of the two pixels it covers
+        const float uv[4] = {0, 0, 1, 1};
+        Blit(eye_pics_[eye && right ? 1 : 0]->view, uv, {.rtv = bb.format});
+    }
+#ifdef _WIN32
+    if (sr_) {  // to the weaver's device, not a swap chain's
+        Transition(bb, VK_IMAGE_LAYOUT_GENERAL);
+        return;
+    }
+#endif
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
@@ -11802,13 +12105,18 @@ void VulkanBackend::PostTraceEnd(const Target& front) {
 
 // frame generation: the front buffer's picture copied into gen_pics_[slot], the frame's pictures one per slot
 bool VulkanBackend::KeepPicture(const Surface& front, uint32_t slot) {
+    const bool right = eye_ != 0;
+    std::vector<ImageRef>& pics = right ? right_pics_ : gen_pics_;
+    std::vector<ImageRef>& masks = right ? right_masks_ : gen_masks_;
     Target* t = EnsureTarget(front, false);
-    if (!t || slot >= gen_pics_.size()) return false;
-    ResizeRetiring(gen_masks_, gen_pics_.size());
+    if (!t || slot >= pics.size()) return false;
+    ResizeRetiring(masks, pics.size());
     ResizeRetiring(gen_3d_, gen_pics_.size());
-    FinishFront(*t, &gen_masks_[slot], &gen_3d_[slot], int(slot));
+    // the 3D copy is the upscaler's, which stereoscopic 3D goes without
+    if (right) FinishFront(*t, &masks[slot]);
+    else FinishFront(*t, &masks[slot], &gen_3d_[slot], int(slot));
     uint32_t w = t->res->w, h = t->res->h;
-    ImageRef& keep = gen_pics_[slot];
+    ImageRef& keep = pics[slot];
     if (!keep || keep->w != w || keep->h != h) {
         if (keep) Retire(keep);
         keep = NewImage({.w = w, .h = h, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
@@ -11818,7 +12126,7 @@ bool VulkanBackend::KeepPicture(const Surface& front, uint32_t slot) {
     float uv[4] = {0, 0, 1, 1};
     Blit(t->res->view, uv, {.alpha = true});
     Transition(*keep, kRead);
-    gen_taken_ |= 1u << slot;
+    (right ? right_taken_ : gen_taken_) |= 1u << slot;
     return true;
 }
 
@@ -11903,6 +12211,9 @@ void VulkanBackend::Keep(const Surface& front, bool own) {
     // fewer pictures than the frame before (adaptive frame interpolation): those left over go with this frame's
     // garbage, not at once, as the frames before still in flight read them (DLSS: the GPU hung on a destroyed image)
     ResizeRetiring(gen_pics_, Pictures());
+    right_taken_ = 0;
+    ResizeRetiring(right_pics_, StereoOn() ? Pictures() : 0);
+    if (right_pics_.empty()) ResizeRetiring(right_masks_, 0);
     if (Target* t = EnsureTarget(front, false); t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     gen_own_ = own;
     if (own) {
@@ -11916,6 +12227,17 @@ void VulkanBackend::Keep(const Surface& front, bool own) {
 void VulkanBackend::Between(const Surface& front, uint32_t i) {
     FlushRun();
     KeepPicture(front, i - 1);
+}
+
+void VulkanBackend::BetweenRight(const Surface& front, uint32_t slot) {
+    FlushRun();
+    KeepPicture(front, slot);
+}
+
+// the frame to come's cameras
+stereo::Cameras VulkanBackend::Stereo() {
+    if (!StereoOn()) return {};
+    return stereo::FromSettings(NearestSeen());
 }
 
 void VulkanBackend::RecordPictures(const std::vector<Image*>& sources, const std::vector<std::string>& notes,
@@ -12014,6 +12336,15 @@ void VulkanBackend::ShowHeld() {
 }
 
 void VulkanBackend::QueuePresent(uint32_t bi) {
+#ifdef _WIN32
+    if (sr_) {
+        if (!sr_->Present(bi, swap_vsync_)) {  // made again at the next picture
+            swap_stale_ = true;
+            swap_why_ = "LeiaSR's present failed";
+        }
+        return;
+    }
+#endif
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &present_sem_[bi];
@@ -12330,7 +12661,7 @@ constexpr double kInterpRenderBound = 0.9;  // the render thread busy past this 
 }  // namespace
 
 bool VulkanBackend::InterpAdapting() const {
-    return app::kAdaptiveInterp && app::Get().adaptive_interp && swap_gen_ > 1 && !cap_ && swap_ && !minimised_;
+    return app::kAdaptiveInterp && app::Get().adaptive_interp && swap_gen_ > 1 && !cap_ && HaveChain() && !minimised_;
 }
 
 // Adaptive frame interpolation (app::Settings::adaptive_interp). The pictures drawn between the game's frames cost
@@ -12620,7 +12951,8 @@ void VulkanBackend::Present(const Surface& front) {
     std::vector<std::string> notes;
     std::vector<Image*> masks;  // each source's highlights mask (MakeHdrMask), null without
     std::vector<Image*> copies;  // each source's 3D copy for HudApart, null without
-    ImageRef last, last_mask;
+    std::vector<Image*> rights, right_masks;  // the right eye's of each, null without (stereoscopic 3D)
+    ImageRef last, last_mask, last_right, last_right_mask;
     std::vector<uint32_t> slots;
     double spacing = 1.0;  // the time between two of the frame's pictures, in frames
     if (!gen_pics_.empty() && std::exchange(gen_frame_, false) && gen_taken_) {
@@ -12635,9 +12967,14 @@ void VulkanBackend::Present(const Surface& front) {
             slots.push_back(uint32_t(i));
             notes.push_back(i + 1 < gen_pics_.size() || !gen_own_ ? interp::Note(uint32_t(i)) : "the frame's own");
             last = gen_pics_[i];
+            const bool two = right_taken_ >> i & 1 && i < right_pics_.size();
+            last_right = two ? right_pics_[i] : nullptr;
+            last_right_mask = two && i < right_masks_.size() ? right_masks_[i] : nullptr;
+            rights.push_back(last_right.get());
+            right_masks.push_back(last_right_mask.get());
         }
     }
-    gen_taken_ = 0;
+    gen_taken_ = right_taken_ = 0;
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (pictures.empty() && t) {
@@ -12674,6 +13011,8 @@ void VulkanBackend::Present(const Surface& front) {
     // frame's garbage, once the GPU is done with it
     if (shown_ != last) Retire(std::exchange(shown_, std::move(last)));
     shown_mask_ = std::move(last_mask);
+    if (shown_right_ != last_right) Retire(std::exchange(shown_right_, std::move(last_right)));
+    shown_right_mask_ = std::move(last_right_mask);
     post_rt_ = 0;
     post_done_ = false;
     hdr_3d_rt_ = 0;
@@ -12722,7 +13061,8 @@ void VulkanBackend::Present(const Surface& front) {
         }
         if (!acquired) break;
         BeginCommands(f.present[i]);
-        DrawFrame(i < shows.size() ? shows[i] : nullptr, bi, true, i < masks.size() ? masks[i] : nullptr);
+        auto at = [i](const std::vector<Image*>& v) { return i < v.size() ? v[i] : nullptr; };
+        ShowPicture(at(shows), at(rights), bi, true, at(masks), at(right_masks));
         g_perf.p_frame += PerfLap(perf_t);
         const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(gen_period_ * spacing * double(i)));
@@ -12738,7 +13078,7 @@ void VulkanBackend::Present(const Surface& front) {
             if (AcquireTrace()) trace_images_ += std::to_string(bi) + "@held ";
             continue;
         }
-        Submit(false, f.acquired[i], present_sem_[bi]);
+        SubmitPicture(bi, f.acquired[i]);
         g_perf.p_submit += PerfLap(perf_t);
         if (AcquireTrace()) trace_images_ += std::to_string(bi) + "@" + std::to_string(fence_value_) + " ";
         if (!i) first = fence_value_;
@@ -12823,31 +13163,32 @@ void VulkanBackend::Redisplay(bool blur) {
     }
     if (got) {
         BeginCommands(f.present[0]);
-        if (shown_) Transition(*shown_, kRead);  // a remade target copied its picture out of it
-        Image* pic = shown_.get();
-        if (shown_ && k > 0.0f) {
-            uint32_t w = std::max(shown_->w / 2, 1u), h = std::max(shown_->h / 2, 1u);
-            bool ok = true;
-            for (ImageRef& im : menu_blur_) {
-                if (im && im->w == w && im->h == h) continue;
-                if (im) Retire(std::move(im));
-                im = NewImage({.fmt = kBgra, .w = w, .h = h,
-                               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
-                if (!im) ok = false;
+        auto blurred = [&](const ImageRef& from, int eye) -> Image* {
+            if (!from) return nullptr;
+            Transition(*from, kRead);  // a remade target copied its picture out of it
+            if (k <= 0.0f) return from.get();
+            const uint32_t w = std::max(from->w / 2, 1u), h = std::max(from->h / 2, 1u);
+            for (ImageRef* im : {&menu_blur_[0], &menu_blur_[1 + eye]}) {
+                if (*im && (*im)->w == w && (*im)->h == h) continue;
+                if (*im) Retire(std::move(*im));
+                *im = NewImage({.fmt = kBgra, .w = w, .h = h,
+                                .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+                if (!*im) return from.get();
             }
-            if (ok) {
-                const float p[8] = {1.0f / w, 1.0f / h, kBlurSpread * k, 0};
-                const VkImageView from_picture[3] = {shown_->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
-                Pass(kMenuBlurHlsl, "hblur", kBgra, *menu_blur_[0], w, h, from_picture, p, -1);
-                Transition(*menu_blur_[0], kRead);
-                const VkImageView from_half[3] = {menu_blur_[0]->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
-                Pass(kMenuBlurHlsl, "vblur", kBgra, *menu_blur_[1], w, h, from_half, p, -1);
-                Transition(*menu_blur_[1], kRead);
-                pic = menu_blur_[1].get();
-            }
-        }
-        DrawFrame(pic, bi, pic == shown_.get(), shown_mask_.get());
-        Submit(false, f.acquired[0], present_sem_[bi]);
+            Image &half = *menu_blur_[0], &to = *menu_blur_[1 + eye];
+            const float p[8] = {1.0f / w, 1.0f / h, kBlurSpread * k, 0};
+            const VkImageView from_picture[3] = {from->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
+            Pass(kMenuBlurHlsl, "hblur", kBgra, half, w, h, from_picture, p, -1);
+            Transition(half, kRead);
+            const VkImageView from_half[3] = {half.Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
+            Pass(kMenuBlurHlsl, "vblur", kBgra, to, w, h, from_half, p, -1);
+            Transition(to, kRead);
+            return &to;
+        };
+        Image* pic = blurred(shown_, 0);
+        Image* right = StereoOn() ? blurred(shown_right_, 1) : nullptr;
+        ShowPicture(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
+        SubmitPicture(bi, f.acquired[0]);
         QueuePresent(bi);
         shown = 1;
     }
