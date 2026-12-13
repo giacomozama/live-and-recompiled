@@ -14384,21 +14384,15 @@ void VulkanBackend::Present(const Surface& front) {
             // image on the display's frame, so this tick's drawing is not held back by that wait
             uint32_t slot = 0;
             if (xr_fg) {
-                // The pictures between are made from the game's own, as the monitor's generation makes them: the flow
-                // sees the picture the game drew, not the composition of it (its gamma, its sharpening, the overlay
-                // over it). What is made is composed like any picture after, overlay and all, and it and the frame's
-                // own go over together in the order the display shows them.
+                // the pictures between are made from this one: it and they go over together, in the order the display
+                // shows them (the pictures first, the frame's own last, the slot held by that one)
                 if (i != 0) {
                     SubmitPicture(0, f.acquired[i]);  // its commands were the first picture's
                     continue;
                 }
-                Image* left = at(shows);
-                Image* right = at(rights);
-                uint32_t made_slot[fsr3::kMaxBetween] = {};
-                uint32_t n = 0;
-                // the frame's own slot first: the made pictures are made from its picture and its slot holds them
-                const bool have = left && xr_slots && XrTakeSlot(slot);
-                if (have) {
+                if (xr_slots && XrTakeSlot(slot)) {
+                    XrCompose(slot, at(shows), at(rights), at(masks), at(right_masks));
+                    bool made = true;
                     const uint32_t pic_slot = slots.empty() ? 0 : slots[0];
                     // the time the two pictures are apart, measured once: a generator an eye, each told the same, or
                     // the second one's would be the microseconds since the first's and its flow would run at that rate
@@ -14406,32 +14400,26 @@ void VulkanBackend::Present(const Surface& front) {
                     float picture_ms = std::chrono::duration<float, std::milli>(fg_now - xr_fg_last_).count();
                     if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
                     xr_fg_last_ = fg_now;
-                    bool made = right != nullptr;
                     for (uint32_t eye = 0; eye < 2 && made; eye++)
-                        made = XrGenerateEye(eye, eye ? *right : *left, slot, pic_slot, picture_ms);
+                        made = XrGenerateEye(eye, *xr_slot_pic_[slot][eye], slot, pic_slot, picture_ms);
                     // the picture before is this one now: no reset the frame after (both eyes saw the same reset)
                     if (made) xr_fg_reset_ = false;
-                    // each made picture composed into a slot of its own, so the screen pass draws it as the frame's
-                    for (uint32_t k = 0; k < xr_between && made; k++) {
-                        uint32_t gs = 0;
-                        if (!XrTakeSlot(gs)) break;
-                        XrCompose(gs, xr_fg_out_[slot][0][k].get(), xr_fg_out_[slot][1][k].get(), at(masks),
-                                  at(right_masks));
-                        made_slot[n++] = gs;
+                    const double pp_draw = PerfLap(perf_t);
+                    g_perf.p_frame += pp_draw;
+                    SubmitPicture(0, f.acquired[i]);
+                    const double pp_sub = PerfLap(perf_t);
+                    g_perf.p_submit += pp_sub;
+                    uint32_t n = 1;
+                    if (made) {
+                        for (uint32_t k = 0; k < xr_between; k++, n++)
+                            XrQueueImages(xr_fg_out_[slot][0][k].get(), xr_fg_out_[slot][1][k].get(), fence_value_);
                     }
-                    XrCompose(slot, left, right, at(masks), at(right_masks));  // the frame's own, last
+                    XrQueue(slot, fence_value_, at(rights) != nullptr);
+                    pics_drawn_ += n;
+                    CountShown(n);
+                } else {
+                    SubmitPicture(0, f.acquired[i]);
                 }
-                const double pp_draw = PerfLap(perf_t);
-                g_perf.p_frame += pp_draw;
-                SubmitPicture(0, f.acquired[i]);
-                const double pp_sub = PerfLap(perf_t);
-                g_perf.p_submit += pp_sub;
-                // the made pictures first (the one nearest the picture before), the frame's own last, each holding its
-                // slot until the display has shown it
-                for (uint32_t k = 0; k < n; k++) XrQueue(made_slot[k], fence_value_, true);
-                if (have) XrQueue(slot, fence_value_, right != nullptr);
-                pics_drawn_ += n + (have ? 1u : 0u);
-                CountShown(n + (have ? 1u : 0u));
                 continue;
             }
             if (xr_slots && XrTakeSlot(slot)) {
