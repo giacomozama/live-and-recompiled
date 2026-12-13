@@ -1,0 +1,68 @@
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <string>
+
+#include "gpu/interp.h"
+#include "gpu/state.h"
+
+// Stereoscopic 3D: each of a frame's pictures is drawn twice, from a camera for each eye, its draws run again with the
+// second eye's projection (render_thread.cpp, as frame interpolation draws a frame again), and the two are put on
+// screen for a 3D display (vulkan.cpp ShowPicture): side by side, one over the other, or woven for a LeiaSR display
+// (sr_present.h). Nothing is made from one picture and its depth: what one eye sees past an edge the other eye doesn't
+// is drawn for it.
+//
+// The cameras are the game's moved apart sideways, with parallel axes and frusta leaning in to meet at the convergence
+// distance: what is that far from the camera is at the screen's depth, nearer comes out of it, farther goes in.
+namespace gpu::stereo {
+
+enum class Output : uint8_t {
+    kOff,
+    kSideBySide,      // half width each, the display stretches them (3D TVs, and most players' "half SBS")
+    kSideBySideFull,  // each at its own full shape, for an output twice as wide
+    kOverUnder,       // half height each
+    kOverUnderFull,   // an output twice as high
+    kLeiaSr,          // woven by the LeiaSR runtime (Acer SpatialLabs, Samsung Odyssey 3D)
+};
+inline constexpr struct {
+    const char* key;
+    Output output;
+} kOutputs[] = {
+    {"off", Output::kOff},
+    {"sbs", Output::kSideBySide},
+    {"sbs_full", Output::kSideBySideFull},
+    {"over_under", Output::kOverUnder},
+    {"over_under_full", Output::kOverUnderFull},
+    {"leiasr", Output::kLeiaSr},
+};
+Output Parse(const std::string& key);  // kOff for a name it doesn't know
+// the setting's output, kOff with a renderer that can't (Supported)
+Output Wanted();
+// how many of the output's pixels an eye's picture is across and down: 0.5 where two full pictures share it
+float EyeShareX(Output o);
+float EyeShareY(Output o);
+// the renderer running draws 3D (the Vulkan one); set as it starts
+inline std::atomic<bool> g_supported{false};
+
+// LeiaSR as the renderer found it, for the menu: 0 not asked, 1 weaving, 2 the runtime runs but no 3D display answers
+// it (shown flat), 3 the runtime isn't installed or failed to start
+inline std::atomic<int> g_sr_state{0};
+
+// What a picture's two eyes are drawn with. shift: how far each eye's picture of what is infinitely far is moved from
+// the middle, in half widths of the picture (so the eyes' pictures of it are that share of its width apart); converge:
+// the distance, in the game's units, at the screen's depth
+struct Cameras {
+    bool on = false;
+    float shift = 0, converge = 1;
+};
+// the settings' cameras, converge brought in to nearest (the distance of what is nearest in the picture, 0 not known)
+// with the automatic convergence on
+Cameras FromSettings(float nearest);
+
+// the draw's projection in s moved to the eye (0 left, 1 right): its vertex program's x row (pos_w: the program's
+// PositionWSource), or the fixed function's projection. What it was goes into undo. False, s untouched, for a draw that
+// has no perspective (the 2D) or draws somewhere other than onto a picture of the frame's shape (shadow silhouettes,
+// light maps, environment maps: the same for both eyes)
+bool ToEye(State& s, const Cameras& cameras, int eye, uint32_t guest_w, uint32_t guest_h, interp::Undo& undo);
+
+}  // namespace gpu::stereo

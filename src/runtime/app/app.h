@@ -147,6 +147,13 @@ struct Settings {
     bool shader_warmup{};            // make the shaders shaders.rec lists while the title boots
     std::string gpu{};                // the name of the graphics adapter to draw with, "" the best there is (read at launch)
     std::string renderer{};           // which gpu::Backend draws, read at launch (gpu/backend.cpp)
+    // stereoscopic 3D (gpu/stereo.h, the Vulkan renderer's): how the two eyes' pictures are put on screen, a key of
+    // gpu::stereo::kOutputs, "off" for one picture
+    std::string stereo_output{};
+    uint32_t stereo_depth{};         // how far apart the two cameras are, in % (0 flat)
+    uint32_t stereo_convergence{};   // the distance at the screen's depth, in the title's units: nearer comes out of it
+    bool stereo_auto_convergence{};  // brought nearer while something is closer to the camera than that (close-ups)
+    bool stereo_swap_eyes{};         // the left eye's picture to the right eye, for a display that has them the other way
     std::string aspect{};            // "W:H" ("4:3", "16:9", "21:9", ...), or "auto": the output's own shape
     std::string join_ip{};            // host[:port]: a system link host past the LAN (or on this PC) the search also asks
     uint32_t system_link_port{};       // the UDP port system link binds, read as the network starts

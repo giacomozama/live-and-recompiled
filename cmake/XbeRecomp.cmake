@@ -431,6 +431,10 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg_shaders.cpp 
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_OPTIONS -Wno-nullability-completeness)
+# LeiaSR's shared textures, and its runtime called behind __try
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan_win32.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_OPTIONS -Wno-nullability-completeness)
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/sr_present.cpp PROPERTIES COMPILE_OPTIONS -fms-extensions)
 set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK)
 # texture packs: SDL's PNG loader and stb_dxt
@@ -481,7 +485,8 @@ endif()
 set(XBE_HOST_DEFINITIONS UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 # what the host links besides SDL
 if(WIN32)
-    set(XBE_HOST_SYSTEM_LIBS dxgi dxguid ole32 shell32 dbghelp winmm dwmapi ws2_32)
+    # d3d11: LeiaSR's weaver draws with it (gpu/sr_present.cpp)
+    set(XBE_HOST_SYSTEM_LIBS d3d11 dxgi dxguid ole32 shell32 dbghelp winmm dwmapi ws2_32)
 elseif(ANDROID)
     set(XBE_HOST_SYSTEM_LIBS ${CMAKE_DL_LIBS})  # bionic's libc has the threads: there is no libpthread to link
 else()

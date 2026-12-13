@@ -12,6 +12,7 @@
 #include "app/app.h"
 #include "core/input.h"
 #include "core/log.h"
+#include "gpu/stereo.h"
 
 namespace app {
 
@@ -189,6 +190,17 @@ Mode Output() {
     return Desktop();
 }
 
+namespace {
+// the output an eye's picture has in stereoscopic 3D: half of it across or down where two full pictures share it
+Mode EyeOutput() {
+    Mode m = Output();
+    const gpu::stereo::Output o = gpu::stereo::Wanted();
+    m.width = uint32_t(float(m.width) * gpu::stereo::EyeShareX(o));
+    m.height = uint32_t(float(m.height) * gpu::stereo::EyeShareY(o));
+    return m;
+}
+}  // namespace
+
 float Aspect() {
     // asked per frame and per HUD quad: the desktop mode lookup only runs when the resolution setting changes
     static std::atomic<uint64_t> key{~0ull};
@@ -196,9 +208,10 @@ float Aspect() {
     const Settings& s = Get();
     float w = 0, h = 0;
     if (std::sscanf(s.aspect.c_str(), "%f:%f", &w, &h) == 2 && w > 0 && h > 0) return std::clamp(w / h, 0.5f, 4.0f);
-    uint64_t k = uint64_t(s.width) << 32 | s.height;
+    const gpu::stereo::Output eyes = gpu::stereo::Wanted();
+    uint64_t k = uint64_t(eyes) << 60 | uint64_t(s.width) << 32 | s.height;
     if (key.exchange(k) != k) {
-        Mode m = Output();
+        Mode m = EyeOutput();
         if (m.width && m.height) output = std::clamp(float(m.width) / float(m.height), 0.5f, 4.0f);
     }
     return output;
@@ -213,7 +226,7 @@ float FrameAspect() {
 }
 
 Scale RenderScale(uint32_t guest_width, uint32_t guest_height) {
-    Mode m = Output();
+    Mode m = EyeOutput();
     if (!guest_width || !guest_height || !m.width || !m.height) return {1, 1};
     // the frame as gpu's DrawFrame shows it: the output at FrameAspect, letterboxed or pillarboxed
     const float aspect = FrameAspect();
