@@ -1706,6 +1706,47 @@ private:
     std::vector<ImageRef> xr_color_[2], xr_depth_[2];
     uint32_t xr_render_w_ = 0, xr_render_h_ = 0;
     VkFormat xr_depth_fmt_ = VK_FORMAT_UNDEFINED;
+    // VR: the game's pictures are composed here and shown by a thread of their own. The runtime's pacing (xrWaitFrame,
+    // the image's acquire, xrEndFrame) is the display's time, 8.3 ms a picture at 120 Hz, and the game's drawing has to
+    // go on while it passes. In one thread the two pictures a 60 Hz tick were submitted back to back and each waited out
+    // its display frame, holding the tick at ~23 ms and the game at 43; here each is handed over composed and shown one
+    // picture a display frame, as the held menu's redisplay is.
+    static constexpr uint32_t kXrSlots = 4;  // composed pictures the presenter may have ahead of the display
+    struct XrJob {
+        Image* left = nullptr;  // the composed eye pictures (right null: the left's for both)
+        Image* right = nullptr;
+        uint64_t ready = 0;  // the timeline value the composition is submitted with
+        uint32_t slot = 0;   // the slot's pictures belong to the job until it is shown
+    };
+    void XrPresentLoop();
+    void XrPresent(XrJob& job);
+    bool StartXrPresenter();
+    void StopXrPresenter();
+    bool XrSlotsReady(uint32_t w, uint32_t h);
+    bool XrTakeSlot(uint32_t& slot);
+    void XrReleaseSlot(uint32_t slot);
+    void XrQueue(uint32_t slot, uint64_t ready, bool right);
+    void XrCompose(uint32_t slot, Image* left, Image* right, Image* mask, Image* right_mask, bool fsr = true);
+    void XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth, Image* picture, const xr::EyeView& view,
+                      float u0 = 0.0f, float u1 = 1.0f);
+    struct XrPresenter {
+        std::thread thread;
+        std::mutex lock;
+        std::condition_variable wake;
+        std::deque<XrJob> jobs;
+        std::deque<uint32_t> free;  // the slots no picture is being shown from
+        bool stop = false;
+        bool started = false;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        BufferRef cb;  // the screen's corners and the picture's texture coordinates
+        VkPipeline pso = VK_NULL_HANDLE;       // the screen pass, into the layer's color and depth
+        VkPipeline pso_flat = VK_NULL_HANDLE;  // the same without a depth image
+    } xr_presenter_;
+    std::mutex queue_lock_;  // vkQueueSubmit: the presenter's thread's and this one's
+    ImageRef xr_slot_pic_[kXrSlots][2] = {};
+    uint32_t xr_slot_w_ = 0, xr_slot_h_ = 0;
     std::vector<VkSemaphore> present_sem_;  // per swap chain image: its picture is drawn
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     uint64_t fence_value_ = 0;
@@ -2687,6 +2728,7 @@ VulkanBackend::~VulkanBackend() {
     }
     pw_.wake.notify_all();
     if (pw_.thread.joinable()) pw_.thread.join();
+    StopXrPresenter();
     if (dev_) vkDeviceWaitIdle(dev_);
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
     fsr3_.reset();
@@ -3606,6 +3648,7 @@ void VulkanBackend::DropSwapChain() {
 #if defined(__linux__) && !defined(__ANDROID__)
     DropSrFramebuffers();  // before the images' views they hold
 #endif
+    StopXrPresenter();  // its thread's pictures are views of the images this drops
     bb_.clear();
     for (auto& eye : xr_color_) eye.clear();
     for (auto& eye : xr_depth_) eye.clear();
@@ -4107,9 +4150,12 @@ uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkS
         si.pNext = turn.Chain(si.pNext);
     }
 #endif
-    if (VkResult r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE); r != VK_SUCCESS) {
-        LOG_FIRST(4, "vulkan: submit failed (%d)", int(r));
+    VkResult r = VK_SUCCESS;
+    {
+        std::lock_guard lock(queue_lock_);  // the presenter thread's submissions too
+        r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
     }
+    if (r != VK_SUCCESS) LOG_FIRST(4, "vulkan: submit failed (%d)", int(r));
     return value;
 }
 
@@ -12467,6 +12513,319 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
                    kPassCbBytes, 6);
 }
 
+// VR: the composed pictures shown by the presenter thread, in the order the game made them, each on its own display
+// frame. The runtime's pacing is this thread's now; the game's drawing goes on in the frame's.
+void VulkanBackend::XrPresentLoop() {
+    for (;;) {
+        XrJob job;
+        {
+            std::unique_lock lock(xr_presenter_.lock);
+            xr_presenter_.wake.wait(lock, [this] { return xr_presenter_.stop || !xr_presenter_.jobs.empty(); });
+            if (xr_presenter_.stop) return;
+            job = xr_presenter_.jobs.front();
+            xr_presenter_.jobs.pop_front();
+        }
+        if (xr::Active()) XrPresent(job);
+        XrReleaseSlot(job.slot);
+    }
+}
+
+void VulkanBackend::XrPresent(XrJob& job) {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t bi = 0;
+    // the frame the runtime paces: xrWaitFrame, the image's acquire (waiting for the compositor's), the views
+    if (!xr::BeginFrame()) return;
+    if (!xr::AcquireImage(bi)) return;  // the frame ended with no image (shouldRender false, or none made free)
+    xr::EyeView views[2];
+    if (!xr::EyeViews(views, 2)) {
+        xr::EndFrame(bi);
+        return;
+    }
+    const uint32_t di = xr::DepthImageIndex();
+    for (int eye = 0; eye < 2; eye++) {
+        if (bi < xr_color_[eye].size()) xr_color_[eye][bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (di < xr_depth_[eye].size()) xr_depth_[eye][di]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    VkCommandBuffer cmd = xr_presenter_.cmd;
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin);
+    for (int eye = 0; eye < 2; eye++) {
+        if (bi >= xr_color_[eye].size()) continue;
+        Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
+        Image* picture = eye && job.right ? job.right : job.left;
+        if (!picture) continue;
+        XrDrawScreen(cmd, *xr_color_[eye][bi], depth, picture, views[eye]);
+    }
+    vkEndCommandBuffer(cmd);
+    // after the composition this picture was drawn from, which this thread made and submitted
+    VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    uint64_t ready = job.ready;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+    ts.waitSemaphoreValueCount = job.ready ? 1 : 0;
+    ts.pWaitSemaphoreValues = &ready;
+    si.waitSemaphoreCount = job.ready ? 1 : 0;
+    si.pWaitSemaphores = &timeline_;
+    si.pWaitDstStageMask = &stage;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    {
+        std::lock_guard lock(queue_lock_);
+        if (VkResult r = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence); r != VK_SUCCESS)
+            LOG_FIRST(4, "vulkan: the VR screen's submit failed (%d)", int(r));
+    }
+    // the image is complete before the frame is handed over (the runtime may read it on another queue)
+    vkWaitForFences(dev_, 1, &xr_presenter_.fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(dev_, 1, &xr_presenter_.fence);
+    xr::EndFrame(bi);
+    // a picture should take the display's 8.3 ms at 120 Hz; longer says the runtime or the GPU is behind it
+    if (const double ms = SinceMs(t0); ms > 12.0)
+        LOG_FIRST(8, "openxr: a VR picture took %.1f ms to present (the display's frame is %.1f)", ms,
+                  double(xr::FramePeriodMs()));
+}
+
+// the pictures the presenter draws: the frame's rendered size, in the screen's format (render_percent and all)
+bool VulkanBackend::XrSlotsReady(uint32_t w, uint32_t h) {
+    if (!w || !h) return false;
+    if (xr_slot_w_ == w && xr_slot_h_ == h && xr_slot_pic_[0][0]) return true;
+    {
+        // the ones being replaced are still the presenter's until it is done with them
+        std::unique_lock lock(xr_presenter_.lock);
+        xr_presenter_.wake.wait(lock, [this] { return xr_presenter_.free.size() == kXrSlots; });
+    }
+    for (uint32_t s = 0; s < kXrSlots; s++) {
+        for (int eye = 0; eye < 2; eye++) {
+            if (xr_slot_pic_[s][eye]) Retire(std::exchange(xr_slot_pic_[s][eye], nullptr));
+            xr_slot_pic_[s][eye] = NewImage({.fmt = swap_fmt_, .w = w, .h = h,
+                                            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                     VK_IMAGE_USAGE_SAMPLED_BIT});
+            if (!xr_slot_pic_[s][eye]) return false;
+        }
+    }
+    xr_slot_w_ = w;
+    xr_slot_h_ = h;
+    return true;
+}
+
+bool VulkanBackend::XrTakeSlot(uint32_t& slot) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unique_lock lock(xr_presenter_.lock);
+    xr_presenter_.wake.wait(lock, [this] { return !xr_presenter_.free.empty() || xr_presenter_.stop; });
+    if (const double ms = SinceMs(t0); ms > 5.0)
+        LOG_FIRST(8, "openxr: the VR pictures waited %.1f ms for one to be shown (the display is behind)", ms);
+    if (xr_presenter_.free.empty()) return false;
+    slot = xr_presenter_.free.front();
+    xr_presenter_.free.pop_front();
+    return true;
+}
+
+void VulkanBackend::XrReleaseSlot(uint32_t slot) {
+    {
+        std::lock_guard lock(xr_presenter_.lock);
+        xr_presenter_.free.push_back(slot);
+    }
+    xr_presenter_.wake.notify_all();
+}
+
+// the composition's timeline value: the presenter waits it out before it draws the picture. right: the picture has a
+// right eye of its own (else the left's shows in both)
+void VulkanBackend::XrQueue(uint32_t slot, uint64_t ready, bool right) {
+    {
+        std::lock_guard lock(xr_presenter_.lock);
+        xr_presenter_.jobs.push_back(
+            {xr_slot_pic_[slot][0].get(), right ? xr_slot_pic_[slot][1].get() : nullptr, ready, slot});
+    }
+    xr_presenter_.wake.notify_all();
+}
+
+// the frame's picture into the slot's two, the overlay over it: what the presenter projects onto the screen
+void VulkanBackend::XrCompose(uint32_t slot, Image* left, Image* right, Image* mask, Image* right_mask, bool fsr) {
+    if (!left || !xr_slot_pic_[slot][0]) return;
+    const uint32_t ew = xr_slot_pic_[slot][0]->w, eh = xr_slot_pic_[slot][0]->h;
+    const uint32_t ow = xr::EyeWidth(), oh = xr::EyeHeight();
+    const uint32_t vw = view_w_, vh = view_h_;
+    xr::SetEyeSize(ew, eh);
+    view_w_ = ew;
+    view_h_ = eh;
+    DrawFrame(left, *xr_slot_pic_[slot][0], kRead, fsr, mask, true);
+    if (right) DrawFrame(right, *xr_slot_pic_[slot][1], kRead, fsr, right_mask, true);
+    view_w_ = vw;
+    view_h_ = vh;
+    xr::SetEyeSize(ow, oh);
+}
+
+// the presenter's own pass, the eye's picture on the screen: the same as DrawScreen, on its command buffer and with its
+// pipeline and constants (the frame's thread is recording its own). The screen's shape is the picture's.
+void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth, Image* picture,
+                                 const xr::EyeView& view, float u0, float u1) {
+    if (!picture || !picture->view) return;
+    auto to_layout = [cmd](Image& im, VkImageLayout want) {
+        if (im.layout == want) return;
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        b.oldLayout = im.layout;
+        b.newLayout = want;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = im.image;
+        b.subresourceRange = {im.aspect, 0, VK_REMAINING_MIP_LEVELS, im.base_layer, im.layers};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &b);
+        im.layout = want;
+    };
+    to_layout(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (depth) to_layout(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    constexpr float kDistance = 3.0f, kWidth = 3.2f;
+    const float aspect = picture->h ? float(picture->w) / float(picture->h) : 16.0f / 9.0f;
+    const float hw = kWidth * 0.5f, hh = kWidth / aspect * 0.5f;
+    const float corner[4][3] = {
+        {-hw, hh, -kDistance}, {hw, hh, -kDistance}, {hw, -hh, -kDistance}, {-hw, -hh, -kDistance}};
+    const float qx = view.orientation[0], qy = view.orientation[1], qz = view.orientation[2], qw = view.orientation[3];
+    const float r[3][3] = {
+        {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)},
+        {2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)},
+        {2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)}};
+    const float tl = std::tan(view.angleLeft), tr = std::tan(view.angleRight);
+    const float tu = std::tan(view.angleUp), td = std::tan(view.angleDown);
+    const float near = xr::kNear, far = xr::kFar;
+    float cb[32] = {};
+    for (int c = 0; c < 4; c++) {
+        const float dx = corner[c][0] - view.position[0];
+        const float dy = corner[c][1] - view.position[1];
+        const float dz = corner[c][2] - view.position[2];
+        // view = R^T d: R^T's rows are R's columns
+        const float vx = r[0][0] * dx + r[1][0] * dy + r[2][0] * dz;
+        const float vy = r[0][1] * dx + r[1][1] * dy + r[2][1] * dz;
+        const float vz = r[0][2] * dx + r[1][2] * dy + r[2][2] * dz;
+        const float w = -vz;
+        const float iw = w != 0.0f ? 1.0f / w : 1e6f;  // behind the eye: the hardware clips it
+        cb[c * 4 + 0] = (2 * (vx * iw - tl) / (tr - tl) - 1) * w;
+        cb[c * 4 + 1] = (2 * (vy * iw - td) / (tu - td) - 1) * w;
+        cb[c * 4 + 2] = ((vz + near) / (near - far)) * w;
+        cb[c * 4 + 3] = w;
+        cb[16 + c * 4 + 0] = u0 + ((c == 1 || c == 2) ? (u1 - u0) : 0.0f);  // u
+        cb[16 + c * 4 + 1] = (c >= 2) ? 1.0f : 0.0f;                       // v
+    }
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ca.imageView = color.view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.clearValue.color = kBlack;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {color.w, color.h}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    if (depth) {
+        za.imageView = depth->view;
+        za.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        za.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        za.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        za.clearValue.depthStencil = {1.0f, 0};
+        ri.pDepthAttachment = &za;
+        if (depth->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &za;
+    }
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth ? xr_presenter_.pso : xr_presenter_.pso_flat);
+    VkViewport vp{0.0f, 0.0f, float(color.w), float(color.h), 0.0f, 1.0f};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    VkRect2D sc{{0, 0}, {color.w, color.h}};
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    const float zero[4] = {};
+    vkCmdSetBlendConstants(cmd, zero);
+    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    std::memcpy(xr_presenter_.cb->map, cb, sizeof(cb));
+    VkDescriptorBufferInfo cbi{xr_presenter_.cb->buf, 0, kPassCbBytes};
+    VkDescriptorImageInfo ii[kBindViews] = {};
+    VkDescriptorImageInfo si[kBindViews] = {};
+    VkWriteDescriptorSet w[kBindings] = {};
+    uint32_t n = 0;
+    auto write = [&](uint32_t binding, VkDescriptorType type) -> VkWriteDescriptorSet& {
+        VkWriteDescriptorSet& x = w[n++];
+        x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        x.dstBinding = binding;
+        x.descriptorCount = 1;
+        x.descriptorType = type;
+        return x;
+    };
+    for (uint32_t i = 0; i < 2; i++) write(kBindCb + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo = &cbi;
+    for (uint32_t i = 0; i < kBindViews; i++) {
+        ii[i] = {VK_NULL_HANDLE, i ? dummy_2d_->view : picture->Sampled(), kRead};
+        si[i] = {blit_[0], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        write(kBindTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[i];
+        write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
+    }
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    to_layout(color, kRead);
+}
+
+// the presenter thread, its command pool, fence, constants and pipelines; nothing of the frame thread's is shared but
+// the device and its queue
+bool VulkanBackend::StartXrPresenter() {
+    XrPresenter& p = xr_presenter_;
+    if (p.started) return true;
+    static const bool wanted = [] {
+        const char* e = diag::Env("XBE_XR_PRESENTER");
+        return !(e && *e == '0');
+    }();
+    if (!wanted || !xr::Active()) return false;
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pi.queueFamilyIndex = qfam_;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    bool ok = vkCreateCommandPool(dev_, &pi, nullptr, &p.pool) == VK_SUCCESS;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = p.pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    ok = ok && vkAllocateCommandBuffers(dev_, &ai, &p.cmd) == VK_SUCCESS;
+    ok = ok && vkCreateFence(dev_, &fi, nullptr, &p.fence) == VK_SUCCESS;
+    p.cb = ok ? NewBuffer(kPassCbBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false) : nullptr;
+    p.pso = ok ? EnsureXrScreenPipeline(swap_fmt_, xr_depth_fmt_) : VK_NULL_HANDLE;
+    p.pso_flat = ok ? EnsureXrScreenPipeline(swap_fmt_, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
+    if (!ok || !p.cb || !p.pso || !p.pso_flat) {
+        StopXrPresenter();
+        LOGE("vulkan: the VR presenter could not be made; the pictures are shown in the frame's thread");
+        return false;
+    }
+    p.free.clear();
+    for (uint32_t i = 0; i < kXrSlots; i++) p.free.push_back(i);
+    p.stop = false;
+    p.started = true;
+    p.thread = std::thread([this] { XrPresentLoop(); });
+    LOGR("vulkan: VR pictures shown on a thread of their own, %u of them at most ahead of the display", kXrSlots);
+    return true;
+}
+
+void VulkanBackend::StopXrPresenter() {
+    XrPresenter& p = xr_presenter_;
+    {
+        std::lock_guard lock(p.lock);
+        p.stop = true;
+        p.jobs.clear();
+    }
+    p.wake.notify_all();
+    if (p.thread.joinable()) p.thread.join();
+    if (dev_) vkDeviceWaitIdle(dev_);  // its last submission
+    if (p.fence && dev_) vkDestroyFence(dev_, p.fence, nullptr);
+    if (p.pool && dev_) vkDestroyCommandPool(dev_, p.pool, nullptr);
+    p.fence = VK_NULL_HANDLE;
+    p.pool = VK_NULL_HANDLE;
+    p.cmd = VK_NULL_HANDLE;
+    p.cb.reset();
+    p.pso = p.pso_flat = VK_NULL_HANDLE;
+    p.free.clear();
+    p.jobs.clear();
+    p.stop = false;
+    p.started = false;
+}
+
 // the two eye pictures side by side, what FSR 3's frame generation reads and what the screen shows
 bool VulkanBackend::BuildSbs() {
     if (!eye_pics_[0]) return false;
@@ -13635,13 +13994,16 @@ void VulkanBackend::Present(const Surface& front) {
     fg_raw_ = nullptr;
     if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, sources, copies, masks, slots, last);
     g_perf.p_dlss += PerfLap(perf_t);
+    // VR: from here the pictures are shown by the presenter thread, one a display frame, while this one draws the next
+    if (xr::Active() && !xr_presenter_.started) StartXrPresenter();
+    bool xr_show = xr_presenter_.started && xr::Active();
     // FSR 3's frame generation: the picture between the frame before and this one, shown first
     perf_t = PerfClock::now();
     bool fg_made = false;
     bool xr_fg = false;
     uint32_t xr_between = 0;
     if (fg_on_ && !MotionView() && sources.size() == 1) {
-        if (xr::Active()) {
+        if (xr::Active() && !xr_show) {  // the presenter needs the game's own pictures: the SBS path records them here
             // made in the loop, after the overlay is drawn: the eyes it generates between are the game's own pictures
             xr_fg = true;
             xr_between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
@@ -13703,6 +14065,10 @@ void VulkanBackend::Present(const Surface& front) {
     BuildUi();
     g_perf.p_ui += PerfLap(perf_t);
     ph_next(2);
+    // the composed pictures the presenter shows: at the frame's rendered size (render_percent and all). Once the
+    // presenter is started the runtime's frames are its thread's alone, so a frame without them shows nothing new
+    // rather than taking them back
+    const bool xr_slots = xr_show && !shows.empty() && shows[0] && XrSlotsReady(shows[0]->w, shows[0]->h);
     Frame& f = CurrentFrame();
     uint64_t first = 0;  // the first picture's timeline value
     for (size_t i = 0; i < pictures.size(); i++) {
@@ -13711,8 +14077,10 @@ void VulkanBackend::Present(const Surface& front) {
         uint32_t bi = 0;
         perf_t = PerfClock::now();
         const auto acquire_t = std::chrono::steady_clock::now();
-        const bool acquired = AcquireImage(bi, f.acquired[i]);
-        g_perf.p_acquire += PerfLap(perf_t);
+        // VR: no image is acquired here, the presenter thread's is; the composition goes to the slot it is handed
+        const bool acquired = xr_show || AcquireImage(bi, f.acquired[i]);
+        const double pp_acq = PerfLap(perf_t);
+        g_perf.p_acquire += pp_acq;
         if (AcquireTrace()) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquire_t).count();
             if (ms > 20)
@@ -13726,6 +14094,26 @@ void VulkanBackend::Present(const Surface& front) {
         BeginCommands(f.present[i]);
         auto at = [i](const std::vector<Image*>& v) { return i < v.size() ? v[i] : nullptr; };
         shot_wait_ = i + 1 < pictures.size();
+        if (xr_show) {
+            // VR: the picture composed into a slot here and handed over; the presenter draws it into the headset's
+            // image on the display's frame, so this tick's drawing is not held back by that wait
+            uint32_t slot = 0;
+            if (xr_slots && XrTakeSlot(slot)) {
+                XrCompose(slot, at(shows), at(rights), at(masks), at(right_masks));
+                const double pp_draw = PerfLap(perf_t);
+                g_perf.p_frame += pp_draw;
+                SubmitPicture(0, f.acquired[i]);
+                const double pp_sub = PerfLap(perf_t);
+                g_perf.p_submit += pp_sub;
+                // the composition's timeline value the presenter waits out
+                XrQueue(slot, fence_value_, at(rights) != nullptr);
+                pics_drawn_++;
+                CountShown(1);
+            } else {
+                SubmitPicture(0, f.acquired[i]);  // stopping: the command buffer open, nothing in it
+            }
+            continue;
+        }
         if (xr_fg) {
             if (i == 0) {
                 // the game's eyes drawn once, then FSR 3's pictures between them from the side by side pair
@@ -13744,7 +14132,8 @@ void VulkanBackend::Present(const Surface& front) {
             ShowPicture(at(shows), at(rights), bi, true, at(masks), at(right_masks));
         }
         shot_wait_ = false;
-        g_perf.p_frame += PerfLap(perf_t);
+        const double pp_draw = PerfLap(perf_t);
+        g_perf.p_frame += pp_draw;
         const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(gen_period_ * spacing * double(i)));
         if (defer_presents_) {
@@ -13760,14 +14149,19 @@ void VulkanBackend::Present(const Surface& front) {
             continue;
         }
         SubmitPicture(bi, f.acquired[i]);
-        g_perf.p_submit += PerfLap(perf_t);
+        const double pp_sub = PerfLap(perf_t);
+        g_perf.p_submit += pp_sub;
         if (AcquireTrace()) trace_images_ += std::to_string(bi) + "@" + std::to_string(fence_value_) + " ";
         if (xr::Active()) {
             // VR: each of the frame's pictures is a frame of the headset's own, released and ended now; the next one's
             // xrWaitFrame paces it (two at 120 Hz fill a 60 Hz game tick). Nothing is held for a later show.
             auto xr_end_t = PerfClock::now();
             xr::EndFrame(bi);
-            xr_end += PerfMs(xr_end_t);
+            const double pp_end = PerfMs(xr_end_t);
+            xr_end += pp_end;
+            if (diag::Perf() && presents_ % 10 == 0)
+                LOGR("perf: XR picture %zu of %zu: acquire %.2f, draw %.2f, submit %.2f, end %.2f ms", i,
+                     pictures.size(), pp_acq, pp_draw, pp_sub, pp_end);
             pics_drawn_++;
             CountShown(1);
             continue;
@@ -13852,11 +14246,13 @@ void VulkanBackend::Redisplay(bool blur) {
     if (ramp_dirty_) UploadGammaRamp();
     Submit(false);
     BuildUi();
+    if (xr::Active() && !xr_presenter_.started) StartXrPresenter();
+    const bool xr_show = xr_presenter_.started && xr::Active();
     Frame& f = CurrentFrame();
     uint32_t bi = 0;
     uint32_t shown = 0;
     const auto acquire_t = std::chrono::steady_clock::now();
-    const bool got = AcquireImage(bi, f.acquired[0]);
+    const bool got = xr_show || AcquireImage(bi, f.acquired[0]);
     if (AcquireTrace()) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquire_t).count();
         if (ms > 20)
@@ -13889,13 +14285,26 @@ void VulkanBackend::Redisplay(bool blur) {
         };
         Image* pic = blurred(shown_, 0);
         Image* right = StereoOn() ? blurred(shown_right_, 1) : nullptr;
-        if (xr::Active())
-            ShowProjection(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
-        else
-            ShowPicture(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
-        SubmitPicture(bi, f.acquired[0]);
-        QueuePresent(bi);
-        shown = 1;
+        if (xr_show) {
+            // the held picture handed to the presenter as the game's are: one a display frame, the menu at 120
+            // the slot's size is the picture's own, not the blurred half size the menu draws from
+            uint32_t slot = 0;
+            const bool ok = pic && shown_ && XrSlotsReady(shown_->w, shown_->h) && XrTakeSlot(slot);
+            if (ok) XrCompose(slot, pic, right, shown_mask_.get(), shown_right_mask_.get(), pic == shown_.get());
+            SubmitPicture(0, f.acquired[0]);
+            if (ok) {
+                XrQueue(slot, fence_value_, right != nullptr);
+                shown = 1;
+            }
+        } else {
+            if (xr::Active())
+                ShowProjection(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
+            else
+                ShowPicture(pic, right, bi, pic == shown_.get(), shown_mask_.get(), shown_right_mask_.get());
+            SubmitPicture(bi, f.acquired[0]);
+            QueuePresent(bi);
+            shown = 1;
+        }
     }
     frame_++;
     ResetFrame();

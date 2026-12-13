@@ -64,6 +64,8 @@ bool EyeViews(EyeView* views, uint32_t count);
 bool AcquireImage(uint32_t& index);
 uint32_t DepthImageIndex();  // the depth swapchain's image taken with the color one
 void EndFrame(uint32_t index);
+// the display's frame the runtime last predicted, in ms (0 when it hasn't said)
+double FramePeriodMs();
 
 // the picture the frame is composed/laid out at (the game's rendered size, which follows render_percent)
 uint32_t EyeWidth();

@@ -273,6 +273,7 @@ void SetEyeSize(uint32_t width, uint32_t height) { g_eye_w = width; g_eye_h = he
 uint32_t ContentWidth() { return g_content_w; }
 uint32_t ContentHeight() { return g_content_h; }
 uint32_t ImageCount() { return uint32_t(g_color_images.size()); }
+double FramePeriodMs() { return double(g_frame.predictedDisplayPeriod) / 1e6; }
 
 bool CreateVulkanInstance(void* getInstanceProcAddr, const void* createInfo, void** instance) {
     if (!g_instance_ready || !g_createVulkanInstanceKHR) return false;
@@ -729,6 +730,7 @@ void SetEyeSize(uint32_t, uint32_t) {}
 uint32_t ContentWidth() { return 0; }
 uint32_t ContentHeight() { return 0; }
 uint32_t ImageCount() { return 0; }
+double FramePeriodMs() { return 0.0; }
 bool CreateVulkanInstance(void*, const void*, void**) { return false; }
 bool CreateVulkanDevice(void*, void*, const void*, void**) { return false; }
 void* RuntimeDevice(void*) { return nullptr; }
