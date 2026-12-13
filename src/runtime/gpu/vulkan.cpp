@@ -13086,6 +13086,7 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slo
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT});
         if (!out) return false;
+        ClearWhole(*out);  // never an image it has held before: the dispatch must be the only thing in it
     }
     if (!xr_fg_prev_[eye] || xr_fg_prev_[eye]->w != dw || xr_fg_prev_[eye]->h != dh ||
         xr_fg_prev_[eye]->format != current.format) {
@@ -13093,13 +13094,18 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slo
         xr_fg_prev_[eye] = NewImage({.fmt = current.format, .w = dw, .h = dh,
                                      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!xr_fg_prev_[eye]) return false;
+        ClearWhole(*xr_fg_prev_[eye]);  // the generator may read it even on its reset frame
         xr_fg_reset_ = true;
     }
     Transition(current, kRead);
     Transition(*m.depth, kRead);
     Transition(*m.velocity, kRead);
     Transition(*xr_fg_prev_[eye], kRead);
-    for (uint32_t k = 0; k < between; k++) Transition(*xr_fg_out_[out_slot][eye][k], VK_IMAGE_LAYOUT_GENERAL);
+    // the picture buffer cleared first: a dispatch that leaves a region alone can't show the last picture's there
+    for (uint32_t k = 0; k < between; k++) {
+        ClearWhole(*xr_fg_out_[out_slot][eye][k]);
+        Transition(*xr_fg_out_[out_slot][eye][k], VK_IMAGE_LAYOUT_GENERAL);
+    }
     Barrier();
     auto color = [](Image& im) {
         return XbeDlssImage{im.image, im.view, im.format, VK_IMAGE_ASPECT_COLOR_BIT, im.w, im.h};
