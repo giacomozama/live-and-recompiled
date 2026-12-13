@@ -12531,11 +12531,21 @@ void VulkanBackend::XrPresentLoop() {
 }
 
 void VulkanBackend::XrPresent(XrJob& job) {
-    const auto t0 = std::chrono::steady_clock::now();
+    using Clock = std::chrono::steady_clock;
+    auto now = [] { return Clock::now(); };
+    auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    // the last 2 s' phases, logged with the rate: a release build writes Report lines only, so the first-N diagnostics
+    // (LOG_FIRST is an Info line) never showed
+    static double ph[5] = {};  // wait, acquire, record, end, fence
+    static uint32_t shown = 0;
+    static auto window = Clock::now();
+    const auto t0 = now();
     uint32_t bi = 0;
     // the frame the runtime paces: xrWaitFrame, the image's acquire (waiting for the compositor's), the views
     if (!xr::BeginFrame()) return;
+    const auto after_wait = now();
     if (!xr::AcquireImage(bi)) return;  // the frame ended with no image (shouldRender false, or none made free)
+    const auto after_acquire = now();
     xr::EyeView views[2];
     if (!xr::EyeViews(views, 2)) {
         xr::EndFrame(bi);
@@ -12565,6 +12575,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         XrDrawScreen(cmd, *xr_color_[eye][bi], depth, picture, views[eye]);
     }
     vkEndCommandBuffer(cmd);
+    const auto after_record = now();
     // after the composition this picture was drawn from, which this thread made and submitted
     VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     uint64_t ready = job.ready;
@@ -12587,6 +12598,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     // compositor has to distort and encode it in, and at 120 Hz that is 8.3 ms (the image is sampled at its display
     // time, ms later, as the frame's own did before the presenter)
     xr::EndFrame(bi);
+    const auto after_end = now();
     if (!submitted) {
         vkResetFences(dev_, 1, &xr_presenter_.fence);  // nothing will signal it: waiting would hang the thread
     } else {
@@ -12594,29 +12606,28 @@ void VulkanBackend::XrPresent(XrJob& job) {
         vkWaitForFences(dev_, 1, &xr_presenter_.fence, VK_TRUE, UINT64_MAX);
         vkResetFences(dev_, 1, &xr_presenter_.fence);
     }
-    // a picture should take the display's 8.3 ms at 120 Hz; longer says the runtime or the GPU is behind it
-    if (const double ms = SinceMs(t0); ms > 12.0)
-        LOG_FIRST(8, "openxr: a VR picture took %.1f ms to present (the display's frame is %.1f)", ms,
-                  xr::FramePeriodMs());
-    // once every 2 s, whatever XBE_PERF says: the pictures a second actually handed over, and how far ahead of the
-    // display the game is. 120 with the game's ticks at 60 is the target; more than the display takes is a flood
-    {
-        static std::chrono::steady_clock::time_point last{};
-        static uint32_t shown = 0;
-        const auto now = std::chrono::steady_clock::now();
-        if (last == std::chrono::steady_clock::time_point{}) last = now;
-        shown++;
-        if (const double s = std::chrono::duration<double>(now - last).count(); s >= 2.0) {
-            size_t ahead = 0;
-            {
-                std::lock_guard lock(xr_presenter_.lock);
-                ahead = xr_presenter_.jobs.size();
-            }
-            LOGR("openxr: VR pictures %.1f a second (the display's frame %.2f ms, %zu ahead)", double(shown) / s,
-                 xr::FramePeriodMs(), ahead);
-            last = now;
-            shown = 0;
+    const auto after_fence = now();
+    // once every 2 s, whatever XBE_PERF says: the pictures a second actually handed over and where their time went.
+    // A picture should take the display's 8.3 ms; the phase that is over that is the one holding the rest back
+    ph[0] += ms(t0, after_wait);
+    ph[1] += ms(after_wait, after_acquire);
+    ph[2] += ms(after_acquire, after_record);
+    ph[3] += ms(after_record, after_end);
+    ph[4] += ms(after_end, after_fence);
+    shown++;
+    if (const double s = std::chrono::duration<double>(now() - window).count(); s >= 2.0) {
+        size_t ahead = 0;
+        {
+            std::lock_guard lock(xr_presenter_.lock);
+            ahead = xr_presenter_.jobs.size();
         }
+        const double n = double(shown);
+        LOGR("openxr: VR pictures %.1f a second (the display's frame %.2f ms, %zu ahead): wait %.2f, acquire %.2f, "
+             "record %.2f, end %.2f, fence %.2f ms", n / s, xr::FramePeriodMs(), ahead, ph[0] / n, ph[1] / n,
+             ph[2] / n, ph[3] / n, ph[4] / n);
+        for (double& v : ph) v = 0.0;
+        shown = 0;
+        window = now();
     }
 }
 
@@ -12643,12 +12654,10 @@ bool VulkanBackend::XrSlotsReady(uint32_t w, uint32_t h) {
     return true;
 }
 
+// a slot for a composed picture, never a wait: when the runtime is behind and all of them are taken the picture is
+// dropped rather than the game's tick held. The game's drawing is not the display's to stall
 bool VulkanBackend::XrTakeSlot(uint32_t& slot) {
-    const auto t0 = std::chrono::steady_clock::now();
-    std::unique_lock lock(xr_presenter_.lock);
-    xr_presenter_.wake.wait(lock, [this] { return !xr_presenter_.free.empty() || xr_presenter_.stop; });
-    if (const double ms = SinceMs(t0); ms > 5.0)
-        LOG_FIRST(8, "openxr: the VR pictures waited %.1f ms for one to be shown (the display is behind)", ms);
+    std::lock_guard lock(xr_presenter_.lock);
     if (xr_presenter_.free.empty()) return false;
     slot = xr_presenter_.free.front();
     xr_presenter_.free.pop_front();
@@ -14146,7 +14155,16 @@ void VulkanBackend::Present(const Surface& front) {
                 pics_drawn_++;
                 CountShown(1);
             } else {
-                SubmitPicture(0, f.acquired[i]);  // stopping: the command buffer open, nothing in it
+                // the runtime has every slot and is behind: the picture is dropped, the game's tick is not held
+                SubmitPicture(0, f.acquired[i]);  // the command buffer open, nothing in it
+                static auto last = std::chrono::steady_clock::now();
+                static uint32_t dropped = 0;
+                dropped++;
+                if (const auto t = std::chrono::steady_clock::now(); t - last >= std::chrono::seconds(2)) {
+                    LOGR("openxr: %u VR pictures dropped (every picture a slot is taken for is shown)", dropped);
+                    dropped = 0;
+                    last = t;
+                }
             }
             continue;
         }
