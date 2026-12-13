@@ -2213,7 +2213,18 @@ private:
     bool RenderEyePictures(Image* left, Image* right, bool fsr, Image* mask, Image* right_mask);
     // VR theater mode: the eye pictures on the virtual screen, a projection layer's eye each
     void ShowProjection(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask);
-    void DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view);
+    // a side by side picture on the screen (FSR 3's frame generation makes the one between), an eye's half each
+    void ShowProjectionSbs(Image& sbs, uint32_t bi);
+    void DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0 = 0.0f,
+                    float u1 = 1.0f);
+    // FSR 3's picture between the game's frames, made from the two eyes side by side (one history, no eye mixing)
+    bool XrFrameGenerate(uint32_t slot);
+    bool BuildSbs();
+    bool BuildSbsMotion(Image& depth, Image& velocity);
+    ImageRef xr_sbs_color_, xr_sbs_prev_, xr_sbs_depth_, xr_sbs_motion_;
+    std::array<ImageRef, fsr3::kMaxBetween> xr_sbs_outs_;
+    bool xr_fg_reset_ = true;
+    std::chrono::steady_clock::time_point xr_fg_last_{};
     ImageRef shown_;  // the picture Present showed last, for Redisplay
     // Redisplay blurs it more the longer the title is held, from kBlurSeconds after the first; the half size targets
     // it goes through
@@ -2690,6 +2701,11 @@ VulkanBackend::~VulkanBackend() {
     bb_.clear();
     for (auto& eye : xr_color_) eye.clear();
     for (auto& eye : xr_depth_) eye.clear();
+    xr_sbs_color_.reset();
+    xr_sbs_prev_.reset();
+    xr_sbs_depth_.reset();
+    xr_sbs_motion_.reset();
+    for (auto& out : xr_sbs_outs_) out.reset();
     xr::Stop();  // the session and its swapchain's images, after the views the backend made of them
     for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_, &shown_right_, &shown_right_mask_})
         im->reset();
@@ -3593,6 +3609,12 @@ void VulkanBackend::DropSwapChain() {
     bb_.clear();
     for (auto& eye : xr_color_) eye.clear();
     for (auto& eye : xr_depth_) eye.clear();
+    xr_sbs_color_.reset();
+    xr_sbs_prev_.reset();
+    xr_sbs_depth_.reset();
+    xr_sbs_motion_.reset();
+    for (auto& out : xr_sbs_outs_) out.reset();
+    xr_fg_reset_ = true;
     for (VkSemaphore s : present_sem_)
         if (s) vkDestroySemaphore(dev_, s, nullptr);
     present_sem_.clear();
@@ -8595,13 +8617,14 @@ layout(CBUF(1)) uniform B { vec4 k; };
 layout(TEXB(0)) uniform texture2D a;
 layout(SMPB(1)) uniform sampler ps;
 )" GPU_FS_BEGIN R"(
-#if defined(XBE_ENTRY_nearest)
-void main() {
+vec4 nearest() {
     float d = 1.0;
     for (int n = 0; n < 64; n++)
-        d = min(d, SAMPLE_LOD(a, ps, (floor(gl_FragCoord.xy) + (vec2(n % 8, n / 8) + 0.5) / 8.0) * k.zw, 0.0).r);
-    frag = vec4(k.y / min(d - k.x, -1e-7));
+        d = min(d, SAMPLE_LOD(a, ps, (floor(gl_FragCoord.xy) + (vec2(float(n % 8), float(n / 8)) + 0.5) / 8.0) * k.zw, 0.0).r);
+    return vec4(k.y / min(d - k.x, -1e-7));
 }
+#if defined(XBE_ENTRY_nearest)
+void main() { frag = nearest(); }
 #endif
 )" GPU_FS_END R"(
 )";
@@ -9637,8 +9660,11 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
 // started and asked whether it has frame generation here
 void VulkanBackend::UpdateFrameGen() {
     const app::Settings& set = app::Get();
+    // VR theater mode makes the pictures between from the two eyes side by side (one history, the halves apart); the
+    // monitor's stereo path can't, its one history would mix the eyes
+    const bool xr_stereo = xr::Active() && StereoOn();
     const bool usable = set.frame_generation >= 2 && set.frame_generation <= 1 + fsr3::kMaxBetween && HaveChain() &&
-                        !minimised_ && !cap_ && !StereoOn();
+                        !minimised_ && !cap_ && (!StereoOn() || xr_stereo);
     bool want = usable && set.frame_generator == "fsr3" && fg_ && !fg_failed_;
     if (want && !fg_ready_) {
         fg_ready_ = fg_->Prepare();
@@ -9660,7 +9686,7 @@ void VulkanBackend::UpdateFrameGen() {
         }
     }
     bool ngx = false;
-    if (usable && set.frame_generator == "dlss" && dlss_ && dlss_device_ && !dg_failed_) {
+    if (usable && !xr_stereo && set.frame_generator == "dlss" && dlss_ && dlss_device_ && !dg_failed_) {
         ngx = EnsureNgx() && dlss_->fg_available();
         if (ngx) g_dlssg_between = dlss_->fg_max_between();
         if (!ngx) {
@@ -12367,9 +12393,23 @@ void VulkanBackend::ShowProjection(Image* left, Image* right, uint32_t bi, bool 
     }
 }
 
+// a side by side picture (FSR 3's, the current or the one between): the left eye reads the left half, the right the right
+void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
+    xr::EyeView views[2];
+    if (!xr::EyeViews(views, 2)) return;
+    const uint32_t di = xr::DepthImageIndex();
+    for (int eye = 0; eye < 2; eye++) {
+        if (bi >= xr_color_[eye].size()) continue;
+        Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
+        DrawScreen(*xr_color_[eye][bi], depth, &sbs, views[eye], eye ? 0.5f : 0.0f, eye ? 1.0f : 0.5f);
+        Transition(*xr_color_[eye][bi], kRead);
+    }
+}
+
 // the screen three metres ahead, 3.2 m across, its height the eye picture's shape; the four corners' clip positions and
 // the picture's texture coordinates, the perspective divide left to the rasterizer
-void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view) {
+void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0,
+                               float u1) {
     if (!picture || !picture->view) return;
     constexpr float kDistance = 3.0f, kWidth = 3.2f;
     const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
@@ -12400,8 +12440,8 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
         cb[c * 4 + 1] = (2 * (vy * iw - td) / (tu - td) - 1) * w;
         cb[c * 4 + 2] = ((vz + near) / (near - far)) * w;
         cb[c * 4 + 3] = w;
-        cb[16 + c * 4 + 0] = (c == 1 || c == 2) ? 1.0f : 0.0f;  // u
-        cb[16 + c * 4 + 1] = (c >= 2) ? 1.0f : 0.0f;            // v
+        cb[16 + c * 4 + 0] = u0 + ((c == 1 || c == 2) ? (u1 - u0) : 0.0f);  // u
+        cb[16 + c * 4 + 1] = (c >= 2) ? 1.0f : 0.0f;                       // v
     }
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
     if (depth) BeginClearedRendering(color, *depth, kBlack);
@@ -12412,6 +12452,143 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
     VkPipeline pso = EnsureXrScreenPipeline(color.format, depth ? depth->format : VK_FORMAT_UNDEFINED);
     DrawFullScreen(pso, a, {picture->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}, VK_NULL_HANDLE,
                    kPassCbBytes, 6);
+}
+
+// the two eye pictures side by side, what FSR 3's frame generation reads and what the screen shows
+bool VulkanBackend::BuildSbs() {
+    if (!eye_pics_[0]) return false;
+    const uint32_t w = std::max(view_w_ * 2, 1u), h = std::max(view_h_, 1u);
+    if (!xr_sbs_color_ || xr_sbs_color_->w != w || xr_sbs_color_->h != h || xr_sbs_color_->format != swap_fmt_) {
+        if (xr_sbs_color_) Retire(std::exchange(xr_sbs_color_, nullptr));
+        xr_sbs_color_ = NewImage({.fmt = swap_fmt_, .w = w, .h = h,
+                                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!xr_sbs_color_) return false;
+    }
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    BeginClearedRendering(*xr_sbs_color_, kBlack);
+    for (int eye = 0; eye < 2; eye++) {
+        Image* src = (eye && eye_pics_[1]) ? eye_pics_[1].get() : eye_pics_[0].get();
+        SetViewport(float(eye) * float(view_w_), 0, float(view_w_), float(view_h_));
+        SetScissor(int32_t(eye) * int32_t(view_w_), 0, int32_t(eye + 1) * int32_t(view_w_), int32_t(view_h_));
+        const float uv[4] = {0, 0, 1, 1};
+        Blit(src->view, uv, {.rtv = xr_sbs_color_->format});
+    }
+    Transition(*xr_sbs_color_, kRead);
+    return true;
+}
+
+// the game's motion pass depth and velocity, the left eye's, into both halves of side by side images at twice the render
+// width: the generator reads depth as a float image and the motion at the eye's pixel scale
+bool VulkanBackend::BuildSbsMotion(Image& depth, Image& velocity) {
+    if (!depth.w || !velocity.w || depth.w != velocity.w || depth.h != velocity.h) return false;
+    const uint32_t rw = depth.w, rh = depth.h;
+    auto ensure = [&](ImageRef& im, VkFormat fmt) {
+        if (im && im->w == rw * 2 && im->h == rh && im->format == fmt) return true;
+        if (im) Retire(std::exchange(im, nullptr));
+        im = NewImage({.fmt = fmt, .w = rw * 2, .h = rh,
+                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        return im != nullptr;
+    };
+    if (!ensure(xr_sbs_depth_, VK_FORMAT_R32_SFLOAT)) return false;
+    if (!ensure(xr_sbs_motion_, velocity.format)) return false;
+    Transition(depth, kRead);
+    Transition(velocity, kRead);
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    for (int which = 0; which < 2; which++) {
+        Image& target = which ? *xr_sbs_motion_ : *xr_sbs_depth_;
+        Image& source = which ? velocity : depth;
+        BeginClearedRendering(target, kBlack);
+        for (int eye = 0; eye < 2; eye++) {
+            SetViewport(float(eye) * float(rw), 0, float(rw), float(rh));
+            SetScissor(int32_t(eye) * int32_t(rw), 0, int32_t(eye + 1) * int32_t(rw), int32_t(rh));
+            const float uv[4] = {0, 0, 1, 1};
+            Blit(which ? source.view : source.Sampled(), uv, {.rtv = target.format});
+        }
+        Transition(target, kRead);
+    }
+    return true;
+}
+
+// FSR 3's pictures between the game's frame and the one before, made from the two eyes side by side: one history, and
+// the eyes can't mix in it because they stay in their halves. The left eye's motion/depth (the only ones drawn) serve
+// both halves; the projection differs by the eye separation, small for a screen.
+bool VulkanBackend::XrFrameGenerate(uint32_t slot) {
+    MotionSlot& m = motion_[slot % kMaxGen];
+    if (!m.depth || !m.velocity || m.depth->w != m.velocity->w || m.depth->h != m.velocity->h) return false;
+    if (!BuildSbs() || !BuildSbsMotion(*m.depth, *m.velocity)) return false;
+    const uint32_t rw = m.depth->w, rh = m.depth->h;
+    const uint32_t dw = xr_sbs_color_->w, dh = xr_sbs_color_->h;
+    const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
+    for (uint32_t k = 0; k < between; k++) {
+        ImageRef& out = xr_sbs_outs_[k];
+        if (out && out->w == dw && out->h == dh) continue;
+        if (out) Retire(std::exchange(out, nullptr));
+        out = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = dw, .h = dh,
+                        .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!out) return false;
+    }
+    if (!xr_sbs_prev_ || xr_sbs_prev_->w != dw || xr_sbs_prev_->h != dh || xr_sbs_prev_->format != swap_fmt_) {
+        if (xr_sbs_prev_) Retire(std::exchange(xr_sbs_prev_, nullptr));
+        xr_sbs_prev_ = NewImage({.fmt = swap_fmt_, .w = dw, .h = dh,
+                                 .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!xr_sbs_prev_) return false;
+        xr_fg_reset_ = true;
+    }
+    if (!EnsureFrameGen(rw * 2, rh, dw, dh, xr_sbs_color_->format)) return false;
+    for (Image* im : {xr_sbs_color_.get(), xr_sbs_prev_.get(), xr_sbs_depth_.get(), xr_sbs_motion_.get()})
+        Transition(*im, kRead);
+    for (uint32_t k = 0; k < between; k++) Transition(*xr_sbs_outs_[k], VK_IMAGE_LAYOUT_GENERAL);
+    Barrier();
+    auto image = [](Image& im) {
+        return XbeDlssImage{im.image, im.view, im.format, VK_IMAGE_ASPECT_COLOR_BIT, im.w, im.h};
+    };
+    fsr3::Generate g;
+    g.previous = image(*xr_sbs_prev_);
+    g.current = image(*xr_sbs_color_);
+    g.depth = image(*xr_sbs_depth_);
+    g.motion = image(*xr_sbs_motion_);
+    g.count = between;
+    for (uint32_t k = 0; k < between; k++) g.output[k] = image(*xr_sbs_outs_[k]);
+    const auto now = std::chrono::steady_clock::now();
+    float picture_ms = std::chrono::duration<float, std::milli>(now - xr_fg_last_).count();
+    if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
+    xr_fg_last_ = now;
+    const std::array<float, 2> jitter = Jitter(slot);
+    g.jitter[0] = jitter[0];
+    g.jitter[1] = jitter[1];
+    // the vectors are in the eye's pixels; the SBS is twice as wide, so half the screen's share of them
+    g.motion_scale[0] = float(rw);
+    g.motion_scale[1] = float(rh);
+    g.frame_ms = picture_ms;
+    g.reset = xr_fg_reset_;
+    fsr3::Evaluate cam;
+    cam.color = g.depth;
+    Fsr3Camera(cam, slot);
+    std::copy_n(cam.depth_to_view, 4, g.depth_to_view);
+    g.meters_per_unit = cam.meters_per_unit;
+    EndRendering();
+    const bool made = fg_->Run(cmd_, g);
+    ForgetDrawCmd();
+    static bool told = false;
+    if (!told) {
+        told = true;
+        if (made)
+            LOGR("frame generation: VR SBS %ux%u to %ux%u, %u between, FSR 3", rw * 2, rh, dw, dh, between);
+        else
+            LOGE("frame generation: FSR 3 refused the VR SBS %ux%u to %ux%u", rw * 2, rh, dw, dh);
+    }
+    // the current picture kept for the next
+    Transition(*xr_sbs_color_, kRead);
+    EndRendering();
+    SetBlitTarget(*xr_sbs_prev_, dw, dh);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(xr_sbs_color_->view, uv, {.alpha = true});
+    Transition(*xr_sbs_prev_, kRead);
+    for (uint32_t k = 0; k < between; k++) Transition(*xr_sbs_outs_[k], kRead);
+    xr_fg_reset_ = !made;
+    return made;
 }
 
 // the front buffer's picture done: the effects under the 2D, when no 2D came to draw them, samples resolved, readable;
@@ -13438,12 +13615,28 @@ void VulkanBackend::Present(const Surface& front) {
     // FSR 3's frame generation: the picture between the frame before and this one, shown first
     perf_t = PerfClock::now();
     bool fg_made = false;
-    if (fg_on_ && !MotionView() && sources.size() == 1) fg_made = FrameGenerate(shows, masks, copies, sources, slots);
+    bool xr_fg = false;
+    uint32_t xr_between = 0;
+    if (fg_on_ && !MotionView() && sources.size() == 1) {
+        if (xr::Active()) {
+            // made in the loop, after the overlay is drawn: the eyes it generates between are the game's own pictures
+            xr_fg = true;
+            xr_between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
+        } else {
+            fg_made = FrameGenerate(shows, masks, copies, sources, slots);
+        }
+    }
     if (fg_made) {
         const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
         pictures.insert(pictures.begin(), between, VK_NULL_HANDLE);
         notes.insert(notes.begin(), between, fg_ngx_ ? "DLSS's picture between" : "FSR 3's picture between");
         spacing = 1.0 / double(between + 1);
+        gen_step_ = spacing;
+    }
+    if (xr_fg) {
+        // the generated pictures first (the picture nearest the one before), the frame's own last
+        pictures.assign(xr_between + 1, VK_NULL_HANDLE);
+        spacing = 1.0 / double(xr_between + 1);
         gen_step_ = spacing;
     }
     g_perf.p_dlss += PerfLap(perf_t);
@@ -13506,10 +13699,23 @@ void VulkanBackend::Present(const Surface& front) {
         BeginCommands(f.present[i]);
         auto at = [i](const std::vector<Image*>& v) { return i < v.size() ? v[i] : nullptr; };
         shot_wait_ = i + 1 < pictures.size();
-        if (xr::Active())
+        if (xr_fg) {
+            if (i == 0) {
+                // the game's eyes drawn once, then FSR 3's pictures between them from the side by side pair
+                const bool eyes = RenderEyePictures(at(shows), at(rights), true, at(masks), at(right_masks));
+                const bool made = eyes && XrFrameGenerate(slots.empty() ? 0 : slots[0]);
+                if (made && xr_sbs_outs_[0]) ShowProjectionSbs(*xr_sbs_outs_[0], bi);
+                else if (xr_sbs_color_) ShowProjectionSbs(*xr_sbs_color_, bi);
+            } else if (i < xr_between && xr_sbs_outs_[i]) {
+                ShowProjectionSbs(*xr_sbs_outs_[i], bi);
+            } else if (xr_sbs_color_) {
+                ShowProjectionSbs(*xr_sbs_color_, bi);
+            }
+        } else if (xr::Active()) {
             ShowProjection(at(shows), at(rights), bi, true, at(masks), at(right_masks));
-        else
+        } else {
             ShowPicture(at(shows), at(rights), bi, true, at(masks), at(right_masks));
+        }
         shot_wait_ = false;
         g_perf.p_frame += PerfLap(perf_t);
         const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
