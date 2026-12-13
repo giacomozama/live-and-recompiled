@@ -2275,7 +2275,7 @@ private:
     ImageRef xr_fg_prev_[2];                       // the eye's picture before, a copy of the one made last
     ImageRef xr_fg_out_[kXrSlots][2][fsr3::kMaxBetween];
     bool XrPrepareFrameGen(uint32_t w, uint32_t h);
-    bool XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot);
+    bool XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot, float picture_ms);
     void ReleaseXrFrameGen();
     bool xr_fg_reset_ = true;
     std::chrono::steady_clock::time_point xr_fg_last_{};
@@ -13057,10 +13057,17 @@ bool VulkanBackend::XrPrepareFrameGen(uint32_t w, uint32_t h) {
 }
 
 // the pictures between this eye's picture and the one before, into the slot's, which the picture after holds
-bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot) {
+bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot,
+                                   float picture_ms) {
     if (eye > 1 || !xr_fg_gen_[eye] || !xr_fg_made_[eye][0]) return false;
     MotionSlot& m = motion_[pic_slot % kMaxGen];
-    if (!m.depth || !m.velocity || m.depth->w != m.velocity->w || m.depth->h != m.velocity->h) return false;
+    // the motion drawn for this picture, not an older one's: a picture without it (the 2D alone, a cut) has no
+    // vectors to put its objects where they belong, and the pictures made from them ghost those objects' silhouettes
+    if (m.drawn != presents_ + 1 || !m.depth || !m.velocity || m.depth->w != m.velocity->w ||
+        m.depth->h != m.velocity->h || m.depth->w > current.w || m.depth->h > current.h) {
+        xr_fg_reset_ = true;
+        return false;
+    }
     const uint32_t rw = m.depth->w, rh = m.depth->h;
     const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
     for (uint32_t k = 0; k < between; k++) {
@@ -13098,10 +13105,6 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slo
     g.motion = color(*m.velocity);
     g.count = between;
     for (uint32_t k = 0; k < between; k++) g.output[k] = color(*xr_fg_out_[out_slot][eye][k]);
-    const auto now = std::chrono::steady_clock::now();
-    float picture_ms = std::chrono::duration<float, std::milli>(now - xr_fg_last_).count();
-    if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
-    xr_fg_last_ = now;
     const std::array<float, 2> jitter = Jitter(pic_slot);
     g.jitter[0] = jitter[0];
     g.jitter[1] = jitter[1];
@@ -14380,8 +14383,14 @@ void VulkanBackend::Present(const Surface& front) {
                     XrCompose(slot, at(shows), at(rights), at(masks), at(right_masks));
                     bool made = true;
                     const uint32_t pic_slot = slots.empty() ? 0 : slots[0];
+                    // the time the two pictures are apart, measured once: a generator an eye, each told the same, or
+                    // the second one's would be the microseconds since the first's and its flow would run at that rate
+                    const auto fg_now = std::chrono::steady_clock::now();
+                    float picture_ms = std::chrono::duration<float, std::milli>(fg_now - xr_fg_last_).count();
+                    if (!(picture_ms > 0 && picture_ms < 1000)) picture_ms = 16.7f;
+                    xr_fg_last_ = fg_now;
                     for (uint32_t eye = 0; eye < 2 && made; eye++)
-                        made = XrGenerateEye(eye, *xr_slot_pic_[slot][eye], slot, pic_slot);
+                        made = XrGenerateEye(eye, *xr_slot_pic_[slot][eye], slot, pic_slot, picture_ms);
                     // the picture before is this one now: no reset the frame after (both eyes saw the same reset)
                     if (made) xr_fg_reset_ = false;
                     const double pp_draw = PerfLap(perf_t);
