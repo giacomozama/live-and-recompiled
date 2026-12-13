@@ -1415,8 +1415,9 @@ private:
     void EndPicture();
     bool KeepPicture(const Surface& front, uint32_t slot);
     bool AcquireImage(uint32_t& bi, VkSemaphore acquired);
-    // into out, left in the layout after
-    void DrawFrame(Image* picture, Image& out, VkImageLayout after, bool fsr = true, Image* mask = nullptr);
+    // into out, left in the layout after; eye: out is an eye's picture of the output (stereo), not the screen
+    void DrawFrame(Image* picture, Image& out, VkImageLayout after, bool fsr = true, Image* mask = nullptr,
+                   bool eye = false);
     // the screenshot (app/screenshot.h): the picture drawn once more at its size in the window into an image of its own,
     // copied to a buffer that is read a few frames later, when the GPU is done with it
     template <class Draw>
@@ -11841,7 +11842,7 @@ void VulkanBackend::ReadShot() {
 
 // a picture of the frame, readable (null: none), into screen (a swap chain image, or an eye's), the overlay over it; fsr false draws
 // it without FSR's upscaling and sharpening whatever the settings (the menu's blurred picture)
-void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after, bool fsr, Image* mask) {
+void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after, bool fsr, Image* mask, bool eye) {
     const app::Settings& set = app::Get();
     // DLSS's picture, already at the output's size: RCAS alone over it, at its own sharpness. Its alpha isn't the fur
     // mark (DLSS doesn't carry it through): the mark is read from the picture DLSS made it from, when that is still
@@ -11863,6 +11864,12 @@ void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after
     const float fur_share = upscaled && !mark ? 1.0f : float(set.fur_sharpness) / 100.0f;
     // 16:9 when the console reports a widescreen display, else 4:3, or the shape a patched title draws
     float aspect = app::FrameAspect();
+    // an eye's picture is the display's half: side by side the half is squeezed across, over and under down, and the
+    // display's own stretch brings it back to the frame's shape (the *_full outputs already sit at that shape)
+    if (eye) {
+        aspect *= (stereo::EyeShareX(stereo_out_) / stereo::OverlayShareX(stereo_out_)) *
+                  (stereo::OverlayShareY(stereo_out_) / stereo::EyeShareY(stereo_out_));
+    }
     float w = float(view_w_);
     float h = float(view_h_);
     float vw = std::min(w, h * aspect);
@@ -12085,8 +12092,8 @@ void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr
                        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!im) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
     }
-    DrawFrame(left, *eye_pics_[0], kRead, fsr, mask);
-    if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask);
+    DrawFrame(left, *eye_pics_[0], kRead, fsr, mask, true);
+    if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask, true);
     // the eyes side by side into the swap chain image, or on Linux into the weaver's picture of both
     Image* out = &bb;
 #if defined(__linux__) && !defined(__ANDROID__)

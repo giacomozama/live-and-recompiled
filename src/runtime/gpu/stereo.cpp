@@ -30,8 +30,10 @@ Output Parse(const std::string& key) {
 
 Output Wanted() { return g_supported.load(std::memory_order_relaxed) ? Parse(app::Get().stereo_output) : Output::kOff; }
 
-float EyeShareX(Output o) { return o == Output::kSideBySideFull ? 0.5f : 1.0f; }
-float EyeShareY(Output o) { return o == Output::kOverUnderFull ? 0.5f : 1.0f; }
+float EyeShareX(Output o) { return o == Output::kSideBySide || o == Output::kSideBySideFull ? 0.5f : 1.0f; }
+float EyeShareY(Output o) { return o == Output::kOverUnder || o == Output::kOverUnderFull ? 0.5f : 1.0f; }
+float OverlayShareX(Output o) { return o == Output::kSideBySideFull ? 0.5f : 1.0f; }
+float OverlayShareY(Output o) { return o == Output::kOverUnderFull ? 0.5f : 1.0f; }
 
 Cameras FromSettings(float nearest, float automatic) {
     const app::Settings& set = app::Get();

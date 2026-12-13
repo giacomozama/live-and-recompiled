@@ -39,9 +39,15 @@ inline constexpr struct {
 Output Parse(const std::string& key);  // kOff for a name it doesn't know
 // the setting's output, kOff with a renderer that can't (Supported)
 Output Wanted();
-// how many of the output's pixels an eye's picture is across and down: 0.5 where two full pictures share it
+// how many of the output's pixels an eye's picture (the render target) is across and down: 0.5 where two pictures sit
+// side by side or one over the other (at the shape the display shows for the *_full outputs, squeezed into the half
+// for the others)
 float EyeShareX(Output o);
 float EyeShareY(Output o);
+// what the overlay is laid out on, as a share of the output's width and height: the eye's shape as the display shows
+// it (the half a display stretches back is the whole of it; a *_full output is twice as wide or high)
+float OverlayShareX(Output o);
+float OverlayShareY(Output o);
 // the renderer running draws 3D (the Vulkan one); set as it starts
 inline std::atomic<bool> g_supported{false};
 

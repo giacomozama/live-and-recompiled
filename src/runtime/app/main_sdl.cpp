@@ -1156,22 +1156,29 @@ void UiNewFrame() {
     // feeds it (ui.cpp)
     ImGuiIO& io = ImGui::GetIO();
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
-    // stereoscopic 3D: the overlay is laid out on an eye's picture and drawn over both, the pointer with it (the
-    // desktop's is in one of them alone, MatchCursor). Where that picture is half the window (EyeShareX), the pointer
-    // goes over the whole of it as the mouse goes over the window
+    // stereoscopic 3D: the overlay is laid out on an eye's picture as the display shows it and drawn over both, the
+    // pointer with it (the desktop's is in one of them alone, MatchCursor). Where that is half the window
+    // (OverlayShareX), the pointer goes over the whole of it as the mouse goes over the window
     const gpu::stereo::Output out = gpu::stereo::Wanted();
-    const float sx = gpu::stereo::EyeShareX(out), sy = gpu::stereo::EyeShareY(out);
+    const float ox = gpu::stereo::OverlayShareX(out), oy = gpu::stereo::OverlayShareY(out);
+    const float ex = gpu::stereo::EyeShareX(out), ey = gpu::stereo::EyeShareY(out);
     io.MouseDrawCursor = out != gpu::stereo::Output::kOff && g_window && !g_mouse_held.load(std::memory_order_relaxed);
     static ImGuiID seen = 0;
     for (ImGuiInputEvent& e : ImGui::GetCurrentContext()->InputEventsQueue) {
         if (e.EventId <= seen) continue;
         seen = e.EventId;
         if (e.Type != ImGuiInputEventType_MousePos || e.MousePos.PosX == -FLT_MAX) continue;
-        e.MousePos.PosX *= sx;
-        e.MousePos.PosY *= sy;
+        e.MousePos.PosX *= ox;
+        e.MousePos.PosY *= oy;
     }
-    io.DisplaySize.x *= sx;
-    io.DisplaySize.y *= sy;
+    // the overlay is laid out on the eye's shape as the display shows it (the overlay share) and put into the eye's
+    // picture (the eye's share): the frame buffer scale carries the layout the rest of the way, so the backend's
+    // viewport and clip rectangles land in the eye's picture and not the whole window, which cut the menu in half
+    const ImVec2 fb = io.DisplayFramebufferScale;
+    io.DisplaySize.x *= ox;
+    io.DisplaySize.y *= oy;
+    io.DisplayFramebufferScale.x = fb.x * ex / ox;
+    io.DisplayFramebufferScale.y = fb.y * ey / oy;
 }
 
 #ifdef __ANDROID__
