@@ -1107,6 +1107,7 @@ private:
                 if (t < 1) interp::At(n, t, 1, rs, undo);
                 n++;
                 if (perf) gen_motion_at_ns_ += Ns(at_start);
+                interp::g_run_tag = c.tag;  // the backend leaves the world's draws to the camera (MotionStaticOn)
                 inner_->DrawMotion(rs, was, c.a, c.b, c.c, c.d ? data : nullptr);
                 undo.Restore(rs);
             }
@@ -1184,6 +1185,7 @@ private:
                         for (const auto& [i, m] : undo.xf) now.xf.emplace_back(i, rs.transforms[i]);
                     }
                     if (perf) gen_motion_at_ns_ += Ns(at_start);
+                    interp::g_run_tag = c.tag;  // the backend leaves the world's draws to the camera (MotionStaticOn)
                     inner_->DrawMotionAt(p, rs, was, c.a, c.b, c.c, c.d ? data : nullptr);
                     undo.Restore(rs);
                 }

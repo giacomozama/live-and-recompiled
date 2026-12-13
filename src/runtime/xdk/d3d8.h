@@ -60,6 +60,8 @@ struct DrawTag {
     uint32_t object = 0, piece = 0;
     bool group = false;
     uint32_t label = 0;
+    // the level's own geometry (a background push buffer): it never moves in the world, only the camera does
+    bool world = false;
 };
 DrawTag SetDrawTag(DrawTag tag);
 // XBE_PERF: one more of what label names (an effect drawn), beside the draws counted under it

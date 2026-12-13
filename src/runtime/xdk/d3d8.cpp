@@ -715,6 +715,7 @@ gpu::interp::Tag TagOfDraw() {
     t.object = g_tag.object;
     t.piece = g_tag.piece;
     t.group = g_tag.group;
+    t.world = g_tag.world;
     return t;
 }
 }  // namespace

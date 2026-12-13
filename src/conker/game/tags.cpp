@@ -29,7 +29,10 @@ bool Tagging() {
         const char* e = diag::Env("XBE_INTERP_TAGS");
         return e && *e == '0';
     }();
-    return !off && (app::Get().frame_generation > 1 || gpu::interp::Recording() || gpu::interp::Tracing());
+    // a temporal upscaler's motion pass leaves the tagged world draws to the camera (vulkan.cpp MotionStaticOn)
+    const std::string& up = app::Get().upscaler;
+    const bool upscaling = !up.empty() && up != "off";
+    return !off && (app::Get().frame_generation > 1 || upscaling || gpu::interp::Recording() || gpu::interp::Tracing());
 }
 
 // a node renderer fn(node, data), cdecl: what it pushes tagged with its node and the instance's data
@@ -45,6 +48,21 @@ void Tagged(X86Context& ctx, uint8_t* base, X86Func* original) {
     d3d::SetDrawTag(before);
 }
 
+// a level's background push buffer (ndBGPushBuffer, 0x3F2F90): tagged as the world, which stands still
+void TaggedWorld(X86Context& ctx, uint8_t* base, X86Func* original) {
+    display::SendCamera();
+    if (!Tagging()) {
+        original(ctx, base);
+        return;
+    }
+    uint32_t node = kernel::R32(ctx.esp + 4), data = kernel::R32(ctx.esp + 8);
+    d3d::DrawTag tag{data, node};
+    tag.world = true;
+    d3d::DrawTag before = d3d::SetDrawTag(tag);
+    original(ctx, base);
+    d3d::SetDrawTag(before);
+}
+
 }  // namespace
 
 #define CONKER_TAGGED(addr)                       \
@@ -56,7 +74,8 @@ CONKER_TAGGED(003F19E0)  // ndPushBuffer: runs a push buffer too
 CONKER_TAGGED(003F31A0)  // ndResource: runs one from 0x3F31D7
 CONKER_TAGGED(003F1DF0)  // ndVertexBuffer
 CONKER_TAGGED(003F15C0)  // ndPatchPushBuffer
-CONKER_TAGGED(003F2F90)  // ndBGPushBuffer: a level's
+X86_EXTERN_FUNC(__imp__sub_003F2F90);
+X86_FUNC(sub_003F2F90) { TaggedWorld(ctx, base, __imp__sub_003F2F90); }  // ndBGPushBuffer: a level's
 
 // 0x313C20 (eax the player; the object's shadow state, its place, the object, ... on the stack): draws an object's
 // shadow from the light (program 5BA33134, the frame's first draws), one draw a call. Its callers hand it a state of

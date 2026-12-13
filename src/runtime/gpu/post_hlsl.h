@@ -421,6 +421,41 @@ float4 blur(O i) : SV_Target {
 }
 )";
 
+// the camera's own motion at each pixel (XBE_MOTION_STATIC), as the motion blur finds where a pixel was in the frame
+// before from its depth (t1) and the rows taking view space now to the frame before's (d0 to d2): where it was, in UV
+// units, less where it is, as the motion pass's draws write it (the picture before's position less this one's)
+inline const char* kMotionCameraHlsl = R"(
+cbuffer B : register(b1) { float4 px; float4 frame; float4 vp; float4 pr; float4 pr2; float4 d0; float4 d1; float4 d2; };
+Texture2D a : register(t0);
+Texture2D b : register(t1);
+SamplerState ls : register(s0);
+SamplerState ps : register(s1);
+struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+O vs(uint id : SV_VertexID) {
+    O o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+float ViewW(float d) { return frame.w / min(d - frame.z, -1e-7); }
+float3 ViewAt(float2 uv, float w) {
+    float z = -w;
+    float2 clip = (uv * frame.xy - vp.zw) * w / vp.xy;
+    return float3((clip.x - pr.y * z - pr.z) / pr.x, (clip.y - pr2.y * z - pr2.z) / pr2.x, z);
+}
+float2 UvOf(float3 v) {
+    float2 clip = float2(pr.x * v.x + pr.y * v.z + pr.z, pr2.x * v.y + pr2.y * v.z + pr2.z);
+    return (clip / -v.z * vp.xy + vp.zw) / frame.xy;
+}
+float2 camera(O i) : SV_Target {
+    float2 uv = i.uv;
+    float3 p = ViewAt(uv, ViewW(b.SampleLevel(ps, uv, 0).r));
+    float3 q = float3(dot(d0.xyz, p) + d0.w, dot(d1.xyz, p) + d1.w, dot(d2.xyz, p) + d2.w);
+    if (q.z > -1) return float2(0, 0);
+    return UvOf(q) - uv;
+}
+)";
+
 // outlines round the marked objects (g_outlines, ApplyPost after the motion blur, before SMAA smooths them): the
 // picture (t0), the stencil (t1) whose top two bits hold each pixel's mark (d3d::OutlineMark: 1 green, 2 red, 3
 // light blue), and the depth (t2); STENCIL_GREEN: the stencil read from its second channel (D3D11). An unmarked

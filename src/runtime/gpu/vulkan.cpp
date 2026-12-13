@@ -737,6 +737,21 @@ struct ConstReads {
         for (size_t k = 0; k < w.size(); k++) w[k] |= o.w[k];
         return *this;
     }
+    // the registers read, from src to dst (both laid out as c); all of them in one copy when it indexes c
+    void Copy(void* dst, const std::array<float, 4>* src) const {
+        bool all = true;
+        for (uint64_t m : w) all &= m == ~0ull;
+        if (all) {
+            std::memcpy(dst, src, kConstRegs * 16);
+            return;
+        }
+        for (size_t k = 0; k < w.size(); k++)
+            for (uint64_t m = w[k]; m; m &= m - 1) {
+                size_t i = k * 64 + size_t(__builtin_ctzll(m));
+                std::memcpy(static_cast<uint8_t*>(dst) + i * 16, &src[i], 16);
+            }
+    }
+    bool operator==(const ConstReads& o) const { return w == o.w; }
     // now and before hold the same in every register read
     bool Same(const std::array<float, 4>* now, const std::array<float, 4>* before) const {
         for (size_t k = 0; k < w.size(); k++)
@@ -1302,6 +1317,21 @@ private:
         }();
         return !off && (MotionWanted() || upscale_ || fg_on_);
     }
+    // The level's own geometry (interp::Tag::world) stands still in the world, so its motion is
+    // the camera's alone: one pass over the picture's depth writes that (the frame's camera and the picture before's
+    // from the first draw's constants), and the world's draws are not drawn again. What moves is drawn over it as
+    // before, tested equal to the depth it wrote. Not with more than one picture in a pass, a split screen, or a camera
+    // that cut to another place: those draw it all. XBE_MOTION_STATIC=0 draws it all always, to compare
+    static bool MotionStaticOn() {
+        static const bool on = [] {
+            const char* e = diag::Env("XBE_MOTION_STATIC");
+            return !(e && *e == '0');
+        }();
+        return on;
+    }
+    enum MotionCam : uint8_t { kCamUndecided, kCamPassed, kCamStill, kCamOff };
+    MotionCam motion_cam_ = kCamUndecided;
+    MotionCam DecideMotionCamera(const State& s, const Before& before);
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
     // the frame's 3D, jittered for a temporal upscaler; never its 2D or the passes over it (bound_rt_ bound), nor
@@ -2313,6 +2343,7 @@ private:
     bool mc_ok_ = false;
     uint32_t mc_ring_ = 0, mc_layer_ = 0;
     std::array<std::array<float, 4>, kConstRegs> mc_tmp_{};
+    ConstReads mc_reads_;  // the registers mc_now_ and mc_was_ hold
     void MotionConstants(const State& s, const Before& before, const DrawShaders& sh, const ConstReads& reads,
                          const float* wvp, GuestExtent size, Bindings& b);
     std::array<float, 2> jitter_{};
@@ -8130,7 +8161,46 @@ void VulkanBackend::MotionPass(bool on, uint32_t slot) {
     ClearWhole(*m.velocity);  // what no draw covers stood still
     motion_pass_ = true;
     motion_slot_ = slot;
+    motion_cam_ = kCamUndecided;
     m.drawn = presents_ + 1;
+}
+
+// the first draw of a motion pass: whether the world's draws are left to the camera, and if the camera moved, the pass
+// that writes its motion over the velocity image the pass cleared
+VulkanBackend::MotionCam VulkanBackend::DecideMotionCamera(const State& s, const Before& before) {
+    const int cam = g_view_constants.camera;
+    const MotionSlot& m = motion_[motion_slot_];
+    const ViewCamera& vc = view_cam_[motion_slot_ % kMaxGen];
+    if (cam < 0 || !view_ok_ || many_views_ || !m.depth || !m.velocity || vc.frame != presents_ + 1 ||
+        (motion_all_ && motion_all_places_ != 1))
+        return kCamOff;
+    const auto& tag = s.vsc[size_t(cam + 3)];
+    if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) return kCamOff;
+    std::array<float, 4> now[3], was[3];
+    for (int i = 0; i < 3; i++) now[i] = was[i] = s.vsc[size_t(cam + i)];
+    for (const auto& [r, v] : before.vsc)
+        if (r >= uint32_t(cam) && r < uint32_t(cam) + 3) was[r - uint32_t(cam)] = v;
+    if (std::memcmp(now, was, sizeof(now)) == 0) return kCamStill;
+    float d[12];
+    if (!CameraMotion(now, was, d)) return kCamOff;
+    Image& velocity = motion_all_ ? *motion_all_vel_ : *m.velocity;
+    if (velocity.w != m.depth->w || velocity.h != m.depth->h) return kCamOff;
+    const auto &sc = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1];
+    float bp[32] = {};
+    bp[4] = float(guest_w_), bp[5] = float(guest_h_), bp[6] = vc.depth_to_view[0], bp[7] = vc.depth_to_view[1];
+    bp[8] = sc[0], bp[9] = sc[1], bp[10] = o[0], bp[11] = o[1];
+    bp[12] = x[0], bp[13] = x[2], bp[14] = x[3];
+    bp[16] = y[1], bp[17] = y[2], bp[18] = y[3];
+    std::copy(d, d + 12, bp + 20);
+    FlushRun();
+    EndRendering();
+    ForgetDrawCmd();
+    Transition(*m.depth, kRead);
+    const VkImageView views[3] = {m.depth->Sampled(), m.depth->Sampled(), VK_NULL_HANDLE};
+    Pass(kMotionCameraHlsl, "camera", VK_FORMAT_R16G16_SFLOAT, velocity, velocity.w, velocity.h, views, bp, -1, 32);
+    ForgetDrawCmd();
+    bound_rt_ = bound_ds_ = nullptr;
+    return kCamPassed;
 }
 
 namespace {
@@ -8222,6 +8292,21 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     const bool same_in = !std::exchange(motion_changed_, true) && motion_same_.ok;
     motion_same_.ok = false;
     if (!motion_pass_ || !count) return;
+    if (MotionStaticOn()) {
+        if (motion_cam_ == kCamUndecided) {
+            motion_cam_ = DecideMotionCamera(s, before);
+            static MotionCam logged = kCamUndecided;
+            if (std::exchange(logged, motion_cam_) != motion_cam_)
+                LOGR("motion: the world's draws %s", motion_cam_ == kCamPassed  ? "left to the camera's pass"
+                                                     : motion_cam_ == kCamStill ? "left out, the camera still"
+                                                                                : "drawn, no camera pass");
+        }
+        if ((motion_cam_ == kCamPassed || motion_cam_ == kCamStill) && interp::g_run_tag.world) {
+            why = kMwStill;
+            g_perf.motion_skipped++;
+            return;
+        }
+    }
     MotionSlot& m = motion_[motion_slot_];
     static const bool perf = diag::Perf();
     const auto perf_t = perf ? PerfClock::now() : PerfClock::time_point{};
@@ -8744,6 +8829,7 @@ void VulkanBackend::MotionPasses(bool on, const uint32_t* slots, uint32_t n) {
         vkCmdCopyImage(cmd_, d.image, kSrc, motion_all_z_->image, kDst, 1, &r);
     }
     ClearWhole(*motion_all_vel_);  // what no draw covers stood still
+    motion_cam_ = kCamUndecided;
     motion_all_w_ = w;
     motion_all_ = true;
     motion_pass_ = true;
@@ -8964,7 +9050,7 @@ void VulkanBackend::MotionConstants(const State& s, const Before& before, const 
     constexpr size_t kVc = sizeof(s.vsc.v);
     constexpr size_t kWvp = sizeof(DrawConstants::wvp);
     auto& was = mc_tmp_;
-    was = s.vsc.v;
+    reads.Copy(was.data(), s.vsc.data());  // only the registers the shaders read are made (and kept) here
     for (const auto& [r, v] : before.vsc)
         if (r < kConstRegs) was[r] = v;
     float pw[16];
@@ -8985,18 +9071,19 @@ void VulkanBackend::MotionConstants(const State& s, const Before& before, const 
     }
     // the layer after mwvp (MotionLayeredHlsl's mlayer_c), for a shader drawing into an array target
     const float layer[4] = {float(motion_layer_), 0, 0, 0};
-    const bool same = mc_ok_ && mc_ring_ == ring_gen_ && mc_layer_ == motion_layer_ &&
+    const bool same = mc_ok_ && mc_ring_ == ring_gen_ && mc_layer_ == motion_layer_ && mc_reads_ == reads &&
                       reads.Same(s.vsc.data(), mc_now_.data()) && reads.Same(was.data(), mc_was_.data()) &&
                       std::memcmp(pw, mc_wvp_, kWvp) == 0;
     if (!same) {
         mc_last_ = Upload(kVc * 2 + kWvp + sizeof(layer));
-        std::memcpy(mc_last_.cpu, s.vsc.data(), kVc);
-        std::memcpy(mc_last_.cpu + kVc, was.data(), kVc);
+        reads.Copy(mc_last_.cpu, s.vsc.data());
+        reads.Copy(mc_last_.cpu + kVc, was.data());
         std::memcpy(mc_last_.cpu + kVc * 2, pw, kWvp);
         std::memcpy(mc_last_.cpu + kVc * 2 + kWvp, layer, sizeof(layer));
         mc_layer_ = motion_layer_;
-        mc_now_ = s.vsc.v;
-        mc_was_ = was;
+        reads.Copy(mc_now_.data(), s.vsc.data());
+        reads.Copy(mc_was_.data(), was.data());
+        mc_reads_ = reads;
         std::memcpy(mc_wvp_, pw, kWvp);
         mc_ok_ = true;
         mc_ring_ = ring_gen_;

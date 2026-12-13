@@ -32,6 +32,9 @@ struct Tag {
     // a group's tag (an effect's particles, drawn in a new order each frame): key the same for all its draws, which
     // are found among the draws of the frame before with that key, nearest first
     bool group = false;
+    // the level's own geometry, which stands still in the world (d3d::DrawTag::world): the motion pass leaves it to
+    // the camera's motion
+    bool world = false;
     // where any draw came from, for the watch lines (tagged or not): an HLE'd draw's return address, the static push
     // buffer the walk had jumped to, the return address of the call that had the push buffer read (d3d8.cpp)
     uint32_t caller = 0, source = 0, walked = 0;
