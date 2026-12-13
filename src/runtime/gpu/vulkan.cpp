@@ -1727,6 +1727,8 @@ private:
     void XrReleaseSlot(uint32_t slot);
     void XrQueue(uint32_t slot, uint64_t ready, bool right);
     void XrCompose(uint32_t slot, Image* left, Image* right, Image* mask, Image* right_mask, bool fsr = true);
+    // XBE_EYE_DUMP=n: the first n of a pair (tag: left, right) to xrdump/, to see whether they are a stereo pair
+    void DumpPair(Image* left, Image* right, const char* tag);
     void XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth, Image* picture, const xr::EyeView& view,
                       float u0 = 0.0f, float u1 = 1.0f);
     struct XrPresenter {
@@ -12389,8 +12391,10 @@ bool VulkanBackend::RenderEyePictures(Image* left, Image* right, bool fsr, Image
         view_w_ = ew;
         view_h_ = eh;
     }
+    if (right) DumpPair(left, right, "src");
     DrawFrame(left, *eye_pics_[0], kRead, fsr, mask, true);
     if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask, true);
+    if (right) DumpPair(eye_pics_[0].get(), eye_pics_[1].get(), "eye");
     view_w_ = vw;
     view_h_ = vh;
     return true;
@@ -12470,7 +12474,7 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
 void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0,
                                float u1) {
     if (!picture || !picture->view) return;
-    constexpr float kDistance = 3.0f, kWidth = 3.2f;
+    constexpr float kDistance = stereo::kTheaterDistance, kWidth = stereo::kTheaterWidth;
     const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
     const float hw = kWidth * 0.5f, hh = kWidth / aspect * 0.5f;
     const float corner[4][3] = {
@@ -12701,6 +12705,32 @@ void VulkanBackend::XrQueue(uint32_t slot, uint64_t ready, bool right) {
     xr_presenter_.wake.notify_all();
 }
 
+void VulkanBackend::DumpPair(Image* left, Image* right, const char* tag) {
+    static const int want = diag::Env("XBE_EYE_DUMP") ? std::atoi(diag::Env("XBE_EYE_DUMP")) : 0;
+    static const int after = diag::Env("XBE_EYE_DUMP_AFTER") ? std::atoi(diag::Env("XBE_EYE_DUMP_AFTER")) : 0;
+    static const int every = diag::Env("XBE_EYE_DUMP_EVERY") ? std::max(1, std::atoi(diag::Env("XBE_EYE_DUMP_EVERY"))) : 1;
+    if (want <= 0) return;
+    static std::map<std::string, int> seen, done;
+    const int k = seen[tag]++;
+    if (k < after || (k - after) % every) return;
+    int& n = done[tag];
+    if (n >= want) return;
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::current_path() / "xrdump";
+    std::filesystem::create_directories(dir, ec);
+    for (int eye = 0; eye < 2; eye++) {
+        Image* im = eye ? right : left;
+        if (!im) continue;
+        std::vector<uint8_t> px;
+        if (!ReadBack(*im, im->w, im->h, px)) continue;
+        Transition(*im, kRead);  // back for the pass that samples it
+        char name[80];
+        std::snprintf(name, sizeof(name), "%s_%03d_%s.bmp", tag, n, eye ? "right" : "left");
+        WriteBmp(dir / name, px, im->w, im->h);
+    }
+    if (++n == want) LOGR("vulkan: %s eye pictures written to %s", tag, dir.string().c_str());
+}
+
 // the frame's picture into the slot's two, the overlay over it: what the presenter projects onto the screen
 void VulkanBackend::XrCompose(uint32_t slot, Image* left, Image* right, Image* mask, Image* right_mask, bool fsr) {
     if (!left || !xr_slot_pic_[slot][0]) return;
@@ -12710,8 +12740,10 @@ void VulkanBackend::XrCompose(uint32_t slot, Image* left, Image* right, Image* m
     xr::SetEyeSize(ew, eh);
     view_w_ = ew;
     view_h_ = eh;
+    if (right) DumpPair(left, right, "src");
     DrawFrame(left, *xr_slot_pic_[slot][0], kRead, fsr, mask, true);
     if (right) DrawFrame(right, *xr_slot_pic_[slot][1], kRead, fsr, right_mask, true);
+    if (right) DumpPair(xr_slot_pic_[slot][0].get(), xr_slot_pic_[slot][1].get(), "eye");
     view_w_ = vw;
     view_h_ = vh;
     xr::SetEyeSize(ow, oh);
@@ -12738,7 +12770,7 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, Image& color, Image* depth
     };
     to_layout(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth) to_layout(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    constexpr float kDistance = 3.0f, kWidth = 3.2f;
+    constexpr float kDistance = stereo::kTheaterDistance, kWidth = stereo::kTheaterWidth;
     const float aspect = picture->h ? float(picture->w) / float(picture->h) : 16.0f / 9.0f;
     const float hw = kWidth * 0.5f, hh = kWidth / aspect * 0.5f;
     const float corner[4][3] = {
