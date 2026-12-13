@@ -2274,7 +2274,7 @@ private:
     std::array<uint32_t, 4> xr_fg_made_[2] = {};  // render and display sizes each was made for (0: none)
     ImageRef xr_fg_prev_[2];                       // the eye's picture before, a copy of the one made last
     ImageRef xr_fg_out_[kXrSlots][2][fsr3::kMaxBetween];
-    bool XrPrepareFrameGen(uint32_t w, uint32_t h);
+    bool XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
     bool XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot, float picture_ms);
     void ReleaseXrFrameGen();
     bool xr_fg_reset_ = true;
@@ -13032,8 +13032,8 @@ bool VulkanBackend::BuildSbsMotion(Image& depth, Image& velocity) {
 
 // the generator an eye's pictures between are made with, made for this size (the device idle, so it is done outside a
 // recorded frame: before Present records the picture's)
-bool VulkanBackend::XrPrepareFrameGen(uint32_t w, uint32_t h) {
-    const std::array<uint32_t, 4> want{w, h, w, h};
+bool VulkanBackend::XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
+    const std::array<uint32_t, 4> want{rw, rh, dw, dh};
     bool ok = true;
     for (int eye = 0; eye < 2; eye++) {
         if (!xr_fg_gen_[eye]) xr_fg_gen_[eye] = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
@@ -13046,7 +13046,7 @@ bool VulkanBackend::XrPrepareFrameGen(uint32_t w, uint32_t h) {
         }
         xr_fg_made_[eye] = {};
         EndRendering();
-        if (!xr_fg_gen_[eye]->Create(cmd_, w, h, w, h)) {
+        if (!xr_fg_gen_[eye]->Create(cmd_, rw, rh, dw, dh)) {
             ok = false;
             continue;
         }
@@ -13068,22 +13068,29 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slo
         xr_fg_reset_ = true;
         return false;
     }
+    // the vectors and the depth at the game's render size, the pictures the composed ones: the generator is told both,
+    // and reads the vectors through the render-to-display scale (a render scale below 100 % the two differ, and read at
+    // the same scale they put other parts of the picture where this one's objects were)
     const uint32_t rw = m.depth->w, rh = m.depth->h;
+    const uint32_t dw = current.w, dh = current.h;
+    if (!xr_fg_gen_[eye] || xr_fg_made_[eye][0] != rw || xr_fg_made_[eye][1] != rh ||
+        xr_fg_made_[eye][2] != dw || xr_fg_made_[eye][3] != dh)
+        return false;  // made for another size: the next frame's preparation makes it again
     const uint32_t between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
     for (uint32_t k = 0; k < between; k++) {
         ImageRef& out = xr_fg_out_[out_slot][eye][k];
-        if (out && out->w == rw && out->h == rh) continue;
+        if (out && out->w == dw && out->h == dh) continue;
         if (out) Retire(std::exchange(out, nullptr));
-        out = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = rw, .h = rh,
+        out = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = dw, .h = dh,
                         .usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT});
         if (!out) return false;
     }
-    if (!xr_fg_prev_[eye] || xr_fg_prev_[eye]->w != rw || xr_fg_prev_[eye]->h != rh ||
+    if (!xr_fg_prev_[eye] || xr_fg_prev_[eye]->w != dw || xr_fg_prev_[eye]->h != dh ||
         xr_fg_prev_[eye]->format != current.format) {
         if (xr_fg_prev_[eye]) Retire(std::exchange(xr_fg_prev_[eye], nullptr));
-        xr_fg_prev_[eye] = NewImage({.fmt = current.format, .w = rw, .h = rh,
+        xr_fg_prev_[eye] = NewImage({.fmt = current.format, .w = dw, .h = dh,
                                      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!xr_fg_prev_[eye]) return false;
         xr_fg_reset_ = true;
@@ -13122,7 +13129,7 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slo
     const bool made = xr_fg_gen_[eye]->Run(cmd_, g);
     ForgetDrawCmd();
     // this picture kept for the next
-    SetBlitTarget(*xr_fg_prev_[eye], rw, rh);
+    SetBlitTarget(*xr_fg_prev_[eye], dw, dh);
     const float uv[4] = {0, 0, 1, 1};
     Blit(current.view, uv, {.alpha = true});
     Transition(*xr_fg_prev_[eye], kRead);
@@ -14277,9 +14284,13 @@ void VulkanBackend::Present(const Surface& front) {
             xr_fg = true;
             xr_between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
             // the presenter's side makes them an eye each, the generator's images made here, the device idle
-            if (xr_show && !shows.empty() && shows[0] && !XrPrepareFrameGen(shows[0]->w, shows[0]->h)) {
-                LOGE("frame generation: no FSR 3 for the VR pictures, the game's own instead");
-                xr_fg = false;
+            if (xr_show && !shows.empty() && shows[0]) {
+                const MotionSlot& m = motion_[(slots.empty() ? 0 : slots[0]) % kMaxGen];
+                if (m.depth && m.depth->w && m.depth->h &&
+                    !XrPrepareFrameGen(m.depth->w, m.depth->h, shows[0]->w, shows[0]->h)) {
+                    LOGE("frame generation: no FSR 3 for the VR pictures, the game's own instead");
+                    xr_fg = false;
+                }
             }
         } else {
             fg_made = FrameGenerate(shows, masks, copies, sources, slots);
