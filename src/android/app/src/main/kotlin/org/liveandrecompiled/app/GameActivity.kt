@@ -21,6 +21,7 @@ import java.io.File
 //   bench  the game logs its frame and GPU times once a second (XBE_BENCH), and this activity the battery's draw,
 //          temperature and the device's thermal state (tag LRBench), for adb logcat
 //   eco    Android's performance hints and sleeping pacing (XBE_ECO, app::Pace)
+//   env    lines NAME=VALUE setting the game's XBE_ switches (below)
 class GameActivity : SDLActivity() {
     private var sampler: Thread? = null
 
@@ -34,6 +35,19 @@ class GameActivity : SDLActivity() {
         val eco = dir != null && File(dir, "eco").exists()
         if (bench) Os.setenv("XBE_BENCH", "1", true)
         if (eco) Os.setenv("XBE_ECO", "1", true)
+        // env: lines NAME=VALUE, the game's XBE_ switches (XBE_MOTION=0, XBE_HUD_SPLIT=0, XBE_LOD_BIAS=0...), for trying
+        // what a feature costs without a build
+        val env = if (dir != null) File(dir, "env") else null
+        if (env != null && env.exists()) {
+            for (line in env.readLines()) {
+                val at = line.indexOf('=')
+                val name = if (at > 0) line.substring(0, at).trim() else ""
+                if (name.startsWith("XBE_")) {
+                    Os.setenv(name, line.substring(at + 1).trim(), true)
+                    Log.i(TAG, "env $name=${line.substring(at + 1).trim()}")
+                }
+            }
+        }
         Log.i(TAG, "bench ${if (bench) "on" else "off"}, eco ${if (eco) "on" else "off"}")
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

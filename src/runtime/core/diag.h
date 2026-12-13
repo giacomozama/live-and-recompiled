@@ -17,8 +17,13 @@ inline constexpr bool kDebugFeatures = XBE_DEBUG_FEATURES != 0;
 
 // an XBE_* debug variable's value; null when it is unset or the build leaves the debug features out
 inline const char* Env([[maybe_unused]] const char* name) {
+#ifdef __ANDROID__
+    // the app sets them from the env file in its files folder (GameActivity), whatever the build: nothing else can
+    return std::getenv(name);
+#else
     if constexpr (kDebugFeatures) return std::getenv(name);
     else return nullptr;
+#endif
 }
 #ifdef _WIN32
 inline const wchar_t* WEnv([[maybe_unused]] const wchar_t* name) {
