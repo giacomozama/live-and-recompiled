@@ -4157,7 +4157,15 @@ uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkS
         std::lock_guard lock(queue_lock_);  // the presenter thread's submissions too
         r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
     }
-    if (r != VK_SUCCESS) LOG_FIRST(4, "vulkan: submit failed (%d)", int(r));
+    if (r != VK_SUCCESS) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+            LOGE("vulkan: a submit failed (%d: %s)", int(r),
+                 r == VK_ERROR_DEVICE_LOST          ? "device lost"
+                 : r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "out of device memory"
+                 : r == VK_ERROR_OUT_OF_HOST_MEMORY   ? "out of host memory"
+                                                      : "other");
+    }
     return value;
 }
 
@@ -12607,12 +12615,23 @@ void VulkanBackend::XrPresent(XrJob& job) {
     si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    bool submitted = true;
+    VkResult submit_result = VK_SUCCESS;
     {
         std::lock_guard lock(queue_lock_);
-        submitted = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence) == VK_SUCCESS;
+        submit_result = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence);
     }
-    if (!submitted) LOGE("vulkan: the VR screen's submit failed; the image as it came is shown");
+    const bool submitted = submit_result == VK_SUCCESS;
+    if (!submitted) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 8)
+            LOGE("vulkan: the VR screen's submit failed (%d: %s); image %u, waits %llu, fence %llx",
+                 int(submit_result),
+                 submit_result == VK_ERROR_DEVICE_LOST            ? "device lost"
+                 : submit_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ? "out of device memory"
+                 : submit_result == VK_ERROR_OUT_OF_HOST_MEMORY   ? "out of host memory"
+                                                                  : "other",
+                 bi, (unsigned long long)job.ready, (unsigned long long)xr_presenter_.fence);
+    }
     // handed over as soon as its commands are in, not once the GPU is done: the runtime's lead time is what the
     // compositor has to distort and encode it in, and at 120 Hz that is 8.3 ms (the image is sampled at its display
     // time, ms later, as the frame's own did before the presenter)
