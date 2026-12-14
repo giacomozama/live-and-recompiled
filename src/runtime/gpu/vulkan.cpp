@@ -12770,7 +12770,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         vkResetFences(dev_, 1, &xr_presenter_.fence);
     }
     const auto after_fence = now();
-    // once every 2 s, whatever XBE_PERF says: the pictures a second actually handed over and where their time went.
+    // once every 2 s, with XBE_PERF: the pictures a second actually handed over and where their time went.
     // A picture should take the display's 8.3 ms; the phase that is over that is the one holding the rest back
     ph[0] += ms(t0, after_wait);
     ph[1] += ms(after_wait, after_acquire);
@@ -12787,6 +12787,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         const double n = double(shown);
         // the two eyes' poses, in degrees: a parallax far past the eyes' 6.3 cm on a 3.2 m screen doubles the picture
         constexpr double kDeg = 57.2957795;
+        if (diag::Perf())
         LOGR("openxr: VR pictures %.1f a second (the display's frame %.2f ms, %zu ahead): wait %.2f, acquire %.2f, "
              "record %.2f, end %.2f, fence %.2f ms | eye L p %.3f %.3f %.3f fov %.1f %.1f %.1f %.1f R p %.3f %.3f %.3f "
              "fov %.1f %.1f %.1f %.1f%s", n / s, xr::FramePeriodMs(), ahead, ph[0] / n, ph[1] / n, ph[2] / n,
@@ -14572,7 +14573,7 @@ void VulkanBackend::Present(const Surface& front) {
                 static uint32_t dropped = 0;
                 dropped++;
                 if (const auto t = std::chrono::steady_clock::now(); t - last >= std::chrono::seconds(2)) {
-                    LOGR("openxr: %u VR pictures dropped (every picture a slot is taken for is shown)", dropped);
+                    if (diag::Perf()) LOGR("openxr: %u VR pictures dropped (every picture a slot is taken for is shown)", dropped);
                     dropped = 0;
                     last = t;
                 }
