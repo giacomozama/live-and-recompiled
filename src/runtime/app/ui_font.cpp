@@ -23,10 +23,12 @@ constexpr float kDefaultPx = 13.0f;
 #ifdef __ANDROID__
 // the window is in points (dp) there, a phone ~390 tall: a line a 21st of the height, never under 18, so a row is a
 // thumb-sized target; wider scrollbars to drag
-constexpr float kLinesPerHeight = 21.0f, kMinPx = 18.0f, kScrollbar = 26.0f, kWindowRound = 0.0f;
+constexpr float kLinesPerHeight = 21.0f, kMinPx = 18.0f, kScrollbar = 26.0f;
 #else
-constexpr float kLinesPerHeight = 67.5f, kMinPx = 13.0f, kScrollbar = 10.0f, kWindowRound = 12.0f;
+constexpr float kLinesPerHeight = 67.5f, kMinPx = 13.0f, kScrollbar = 10.0f;
 #endif
+
+constexpr float kWindowRound = 12.0f;  // the toasts, prompts and counters; the F1 menu squares its own on a phone
 
 // the accents the settings menu offers
 constexpr ImVec4 kAccents[] = {

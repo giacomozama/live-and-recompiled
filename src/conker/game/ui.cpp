@@ -2472,6 +2472,8 @@ void Draw(double fps) {
 #ifdef __ANDROID__
     // no padding above or below the tabs and the page, no scrollbar of the window's own (the pages scroll by finger)
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetStyle().WindowPadding.x, 0.0f));
+    // the window is the whole screen: square corners (the toasts, prompts and counters keep the style's)
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     const ImGuiWindowFlags own = ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 #else
     const ImGuiWindowFlags own = 0;
@@ -2480,7 +2482,7 @@ void Draw(double fps) {
                      own | fixed | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
                          ImGuiWindowFlags_NoSavedSettings);
 #ifdef __ANDROID__
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
 #endif
     if (settings_open) {
         // roomier rows, so the pad's cursor is easy to follow and a thumb-sized target is easy to hit
