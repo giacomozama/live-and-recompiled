@@ -2669,16 +2669,22 @@ void Draw(double fps) {
 
             if (tab("graphics")) {
                 if (Section("display")) {
+#ifndef __ANDROID__  // a phone's game is always the whole screen
                     int mode = int(s.display_mode);
                     if (Segmented("mode", &mode, {"fullscreen", "borderless", "windowed"})) {
                         s.display_mode = app::DisplayMode(mode);
                         app::ApplyDisplay();
                     }
                     Hint("hint_how_the_game_window_is_placed");
+#endif
 
                     // the display to show the game on, by name; Automatic, the one the window is on
                     const std::vector<std::string>& monitors = Monitors();
+#ifdef __ANDROID__
+                    if (false) {  // one screen
+#else
                     if (monitors.size() > 1 || !s.monitor.empty()) {
+#endif
                         bool missing = !s.monitor.empty() &&
                                        std::find(monitors.begin(), monitors.end(), s.monitor) == monitors.end();
                         if (ImGui::BeginCombo(Beside("monitor"), s.monitor.empty() ? T("automatic") : s.monitor.c_str())) {
@@ -2891,6 +2897,16 @@ void Draw(double fps) {
                         const bool dlss_runs = fg_pending ? vk : dg_state == 1 && !D3d11() && dlss_fits;
 #endif
                         const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
+#if defined(__ANDROID__) || defined(__APPLE__)  // no DLSS there: the game's own pictures or FSR 3's
+                        if (gen == 2) gen = 0;
+                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3"}, greyed & 2u))
+                            s.frame_generator = gen == 1 ? "fsr3" : "game";
+                        Hint(gen == 1 ? (fg_pending && !vk ? NoVulkanRows()
+                                         : fg_pending     ? "hint_restart_the_game_for_this"
+                                         : fg_state == 2  ? "hint_generator_fsr3_failed"
+                                                          : "hint_generator_fsr3")
+                                      : "hint_generator_game", true);
+#else
                         // greyed, DLSS says why in parentheses
                         char dlss_name[64];
                         const char* dlss_label = "generator_dlss";
@@ -2915,6 +2931,7 @@ void Draw(double fps) {
                                            : fg_state == 2   ? "hint_generator_fsr3_failed"
                                                              : "hint_generator_fsr3")
                                         : "hint_generator_game", true);
+#endif
                     }
                     // past the monitor's refresh rate with vsync the pictures go one a refresh (VulkanBackend::InStep)
                     // (vsync forced on there)
@@ -2943,6 +2960,14 @@ void Draw(double fps) {
                 const int fsr3_state = gpu::g_fsr3_state.load();
                 // pick: 0 none, 1 FSR 1.0, 2 FSR 3.1, 3 DLSS, 4 and 5 MetalFX's, 6 Snapdragon's SGSR 1 (FSR 1.0's sharpening over it)
                 int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "sgsr1" && s.fsr ? 6 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
+#ifdef __ANDROID__
+                constexpr bool kNoFsr3 = true;
+#else
+                constexpr bool kNoFsr3 = false;
+#endif
+#if defined(__ANDROID__) || defined(__APPLE__)  // no DLSS there (nor FSR 3.1 on Android): a setting carried over shows as another
+                if (pick == 3 || (pick == 2 ? kNoFsr3 : false)) pick = s.fsr ? 1 : 0;
+#endif
                 bool dlss = pick == 3;
                 // FSR frame generation runs the motion pass, which tests depth a sample at a time: no MSAA with it
                 // (VulkanBackend::WantSamples), SMAA instead of the MSAA chosen
@@ -2990,6 +3015,22 @@ void Draw(double fps) {
                         if (picked) pick = kMetalPicks[mi];
                     } else {
                         // the row's order is pick's, but for SGSR 1 (last, pick 6)
+#ifdef __ANDROID__
+                        static constexpr int kPicks[] = {0, 1, 6};
+                        int vi = 0;
+                        for (int i = 0; i < 3; i++)
+                            if (kPicks[i] == pick) vi = i;
+                        picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_sgsr1"},
+                                           pick != 6 && !vk ? 4u : 0u);
+#elif defined(__APPLE__)
+                        static constexpr int kPicks[] = {0, 1, 2, 6};
+                        int vi = 0;
+                        for (int i = 0; i < 4; i++)
+                            if (kPicks[i] == pick) vi = i;
+                        picked = Segmented("upscaling", &vi,
+                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_sgsr1"},
+                                           (pick != 2 && !fsr3_can ? 4u : 0u) | (pick != 6 && !vk ? 8u : 0u));
+#else
                         static constexpr int kPicks[] = {0, 1, 2, 3, 6};
                         int vi = 0;
                         for (int i = 0; i < 5; i++)
@@ -2997,6 +3038,7 @@ void Draw(double fps) {
                         picked = Segmented("upscaling", &vi,
                                            {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss", "upscaler_sgsr1"},
                                            greyed);
+#endif
                         if (picked) pick = kPicks[vi];
                     }
                     if (picked) {
