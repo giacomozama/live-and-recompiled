@@ -144,7 +144,11 @@ int16_t Axis(float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767); }
 
 }  // namespace
 
-void Init() { SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1"); }
+// the prompts follow the last input used, and with no controller that is the keyboard's: a finger is a pad's
+void Init() {
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+    input::Used(0, input::Source::Controller);
+}
 
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 
@@ -172,6 +176,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     g_h = float(h);
     g_shown = Shown();
     float x = e.tfinger.x * g_w, y = e.tfinger.y * g_h;
+    if (e.type == SDL_EVENT_FINGER_DOWN) input::Used(0, input::Source::Controller);
     if (!g_shown) {
         for (Finger& f : g_fingers) f.control = -1;
         return false;
