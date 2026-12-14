@@ -59,6 +59,7 @@ float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
+bool (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 float g_tap_x = 0, g_tap_y = 0;
 uint64_t g_tap_ms = 0;
@@ -74,8 +75,11 @@ constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700;
 constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 255, 255, 110),
                 kLine = IM_COL32(255, 255, 255, 90), kText = IM_COL32(255, 255, 255, 170);
 
+// over a movie or a load: nothing drawn, taps only
+bool Covered() { return g_cover_query && g_cover_query(); }
+
 // a frontend screen: swipes and taps, and only the menu button drawn
-bool MenuScreen() { return g_menu_query && g_menu_query(); }
+bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
 
 // the unit everything is measured in, a tenth of the short side
 float Unit(float w, float h) { return std::min(w, h) / 10; }
@@ -86,6 +90,7 @@ std::vector<Button> Layout(float w, float h) {
     // a frontend screen keeps Back (B) and Menu
     // the Options pill; a frontend screen keeps it and a Back arrow in the top left corner
     const Button options = {kMenu, "Options", w / 2, 0.7f * u, 0.45f * u, 1.25f * u};
+    if (Covered()) return {};
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
     float dx = 1.9f * u, dy = h * 0.40f;          // the d-pad's
@@ -156,6 +161,7 @@ void Init() {
 
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
+void SetCoverQuery(bool (*query)()) { g_cover_query = query; }
 
 bool Pointer(float& x, float& y, bool& down) {
     std::lock_guard lock(g_lock);
@@ -357,6 +363,7 @@ bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horiz
 void SetMenuQuery(bool (*)()) {}
 bool Pointer(float&, float&, bool&) { return false; }
 void SetBackQuery(bool (*)()) {}
+void SetCoverQuery(bool (*)()) {}
 void Draw() {}
 void Merge(int, input::Pad&) {}
 

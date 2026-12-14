@@ -124,6 +124,7 @@ X86_FUNC(sub_001F6C50) {
     if (menus::SkipIntro() && R32(self) == 1) held |= kA;  // skip_intro_fmvs: A pressed, which goes to the menu
     bool click = false;
     for (int p = 0; p < input::kPorts && !ui::Open(); p++) click |= input::KeyDown(p, kMouse1);
+    click |= !ui::Open() && app::KeyDown(kMouse1);  // a tap, on a phone
     if (click && !clicked) held |= kA;  // pressed now, not held from before
     clicked = click;
     kernel::W32(pad + 8, pressed | held);
@@ -2250,9 +2251,19 @@ X86_FUNC(sub_0001A510) {
 // fading back in. Off: every screen drawn and shown, as on the console.
 bool loading::g_fade;
 
+namespace {
+std::atomic<int64_t> g_loading_ms{INT64_MIN / 2};  // when the loader's progress step last ran (steady clock)
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+bool loading::Active() { return SteadyMs() - g_loading_ms.load(std::memory_order_relaxed) < 250; }
+
 X86_EXTERN_FUNC(__imp__sub_002ACB20);
 X86_FUNC(sub_002ACB20) {
     loadtrace::Scope trace(loadtrace::kScreen);
+    g_loading_ms.store(SteadyMs(), std::memory_order_relaxed);
     if (loading::g_fade && !d3d::LoadingScreenWanted()) {
         kernel::Return(ctx, ctx.eax, 1);
         return;

@@ -35,6 +35,7 @@
 #include "common/game_fonts.h"
 #include "common/gamepad.h"
 #include "common/hud_art.h"
+#include "common/loading.h"
 #include "common/keyboard.h"
 #include "common/menus.h"
 #include "common/subtitles.h"
@@ -1530,6 +1531,13 @@ int Hit(const List& l, float x, float y) {
 }
 
 }  // namespace
+
+// the touch controller is gone, taps still read, over the launch movies, a load and the frontend's attract video
+[[maybe_unused]] const bool g_touch_cover_query = (touch::SetCoverQuery([] {
+    constexpr uint32_t kFrontendState = 0x776574;
+    constexpr uint8_t kAttract = 0x10;
+    return !g_booted || loading::Active() || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract);
+}), true);
 
 // the touch controller steps back to Back and Menu where drags and taps drive the menu: the frontend, single player's
 // pause screen (drawn each frame it runs) and a match's pause menu
