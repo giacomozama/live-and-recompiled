@@ -1531,8 +1531,13 @@ int Hit(const List& l, float x, float y) {
 
 }  // namespace
 
-// the touch controller steps back to a menu button on a frontend screen, where drags and taps drive the menu
-[[maybe_unused]] const bool g_touch_query = (touch::SetMenuQuery([] { return warp::CurrentLevel() >= 0 && warp::Frontend(); }), true);
+// the touch controller steps back to Back and Menu where drags and taps drive the menu: the frontend, single player's
+// pause screen (drawn each frame it runs) and a match's pause menu
+[[maybe_unused]] const bool g_touch_query = (touch::SetMenuQuery([] {
+    constexpr uint32_t kMatchPaused = 0x862D90;
+    return (warp::CurrentLevel() >= 0 && warp::Frontend()) || mem::Base()[kMatchPaused] ||
+           NowUs() - g_pause_us.load(std::memory_order_relaxed) <= kShownUs;
+}), true);
 
 void menus::Wheel(int turn, int swipe) {
     if (!ui::Open()) g_swipe.store(swipe), g_wheel.fetch_add(turn);  // the settings menu keeps its own wheel turns
