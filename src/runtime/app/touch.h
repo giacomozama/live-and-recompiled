@@ -9,7 +9,14 @@ namespace touch {
 
 void Init();  // window thread, after input::Init
 // window thread, each SDL event: the fingers. True when the menu button was tapped, for the caller to open the menu
-bool Handle(const void* sdl_event);
+// While a frontend screen shows (SetMenuQuery) the controller is gone but for the menu button: a drag steps the menu as
+// the scroll wheel does (wheel gets the turn, 120 a notch, away from the player positive; horizontal when the drag went across) and a tap clicks (Pointer).
+bool Handle(const void* sdl_event, int& wheel, bool& horizontal);
+// the game's: true while a frontend screen shows. Any thread
+void SetMenuQuery(bool (*query)());
+// window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
+// first moments. False when there is none
+bool Pointer(float& x, float& y, bool& down);
 // render thread, inside the overlay's ImGui frame
 void Draw();
 // any thread: the controller's report into the first player's, when it is shown

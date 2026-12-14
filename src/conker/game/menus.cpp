@@ -22,6 +22,7 @@
 #include "app/savestate.h"
 #include "core/serial.h"
 #include "app/app.h"
+#include "app/touch.h"
 #include "core/diag.h"
 #include "core/input.h"
 #include "core/log.h"
@@ -1340,6 +1341,7 @@ struct Pointer {
     float drag_y = -1;  // and the cursor's y in the frame when last seen there, -1 none
 };
 Pointer g_pointer;  // game thread
+std::atomic<int> g_swipe{0};  // menus::Wheel's swipe of the turn last added
 std::atomic<int> g_wheel{0};  // the wheel's turn not stepped yet, 120 a notch
 constexpr int kNotch = 120;
 
@@ -1421,8 +1423,8 @@ int MenuPort() {
 // chapter's scenes are [0x59B3A8 + chapter] - 1 entries of 4 bytes at [0x74CD44 + chapter * 4], each unlocked while
 // the progress bit of its word +2 is set ([0x84B290]). The rows of + above and below are past the list's ends.
 // A notch of the wheel steps the list up (away) or down, and past its first or last scene turns the page left or right;
-// 0 while a page turns (the notch waits), -1 when the chapters are not shown
-int ChapterStep(bool up) {
+// 0 while a page turns (the notch waits), -1 when the chapters are not shown, -2 a drag along the list past its end (nothing to do)
+int ChapterStep(bool up, int swipe) {
     constexpr uint32_t kZoom = 0x776220, kZoomIn = 0x648D10, kZoomState = 0x776278, kPicture = 0x77625E;
     constexpr uint32_t kChapter = 0x8498B2, kTurning = 0x77655F, kUi = 0x85E550;
     constexpr uint32_t kSceneCounts = 0x59B3A8, kScenes = 0x74CD44, kProgress = 0x84B290;
@@ -1447,7 +1449,9 @@ int ChapterStep(bool up) {
     // the list's cursor
     const uint32_t element = UiElement(chapter + kPageId);
     const int cursor = element ? int32_t(R32(element + 0x14)) : -1;
-    if (cursor < 0 || cursor >= unlocked) return side;
+    if (swipe == 2) return side;  // across: the page, whatever the list
+    if (cursor < 0 || cursor >= unlocked) return swipe == 1 ? -2 : side;
+    if (swipe == 1 && (up ? cursor == 0 : cursor >= unlocked - 1)) return -2;  // down the list stops at its ends
     const int step = up ? (cursor > 0 ? kPadUp : side) : (cursor < unlocked - 1 ? kPadDown : side);
     if (TraceMouse())
         LOGR("menu mouse: chapter %d scene %d of %d, wheel %s", chapter, cursor, unlocked,
@@ -1527,8 +1531,11 @@ int Hit(const List& l, float x, float y) {
 
 }  // namespace
 
-void menus::Wheel(int turn) {
-    if (!ui::Open()) g_wheel.fetch_add(turn);  // the settings menu keeps its own wheel turns
+// the touch controller steps back to a menu button on a frontend screen, where drags and taps drive the menu
+[[maybe_unused]] const bool g_touch_query = (touch::SetMenuQuery([] { return warp::CurrentLevel() >= 0 && warp::Frontend(); }), true);
+
+void menus::Wheel(int turn, int swipe) {
+    if (!ui::Open()) g_swipe.store(swipe), g_wheel.fetch_add(turn);  // the settings menu keeps its own wheel turns
 }
 
 void menus::Paused() { g_pause_us.store(NowUs(), std::memory_order_relaxed); }
@@ -1684,7 +1691,11 @@ void menus::Pad(int port, input::Pad& pad) {
             pad.buttons |= p.press;
             return;
         }
-        const int chapter_step = pub ? ChapterStep(w > 0) : -1;
+        const int chapter_step = pub ? ChapterStep(w > 0, g_swipe.load()) : -1;
+        if (chapter_step == -2) {
+            g_wheel.fetch_sub(w > 0 ? kNotch : -kNotch);
+            return;
+        }
         if (chapter_step == 0) {  // a page turning: at most a notch each way waits for it
             g_wheel.store(w > 0 ? kNotch : -kNotch);
             return;

@@ -326,7 +326,12 @@ bool Handle(const SDL_Event& e) {
         ImGui_ImplSDL3_ProcessEvent(&e);
     }
     // the on-screen controller's fingers, and its menu button
-    if (touch::Handle(&e)) Send(kMsgKeyDown, 0x1B);
+    int touch_wheel = 0;
+    bool touch_horizontal = false;
+    if (touch::Handle(&e, touch_wheel, touch_horizontal)) Send(kMsgKeyDown, 0x1B);
+    // a drag on a frontend screen turns the wheel
+    if (touch_wheel)  // lp 1 a drag up or down, 2 across
+        Send(kMsgMouseWheel, uintptr_t(uint16_t(int16_t(std::clamp(touch_wheel, -32768, 32767)))) << 16, touch_horizontal ? 2 : 1);
     switch (e.type) {
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -811,6 +816,9 @@ bool KeyDown(int vk) {
     if (vk <= 0 || vk > 0xFF) return false;
     // mouse buttons: 1 left, 2 right, 4 middle, 5 and 6 the side ones
     constexpr int kButton[7] = {0, SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, 0, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1, SDL_BUTTON_X2};
+    if (float tx, ty; vk == 1) {
+        if (bool down; touch::Pointer(tx, ty, down)) return down;  // a tap on a frontend screen
+    }
     if (vk < 7) return kButton[vk] && !g_touch_mouse && (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(kButton[vk]));
     const bool* keys = SDL_GetKeyboardState(nullptr);
     if (!keys) return false;
@@ -822,6 +830,12 @@ bool KeyDown(int vk) {
 }
 
 bool Cursor(float& x, float& y, float& w, float& h) {
+    if (bool down; g_window && touch::Pointer(x, y, down)) {  // a tap on a frontend screen
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(g_window, &ww, &wh);
+        w = float(ww), h = float(wh);
+        return x >= 0 && y >= 0 && x < w && y < h;
+    }
     if (!g_window || g_touch_mouse || SDL_GetMouseFocus() != g_window) return false;
     int ww = 0, wh = 0;
     SDL_GetMouseState(&x, &y);

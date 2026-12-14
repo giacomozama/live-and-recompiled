@@ -221,7 +221,7 @@ void Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp) {
             break;
         case app::kMsgSize:
         case app::kMsgMouseWheel:
-            menus::Wheel(int16_t(uint16_t(wp >> 16)));
+            menus::Wheel(int16_t(uint16_t(wp >> 16)), msg == app::kMsgMouseWheel ? int(lp) : 0);
             // in a match, while the mouse looks (no menu up), the wheel steps the weapons (Wheel)
             if (msg == app::kMsgMouseWheel && g_held.load() && warp::Multiplayer()) {
                             for (int p = 0; p < kPorts; p++) {

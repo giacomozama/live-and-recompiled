@@ -34,7 +34,7 @@ enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick,
+    kLeftStick = 32, kRightStick, kSwipe,  // kSwipe: a finger on a frontend screen, which drags or taps
 };
 
 struct Button {
@@ -47,15 +47,33 @@ struct Finger {
     SDL_FingerID id = 0;
     int control = -1;  // a button, a stick, -1 free
     float x0 = 0, y0 = 0, x = 0, y = 0;  // where it landed and where it is, in points
+    bool moved = false;      // a swipe: it went past a tap's reach
+    bool turned = false;     // a swipe: it already took its one step across
+    uint64_t down_ms = 0;
 };
 
 std::mutex g_lock;
 Finger g_fingers[10];
 float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
+bool (*g_menu_query)() = nullptr;
+// a tap on a frontend screen: where, and when (SDL_GetTicks)
+float g_tap_x = 0, g_tap_y = 0;
+uint64_t g_tap_ms = 0;
+bool g_tap_set = false;
+// a pinch on a frontend screen: the fingers' distance when the second landed, and whether it shrank enough (Back, held
+// for kClickMs from g_back_ms)
+float g_pinch_d0 = 0;
+bool g_pinch_done = false;
+uint64_t g_back_ms = 0;
+bool g_back_set = false;
+constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700;
 
 constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 255, 255, 110),
                 kLine = IM_COL32(255, 255, 255, 90), kText = IM_COL32(255, 255, 255, 170);
+
+// a frontend screen: swipes and taps, and only the menu button drawn
+bool MenuScreen() { return g_menu_query && g_menu_query(); }
 
 // the unit everything is measured in, a tenth of the short side
 float Unit(float w, float h) { return std::min(w, h) / 10; }
@@ -63,6 +81,8 @@ float Unit(float w, float h) { return std::min(w, h) / 10; }
 // the buttons where they sit on a w by h screen
 std::vector<Button> Layout(float w, float h) {
     float u = Unit(w, h);
+    // a frontend screen keeps Back (B) and Menu
+    if (MenuScreen()) return {{kB, "Back", w / 2 - 1.5f * u, 0.7f * u, 0.45f * u}, {kMenu, "Menu", w / 2, 0.7f * u, 0.45f * u}};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
     float dx = 1.9f * u, dy = h * 0.40f;          // the d-pad's
     return {
@@ -90,6 +110,21 @@ int StickAt(float x, float y, float w, float h) { return x < w * 0.4f && y > h *
 // shown while no controller drives the first player and the menu is shut
 bool Shown() { return !input::Has(0, input::Kind::Controller) && !kernel::Held(); }
 
+
+// the two fingers on a frontend screen, null when there are not two
+bool Pair(const Finger*& a, const Finger*& b) {
+    a = b = nullptr;
+    for (const Finger& f : g_fingers) {
+        if (f.control != kSwipe) continue;
+        if (!a) a = &f;
+        else if (!b) b = &f;
+        else return false;
+    }
+    return b != nullptr;
+}
+
+float Apart(const Finger& a, const Finger& b) { return std::hypot(a.x - b.x, a.y - b.y); }
+
 Finger* Find(SDL_FingerID id) {
     for (Finger& f : g_fingers)
         if (f.control != -1 && f.id == id) return &f;
@@ -111,7 +146,21 @@ int16_t Axis(float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767); }
 
 void Init() { SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1"); }
 
-bool Handle(const void* sdl_event) {
+void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
+
+bool Pointer(float& x, float& y, bool& down) {
+    std::lock_guard lock(g_lock);
+    if (!g_tap_set) return false;
+    const uint64_t age = SDL_GetTicks() - g_tap_ms;
+    if (age > kHoldMs) return g_tap_set = false;
+    x = g_tap_x, y = g_tap_y;
+    down = age < kClickMs;
+    return true;
+}
+
+bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
+    wheel = 0;
+    horizontal = false;
     const SDL_Event& e = *static_cast<const SDL_Event*>(sdl_event);
     if (e.type != SDL_EVENT_FINGER_DOWN && e.type != SDL_EVENT_FINGER_MOTION && e.type != SDL_EVENT_FINGER_UP &&
         e.type != SDL_EVENT_FINGER_CANCELED)
@@ -127,14 +176,24 @@ bool Handle(const void* sdl_event) {
         for (Finger& f : g_fingers) f.control = -1;
         return false;
     }
+    if (!MenuScreen())  // a swipe cut short by the screen changing
+        for (Finger& f : g_fingers)
+            if (f.control == kSwipe) f.control = -1;
     if (e.type == SDL_EVENT_FINGER_DOWN) {
         Finger* f = std::find_if(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == -1; });
         if (f == std::end(g_fingers)) return false;
-        *f = {e.tfinger.fingerID, StickAt(x, y, g_w, g_h), x, y, x, y};
+        const bool menu_screen = MenuScreen();
+        *f = {e.tfinger.fingerID, menu_screen ? kSwipe : StickAt(x, y, g_w, g_h), x, y, x, y, false, false, SDL_GetTicks()};
         for (const Button& b : Layout(g_w, g_h)) {
             // a little past the drawn circle: thumbs land wide
             float r = b.r * 1.25f;
             if ((x - b.x) * (x - b.x) + (y - b.y) * (y - b.y) <= r * r) f->control = b.control;
+        }
+        if (const Finger *a, *b; f->control == kSwipe && Pair(a, b)) {
+            // the second finger: a pinch, not a drag or a tap
+            for (Finger& g : g_fingers)
+                if (g.control == kSwipe) g.moved = true;
+            g_pinch_d0 = Apart(*a, *b), g_pinch_done = false;
         }
         return f->control == kMenu;
     }
@@ -142,7 +201,41 @@ bool Handle(const void* sdl_event) {
     if (!f) return false;
     f->x = x;
     f->y = y;
+    if (const Finger *a, *b; f->control == kSwipe && Pair(a, b)) {
+        // closing in by a quarter, from a hand's width or so apart: Back
+        if (!g_pinch_done && e.type == SDL_EVENT_FINGER_MOTION && g_pinch_d0 > 1.5f * Unit(g_w, g_h) &&
+            Apart(*a, *b) < g_pinch_d0 * 0.75f) {
+            g_pinch_done = true;
+            g_back_ms = SDL_GetTicks(), g_back_set = true;
+        }
+    } else if (f->control == kSwipe) {
+        const float u = Unit(g_w, g_h);
+        float dx = x - f->x0, dy = y - f->y0;
+        if (!f->moved && dx * dx + dy * dy > 0.35f * u * 0.35f * u) f->moved = true;
+        // a notch for each unit of drag along the way it goes most; the anchor follows by what was taken
+        if (e.type == SDL_EVENT_FINGER_MOTION && f->moved) {
+            const bool vertical = std::fabs(dy) >= std::fabs(dx);
+            horizontal = !vertical;
+            float& d = vertical ? dy : dx;
+            const float step = 0.9f * u;
+            while (std::fabs(d) >= step) {
+                const float s = d < 0 ? -1.0f : 1.0f;
+                // across, a drag is one step however far it flings (a page, a picture); along, a notch each unit
+                if (vertical || !f->turned) wheel += int(s) * 120;  // up and left go on, as a drag moves the page the other way
+                if (!vertical) f->turned = true;
+                (vertical ? f->y0 : f->x0) += s * step;
+                d -= s * step;
+            }
+        } else if (e.type == SDL_EVENT_FINGER_UP && !f->moved && SDL_GetTicks() - f->down_ms < kTapMs) {
+            g_tap_x = x, g_tap_y = y, g_tap_ms = SDL_GetTicks(), g_tap_set = true;
+        }
+    }
+    const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
     if (e.type != SDL_EVENT_FINGER_MOTION) f->control = -1;
+    // a finger left alone after a pinch starts its drag from where it is
+    if (was_pair && e.type != SDL_EVENT_FINGER_MOTION)
+        for (Finger& g : g_fingers)
+            if (g.control == kSwipe) g.x0 = g.x, g.y0 = g.y;
     return false;
 }
 
@@ -151,6 +244,7 @@ void Merge(int port, input::Pad& pad) {
     std::lock_guard lock(g_lock);
     if (!g_shown && !Shown()) return;
     pad.connected = true;
+    if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) pad.analog[kB - kA] = 0xFF;  // a pinch's Back
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
         if (f.control < 8) {
@@ -205,7 +299,7 @@ void Draw() {
         dl->AddCircle(ImVec2(f.x0, f.y0), range, kLine, 0, 2);
         dl->AddCircleFilled(ImVec2(f.x0 + x * range, f.y0 - y * range), u * 0.55f, kPressed);
     }
-    if (!left) {
+    if (!left && !MenuScreen()) {
         ImVec2 c(2.6f * u, size.y - 2.6f * u);
         dl->AddCircle(c, u * 1.33f, kLine, 0, 2);
         dl->AddCircleFilled(c, u * 0.55f, kFill);
@@ -219,7 +313,9 @@ void Draw() {
 namespace touch {
 
 void Init() {}
-bool Handle(const void*) { return false; }
+bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horizontal = false; }
+void SetMenuQuery(bool (*)()) {}
+bool Pointer(float&, float&, bool&) { return false; }
 void Draw() {}
 void Merge(int, input::Pad&) {}
 

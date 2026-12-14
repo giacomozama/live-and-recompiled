@@ -32,7 +32,9 @@ void Pad(int port, input::Pad& pad);
 
 // from mouse::Message, window thread: the wheel turned (120 a notch, away from the player positive), which steps a
 // shown list's cursor up or down a notch at a time
-void Wheel(int turn);
+// swipe: 0 a wheel, 1 a touch drag up or down, 2 one across (a Chapters page keeps to its scenes for the first, turns its
+// page for the second)
+void Wheel(int turn, int swipe = 0);
 
 // The multiplayer menus' on-screen keyboard (a profile's name): while it is up, the keyboard types into it (the
 // characters its pages have, Enter Create, Escape Cancel, Backspace and the arrows its own keys) and the mouse works
