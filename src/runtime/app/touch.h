@@ -21,6 +21,8 @@ void SetCoverQuery(int (*query)());
 void SetBackQuery(bool (*query)());
 // the game's: true while a multiplayer match runs, the only place Black and White are used. Any thread
 void SetMatchQuery(bool (*query)());
+// the game's: true while a melee weapon (bat, sword) is in hand, where a single tap on the right half is a swing. Any thread
+void SetMeleeQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);

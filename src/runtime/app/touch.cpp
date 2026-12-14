@@ -35,7 +35,8 @@ enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick, kSwipe,  // kSwipe: a finger on a frontend screen, which drags or taps
+    kLeftStick = 32, kRightStick, kSwipe, kFire,  // kSwipe: a finger on a frontend screen, which drags or taps
+    // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
 };
 
 struct Button {
@@ -52,6 +53,7 @@ struct Finger {
     bool moved = false;      // a swipe: it went past a tap's reach
     bool turned = false;     // a swipe: it already took its one step across
     uint64_t down_ms = 0;
+    bool fire = false;       // an aim thumb that landed on the heels of a tap: it holds RT too
 };
 
 std::mutex g_lock;
@@ -61,6 +63,7 @@ bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
 bool (*g_match_query)() = nullptr;
+bool (*g_melee_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -73,6 +76,9 @@ std::atomic<bool> g_tap_set{false};
 float g_pinch_d0 = 0;
 bool g_pinch_done = false;
 uint64_t g_back_ms = 0;
+uint64_t g_tap_up_ms = 0;  // when an aim thumb last lifted from a tap, for a double tap to catch
+constexpr uint64_t kDoubleMs = 300;
+uint64_t g_fire_ms = 0;  // when a fire finger last landed: RT stays down for a tap's moment
 bool g_back_set = false;
 constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700;
 
@@ -167,6 +173,7 @@ void Init() {
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
+void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -223,6 +230,13 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
                 if (g.control == kSwipe) g.moved = true;
             g_pinch_d0 = Apart(*a, *b), g_pinch_done = false;
         }
+        if (f->control == kRightStick) {  // the aim thumb is down already: this finger fires
+            for (const Finger& g : g_fingers)
+                if (&g != f && g.control == kRightStick) f->control = kFire, g_fire_ms = SDL_GetTicks();
+            // tap, then touch again and stay: this thumb aims and holds RT, for a bat swing or an uzi
+            if (f->control == kRightStick && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
+            g_tap_up_ms = 0;
+        }
         return f->control == kMenu;
     }
     Finger* f = Find(e.tfinger.fingerID);
@@ -258,6 +272,14 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             g_tap_x = x, g_tap_y = y, g_tap_ms = SDL_GetTicks(), g_tap_set = true;  // the flag last
         }
     }
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && !f->fire) {  // a short, still touch is a tap
+        const float u = Unit(g_w, g_h);
+        if (SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
+            g_tap_up_ms = SDL_GetTicks();
+            // with a melee weapon in hand the tap itself is the swing, on the lift: a look drag starts as a touch too
+            if (g_melee_query && g_melee_query()) g_fire_ms = g_tap_up_ms;
+        }
+    }
     const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
     if (e.type != SDL_EVENT_FINGER_MOTION) f->control = -1;
     // a finger left alone after a pinch starts its drag from where it is
@@ -279,6 +301,7 @@ void Merge(int port, input::Pad& pad) {
     };
     // a tap over a movie is A, which skips it
     if (g_tap_set && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
+    if (g_fire_ms && SDL_GetTicks() - g_fire_ms < kClickMs) pad.analog[kRt - kA] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
@@ -288,9 +311,12 @@ void Merge(int port, input::Pad& pad) {
             back();
         } else if (f.control < kMenu) {
             pad.analog[f.control - kA] = 0xFF;
+        } else if (f.control == kFire) {
+            pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kLeftStick || f.control == kRightStick) {
             float x, y;
             Deflection(f, x, y);
+            if (f.fire) pad.analog[kRt - kA] = 0xFF;
             // not plain negation, as input::Poll has it: the console's range is -32768 to 32767
             (f.control == kLeftStick ? pad.lx : pad.rx) = Axis(x);
             (f.control == kLeftStick ? pad.ly : pad.ry) = Axis(y);
@@ -309,9 +335,10 @@ void Draw() {
     auto held = [&](int control) {
         return std::any_of(std::begin(g_fingers), std::end(g_fingers), [&](const Finger& f) { return f.control == control; });
     };
+    const bool fire_held = std::any_of(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == kRightStick && f.fire; });
     for (const Button& b : Layout(size.x, size.y)) {
         ImVec2 c(b.x, b.y);
-        const ImU32 fill = held(b.control) ? kPressed : kFill;
+        const ImU32 fill = held(b.control) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, b.r);
             dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, b.r, ImDrawFlags_RoundCornersAll, 2.0f);
@@ -378,6 +405,7 @@ bool Pointer(float&, float&, bool&) { return false; }
 void SetBackQuery(bool (*)()) {}
 void SetCoverQuery(int (*)()) {}
 void SetMatchQuery(bool (*)()) {}
+void SetMeleeQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void Draw() {}
 void Merge(int, input::Pad&) {}

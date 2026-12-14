@@ -39,6 +39,7 @@
 //
 // XBE_BAT_TRACE=1 logs every press the combo sees, before and after, and what the mode did to it.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -64,6 +65,9 @@ constexpr uint32_t kPress = 0x24, kHeld = 0x28, kAttack = 0x8000;
 constexpr uint32_t kWeapon = 0x568, kClip = 0xA4;
 constexpr uint32_t kGroup = 0x548, kSwing = 0x54C, kBlock = 0x558, kLockout = 0x55C, kLeft = 0x560, kWindow = 0x564,
                    kQueued = 0x568;
+
+// when the first player's combo function last ran, host seconds
+std::atomic<double> g_melee_at{-1};
 
 bool Tracing() {
     static const bool on = [] {
@@ -136,6 +140,7 @@ const char* kModeNames[] = {"original", "hold", "mash", "indicator"};
 
 X86_EXTERN_FUNC(__imp__sub_00329E80);
 X86_FUNC(sub_00329E80) {
+    if (const uint32_t st = kernel::R32(ctx.esp + 4); st && kernel::R32(st + 0x38) == kActions) g_melee_at = Now();
     const uint32_t mode = bat_combo::g_mode;
     const uint32_t player = ctx.esi;
     const uint32_t state = kernel::R32(ctx.esp + 4);
@@ -191,6 +196,7 @@ static void ClassCombo(X86Context& ctx, uint8_t* base, void (*original)(X86Conte
     const uint32_t player = kernel::R32(ctx.esp + 4);
     const uint32_t state = ctx.ecx;
     const uint32_t actions = state ? kernel::R32(state + 0x38) : 0;
+    if (judged && actions == kActions) g_melee_at = Now();
     const bool local = player && actions >= kActions && actions < kActions + 4 * kActionsSize &&
                        (actions - kActions) % kActionsSize == 0 && kernel::R32(kViewsLess1) == 0;
     const bool shown = bat_combo::g_sneeker && local && judged;
@@ -219,6 +225,8 @@ X86_FUNC(sub_00321990) { ClassCombo(ctx, base, __imp__sub_00321990, ctx.eax == 0
 
 X86_EXTERN_FUNC(__imp__sub_00322BF0);
 X86_FUNC(sub_00322BF0) { ClassCombo(ctx, base, __imp__sub_00322BF0, ctx.eax != 9, "saber"); }
+
+bool bat_combo::Melee() { return Now() - g_melee_at.load() < 0.3; }
 
 #if __has_include(<imgui.h>) && !defined(XBE_HEADLESS)
 

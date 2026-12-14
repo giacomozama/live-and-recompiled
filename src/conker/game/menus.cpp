@@ -31,6 +31,7 @@
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
 
+#include "common/bat_combo.h"
 #include "common/display.h"
 #include "common/game_fonts.h"
 #include "common/gamepad.h"
@@ -1550,6 +1551,9 @@ int Hit(const List& l, float x, float y) {
 
 // Black and White show in a match only
 [[maybe_unused]] const bool g_touch_match_query = (touch::SetMatchQuery([] { return mem::Base()[0x7819D5] != 0; }), true);
+
+// a tap is a swing while the bat or a sword is in hand
+[[maybe_unused]] const bool g_touch_melee_query = (touch::SetMeleeQuery([] { return bat_combo::Melee(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit
 [[maybe_unused]] const bool g_touch_back_query = (touch::SetBackQuery([] {

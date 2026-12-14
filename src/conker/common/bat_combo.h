@@ -19,6 +19,10 @@ extern uint32_t g_mode;
 // settings.toml sneeker_indicator: the same ring for the Sneeker's katana and saber combo in a match (Multiplayer tab)
 extern bool g_sneeker;
 
+// any thread: true while the first player's three-hit weapon (the bat, the katana, the saber) is being judged, a few
+// ticks after its last call: the touch controller's tap is a swing then
+bool Melee();
+
 // from ui::Draw, render thread: the timing ring at the centre of the screen (kIndicator, g_sneeker)
 void Draw();
 
