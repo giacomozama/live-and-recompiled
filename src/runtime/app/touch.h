@@ -19,6 +19,8 @@ void SetMenuQuery(bool (*query)());
 void SetCoverQuery(int (*query)());
 // the game's: true while Back asks to quit (the frontend's row of pictures) rather than going back a page. Any thread
 void SetBackQuery(bool (*query)());
+// the game's: true while a multiplayer match runs, the only place Black and White are used. Any thread
+void SetMatchQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);

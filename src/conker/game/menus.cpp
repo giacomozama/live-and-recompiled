@@ -1548,6 +1548,9 @@ int Hit(const List& l, float x, float y) {
            NowUs() - g_pause_us.load(std::memory_order_relaxed) <= kShownUs;
 }), true);
 
+// Black and White show in a match only
+[[maybe_unused]] const bool g_touch_match_query = (touch::SetMatchQuery([] { return mem::Base()[0x7819D5] != 0; }), true);
+
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit
 [[maybe_unused]] const bool g_touch_back_query = (touch::SetBackQuery([] {
     constexpr uint32_t kZoom = 0x776220, kZoomIn = 0x648D10, kFrontendUi = 0x85E550;

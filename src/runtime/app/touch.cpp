@@ -60,6 +60,7 @@ float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
+bool (*g_match_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -97,17 +98,20 @@ std::vector<Button> Layout(float w, float h) {
     if (Covered()) return {};
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
-    return {
+    std::vector<Button> buttons = {
         {kA, "A", cx, cy + 1.0f * u, 0.62f * u},
         {kB, "B", cx + 1.0f * u, cy, 0.62f * u},
         {kX, "X", cx - 1.0f * u, cy, 0.62f * u},
         {kY, "Y", cx, cy - 1.0f * u, 0.62f * u},
-        {kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u},
-        {kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u},
         {kLt, "LT", 1.3f * u, 1.3f * u, 0.75f * u},
         {kRt, "RT", w - 1.3f * u, 1.3f * u, 0.75f * u},
         {kStart, "Pause", w / 2, 0.7f * u, 0.45f * u, 1.25f * u},
     };
+    if (g_match_query && g_match_query()) {  // Black and White are a match's
+        buttons.push_back({kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u});
+        buttons.push_back({kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u});
+    }
+    return buttons;
 }
 
 // the stick that appears under a thumb landing at x, y: the left one in the lower left, the right one elsewhere
@@ -158,6 +162,7 @@ void Init() {
 
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
+void SetMatchQuery(bool (*query)()) { g_match_query = query; }
 void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 
 bool Pointer(float& x, float& y, bool& down) {
@@ -327,7 +332,7 @@ void Draw() {
             continue;
         }
         if (!*b.label) continue;
-        float fs = b.r * (std::strlen(b.label) > 2 ? 0.55f : 0.8f);
+        float fs = b.r * (b.hw > 0 ? 1.0f : std::strlen(b.label) > 2 ? 0.55f : 0.8f);  // a pill's word is as big as Options
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
     }
