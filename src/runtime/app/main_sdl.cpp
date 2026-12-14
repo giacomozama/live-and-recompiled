@@ -1170,18 +1170,22 @@ void UiNewFrame() {
     float mouse_x = ox, mouse_y = oy;
     const ImVec2 fb = io.DisplayFramebufferScale;
     if (gpu::xr::Active()) {
-        // VR theater mode: each eye's picture is the XR screen's half, laid out on the overlay 1:1. The window's own
-        // size is not the SBS output's (it is not twice an eye), so the shares above would lay the menu out at half
-        // the eye's width and cut it off.
-        const float w = float(gpu::xr::EyeWidth()), h = float(gpu::xr::EyeHeight());
+        // VR theater mode: the overlay is laid out at the screen's own size, the picture's shape at the VR resolution's
+        // height, whatever the render scale makes the picture (laid out on that, the menu followed the render scale's
+        // percentage), and the frame buffer scale carries it into the picture. The window's own size is not the
+        // SBS output's, so the shares above would lay the menu out at half the eye's width and cut it off.
+        const float pw = float(gpu::xr::EyeWidth()), ph = float(gpu::xr::EyeHeight());
+        const float h = gpu::xr::ContentHeight() ? float(gpu::xr::ContentHeight()) : ph;
+        const float w = ph > 0 ? h * pw / ph : 0.0f;
         mouse_x = io.DisplaySize.x > 0 ? w / io.DisplaySize.x : 1.0f;
         mouse_y = io.DisplaySize.y > 0 ? h / io.DisplaySize.y : 1.0f;
         io.DisplaySize = ImVec2(w, h);
-        io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+        io.DisplayFramebufferScale = ImVec2(w > 0 ? pw / w : 1.0f, h > 0 ? ph / h : 1.0f);
         static bool logged = false;
         if (!logged && w > 0) {
             logged = true;
-            LOGR("overlay: VR eye %.0fx%.0f, the pointer's window position scaled %.3fx%.3f", w, h, mouse_x, mouse_y);
+            LOGR("overlay: VR screen laid out %.0fx%.0f for a %.0fx%.0f picture, the pointer's window position scaled %.3fx%.3f", w, h,
+                 pw, ph, mouse_x, mouse_y);
         }
     } else {
         // the overlay is laid out on the eye's shape as the display shows it (the overlay share) and put into the eye's
