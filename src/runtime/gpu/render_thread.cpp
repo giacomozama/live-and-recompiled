@@ -1090,7 +1090,7 @@ private:
                 if (c.op == Op::State) Apply(rs, b, c, &changed);
                 else if (c.op != Op::Draw) changed = true;
                 if (c.op != Op::Draw) continue;
-                if (inner_->MotionSkips()) {
+                if (inner_->MotionSkips(rs)) {
                     n++;
                     continue;
                 }
@@ -1157,7 +1157,7 @@ private:
                 if (c.op == Op::State) Apply(rs, b, c, &changed);
                 else if (c.op != Op::Draw) changed = true;
                 if (c.op != Op::Draw) continue;
-                if (inner_->MotionSkips()) {
+                if (inner_->MotionSkips(rs)) {
                     k++;
                     continue;
                 }

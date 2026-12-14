@@ -147,6 +147,9 @@ Blended Blend(uint32_t n, float t, State& s, Undo& undo);
 // picture's own and the one before it (a pass of all the pictures, 2p and 2p + 1 for picture p, up to 10)
 void BeginMotion();
 Blended At(uint32_t n, float t, uint32_t slot, State& s, Undo& undo);
+// the frame's draw n stands still in the world: its program's registers as the draw it was found as had them, but for
+// [lo, hi) (the camera's), so its motion is the camera's alone (the motion pass leaves it to the camera's pass)
+bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi);
 // A 2D draw the game places on the CPU (a speech bubble, a marker over a character) moves in its vertices, not its
 // constants: the frame's draw n, after Blend came out how, drawn with its positions at t from the draw of the frame
 // before it was found as, when both are small, untagged and laid out alike. s's stream then reads a copy in the ring

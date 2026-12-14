@@ -22,6 +22,7 @@
 #endif
 
 #include "core/log.h"
+#include <chrono>
 #include "gpu/backend.h"
 #include "gpu/draw.h"
 #include "gpu/shaders.h"
@@ -2622,6 +2623,67 @@ Blended At(uint32_t n, float t, uint32_t slot, State& s, Undo& undo) {
         g_pass.on = on;
         return how;
     });
+}
+
+// Whether the frame's draw n stands still in the world: found in the frame before by its tag, and every register its
+// program reads is the same as the draw's it was found as, but for registers [lo, hi) (the camera's rows). Its motion
+// is then the camera's alone, as the level's own geometry's. Exact: a register Blend would keep as the frame has it (a
+// wrap, a jump) counts as moved, as does a fixed function draw (its transforms) or one with no tag of its own
+bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi) {
+    // XBE_MOTION_TRACE=1: once a second, why the draws it was asked about weren't taken as standing still
+    static const bool trace = [] {
+        const char* e = diag::Env("XBE_MOTION_TRACE");
+        return e && *e == '1';
+    }();
+    static uint32_t why[8] = {}, regs[192] = {};
+    static std::chrono::steady_clock::time_point last{};
+    auto no = [&](uint32_t w) {
+        if (trace) why[w]++;
+        return false;
+    };
+    bool yes = false;
+    do {
+        const Frame& cur = g_frames[g_cur];
+        const Frame& prev = g_frames[g_cur ^ 1];
+        if (cur.cut || n >= cur.snaps.size()) { no(0); break; }
+        if (cur.snaps[n].leader >= 0) n = uint32_t(cur.snaps[n].leader);
+        const Snap& sn = cur.snaps[n];
+        if (!sn.reads) { no(1); break; }
+        if (sn.found < 0 || size_t(sn.found) >= prev.snaps.size()) { no(2); break; }
+        if (!sn.tag.key || sn.tag.group) { no(3); break; }
+        const Snap& was = prev.snaps[size_t(sn.found)];
+        if (!was.reads || was.program != sn.program || was.reads->regs != sn.reads->regs) { no(4); break; }
+        const std::array<float, 4>* x = cur.Values(sn);
+        const std::array<float, 4>* y = prev.Values(was);
+        bool moved = false;
+        for (size_t j = 0; j < sn.reads->regs.size(); j++) {
+            const uint32_t r = sn.reads->regs[j];
+            if (r >= lo && r < hi) continue;
+            if (std::memcmp(&x[j], &y[j], 16) != 0) {
+                moved = true;
+                if (!trace) break;
+                if (r < 192) regs[r]++;
+            }
+        }
+        if (moved) { no(5); break; }
+        yes = true;
+        if (trace) why[6]++;
+    } while (false);
+    if (trace) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::seconds(1)) {
+            last = now;
+            std::string r;
+            for (uint32_t i = 0; i < 192; i++)
+                if (regs[i] > 20) r += " c" + std::to_string(i) + ":" + std::to_string(regs[i]);
+            LOGR("motion: standing still? cut/range %u, fixed function %u, not found %u, no tag %u, other program %u, "
+                 "moved %u, yes %u; registers that moved:%s",
+                 why[0], why[1], why[2], why[3], why[4], why[5], why[6], r.c_str());
+            std::memset(why, 0, sizeof(why));
+            std::memset(regs, 0, sizeof(regs));
+        }
+    }
+    return yes;
 }
 
 // the guest memory MoveVertices writes moved vertices to, and the vertex buffer headers that point at them; the

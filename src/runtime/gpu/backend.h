@@ -97,7 +97,7 @@ public:
                             uint32_t /*count*/, const uint8_t* /*indices*/) {}
     // asked before each draw of a motion pass: true, the backend leaves it out (it counted it), so its constants for
     // the picture before and this one needn't be worked out
-    virtual bool MotionSkips() { return false; }
+    virtual bool MotionSkips(const State& /*s*/) { return false; }
     // told before a motion pass's draw that isn't left out: whether state came between it and the last such draw
     // (more than constants and vertex sources), so the backend may take up the setup it worked out for that one
     virtual void MotionChanged(bool /*any*/) {}

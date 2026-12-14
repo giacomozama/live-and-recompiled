@@ -147,6 +147,26 @@ constexpr uint32_t kBindTex = 2;
 constexpr uint32_t kBindSampler = 8;
 constexpr uint32_t kBindViews = kBindSampler - kBindTex;
 constexpr uint32_t kBindings = 14;
+// a vector's elements left as they are made by resize (no zero fill): the merged run's indices are all written over
+// at once, and the fill was a memset of every draw's indices first
+template <class T>
+struct NoFillAllocator : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = NoFillAllocator<U>;
+    };
+    NoFillAllocator() = default;
+    template <class U>
+    NoFillAllocator(const NoFillAllocator<U>&) {}
+    template <class U>
+    void construct(U* p) {
+        ::new (static_cast<void*>(p)) U;
+    }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+    }
+};
 // past them, for a constants run's vertex shader alone (RunConstantsHlsl): its draws' registers and each vertex's draw,
 // pushed as the run is drawn (FlushRun); the draws' pushes (PushRaw) leave them as they were
 constexpr uint32_t kBindRunRegs = 14;
@@ -1112,7 +1132,7 @@ public:
     void MotionPass(bool on, uint32_t slot) override;
     void DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
                     const uint8_t* indices) override;
-    bool MotionSkips() override;
+    bool MotionSkips(const State& s) override;
     bool MotionAll() override;
     void MotionDepth() override;
     void MotionPasses(bool on, const uint32_t* slots, uint32_t n) override;
@@ -1331,6 +1351,13 @@ private:
     }
     enum MotionCam : uint8_t { kCamUndecided, kCamPassed, kCamStill, kCamOff };
     MotionCam motion_cam_ = kCamUndecided;
+    std::unordered_map<uint64_t, int> motion_shell_progs_;  // programs whose draws are fur shells: their top register
+    bool motion_shell_counted_ = false;  // MotionSkips took this draw's turn among the shells
+    bool MotionShellSkipped(const State& s, uint64_t hash, int top);
+    float motion_shell_x_ = 0;      // the last fur shell the pass saw, and its turn in its run (DrawMotion)
+    uint32_t motion_shell_i_ = 0;
+    bool motion_cam_told_ = false;  // this pass's decision logged (when it changed)
+    int motion_cam_why_ = 0;  // which test left the camera pass off (DecideMotionCamera's returns, in order), for the log
     MotionCam DecideMotionCamera(const State& s, const Before& before);
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
@@ -2145,7 +2172,7 @@ private:
         int topo = 0;
         std::array<uint32_t, 16> strides{};
         std::array<std::vector<uint8_t>, 16> data;
-        std::vector<uint32_t> indices;
+        std::vector<uint32_t, NoFillAllocator<uint32_t>> indices;
         // a run of one buffer: its vertices straight in the ring (data unused), the ring's last allocation as it
         // grows. Through data, a cutscene's 25 MB of vertices a frame were copied twice
         bool direct = false;
@@ -8162,29 +8189,47 @@ void VulkanBackend::MotionPass(bool on, uint32_t slot) {
     motion_pass_ = true;
     motion_slot_ = slot;
     motion_cam_ = kCamUndecided;
+    motion_cam_told_ = false;
+    motion_shell_x_ = 0, motion_shell_i_ = 0;
     m.drawn = presents_ + 1;
 }
 
 // the first draw of a motion pass: whether the world's draws are left to the camera, and if the camera moved, the pass
 // that writes its motion over the velocity image the pass cleared
 VulkanBackend::MotionCam VulkanBackend::DecideMotionCamera(const State& s, const Before& before) {
+    auto Off = [&](int why) {
+        motion_cam_why_ = why;
+        return kCamOff;
+    };
     const int cam = g_view_constants.camera;
     const MotionSlot& m = motion_[motion_slot_];
     const ViewCamera& vc = view_cam_[motion_slot_ % kMaxGen];
-    if (cam < 0 || !view_ok_ || many_views_ || !m.depth || !m.velocity || vc.frame != presents_ + 1 ||
-        (motion_all_ && motion_all_places_ != 1))
-        return kCamOff;
+    if (cam < 0) return Off(10);
+    if (!view_ok_) return Off(11);
+    if (many_views_) return Off(12);
+    if (!m.depth || !m.velocity) return Off(13);
+    if (vc.frame != presents_ + 1) return Off(14);
+    if (motion_all_ && motion_all_places_ != 1) return Off(15);
     const auto& tag = s.vsc[size_t(cam + 3)];
-    if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) return kCamOff;
+    if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) {
+        static int shown = 0;
+        if (tag[3] != 0.0f && shown++ < 3) {
+            for (int i = 0; i < 6; i++) {
+                const auto& r = s.vsc[size_t(cam + i)];
+                LOGR("motion: camera c%d: %g %g %g %g", cam + i, r[0], r[1], r[2], r[3]);
+            }
+        }
+        return Off(2);
+    }
     std::array<float, 4> now[3], was[3];
     for (int i = 0; i < 3; i++) now[i] = was[i] = s.vsc[size_t(cam + i)];
     for (const auto& [r, v] : before.vsc)
         if (r >= uint32_t(cam) && r < uint32_t(cam) + 3) was[r - uint32_t(cam)] = v;
     if (std::memcmp(now, was, sizeof(now)) == 0) return kCamStill;
     float d[12];
-    if (!CameraMotion(now, was, d)) return kCamOff;
+    if (!CameraMotion(now, was, d)) return Off(3);
     Image& velocity = motion_all_ ? *motion_all_vel_ : *m.velocity;
-    if (velocity.w != m.depth->w || velocity.h != m.depth->h) return kCamOff;
+    if (velocity.w != m.depth->w || velocity.h != m.depth->h) return Off(4);
     const auto &sc = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1];
     float bp[32] = {};
     bp[4] = float(guest_w_), bp[5] = float(guest_h_), bp[6] = vc.depth_to_view[0], bp[7] = vc.depth_to_view[1];
@@ -8239,6 +8284,7 @@ struct MotionTrace {
     uint64_t why[kMwCount] = {};
     uint64_t passes = 0, skips_asked = 0;
     uint32_t other_rt = 0, other_slot_rt = 0;
+    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> programs;  // drawn: count, shell draws
     std::chrono::steady_clock::time_point last{};
 };
 MotionTrace g_motion_trace;
@@ -8274,6 +8320,19 @@ void VulkanBackend::MotionTraceLog() {
          motion_[3 % kMaxGen].rt, (unsigned long long)motion_[0].taken, (unsigned long long)motion_[1 % kMaxGen].taken,
          (unsigned long long)motion_[2 % kMaxGen].taken, (unsigned long long)motion_[3 % kMaxGen].taken,
          (unsigned long long)presents_ + 1);
+    {
+        std::vector<std::pair<uint32_t, uint64_t>> top;
+        for (const auto& [h, c] : t.programs) top.emplace_back(c.first, h);
+        std::sort(top.rbegin(), top.rend());
+        std::string line;
+        for (size_t i = 0; i < top.size() && i < 8; i++) {
+            char b[64];
+            snprintf(b, sizeof(b), " %llX:%.1f(%.1f shaded)", (unsigned long long)top[i].second, top[i].first / n,
+                     t.programs[top[i].second].second / n);
+            line += b;
+        }
+        LOGR("motion: a pass's drawn draws by program:%s", line.c_str());
+    }
     t = MotionTrace{};
     t.last = now;
 }
@@ -8293,18 +8352,37 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
     motion_same_.ok = false;
     if (!motion_pass_ || !count) return;
     if (MotionStaticOn()) {
+        // decided at the first draw into the slot's target: the draws before it (a shadow from the light, a character's
+        // lighting map) are another pass's, with constants of their own where the camera's should be
         if (motion_cam_ == kCamUndecided) {
-            motion_cam_ = DecideMotionCamera(s, before);
+            const Target* into = FindTarget(s.rt, false);
+            if (into && into->data == motion_[motion_slot_].rt) motion_cam_ = DecideMotionCamera(s, before);
+        }
+        if (motion_cam_ != kCamUndecided && !motion_cam_told_) {
+            motion_cam_told_ = true;
             static MotionCam logged = kCamUndecided;
             if (std::exchange(logged, motion_cam_) != motion_cam_)
                 LOGR("motion: the world's draws %s", motion_cam_ == kCamPassed  ? "left to the camera's pass"
                                                      : motion_cam_ == kCamStill ? "left out, the camera still"
                                                                                 : "drawn, no camera pass");
+            static int told = -1;
+            if (motion_cam_ == kCamOff && std::exchange(told, motion_cam_why_) != motion_cam_why_)
+                LOGR("motion: no camera pass: reason %d", motion_cam_why_);
         }
-        if ((motion_cam_ == kCamPassed || motion_cam_ == kCamStill) && interp::g_run_tag.world) {
-            why = kMwStill;
-            g_perf.motion_skipped++;
-            return;
+        if (motion_cam_ == kCamOff && MotionTraceOn()) interp::Unmoved(n, 0, 0);  // the counts alone
+        if (motion_cam_ == kCamPassed || motion_cam_ == kCamStill) {
+            // the level's own geometry, or a prop or model whose every register but the camera's is as the draw it was
+            // found as had them (interp::Unmoved): its motion is the camera's. XBE_MOTION_PROPS=0: the world's alone
+            static const bool props = [] {
+                const char* e = diag::Env("XBE_MOTION_PROPS");
+                return !(e && *e == '0');
+            }();
+            const uint32_t cam = uint32_t(g_view_constants.camera);
+            if (interp::g_run_tag.world || (props && interp::Unmoved(n, cam, cam + 4))) {
+                why = kMwStill;
+                g_perf.motion_skipped++;
+                return;
+            }
         }
     }
     MotionSlot& m = motion_[motion_slot_];
@@ -8420,10 +8498,19 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         if (sh.quad || (!sh.prog && a.pretransformed)) return skip();
         if (sh.prog) EnsureProgramHash(s);
         sh.shading = DrawShading(s, sh);
+        if (MotionTraceOn() && sh.prog) {
+            auto& pc = g_motion_trace.programs[s.vs->hash];
+            pc.first++;
+            if (sh.shading) pc.second++;
+        }
         if (sh.shading && k.blend && writes_depth) {
             const ProgramShading& ps = g_program_shading[sh.shading - 1];
             shell = ps.depth_alpha > 0 && (ps.top < 0 || s.vsc[size_t(ps.top)][0] > 0);
             if (shell) {
+                // thinned like MotionSkips does once this program is known (its draws are counted there)
+                motion_shell_progs_.emplace(s.vs->hash, ps.top);
+                if (!std::exchange(motion_shell_counted_, false) && MotionShellSkipped(s, s.vs->hash, ps.top))
+                    return skip();
                 plain = false;
                 // shaded as its color is: at Adaptive fur shading's rate, and the strands' alpha alone (their light
                 // is no use to a pass that writes only motion), which the pass ran in full (5249569)
@@ -8914,10 +9001,52 @@ VulkanBackend::MotionKept* VulkanBackend::MotionEntry(uint32_t n, bool make) {
     return &e;
 }
 
+// the shells run outward (top's x grows, then starts over with the next piece): only every XBE_MOTION_SHELLS'th is
+// drawn (default 3; 1 draws them all). The base draws and the strands' tips left give the fringe its motion; a fur
+// character's shells were 200 of a pass's 316 draws. True: this one is left out
+bool VulkanBackend::MotionShellSkipped(const State& s, uint64_t, int top) {
+    static const uint32_t every = [] {
+        const char* e = diag::Env("XBE_MOTION_SHELLS");
+        return e && *e >= '1' && *e <= '9' ? uint32_t(*e - '0') : 3u;
+    }();
+    const float x = s.vsc[size_t(top)][0];
+    if (x <= motion_shell_x_) motion_shell_i_ = 0;
+    motion_shell_x_ = x;
+    return ++motion_shell_i_ % every != 0;
+}
+
 // Motion asks before working out a draw's constants: one the frame's first pass left out, or any while no pass draws
-bool VulkanBackend::MotionSkips() {
+bool VulkanBackend::MotionSkips(const State& s) {
     if (!motion_pass_) return true;
+    motion_shell_counted_ = false;
     const MotionKept* e = MotionEntry(motion_n_, false);
+    if (!e && !motion_shell_progs_.empty() && (s.vs_handle & 1) && s.vs && s.vs->hash) {
+        // a fur shell of the programs DrawMotion has met: its turn among the shells counted here, before its
+        // constants are worked out, and left out as DrawMotion would
+        auto it = motion_shell_progs_.find(s.vs->hash);
+        if (it != motion_shell_progs_.end()) {
+            if (MotionShellSkipped(s, s.vs->hash, it->second)) {
+                MotionKept& k = *MotionEntry(motion_n_, true);
+                k.present = presents_ + 1;
+                k.skip = true;
+                k.reuse = false;
+                motion_n_++;
+                g_perf.motion_skipped++;
+                return true;
+            }
+            motion_shell_counted_ = true;
+        }
+    }
+    if (!e && !motion_all_) {
+        // into another target than the slot's (a character's lighting map, a shadow from the light: some 600 a frame
+        // here): DrawMotion would leave it out at its target test, after its constants were blended for it
+        const Target* rt = FindTarget(s.rt, false);
+        if (!rt || rt->data != motion_[motion_slot_].rt) {
+            motion_n_++;
+            g_perf.motion_skipped++;
+            return true;
+        }
+    }
     if (!e || !e->skip) return false;
     motion_n_++;
     g_perf.motion_skipped++;

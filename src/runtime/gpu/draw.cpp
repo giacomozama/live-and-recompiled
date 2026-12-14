@@ -129,6 +129,7 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     uint32_t size_code = kernel::R32(header + kPaletteCommon) >> kPaletteSizeShift;
     size_t bytes = (std::size(palette.colors) >> size_code) * sizeof(uint32_t);
     std::memcpy(palette.colors, kernel::HostPtr(palette.va), bytes);
+    if (bytes < sizeof(palette.colors)) std::memset(reinterpret_cast<uint8_t*>(palette.colors) + bytes, 0, sizeof(palette.colors) - bytes);
     palette.hash = Hash(palette.colors, sizeof(palette.colors));
 }
 
@@ -246,8 +247,14 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
     if (g_program_shading.empty()) return 0;
     // entries by texture first, the more particular: a vertex program's draws or the fixed function's on untransformed
     // vertices, no screen quad
-    static const bool any = std::any_of(g_program_shading.begin(), g_program_shading.end(),
-                                        [](const ProgramShading& e) { return e.texture_key != 0; });
+    // the entries by texture, found once (a draw went through every entry to see whether one was on)
+    static const std::vector<uint32_t> keyed = [] {
+        std::vector<uint32_t> v;
+        for (size_t i = 0; i < g_program_shading.size(); i++)
+            if (g_program_shading[i].texture_key) v.push_back(uint32_t(i));
+        return v;
+    }();
+    const bool any = !keyed.empty();
     static const bool trace = [] {
         const char* e = std::getenv("XBE_TEXKEY_TRACE");
         return e && *e && *e != '0';
@@ -256,16 +263,16 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
     if (trace && told < 1 && ++told) LOGR("texkey: %s entries by texture", any ? "there are" : "no");
     if (any && (sh.prog || sh.fixed_transform) && !sh.quad) {
         bool on = false;
-        for (const ProgramShading& e : g_program_shading) on |= e.texture_key && e.on && *e.on;
+        for (uint32_t i : keyed) on |= g_program_shading[i].on && *g_program_shading[i].on;
         static bool was_on = false;
         if (trace && on != was_on) LOGR("texkey: entries by texture %s", on ? "on" : "off");
         was_on = on;
         uint64_t keys[4] = {};
         bool known[4] = {};
         if (on)
-            for (size_t i = 0; i < g_program_shading.size(); i++) {
+            for (uint32_t i : keyed) {
                 const ProgramShading& e = g_program_shading[i];
-                if (!e.texture_key || !e.on || !*e.on || e.texture_stage >= 4) continue;
+                if (!e.on || !*e.on || e.texture_stage >= 4) continue;
                 const uint32_t st = e.texture_stage;
                 if (!known[st]) keys[st] = StageKey(s, st), known[st] = true;
                 if (keys[st] == e.texture_key) return uint32_t(i) + 1;
@@ -274,10 +281,18 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
     if (!sh.prog) return 0;
     // translating a program to match it is slow: once per program
     static std::unordered_map<uint64_t, uint64_t> matched;
-    auto [it, fresh] = matched.try_emplace(s.vs->hash, 0);
-    if (fresh) it->second = MatchProgramShading(s.vs->program);
+    thread_local uint64_t last_hash = 0, last_mask = 0;  // the draw before's program: most draws repeat it
+    uint64_t mask;
+    if (last_hash && last_hash == s.vs->hash) {
+        mask = last_mask;
+    } else {
+        auto [it, fresh] = matched.try_emplace(s.vs->hash, 0);
+        if (fresh) it->second = MatchProgramShading(s.vs->program);
+        mask = it->second;
+        last_hash = s.vs->hash, last_mask = mask;
+    }
     // the first entry the program matches that is on
-    for (uint64_t m = it->second; m; m &= m - 1) {
+    for (uint64_t m = mask; m; m &= m - 1) {
         const ProgramShading& e = g_program_shading[size_t(std::countr_zero(m))];
         if (!e.on || !*e.on) continue;
         return uint32_t(std::countr_zero(m)) + 1;

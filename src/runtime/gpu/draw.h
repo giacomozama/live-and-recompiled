@@ -156,9 +156,8 @@ void LogPerf();
 
 // n bytes onto the end of v in one copy: vector::insert from pointers went a byte at a time, per draw
 inline void AppendBytes(std::vector<uint8_t>& v, const void* p, size_t n) {
-    size_t at = v.size();
-    v.resize(at + n);
-    if (n) std::memcpy(v.data() + at, p, n);
+    // inserted, not resized then copied over: the resize zeroed every byte first (a run's vertices, megabytes a frame)
+    if (n) v.insert(v.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
 }
 
 // F3 captures only with diag::CaptureDir set
@@ -377,7 +376,9 @@ constexpr float kUpscaledMin = 1.01f;  // host texels per console texel past rou
 
 // a P8 texture's palette: its colors, their address (part of the texture's key) and their hash, all 0 without one
 struct StagePalette {
-    uint32_t colors[256] = {};
+    // not cleared when made (a draw made one for each stage, 1 KB of memset each, much of the render thread's time):
+    // only ReadStagePalette sets it, whole, and only when va is not 0
+    uint32_t colors[256];
     uint32_t va = 0;
     uint64_t hash = 0;
 };
