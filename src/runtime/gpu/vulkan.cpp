@@ -186,6 +186,15 @@ constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 constexpr VkImageLayout kSrc = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 constexpr VkImageLayout kDst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
+// the sRGB formats encode what is written to them; the UNORM of the same channels holds it as it is
+static bool IsSrgb(VkFormat f) {
+    return f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+static VkFormat UnormOf(VkFormat f) {
+    return f == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM
+           : f == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : f;
+}
+
 const char* kBlitGlsl = R"(#version 450
 layout(CBUF(1)) uniform B { vec4 uvrect; vec4 opts; vec4 opts2; };
 layout(TEXB(0)) uniform texture2D img;
@@ -222,13 +231,13 @@ void main() {
 #endif
 )";
 
-// VR theater mode's screen: the eye's picture onto the screen's four corners, already in clip space, with the eye
-// picture's texture coordinates. b1: clip[4] (x, y, z, w), uv[4] (u, v in .xy)
+// VR theater mode's screen: the eye's picture on the screen, as set (a strip along its width)
 const char* kXrScreenGlsl = R"(#version 450
 // b1: m[4] the rows taking a point of the screen (reference space, with w 1) to clip space; g (half width and height of
 // the screen along its surface, the curve's radius (0 flat), its distance); h (the picture's left and right texture
-// coordinate, the corner radius, 1 when corners are rounded)
-layout(CBUF(1)) uniform B { vec4 m[4]; vec4 g; vec4 h; };
+// coordinate, the corner radius, 1 when corners are rounded); k.x 1 where the target is an sRGB format, which encodes
+// what is written: the picture's own sRGB encoded colour is decoded first, to come out as it went in
+layout(CBUF(1)) uniform B { vec4 m[4]; vec4 g; vec4 h; vec4 k; };
 layout(TEXB(0)) uniform texture2D img;
 layout(SMPB(0)) uniform sampler ls;
 #ifdef XBE_STAGE_VS
@@ -238,9 +247,9 @@ layout(location = 1) out vec2 local;
 void main() {
     const int corner[6] = int[6](0, 1, 2, 2, 1, 3);
     int id = gl_VertexIndex;
-    int k = corner[id % 6];
-    int col = id / 6 + (k & 1);
-    int row = k >> 1;  // 0 the top, 1 the bottom
+    int vert = corner[id % 6];
+    int col = id / 6 + (vert & 1);
+    int row = vert >> 1;  // 0 the top, 1 the bottom
     float s = float(col) / float(kSegments);
     float x = (s - 0.5) * 2.0 * g.x;
     float y = row == 0 ? g.y : -g.y;
@@ -261,6 +270,7 @@ layout(location = 1) in vec2 local;
 layout(location = 0) out vec4 frag;
 void main() {
     vec3 c = SAMPLE(img, ls, uv).rgb;
+    if (k.x > 0.0) c = mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
     if (h.w > 0.0) {
         // a rounded rectangle on the surface, its edge a pixel wide, over the black the layer is cleared to
         vec2 q = abs(local) - (g.xy - h.z);
@@ -1747,6 +1757,7 @@ private:
     std::vector<ImageRef> xr_color_[2], xr_depth_[2];
     uint32_t xr_render_w_ = 0, xr_render_h_ = 0;
     VkFormat xr_depth_fmt_ = VK_FORMAT_UNDEFINED;
+    VkFormat xr_color_fmt_ = VK_FORMAT_UNDEFINED;  // the layer's color images' (maybe sRGB; swap_fmt_ is its UNORM)
     // VR: the game's pictures are composed here and shown by a thread of their own. The runtime's pacing (xrWaitFrame,
     // the image's acquire, xrEndFrame) is the display's time, 8.3 ms a picture at 120 Hz, and the game's drawing has to
     // go on while it passes. In one thread the two pictures a 60 Hz tick were submitted back to back and each waited out
@@ -3451,7 +3462,10 @@ bool VulkanBackend::CreateXrChain() {
     swap_gen_ = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
     interp_pics_ = swap_gen_;
     swap_hdr_want_ = swap_hdr_ = false;
-    swap_fmt_ = VkFormat(color_format);
+    // the runtime's layer image may be sRGB, which encodes on write; the pictures composed for it are drawn encoded
+    // already, in the UNORM of the same channels, and the screen pass decodes them as it writes
+    xr_color_fmt_ = VkFormat(color_format);
+    swap_fmt_ = UnormOf(xr_color_fmt_);
     xr_depth_fmt_ = VkFormat(depth_format);
     xr_render_w_ = made_w;
     xr_render_h_ = made_h;
@@ -3491,7 +3505,7 @@ bool VulkanBackend::CreateXrChain() {
                 if (vkCreateImageView(dev_, &vi, nullptr, &im->view) != VK_SUCCESS) return nullptr;
                 return im;
             };
-            if (ImageRef c = make(xr::SwapchainImage(i), swap_fmt_, VK_IMAGE_ASPECT_COLOR_BIT))
+            if (ImageRef c = make(xr::SwapchainImage(i), xr_color_fmt_, VK_IMAGE_ASPECT_COLOR_BIT))
                 xr_color_[eye].push_back(std::move(c));
             if (xr_depth_fmt_ != VK_FORMAT_UNDEFINED) {
                 if (ImageRef d = make(xr::DepthSwapchainImage(i), xr_depth_fmt_, depth_aspect))
@@ -12551,7 +12565,7 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
 // the theater screen's constants (kXrScreenHlsl's b1) for an eye: the screen as set (distance, width, curve, corner
 // radius), its height the picture's shape, the eye's pose and frustum folded into one matrix, depth as a perspective
 // projection's (what the runtime reads the depth image as, with nearZ and farZ)
-static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, float u0, float u1) {
+static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, float u0, float u1, bool srgb) {
     const app::Settings& set = app::Get();
     const float dist = float(set.vr_distance) / 100.0f, width = float(set.vr_screen_width) / 100.0f;
     const float curve = float(set.vr_curvature) / 100.0f;
@@ -12584,6 +12598,7 @@ static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, 
     }
     cb[16] = hw, cb[17] = hh, cb[18] = radius, cb[19] = dist;
     cb[20] = u0, cb[21] = u1, cb[22] = corner, cb[23] = corner > 0.0f ? 1.0f : 0.0f;
+    cb[24] = srgb ? 1.0f : 0.0f, cb[25] = cb[26] = cb[27] = 0.0f;
 }
 constexpr uint32_t kXrScreenVertices = 64 * 6;  // kSegments of the shader, two triangles each
 
@@ -12592,8 +12607,8 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
                                float u1) {
     if (!picture || !picture->view) return;
     const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
-    float cb[24];
-    XrScreenConstants(cb, view, aspect, u0, u1);
+    float cb[28];
+    XrScreenConstants(cb, view, aspect, u0, u1, IsSrgb(color.format));
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
     if (depth) BeginClearedRendering(color, *depth, kBlack);
     else BeginClearedRendering(color, kBlack);
@@ -12886,8 +12901,8 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
     to_layout(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth) to_layout(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     const float aspect = picture->h ? float(picture->w) / float(picture->h) : 16.0f / 9.0f;
-    float cb[24];
-    XrScreenConstants(cb, view, aspect, u0, u1);
+    float cb[28];
+    XrScreenConstants(cb, view, aspect, u0, u1, IsSrgb(color.format));
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
     VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -12973,8 +12988,8 @@ bool VulkanBackend::StartXrPresenter() {
     // an eye's constants each: both eyes are recorded into one command buffer, and a single slot's would be the
     // second eye's by the time the GPU ran the first's draw
     p.cb = ok ? NewBuffer(2 * kPassCbBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false) : nullptr;
-    p.pso = ok ? EnsureXrScreenPipeline(swap_fmt_, xr_depth_fmt_) : VK_NULL_HANDLE;
-    p.pso_flat = ok ? EnsureXrScreenPipeline(swap_fmt_, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
+    p.pso = ok ? EnsureXrScreenPipeline(xr_color_fmt_, xr_depth_fmt_) : VK_NULL_HANDLE;
+    p.pso_flat = ok ? EnsureXrScreenPipeline(xr_color_fmt_, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     if (!ok || !p.cb || !p.pso || !p.pso_flat) {
         StopXrPresenter();
         LOGE("vulkan: the VR presenter could not be made; the pictures are shown in the frame's thread");

@@ -208,8 +208,16 @@ bool PickFormats(int& color, int& depth, bool& haveDepth) {
     if (g_enumerateSwapchainFormats(g_session, n, &n, formats.data()) != XR_SUCCESS) return false;
     auto listed = [&](int64_t f) { return std::find(formats.begin(), formats.end(), f) != formats.end(); };
     color = 0;
-    for (int64_t candidate : {int64_t(VK_FORMAT_B8G8R8A8_UNORM), int64_t(VK_FORMAT_R8G8B8A8_UNORM),
-                              int64_t(VK_FORMAT_B8G8R8A8_SRGB), int64_t(VK_FORMAT_R8G8B8A8_SRGB)}) {
+    // An sRGB format says the image holds sRGB encoded colour, which is what the game's picture is: the compositor then
+    // decodes it as it should. A UNORM one is taken as linear by some runtimes and encoded again (washed out, too
+    // bright, and past what the gamma setting reaches). XBE_XR_UNORM=1 asks for UNORM first, to compare
+    static const bool unorm_first = diag::Env("XBE_XR_UNORM") && *diag::Env("XBE_XR_UNORM") == '1';
+    const int64_t srgb[] = {int64_t(VK_FORMAT_B8G8R8A8_SRGB), int64_t(VK_FORMAT_R8G8B8A8_SRGB)};
+    const int64_t unorm[] = {int64_t(VK_FORMAT_B8G8R8A8_UNORM), int64_t(VK_FORMAT_R8G8B8A8_UNORM)};
+    std::vector<int64_t> order;
+    for (int64_t f : unorm_first ? unorm : srgb) order.push_back(f);
+    for (int64_t f : unorm_first ? srgb : unorm) order.push_back(f);
+    for (int64_t candidate : order) {
         if (listed(candidate)) {
             color = int(candidate);
             break;
