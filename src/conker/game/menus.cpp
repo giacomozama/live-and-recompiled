@@ -1692,6 +1692,11 @@ void menus::Pad(int port, input::Pad& pad) {
             return;
         }
         const int chapter_step = pub ? ChapterStep(w > 0, g_swipe.load()) : -1;
+        // the pub's pictures (Game 1 to 3, Multi, Options, Chapters) lie in a row: a drag up or down leaves them be
+        if (chapter_step == -1 && pub && g_swipe.load() == 1) {
+            g_wheel.fetch_sub(w > 0 ? kNotch : -kNotch);
+            return;
+        }
         if (chapter_step == -2) {
             g_wheel.fetch_sub(w > 0 ? kNotch : -kNotch);
             return;
