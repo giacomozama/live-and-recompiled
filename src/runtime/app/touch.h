@@ -14,8 +14,9 @@ void Init();  // window thread, after input::Init
 bool Handle(const void* sdl_event, int& wheel, bool& horizontal);
 // the game's: true while a frontend screen shows. Any thread
 void SetMenuQuery(bool (*query)());
-// the game's: true while the controller is gone and only taps read (the launch movies, a load, a video). Any thread
-void SetCoverQuery(bool (*query)());
+// the game's: while the controller is gone and only taps read, 1 over a movie (a tap presses A, which skips it), 2 over a
+// load; 0 otherwise. Any thread
+void SetCoverQuery(int (*query)());
 // the game's: true while Back asks to quit (the frontend's row of pictures) rather than going back a page. Any thread
 void SetBackQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its

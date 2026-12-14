@@ -1536,7 +1536,8 @@ int Hit(const List& l, float x, float y) {
 [[maybe_unused]] const bool g_touch_cover_query = (touch::SetCoverQuery([] {
     constexpr uint32_t kFrontendState = 0x776574;
     constexpr uint8_t kAttract = 0x10;
-    return !g_booted || loading::Active() || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract);
+    if (loading::Active()) return 2;
+    return !g_booted || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract) ? 1 : 0;
 }), true);
 
 // the touch controller steps back to Back and Menu where drags and taps drive the menu: the frontend, single player's

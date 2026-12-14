@@ -59,7 +59,7 @@ float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
-bool (*g_cover_query)() = nullptr;
+int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 float g_tap_x = 0, g_tap_y = 0;
 uint64_t g_tap_ms = 0;
@@ -76,7 +76,8 @@ constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 25
                 kLine = IM_COL32(255, 255, 255, 90), kText = IM_COL32(255, 255, 255, 170);
 
 // over a movie or a load: nothing drawn, taps only
-bool Covered() { return g_cover_query && g_cover_query(); }
+int CoverKind() { return g_cover_query ? g_cover_query() : 0; }
+bool Covered() { return CoverKind() != 0; }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
@@ -161,7 +162,7 @@ void Init() {
 
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
-void SetCoverQuery(bool (*query)()) { g_cover_query = query; }
+void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 
 bool Pointer(float& x, float& y, bool& down) {
     std::lock_guard lock(g_lock);
@@ -266,6 +267,8 @@ void Merge(int port, input::Pad& pad) {
         if (g_back_query && g_back_query()) pad.buttons |= 1 << kBack;
         else pad.analog[kB - kA] = 0xFF;
     };
+    // a tap over a movie is A, which skips it
+    if (g_tap_set && SDL_GetTicks() - g_tap_ms < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
@@ -363,7 +366,7 @@ bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horiz
 void SetMenuQuery(bool (*)()) {}
 bool Pointer(float&, float&, bool&) { return false; }
 void SetBackQuery(bool (*)()) {}
-void SetCoverQuery(bool (*)()) {}
+void SetCoverQuery(int (*)()) {}
 void Draw() {}
 void Merge(int, input::Pad&) {}
 
