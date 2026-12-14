@@ -66,6 +66,7 @@
 #include "common/warp.h"
 #include "common/water.h"
 #include "gpu/shader_record.h"
+#include "gpu/openxr.h"
 #include "gpu/stereo.h"
 #include "core/diag.h"
 #include "core/input.h"
@@ -2816,14 +2817,17 @@ void Draw(double fps) {
             }
 
             if (tab("graphics")) {
+                // VR theater mode: the headset shows the game; the window is a plain one, and the monitor's mode, display and
+                // resolution are not what the picture is made at (the VR screen's own rows are below)
+                const bool vr = gpu::xr::Active();
                 if (Section("display")) {
 #ifndef __ANDROID__  // a phone's game is always the whole screen
                     int mode = int(s.display_mode);
-                    if (Segmented("mode", &mode, {"fullscreen", "borderless", "windowed"})) {
+                    if (!vr && Segmented("mode", &mode, {"fullscreen", "borderless", "windowed"})) {
                         s.display_mode = app::DisplayMode(mode);
                         app::ApplyDisplay();
                     }
-                    Hint("hint_how_the_game_window_is_placed");
+                    if (!vr) Hint("hint_how_the_game_window_is_placed");
 #endif
 
                     // the display to show the game on, by name; Automatic, the one the window is on
@@ -2831,7 +2835,7 @@ void Draw(double fps) {
 #ifdef __ANDROID__
                     if (false) {  // one screen
 #else
-                    if (monitors.size() > 1 || !s.monitor.empty()) {
+                    if (!vr && (monitors.size() > 1 || !s.monitor.empty())) {
 #endif
                         bool missing = !s.monitor.empty() &&
                                        std::find(monitors.begin(), monitors.end(), s.monitor) == monitors.end();
@@ -2861,12 +2865,14 @@ void Draw(double fps) {
                         if (modes[i].width == s.width && modes[i].height == s.height) res_idx = int(i) + 1;
                     }
                     res += '\0';
-                    if (ImGui::Combo(Beside("resolution"), &res_idx, res.c_str())) {
-                        if (res_idx == 0) s.width = s.height = 0;
-                        else s.width = modes[res_idx - 1].width, s.height = modes[res_idx - 1].height;
-                        app::ApplyDisplay();
+                    if (!vr) {
+                        if (ImGui::Combo(Beside("resolution"), &res_idx, res.c_str())) {
+                            if (res_idx == 0) s.width = s.height = 0;
+                            else s.width = modes[res_idx - 1].width, s.height = modes[res_idx - 1].height;
+                            app::ApplyDisplay();
+                        }
+                        Hint("hint_the_size_of_the_picture_in");
                     }
-                    Hint("hint_the_size_of_the_picture_in");
                     // the camera follows the setting live; only the TV type the console reports waits for a restart
                     const char* aspects[] = {"auto", "4:3", "16:10", "16:9", "21:9", "32:9"};
                     constexpr int kAspects = 6;
@@ -2927,6 +2933,26 @@ void Draw(double fps) {
                         }
                     }
 
+                }
+
+                if (vr && Section("vr_theater")) {
+                    // the picture's height is read as the headset starts; the rest hang the screen live
+                    static const uint32_t kHeights[] = {720, 1080, 1440, 2160};
+                    static const uint32_t start_height = s.vr_height;
+                    int at = 1;
+                    for (int i = 0; i < int(std::size(kHeights)); i++)
+                        if (s.vr_height == kHeights[i]) at = i;
+                    if (Segmented("vr_resolution", &at, {"720p", "1080p", "1440p", "2160p"})) s.vr_height = kHeights[at];
+                    Hint("hint_vr_resolution");
+                    if (s.vr_height != start_height) WarningCard("hint_restart_the_game_for_this");
+                    SettingSlider("vr_distance", &s.vr_distance);
+                    Hint("hint_vr_distance", true);
+                    SettingSlider("vr_screen_width", &s.vr_screen_width);
+                    Hint("hint_vr_screen_width", true);
+                    SettingSlider("vr_curvature", &s.vr_curvature);
+                    Hint("hint_vr_curvature", true);
+                    SettingSlider("vr_corner_radius", &s.vr_corner_radius);
+                    Hint("hint_vr_corner_radius", true);
                 }
 
                 if (Section("stereo_3d")) {

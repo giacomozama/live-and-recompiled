@@ -260,7 +260,9 @@ void ApplyNow() {
     return;  // the whole screen, always
 #endif
     const Settings& s = Get();
-    if (s.display_mode == DisplayMode::Windowed) {
+    // VR theater mode: the headset shows the game, the window is only a window (fullscreen would cover the desktop
+    // with a mirror of nothing); the setting is kept for the monitor
+    if (s.display_mode == DisplayMode::Windowed || gpu::xr::Active()) {
         // the window keeps the size it had windowed (1280x720 at first, then as resized), centred on the monitor
         // setting's display
         const SDL_DisplayID target = TargetDisplay();

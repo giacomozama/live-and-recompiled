@@ -25,6 +25,9 @@ constexpr float kLeast = 20, kMost = 2000;  // the convergence's, as the setting
 float Shift() { return 0.08f * float(app::Get().stereo_depth) / 100.0f; }
 }  // namespace
 
+float TheaterWidth() { return float(app::Get().vr_screen_width) / 100.0f; }
+float TheaterDistance() { return float(app::Get().vr_distance) / 100.0f; }
+
 Output Parse(const std::string& key) {
     for (const auto& o : kOutputs)
         if (key == o.key) return o.output;
@@ -52,7 +55,7 @@ Cameras FromSettings(float nearest, float automatic) {
     // four times what the eyes can take without turning outwards. The slider is scaled to that screen instead of
     // capped (a cap left it dead past a third of its range): 100 % puts what is infinitely far 3 eye separations
     // apart, the default (35 %) a little over one, where the eyes are just parallel
-    if (gpu::xr::Active()) c.shift = 3.0f * kEyeSeparation / kTheaterWidth * float(set.stereo_depth) / 100.0f;
+    if (gpu::xr::Active()) c.shift = 3.0f * kEyeSeparation / TheaterWidth() * float(set.stereo_depth) / 100.0f;
     c.converge = float(std::max(set.stereo_convergence, 1u));
     // what comes nearest the camera stays within a quarter of the depth behind the screen in front of it:
     // shift * (converge / nearest - 1) is how far it comes out

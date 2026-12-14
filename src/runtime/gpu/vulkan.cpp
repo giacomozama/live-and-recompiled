@@ -225,21 +225,52 @@ void main() {
 // VR theater mode's screen: the eye's picture onto the screen's four corners, already in clip space, with the eye
 // picture's texture coordinates. b1: clip[4] (x, y, z, w), uv[4] (u, v in .xy)
 const char* kXrScreenGlsl = R"(#version 450
-layout(CBUF(1)) uniform B { vec4 corners[4]; vec4 texuv[4]; };
+// b1: m[4] the rows taking a point of the screen (reference space, with w 1) to clip space; g (half width and height of
+// the screen along its surface, the curve's radius (0 flat), its distance); h (the picture's left and right texture
+// coordinate, the corner radius, 1 when corners are rounded)
+layout(CBUF(1)) uniform B { vec4 m[4]; vec4 g; vec4 h; };
 layout(TEXB(0)) uniform texture2D img;
 layout(SMPB(0)) uniform sampler ls;
 #ifdef XBE_STAGE_VS
+const int kSegments = 64;
 layout(location = 0) out vec2 uv;
+layout(location = 1) out vec2 local;
 void main() {
+    const int corner[6] = int[6](0, 1, 2, 2, 1, 3);
     int id = gl_VertexIndex;
-    int i = id < 3 ? id : (id == 3 ? 0 : (id == 4 ? 2 : 3));
-    gl_Position = corners[i];
-    uv = texuv[i].xy;
+    int k = corner[id % 6];
+    int col = id / 6 + (k & 1);
+    int row = k >> 1;  // 0 the top, 1 the bottom
+    float s = float(col) / float(kSegments);
+    float x = (s - 0.5) * 2.0 * g.x;
+    float y = row == 0 ? g.y : -g.y;
+    vec3 pos = vec3(x, y, -g.w);
+    if (g.z > 0.0) {
+        float a = x / g.z;
+        pos.x = g.z * sin(a);
+        pos.z = -g.w + g.z - g.z * cos(a);
+    }
+    vec4 q = vec4(pos, 1.0);
+    gl_Position = vec4(dot(m[0], q), dot(m[1], q), dot(m[2], q), dot(m[3], q));
+    uv = vec2(mix(h.x, h.y, s), float(row));
+    local = vec2(x, y);
 }
 #else
 layout(location = 0) in vec2 uv;
+layout(location = 1) in vec2 local;
 layout(location = 0) out vec4 frag;
-void main() { frag = vec4(SAMPLE(img, ls, uv).rgb, 1.0); }
+void main() {
+    vec3 c = SAMPLE(img, ls, uv).rgb;
+    if (h.w > 0.0) {
+        // a rounded rectangle on the surface, its edge a pixel wide, over the black the layer is cleared to
+        vec2 q = abs(local) - (g.xy - h.z);
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - h.z;
+        float cover = saturate(0.5 - d / max(fwidth(d), 1e-6));
+        if (cover - 1e-4 < 0.0) discard;
+        c *= cover;
+    }
+    frag = vec4(c, 1.0);
+}
 #endif
 )";
 
@@ -2722,6 +2753,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
         LOGE("vulkan: no OpenXR session, drawing to the window");
     }
     if (!CreateSwapChain() || !CreateLayout() || !CreateFrames()) return false;
+    if (xr::Active()) app::ApplyDisplay();  // the window is a plain one in VR (display_mode is for the monitor)
     BeginCommands(frames_[0].cmd);
     Begin();
     if (!CreateDummies() || !CreateGammaLut()) return false;
@@ -3405,7 +3437,7 @@ bool VulkanBackend::CreateXrChain() {
     DropSwapChain();
     // the game's eye picture: the setting's height at 16:9; the projection layer is at the runtime's recommended eye
     // size, the screen projected into it
-    const uint32_t eye_h = std::clamp<uint32_t>(app::Get().height ? app::Get().height : 1080, 360, 2160);
+    const uint32_t eye_h = std::clamp<uint32_t>(app::Get().vr_height, 360, 2160);
     const uint32_t eye_w = std::max<uint32_t>(uint32_t(float(eye_h) * (16.0f / 9.0f) + 0.5f), 1u);
     uint32_t made_w = 0, made_h = 0, count = 0;
     int color_format = 0, depth_format = 0;
@@ -12516,43 +12548,52 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
     }
 }
 
-// the screen three metres ahead, 3.2 m across, its height the eye picture's shape; the four corners' clip positions and
-// the picture's texture coordinates, the perspective divide left to the rasterizer
-void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0,
-                               float u1) {
-    if (!picture || !picture->view) return;
-    constexpr float kDistance = stereo::kTheaterDistance, kWidth = stereo::kTheaterWidth;
-    const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
-    const float hw = kWidth * 0.5f, hh = kWidth / aspect * 0.5f;
-    const float corner[4][3] = {
-        {-hw, hh, -kDistance}, {hw, hh, -kDistance}, {hw, -hh, -kDistance}, {-hw, -hh, -kDistance}};
-    // the eye's pose: local to world is R, p; world to view is R^T (world - p)
+// the theater screen's constants (kXrScreenHlsl's b1) for an eye: the screen as set (distance, width, curve, corner
+// radius), its height the picture's shape, the eye's pose and frustum folded into one matrix, depth as a perspective
+// projection's (what the runtime reads the depth image as, with nearZ and farZ)
+static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, float u0, float u1) {
+    const app::Settings& set = app::Get();
+    const float dist = float(set.vr_distance) / 100.0f, width = float(set.vr_screen_width) / 100.0f;
+    const float curve = float(set.vr_curvature) / 100.0f;
+    const float hw = width * 0.5f, hh = width / aspect * 0.5f;
+    // a curve of 1 is a cylinder round the viewer (its radius the distance); less opens it out, 0 flat
+    const float radius = curve > 0.0f ? dist / curve : 0.0f;
+    const float corner = std::min(float(set.vr_corner_radius) / 100.0f * (hh * 2.0f), std::min(hw, hh));
     const float qx = view.orientation[0], qy = view.orientation[1], qz = view.orientation[2], qw = view.orientation[3];
+    // the eye's pose: local to world is R, p; world to view is R^T (world - p), R^T's rows R's columns
     const float r[3][3] = {
         {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)},
         {2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)},
         {2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)}};
+    float v[3][4];  // view = v * (point, 1)
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) v[a][b] = r[b][a];
+        v[a][3] = -(v[a][0] * view.position[0] + v[a][1] * view.position[1] + v[a][2] * view.position[2]);
+    }
     const float tl = std::tan(view.angleLeft), tr = std::tan(view.angleRight);
     const float tu = std::tan(view.angleUp), td = std::tan(view.angleDown);
     const float near = xr::kNear, far = xr::kFar;
-    float cb[32] = {};
+    const float ax = 2.0f / (tr - tl), cx = (tr + tl) / (tr - tl);
+    const float ay = 2.0f / (tu - td), cy = (tu + td) / (tu - td);
+    const float za = far / (near - far), zb = far * near / (near - far);
     for (int c = 0; c < 4; c++) {
-        const float dx = corner[c][0] - view.position[0];
-        const float dy = corner[c][1] - view.position[1];
-        const float dz = corner[c][2] - view.position[2];
-        // view = R^T d: R^T's rows are R's columns
-        const float vx = r[0][0] * dx + r[1][0] * dy + r[2][0] * dz;
-        const float vy = r[0][1] * dx + r[1][1] * dy + r[2][1] * dz;
-        const float vz = r[0][2] * dx + r[1][2] * dy + r[2][2] * dz;
-        const float w = -vz;
-        const float iw = w != 0.0f ? 1.0f / w : 1e6f;  // behind the eye: the hardware clips it
-        cb[c * 4 + 0] = (2 * (vx * iw - tl) / (tr - tl) - 1) * w;
-        cb[c * 4 + 1] = (2 * (vy * iw - td) / (tu - td) - 1) * w;
-        cb[c * 4 + 2] = ((vz + near) / (near - far)) * w;
-        cb[c * 4 + 3] = w;
-        cb[16 + c * 4 + 0] = u0 + ((c == 1 || c == 2) ? (u1 - u0) : 0.0f);  // u
-        cb[16 + c * 4 + 1] = (c >= 2) ? 1.0f : 0.0f;                       // v
+        cb[0 + c] = ax * v[0][c] + cx * v[2][c];  // x
+        cb[4 + c] = ay * v[1][c] + cy * v[2][c];  // y
+        cb[8 + c] = za * v[2][c] + (c == 3 ? zb : 0.0f);  // z
+        cb[12 + c] = -v[2][c];                    // w: the distance along the view
     }
+    cb[16] = hw, cb[17] = hh, cb[18] = radius, cb[19] = dist;
+    cb[20] = u0, cb[21] = u1, cb[22] = corner, cb[23] = corner > 0.0f ? 1.0f : 0.0f;
+}
+constexpr uint32_t kXrScreenVertices = 64 * 6;  // kSegments of the shader, two triangles each
+
+// the screen ahead, as set: eye's view of it into its layer of the projection layer's color and depth
+void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0,
+                               float u1) {
+    if (!picture || !picture->view) return;
+    const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
+    float cb[24];
+    XrScreenConstants(cb, view, aspect, u0, u1);
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
     if (depth) BeginClearedRendering(color, *depth, kBlack);
     else BeginClearedRendering(color, kBlack);
@@ -12561,7 +12602,7 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
     std::memcpy(a.cpu, cb, sizeof(cb));
     VkPipeline pso = EnsureXrScreenPipeline(color.format, depth ? depth->format : VK_FORMAT_UNDEFINED);
     DrawFullScreen(pso, a, {picture->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE}, VK_NULL_HANDLE,
-                   kPassCbBytes, 6);
+                   kPassCbBytes, kXrScreenVertices);
 }
 
 // VR: the composed pictures shown by the presenter thread, in the order the game made them, each on its own display
@@ -12844,37 +12885,9 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
     };
     to_layout(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth) to_layout(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-    constexpr float kDistance = stereo::kTheaterDistance, kWidth = stereo::kTheaterWidth;
     const float aspect = picture->h ? float(picture->w) / float(picture->h) : 16.0f / 9.0f;
-    const float hw = kWidth * 0.5f, hh = kWidth / aspect * 0.5f;
-    const float corner[4][3] = {
-        {-hw, hh, -kDistance}, {hw, hh, -kDistance}, {hw, -hh, -kDistance}, {-hw, -hh, -kDistance}};
-    const float qx = view.orientation[0], qy = view.orientation[1], qz = view.orientation[2], qw = view.orientation[3];
-    const float r[3][3] = {
-        {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)},
-        {2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)},
-        {2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)}};
-    const float tl = std::tan(view.angleLeft), tr = std::tan(view.angleRight);
-    const float tu = std::tan(view.angleUp), td = std::tan(view.angleDown);
-    const float near = xr::kNear, far = xr::kFar;
-    float cb[32] = {};
-    for (int c = 0; c < 4; c++) {
-        const float dx = corner[c][0] - view.position[0];
-        const float dy = corner[c][1] - view.position[1];
-        const float dz = corner[c][2] - view.position[2];
-        // view = R^T d: R^T's rows are R's columns
-        const float vx = r[0][0] * dx + r[1][0] * dy + r[2][0] * dz;
-        const float vy = r[0][1] * dx + r[1][1] * dy + r[2][1] * dz;
-        const float vz = r[0][2] * dx + r[1][2] * dy + r[2][2] * dz;
-        const float w = -vz;
-        const float iw = w != 0.0f ? 1.0f / w : 1e6f;  // behind the eye: the hardware clips it
-        cb[c * 4 + 0] = (2 * (vx * iw - tl) / (tr - tl) - 1) * w;
-        cb[c * 4 + 1] = (2 * (vy * iw - td) / (tu - td) - 1) * w;
-        cb[c * 4 + 2] = ((vz + near) / (near - far)) * w;
-        cb[c * 4 + 3] = w;
-        cb[16 + c * 4 + 0] = u0 + ((c == 1 || c == 2) ? (u1 - u0) : 0.0f);  // u
-        cb[16 + c * 4 + 1] = (c >= 2) ? 1.0f : 0.0f;                       // v
-    }
+    float cb[24];
+    XrScreenConstants(cb, view, aspect, u0, u1);
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
     VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -12930,7 +12943,7 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
         write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
     }
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
-    vkCmdDraw(cmd, 6, 1, 0, 0);
+    vkCmdDraw(cmd, kXrScreenVertices, 1, 0, 0);
     vkCmdEndRendering(cmd);
     // the layout the runtime takes the image back in (OpenXR's Vulkan binding): not one a shader reads it in
     to_layout(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);

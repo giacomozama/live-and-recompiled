@@ -17,10 +17,11 @@
 // distance: what is that far from the camera is at the screen's depth, nearer comes out of it, farther goes in.
 namespace gpu::stereo {
 
-// VR theater mode's screen (vulkan.cpp's XrDrawScreen): 3.2 m across, 3 m ahead. Stereoscopic 3D on it has to keep the
-// eyes from turning outwards: what is infinitely far apart on it may be no more than the 6.3 cm between them
-inline constexpr float kTheaterWidth = 3.2f;
-inline constexpr float kTheaterDistance = 3.0f;
+// VR theater mode's screen (vulkan.cpp's XrDrawScreen), as the vr_* settings say (defaults 3.2 m across, 3 m ahead).
+// Stereoscopic 3D on it has to keep the eyes from turning outwards: what is infinitely far apart on it may be no more
+// than the 6.3 cm between them
+float TheaterWidth();     // metres
+float TheaterDistance();  // metres
 inline constexpr float kEyeSeparation = 0.063f;
 
 enum class Output : uint8_t {

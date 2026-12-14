@@ -76,6 +76,7 @@ Settings& Get() {
 void ToggleWindowed() {
     static DisplayMode last = DisplayMode::Borderless;  // what windowed returns to
     Settings& s = Get();
+    if (gpu::xr::Active()) return;  // the window is a plain one in VR
     if (s.display_mode == DisplayMode::Windowed) {
         s.display_mode = last;
     } else {
@@ -252,9 +253,9 @@ float ResolutionShare() {
 #ifdef __ANDROID__
     // the surface is the screen's whatever the mode (the system scales it, so the display's mode is never changed): the
     // chosen resolution is always a share of it, as borderless on a desktop
-    if (!s.width || !s.height) return 1.0f;
+    if (gpu::xr::Active() || !s.width || !s.height) return 1.0f;
 #else
-    if (s.display_mode != DisplayMode::Borderless || !s.width || !s.height) return 1.0f;
+    if (gpu::xr::Active() || s.display_mode != DisplayMode::Borderless || !s.width || !s.height) return 1.0f;
 #endif
     const Mode desk = Desktop();
     if (!desk.width || !desk.height) return 1.0f;
