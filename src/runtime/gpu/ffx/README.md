@@ -16,10 +16,3 @@ reconstructed depth place a pixel at `1 - factor` of its vector from the current
 disocclusion mask sample the previous picture at `2 * factor` and the current at `2 * (1 - factor)` of the stored half
 vector, and the blend starts at `factor`. Bit 31 of the dispatch flags (set for the second picture and later made from
 the same two) keeps the setup pass from counting the frame again.
-
-`asr/` is Arm Accuracy Super Resolution's (github.com/arm/accuracy-super-resolution-generic-library, release 25.06, MIT, see
-`asr/LICENSE.txt`): its shared GPU headers (`include/gpu`, without the HLSL and CPU ones, and without FSR 1's), and its
-GLSL passes from `src/backends/vk/shaders/fsr2/glsl` (in `passes/`, the RCAS pass and the reactive mask's unused so far).
-gpu/asr.cpp compiles and runs them, with the callbacks header's second descriptor set moved into the first (a pipeline
-layout has one push descriptor set) and the accumulate pass's output a whole texel as it compiles (Patched). The maximum
-upsample bias table the library keeps in C is gpu/asr_maximum_bias.h.

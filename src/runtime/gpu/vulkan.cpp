@@ -27,7 +27,6 @@
 #include "gpu/dxgi_formats.h"
 #include "gpu/fsr3.h"
 #include "gpu/fsr3_fg.h"
-#include "gpu/asr.h"
 
 #include <algorithm>
 #include <array>
@@ -2408,10 +2407,6 @@ private:
     // whether it is the upscaler of the frame's pictures rather than DLSS, and when the last pictures were upscaled
     std::unique_ptr<fsr3::Upscaler> fsr3_;
     bool fsr3_on_ = false;
-    // Arm's ASR (gpu/asr.h), the same way: the upscaler of the frame's pictures in place of FSR 3.1 or DLSS
-    std::unique_ptr<asr::Upscaler> asr_;
-    bool asr_on_ = false;
-    bool fp16_ = false;  // the device was made with shaderFloat16 on
     // FSR 3's frame generation (app::Settings::frame_generator "fsr3", frame_generation 2 to 4): on for the frames to come
     // (UpdateFrameGen), its pictures the frame's own and the one before (fg_prev_, a copy of what the frame before
     // showed), the pictures between in fg_outs_; fg_made_ the sizes it was made for (render, display) and fg_reset_ no
@@ -2658,7 +2653,6 @@ VulkanBackend::~VulkanBackend() {
     if (dev_) vkDeviceWaitIdle(dev_);
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
     fsr3_.reset();
-    asr_.reset();
     fg_.reset();
     if (ui_) ImGui_ImplVulkan_Shutdown();
     if (cap_) fclose(cap_);
@@ -3059,16 +3053,11 @@ bool VulkanBackend::CreateDevice() {
     f.features.fillModeNonSolid = non_solid_;
     f.features.tessellationShader = tess_;
     f.features.occlusionQueryPrecise = precise_;
-    // ASR's fragment passes store to images (its reconstructed depth takes atomics) in the formats FSR 3.1's compute ones do
-    f.features.fragmentStoresAndAtomics = have.features.fragmentStoresAndAtomics;
-    f.features.shaderStorageImageExtendedFormats = have.features.shaderStorageImageExtendedFormats;
     // the motion pass's instanced draw (MotionInstancedHlsl): a viewport for each picture, chosen by the vertex shader
     if (core13_) {
         VkPhysicalDeviceVulkan12Features h12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceFeatures2 h{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h12};
         vkGetPhysicalDeviceFeatures2(phys_, &h);
-        fp16_ = h12.shaderFloat16;  // ASR's arithmetic (gpu/asr.h)
-        f12.shaderFloat16 = fp16_;
         motion_inst_ok_ = h.features.multiViewport && h12.shaderOutputViewportIndex;
         motion_layer_ok_ = h12.shaderOutputLayer;
         f12.shaderOutputLayer = motion_layer_ok_;
@@ -3212,8 +3201,6 @@ bool VulkanBackend::CreateDevice() {
     }
     fsr3_ = fsr3::Upscaler::Make(phys_, dev_, vma_);
     g_fsr3_state = fsr3_ ? 1 : 0;
-    asr_ = asr::Upscaler::Make(phys_, dev_, vma_, fp16_);
-    g_asr_state = asr_ ? 1 : 0;
     fg_ = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
     g_fsr3_fg_state = fg_ ? 1 : 0;
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -9418,29 +9405,17 @@ void VulkanBackend::UpdateUpscaler() {
     const std::string& asked = app::Get().upscaler;
     bool want = asked == "dlss" && dlss_ && dlss_device_ && dlss_init_ >= 0 && !minimised_;
     if (want) want = EnsureNgx();
-    bool fsr3 = false, arm = false;
+    bool fsr3 = false;
     if (!want && asked == "fsr3" && fsr3_ && !minimised_) {
         fsr3 = fsr3_->Prepare();
         if (!fsr3) g_fsr3_state = 2;
         want = fsr3;
     }
-    if (!want && asked == "asr" && asr_ && !minimised_) {
-        // its shader quality mode follows the render scale (as the library's modes pair them), so what Prepare builds is
-        // what the sizes will take
-        const app::Settings& set = app::Get();
-        asr_->Want(set.upscaler_quality == kUpscaleCustom
-                       ? 100.0f / float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100))
-                       : fsr3::Ratio(set.upscaler_quality));
-        arm = asr_->Prepare();
-        if (!arm) g_asr_state = 2;
-        want = arm;
-    }
-    if (want != upscale_ || fsr3 != fsr3_on_ || arm != asr_on_) {
+    if (want != upscale_ || fsr3 != fsr3_on_) {
         upscale_ = want;
         fsr3_on_ = fsr3;
-        asr_on_ = arm;
         dlss_reset_ = true;
-        LOGI("upscaler: %s", !want ? "off" : fsr3 ? "FSR 3.1" : arm ? "ASR" : "DLSS");
+        LOGI("upscaler: %s", !want ? "off" : fsr3 ? "FSR 3.1" : "DLSS");
     }
 }
 
@@ -9460,7 +9435,7 @@ app::Scale VulkanBackend::UpscaleScale() {
         const uint32_t percent = std::clamp<uint32_t>(set.upscaler_percent, 10, 100);
         w = std::max(out.width * percent / 100, 1u);
         h = std::max(out.height * percent / 100, 1u);
-    } else if (fsr3_on_ || asr_on_) {
+    } else if (fsr3_on_) {
         fsr3::RenderSize(out.width, out.height, app::Get().upscaler_quality, w, h);
     } else if (!dlss_->render_size(out.width, out.height, int(app::Get().upscaler_quality), &w, &h)) {
         return {0, 0};
@@ -9476,32 +9451,30 @@ app::Scale VulkanBackend::UpscaleScale() {
         return e && *e == '0';
     }();
     // AMD's for FSR: a step sharper again (log2(render / display) - 1, -1.58 at Quality)
-    lod_bias_ = no_bias ? 0.0f : -std::log2(std::max(ratio, 1.0f)) - (fsr3_on_ || asr_on_ ? 1.0f : 0.0f);
+    lod_bias_ = no_bias ? 0.0f : -std::log2(std::max(ratio, 1.0f)) - (fsr3_on_ ? 1.0f : 0.0f);
     jitter_phases_ = std::clamp(uint32_t(std::lround(8 * ratio * ratio)), 8u, 72u);
     return scale;
 }
 
 // the upscaler made for these sizes, made again (the device idle) when they change; false when it can't be
 bool VulkanBackend::EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) {
-    const uint32_t quality = DlssQuality(), model = fsr3_on_ || asr_on_ || !DlssCnn(app::Get().dlss_network) ? 0u : uint32_t(XBE_DLSS_MODEL_CNN);
-    std::array<uint32_t, 7> want{w, h, out_w, out_h, quality + 1, model, asr_on_ ? 3u : fsr3_on_ ? 2u : 1u};
+    const uint32_t quality = DlssQuality(), model = fsr3_on_ || !DlssCnn(app::Get().dlss_network) ? 0u : uint32_t(XBE_DLSS_MODEL_CNN);
+    std::array<uint32_t, 7> want{w, h, out_w, out_h, quality + 1, model, fsr3_on_ ? 2u : 1u};
     if (want == dlss_made_) return true;
     if (dlss_made_[4]) {
         Flush();
         vkDeviceWaitIdle(dev_);
-        if (dlss_made_[6] == 3) asr_->Release();
-        else if (dlss_made_[6] == 2) fsr3_->Release();
+        if (dlss_made_[6] == 2) fsr3_->Release();
         else dlss_->release();
     }
     dlss_made_ = {};
     EndRendering();
-    const bool made = asr_on_ ? asr_->Create(cmd_, w, h, out_w, out_h)
-                      : fsr3_on_ ? fsr3_->Create(cmd_, w, h, out_w, out_h)
+    const bool made = fsr3_on_ ? fsr3_->Create(cmd_, w, h, out_w, out_h)
                                : dlss_->create(cmd_, w, h, out_w, out_h, int(quality), int(model));
     if (!made) {
         // a size past what the upscaler takes (XBE_UPSCALE_PERCENT) is refused here, told once a size
         static std::array<uint32_t, 7> told{};
-        if (told != want) LOGR("upscaler: %s refused %ux%u to %ux%u", asr_on_ ? "ASR" : fsr3_on_ ? "FSR 3.1" : "DLSS", w, h, out_w, out_h);
+        if (told != want) LOGR("upscaler: %s refused %ux%u to %ux%u", fsr3_on_ ? "FSR 3.1" : "DLSS", w, h, out_w, out_h);
         told = want;
         return false;
     }
@@ -9644,7 +9617,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         e.motion_scale[1] = float(color.h);
         e.reset = dlss_reset_ || !moved;
         bool ok;
-        if (fsr3_on_ || asr_on_) {
+        if (fsr3_on_) {
             fsr3::Evaluate f;
             f.color = e.color;
             f.depth = e.depth;
@@ -9655,7 +9628,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
             f.reset = e.reset;
             f.frame_ms = picture_ms;
             const uint32_t rs = slots[i] % kMaxGen;
-            if (fsr3_on_ && moved && fsr_reactive_frame_[rs] == presents_ + 1 && fsr_reactive_[rs] &&
+            if (moved && fsr_reactive_frame_[rs] == presents_ + 1 && fsr_reactive_[rs] &&
                 fsr_reactive_[rs]->w == color.w && fsr_reactive_[rs]->h == color.h) {
                 Image& r = *fsr_reactive_[rs];
                 Transition(r, VK_IMAGE_LAYOUT_GENERAL);
@@ -9664,7 +9637,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
             Fsr3Camera(f, slots[i]);
             EndRendering();
             f.timer = FsrTimer();
-            ok = asr_on_ ? asr_->Run(cmd_, f) : fsr3_->Run(cmd_, f);
+            ok = fsr3_->Run(cmd_, f);
         } else {
             ok = dlss_->evaluate(cmd_, &e);
         }
@@ -11930,7 +11903,9 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     for (size_t i = 0; picture && upscale_ && i < fg_outs_.size(); i++)
         if (fg_outs_[i].get() == picture || fg_mixs_[i].get() == picture) upscaled = true;
     fsr = fsr && (upscaled ? set.dlss_sharpness > 0 : set.fsr);
-    const float sharpness = float(upscaled ? set.dlss_sharpness : set.fsr_sharpness) / 100.0f;
+    // SGSR 1 takes the sharpness setting itself, as its edge sharpness: RCAS adds none over it
+    const bool sgsr_sharp = !upscaled && set.upscaler == "sgsr1";
+    const float sharpness = sgsr_sharp ? 0.0f : float(upscaled ? set.dlss_sharpness : set.fsr_sharpness) / 100.0f;
     const float fur_share = upscaled && !mark ? 1.0f : float(set.fur_sharpness) / 100.0f;
     // 16:9 when the console reports a widescreen display, else 4:3, or the shape a patched title draws
     float aspect = app::FrameAspect();
@@ -11983,7 +11958,17 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                     float(set.fur_sharpness) / 100.0f, 0.0f, 0.0f, 0.0f
                 };
                 const VkImageView src_views[3] = {picture->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
-                Pass(kFsrHlsl, "easu", kBgra, *fsr_easu_, out_w, out_h, src_views, con, -1, 20);
+                if (sgsr) {
+                    con[0] = 1.0f / float(picture->w);
+                    con[1] = 1.0f / float(picture->h);
+                    con[2] = float(picture->w);
+                    con[3] = float(picture->h);
+                    // the sharpness setting is its edge sharpness (80 % is Qualcomm's 2.0); RCAS leaves the picture as it is
+                    con[17] = 8.0f / 255.0f;
+                    con[18] = 1.0f + 1.25f * float(set.fsr_sharpness) / 100.0f;
+                    con[19] = 1.0f;
+                }
+                Pass(kFsrHlsl, sgsr ? "sgsr" : "easu", kBgra, *fsr_easu_, out_w, out_h, src_views, con, -1, 20);
                 Transition(*fsr_easu_, kRead);
                 final_src = fsr_easu_->view;
             }
@@ -11998,6 +11983,8 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     const float level = float(set.brightness) / 100.0f;
     const uint32_t cvd = g_cvd_sim.load(std::memory_order_relaxed);
     // RCAS's constants: the texel of the image it reads, at the size it draws
+                // Snapdragon's SGSR 1 in EASU's place (the upscaler setting "sgsr1"): the input's texel size and size
+                const bool sgsr = set.upscaler == "sgsr1";
     auto rcas_params = [&](float* p, uint32_t tw, uint32_t th) {
         const float q[12] = {1.0f / float(tw), 1.0f / float(th), sharpness, gamma_ ? 1.0f : 0.0f,
                              fur_share, power, level, swap_hdr_ ? 0.0f : float(cvd),
@@ -13164,7 +13151,7 @@ void VulkanBackend::Present(const Surface& front) {
     if (AcquireTrace())
         LOGR("acquire trace: present %llu: %zu pictures, pictures a frame %u, %zu held after, %s; submitted %llu (main "
              "%llu), GPU done %llu, images %s",
-             (unsigned long long)presents_, pictures.size(), Pictures(), held_.size(), upscale_ ? (asr_on_ ? "ASR" : fsr3_on_ ? "FSR 3.1" : "DLSS") : "no upscaler",
+             (unsigned long long)presents_, pictures.size(), Pictures(), held_.size(), upscale_ ? (fsr3_on_ ? "FSR 3.1" : "DLSS") : "no upscaler",
              (unsigned long long)fence_value_, (unsigned long long)trace_main_, (unsigned long long)Completed(),
              trace_images_.c_str());
     DeliverReports();

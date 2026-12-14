@@ -211,8 +211,6 @@ inline bool DlssCnn(uint32_t network) {
 // FSR 3.1 as the Vulkan renderer found it, for the menu: 0 not there (another renderer, or a GPU without what it
 // needs), 1 there, 2 there but its shaders failed to compile (the log says why)
 inline std::atomic<int> g_fsr3_state{0};
-// the same for Arm's ASR (gpu/asr.h): 0 not made, 1 ready, 2 failed to start
-inline std::atomic<int> g_asr_state{0};
 // FSR 3's frame generation likewise (the Vulkan renderer's gpu/fsr3_fg.cpp), for the menu
 inline std::atomic<int> g_fsr3_fg_state{0};
 // MetalFX frame generation (the Metal renderer's): 0 not asked yet, 1 can run, 2 failed to start, 3 not on this system or GPU

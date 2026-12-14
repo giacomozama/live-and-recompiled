@@ -156,6 +156,106 @@ float4 easu(O i) : SV_Target {
 }
 
 // -----------------------------------------------------------------------------
+// SGSR 1 (Qualcomm Snapdragon Game Super Resolution 1, the mobile shader, green as the luma it works on, no edge
+// direction): sgsr1_mobile.h of github.com/SnapdragonStudios/snapdragon-gsr, BSD-3-Clause, Copyright (c) 2023 Qualcomm
+// Innovation Center, Inc.; full text in THIRD_PARTY.txt. con0: the input's texel size and size; con4: x as easu's,
+// y the edge threshold (8/255), z the edge sharpness (2), w 1 for the edge direction variant
+// -----------------------------------------------------------------------------
+
+float SgsrLanczos(float x) {
+    float wA = x - 4.0;
+    float wB = x * wA - wA;
+    wA *= wA;
+    return wB * wA;
+}
+
+float2 SgsrWeight(float dx, float dy, float c, float std) {
+    float x = (dx * dx + dy * dy) * 0.5 + clamp(abs(c) * std, 0.0, 1.0);
+    float w = SgsrLanczos(x);
+    return float2(w, w * c);
+}
+
+float2 SgsrWeightDir(float dx, float dy, float c, float std, float2 dir) {
+    float edgeDis = dx * dir.y + dy * dir.x;
+    float x = (dx * dx + dy * dy) + edgeDis * edgeDis * (clamp(c * c * std, 0.0, 1.0) * 0.7 - 1.0);
+    float w = SgsrLanczos(x);
+    return float2(w, w * c);
+}
+
+float4 sgsr(O i) : SV_Target {
+    float4 plain = img.SampleLevel(ls, i.uv, 0);
+    float3 rgb = plain.rgb;
+    float2 imgCoord = i.uv * con0.zw + float2(-0.5, 0.5);
+    float2 imgCoordPixel = floor(imgCoord);
+    float2 coord = imgCoordPixel * con0.xy;
+    float2 pl = imgCoord - imgCoordPixel;
+    float4 left = img.GatherGreen(ls, coord);
+    float edgeVote = abs(left.z - left.y) + abs(plain.g - left.y) + abs(plain.g - left.z);
+    if (edgeVote > con4.y) {
+        coord.x += con0.x;
+        float4 right = img.GatherGreen(ls, coord + float2(con0.x, 0.0));
+        float4 upDown;
+        upDown.xy = img.GatherGreen(ls, coord + float2(0.0, -con0.y)).wz;
+        upDown.zw = img.GatherGreen(ls, coord + float2(0.0, con0.y)).yx;
+
+        float mean = (left.y + left.z + right.x + right.w) * 0.25;
+        left -= mean;
+        right -= mean;
+        upDown -= mean;
+        float cur = plain.g - mean;
+
+        float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) +
+                    abs(right.z) + abs(right.w) + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+        float sumMean = 1.014185e+01 / sum;
+        float std = sumMean * sumMean;
+
+        float2 aWY;
+        if (con4.w > 0.5) {
+            float RxLz = right.x - left.z;
+            float RwLy = right.w - left.y;
+            float2 delta = float2(RxLz + RwLy, RxLz - RwLy);
+            float2 dir = delta * rsqrt(delta.x * delta.x + 3.075740e-05 + delta.y * delta.y);
+            aWY = SgsrWeightDir(pl.x, pl.y + 1.0, upDown.x, std, dir);
+            aWY += SgsrWeightDir(pl.x - 1.0, pl.y + 1.0, upDown.y, std, dir);
+            aWY += SgsrWeightDir(pl.x - 1.0, pl.y - 2.0, upDown.z, std, dir);
+            aWY += SgsrWeightDir(pl.x, pl.y - 2.0, upDown.w, std, dir);
+            aWY += SgsrWeightDir(pl.x + 1.0, pl.y - 1.0, left.x, std, dir);
+            aWY += SgsrWeightDir(pl.x, pl.y - 1.0, left.y, std, dir);
+            aWY += SgsrWeightDir(pl.x, pl.y, left.z, std, dir);
+            aWY += SgsrWeightDir(pl.x + 1.0, pl.y, left.w, std, dir);
+            aWY += SgsrWeightDir(pl.x - 1.0, pl.y - 1.0, right.x, std, dir);
+            aWY += SgsrWeightDir(pl.x - 2.0, pl.y - 1.0, right.y, std, dir);
+            aWY += SgsrWeightDir(pl.x - 2.0, pl.y, right.z, std, dir);
+            aWY += SgsrWeightDir(pl.x - 1.0, pl.y, right.w, std, dir);
+
+
+        } else {
+            aWY = SgsrWeight(pl.x, pl.y + 1.0, upDown.x, std);
+            aWY += SgsrWeight(pl.x - 1.0, pl.y + 1.0, upDown.y, std);
+            aWY += SgsrWeight(pl.x - 1.0, pl.y - 2.0, upDown.z, std);
+            aWY += SgsrWeight(pl.x, pl.y - 2.0, upDown.w, std);
+            aWY += SgsrWeight(pl.x + 1.0, pl.y - 1.0, left.x, std);
+            aWY += SgsrWeight(pl.x, pl.y - 1.0, left.y, std);
+            aWY += SgsrWeight(pl.x, pl.y, left.z, std);
+            aWY += SgsrWeight(pl.x + 1.0, pl.y, left.w, std);
+            aWY += SgsrWeight(pl.x - 1.0, pl.y - 1.0, right.x, std);
+            aWY += SgsrWeight(pl.x - 2.0, pl.y - 1.0, right.y, std);
+            aWY += SgsrWeight(pl.x - 2.0, pl.y, right.z, std);
+            aWY += SgsrWeight(pl.x - 1.0, pl.y, right.w, std);
+
+
+        }
+        float finalY = aWY.y / aWY.x;
+        float max4 = max(max(left.y, left.z), max(right.x, right.w));
+        float min4 = min(min(left.y, left.z), min(right.x, right.w));
+        finalY = clamp(con4.z * finalY, min4, max4);
+        rgb = saturate(rgb + (finalY - cur));
+    }
+    // alpha marks what is soft by design (fur): left as the plain upscale there, the mark carried on for RCAS
+    return float4(lerp(rgb, plain.rgb, plain.a * (1.0 - con4.x)), plain.a);
+}
+
+// -----------------------------------------------------------------------------
 // RCAS (Robust Contrast-Adaptive Sharpening)
 // -----------------------------------------------------------------------------
 
