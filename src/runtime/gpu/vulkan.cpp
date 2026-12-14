@@ -1652,6 +1652,7 @@ private:
     VkFormat swap_fmt_ = kBgra;
     bool swap_vsync_ = true;
     bool swap_hdr_want_ = false;  // app::Settings::hdr as the swap chain was made
+    bool swap_scrgb_ = false;     // with swap_hdr_: linear extended sRGB in half floats (Android's own HDR), not PQ
     bool swap_hdr_ = false;       // HDR10: DrawFrame draws into hdr_frame_, then encodes it into the swap chain image
     VkFormat ui_fmt_ = kBgra;     // the overlay pipeline's target format
     ImageRef hdr_frame_;          // the game's picture, letterboxed, 8 bit
@@ -3255,13 +3256,29 @@ bool VulkanBackend::CreateSwapChain() {
         });
         if (hdr != formats.end()) break;
     }
+    // Android: linear extended sRGB in half floats, 1.0 the system's SDR white, which follows the brightness slider and
+    // leaves the highlights' headroom to the system, in place of PQ's absolute nits through its own tone mapping
+    // (XBE_HDR_PQ=1 keeps PQ)
+    swap_scrgb_ = false;
+#ifdef __ANDROID__
+    if (!diag::Env("XBE_HDR_PQ")) {
+        auto sc = std::find_if(formats.begin(), formats.end(), [&](const VkSurfaceFormatKHR& f) {
+            return f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && f.format == VK_FORMAT_R16G16B16A16_SFLOAT;
+        });
+        if (sc != formats.end()) {
+            hdr = sc;
+            swap_scrgb_ = true;
+        }
+    }
+#endif
     SetHdrAvailable(hdr != formats.end());
     swap_hdr_want_ = app::Get().hdr;
     swap_hdr_ = swap_hdr_want_ && hdr != formats.end();
+    if (!swap_hdr_) swap_scrgb_ = false;
     if (swap_hdr_) app::ReadDisplayHdr();  // an auto HDR compositor may have turned the display's HDR on for it
     if (swap_hdr_) fmt = *hdr;
     if (swap_hdr_want_ && !swap_hdr_) LOG_FIRST(1, "vulkan: HDR is on but the surface offers no HDR10 format, SDR");
-    LOGR("vulkan: %s swap chain (format %d, %ux%u, %s)", swap_hdr_ ? "HDR10" : "SDR", int(fmt.format), ext.width,
+    LOGR("vulkan: %s swap chain (format %d, %ux%u, %s)", swap_scrgb_ ? "HDR scRGB" : swap_hdr_ ? "HDR10" : "SDR", int(fmt.format), ext.width,
          ext.height, swap_why_);
     vkGetPhysicalDeviceSurfacePresentModesKHR(phys_, surface_, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);
@@ -10779,7 +10796,7 @@ void VulkanBackend::SendHdrMetadata() {
     const app::Settings& set = app::Get();
     const uint32_t paper = app::HdrPaperWhite();
     const float peak = float(set.hdr_highlights ? std::max(app::HdrPeak(), paper) : paper);
-    if (!hdr_metadata_ || !swap_hdr_ || peak == hdr_meta_sent_) return;
+    if (!hdr_metadata_ || !swap_hdr_ || swap_scrgb_ || peak == hdr_meta_sent_) return;
     hdr_meta_sent_ = peak;
     VkHdrMetadataEXT md{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
     md.displayPrimaryRed = {0.708f, 0.292f};
@@ -12083,7 +12100,9 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     BeginClearedRendering(out, kBlack);  // every pixel drawn: nothing to load
     SetFullViewport(bb_w_, bb_h_);
     Alloc cb = Upload(kPassCbBytes);
-    const float p[16] = {paper / 10000.0f, gamma, std::max(float(app::HdrPeak()) / paper, 1.0f),
+    // PQ: the signal's 1.0 is 10000 nits. scRGB: 1.0 is the system's SDR white, the paper white setting scaling it from
+    // its 200 nits default (the sign says which)
+    const float p[16] = {swap_scrgb_ ? -paper / 200.0f : paper / 10000.0f, gamma, std::max(float(app::HdrPeak()) / paper, 1.0f),
                          1.0f - 0.5f * float(set.hdr_highlights) / 100.0f,
                          (w - vw) / 2, (h - vh) / 2, 1.0f / vw, 1.0f / vh,
                          expand ? 1.0f : 0.0f, ui ? 1.0f : 0.0f, float(presents_ % 1024), float(calib ? 0 : cvd),

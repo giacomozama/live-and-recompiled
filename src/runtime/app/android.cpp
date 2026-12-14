@@ -7,6 +7,7 @@
 // the empty string, or why it failed.
 #include <jni.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "app/app.h"
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
 #include "setup/store.h"
@@ -143,6 +145,11 @@ uint64_t TotalSize(const kernel::Disc::Entry& dir) {
 }  // namespace
 
 extern "C" {
+
+// the panel's HDR peak: the game's peak setting at 0 follows it
+JNIEXPORT void JNICALL Java_org_liveandrecompiled_app_Native_setDisplayHdr(JNIEnv*, jclass, jint peak) {
+    app::SetDisplayHdr(0, uint32_t(std::max(peak, 0)));
+}
 
 // the release this build accepts, for the app to show
 JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_expectedSha1(JNIEnv* env, jclass) {

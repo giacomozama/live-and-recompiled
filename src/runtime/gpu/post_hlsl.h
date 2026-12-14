@@ -51,6 +51,8 @@ float3 Expand(float3 c) {
 }
 float4 encode(O i) : SV_Target {
     int2 px = int2(i.p.xy);
+    const bool scr = p.x < 0;  // linear extended sRGB, 1.0 the system's SDR white (Android), else PQ
+    const float scale = abs(p.x);
     float3 g = img.Load(int3(px, 0)).rgb;
     float4 u = q.y > 0 ? ui.Load(int3(px, 0)) : float4(0, 0, 0, 0);
     float3 lin = pow(saturate(u.rgb + g * (1 - u.a)), p.y);
@@ -58,7 +60,7 @@ float4 encode(O i) : SV_Target {
         // a square at the peak setting with one at the most PQ carries in its middle: the display shows the two alike
         // once the setting reaches as far as it goes
         float2 v = abs(float2((i.p.x - r.z * 0.5) / r.w, i.p.y / r.w - 0.36));
-        float n = all(v <= 0.05) ? 1 / p.x : all(v <= 0.15) ? r.y : 0;
+        float n = all(v <= 0.05) ? (scr ? 50.0 : 1) / scale : all(v <= 0.15) ? r.y : 0;
         lin = pow(saturate(u.rgb), p.y) + n * (1 - u.a);
     } else if (q.x > 0 && u.a < 1) {
         // k the share of the 3D left. Highlights taken from the 3D as it was and darkened after (s, linear): taken
@@ -77,7 +79,8 @@ float4 encode(O i) : SV_Target {
                              0.069097, 0.919540, 0.011362,
                              0.016391, 0.088013, 0.895595};
     lin = CvdLinear(lin, q.w);
-    return float4(Pq(mul(to2020, lin) * p.x), 1);
+    if (scr) return float4(lin * scale, 1);
+    return float4(Pq(mul(to2020, lin) * scale), 1);
 }
 float4 mask(O i) : SV_Target {
     int3 px = int3(int2(i.p.xy), 0);

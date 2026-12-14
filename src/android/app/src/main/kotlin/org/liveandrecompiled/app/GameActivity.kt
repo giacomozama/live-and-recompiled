@@ -3,6 +3,7 @@ package org.liveandrecompiled.app
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -55,7 +56,22 @@ class GameActivity : SDLActivity() {
             window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         hideBars()
+        enableHdr()
         if (bench) startSampler()
+    }
+
+    // an HDR10 swap chain (PQ, Rec.2020) is shown as HDR only in a window in the HDR colour mode: in the default one the
+    // system maps it into the SDR range, which flattens and clips its highlights. The panel's own peak is the game's
+    // HDR peak setting's default (the display has no other way to be asked for it)
+    @Suppress("DEPRECATION")
+    private fun enableHdr() {
+        val display = (if (Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay) ?: return
+        if (!display.isHdr) return
+        window.colorMode = ActivityInfo.COLOR_MODE_HDR
+        val caps = display.hdrCapabilities
+        val peak = caps?.desiredMaxLuminance ?: 0f
+        Log.i(TAG, "HDR display, peak $peak nits (average ${caps?.desiredMaxAverageLuminance})")
+        if (peak > 0) Native.setDisplayHdr(peak.toInt())
     }
 
     override fun onDestroy() {
