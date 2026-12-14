@@ -11963,9 +11963,9 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                     con[1] = 1.0f / float(picture->h);
                     con[2] = float(picture->w);
                     con[3] = float(picture->h);
-                    // the sharpness setting is its edge sharpness (80 % is Qualcomm's 2.0); RCAS leaves the picture as it is
+                    // the sharpness setting, in the shader as its edge sharpness (80 % is Qualcomm's 2.0); RCAS leaves it
                     con[17] = 8.0f / 255.0f;
-                    con[18] = 1.0f + 1.25f * float(set.fsr_sharpness) / 100.0f;
+                    con[18] = float(set.fsr_sharpness) / 100.0f;
                     con[19] = 1.0f;
                 }
                 Pass(kFsrHlsl, sgsr ? "sgsr" : "easu", kBgra, *fsr_easu_, out_w, out_h, src_views, con, -1, 20);

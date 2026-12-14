@@ -159,7 +159,7 @@ float4 easu(O i) : SV_Target {
 // SGSR 1 (Qualcomm Snapdragon Game Super Resolution 1, the mobile shader, green as the luma it works on, no edge
 // direction): sgsr1_mobile.h of github.com/SnapdragonStudios/snapdragon-gsr, BSD-3-Clause, Copyright (c) 2023 Qualcomm
 // Innovation Center, Inc.; full text in THIRD_PARTY.txt. con0: the input's texel size and size; con4: x as easu's,
-// y the edge threshold (8/255), z the edge sharpness (2), w 1 for the edge direction variant
+// y the edge threshold (8/255), z the sharpness (0..1), w 1 for the edge direction variant
 // -----------------------------------------------------------------------------
 
 float SgsrLanczos(float x) {
@@ -248,7 +248,12 @@ float4 sgsr(O i) : SV_Target {
         float finalY = aWY.y / aWY.x;
         float max4 = max(max(left.y, left.z), max(right.x, right.w));
         float min4 = min(min(left.y, left.z), min(right.x, right.w));
-        finalY = clamp(con4.z * finalY, min4, max4);
+        // con4.z the sharpness setting (0..1). SGSR's own edge sharpness doubles the reconstructed luma and clamps it to
+        // its neighbours, which turns an anti-aliased edge back into a hard one (MSAA's, the render size's): 0 is the
+        // reconstruction as it is, 0.8 SGSR's (2.0), past it the clamp lets the edge overshoot as RCAS's halo does
+        float smooth = clamp(finalY, min4, max4);
+        float over = (max4 - min4) * 0.25 * saturate((con4.z - 0.8) * 5.0);
+        finalY = lerp(smooth, clamp(2.0 * finalY, min4 - over, max4 + over), saturate(con4.z * 1.25));
         rgb = saturate(rgb + (finalY - cur));
     }
     // alpha marks what is soft by design (fur): left as the plain upscale there, the mark carried on for RCAS
