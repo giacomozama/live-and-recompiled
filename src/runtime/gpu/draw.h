@@ -67,6 +67,7 @@ struct Perf {
     uint64_t upload = 0;
     uint64_t overflow = 0;
     uint64_t sigs = 0;
+    uint64_t shell_shared = 0;  // vertex and index uploads a shell took from the shell before it
     uint64_t sig_bytes = 0;
     uint64_t texups = 0;
     uint64_t texup_bytes = 0;

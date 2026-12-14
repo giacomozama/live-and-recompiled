@@ -322,6 +322,8 @@ enum HudMode : uint8_t {
 };
 
 uint64_t Hash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
+// for memory compared within a run only (a texture's signature): faster over big blocks, other values than Hash's
+uint64_t BulkHash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
 
 PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 

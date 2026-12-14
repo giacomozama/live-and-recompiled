@@ -758,6 +758,30 @@ uint64_t Hash(const void* p, size_t n, uint64_t h) {
     return mix(seed ^ k0, uint64_t(n) ^ k1);
 }
 
+// Hash over memory that is only compared within a run (a texture's signature): four independent lanes of the same step,
+// 64 bytes a pass, where Hash's one chain waits on each multiply. Not for anything kept (record ids, pack keys)
+uint64_t BulkHash(const void* p, size_t n, uint64_t h) {
+    if (n < 128) return Hash(p, n, h);
+    constexpr uint64_t k0 = 0x9E3779B97F4A7C15ull, k1 = 0xE7037ED1A0B428DBull;
+    auto mix = [](uint64_t a, uint64_t b) {
+        unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
+        return uint64_t(r) ^ uint64_t(r >> 64);
+    };
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint64_t s0 = h ^ k0, s1 = h ^ k1, s2 = ~h ^ k0, s3 = ~h ^ k1;
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint64_t x[8];
+        std::memcpy(x, b + i, 64);
+        s0 = mix(x[0] ^ k1, x[1] ^ s0);
+        s1 = mix(x[2] ^ k1, x[3] ^ s1);
+        s2 = mix(x[4] ^ k1, x[5] ^ s2);
+        s3 = mix(x[6] ^ k1, x[7] ^ s3);
+    }
+    uint64_t seed = mix(s0 ^ k0, s1) ^ mix(s2 ^ k1, s3);
+    return Hash(b + i, n - i, seed ^ uint64_t(n));
+}
+
 namespace {
 
 // The fog setting off: a final combiner D + lerp(C, B, A) that blends to the fog color by the fog factor, A the fog

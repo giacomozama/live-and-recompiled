@@ -2294,6 +2294,25 @@ private:
     };
     std::vector<MotionKept> motion_kept_;
     uint32_t motion_n_ = 0, ring_gen_ = 0;
+    // A fur character's shells are one draw each of the same vertices and indices (a model's, 121 draws and three
+    // quarters of a frame's vertices in the frontend bar), each copied into the upload ring on its own. A shell draw
+    // (ProgramShading with a top register) takes the copy the shell before it made when its vertices and indices are
+    // the same place, size and (by a sample of the bytes) content, in the same command buffer. XBE_SHELL_UPLOAD=0
+    // copies them all
+    struct SameUpload {
+        uint32_t ring = 0, buffers = 0;
+        const uint8_t* src[16] = {};
+        uint32_t bytes[16] = {}, stride[16] = {};
+        uint64_t sample[16] = {};
+        VkBuffer bufs[16] = {};
+        VkDeviceSize offs[16] = {}, sizes[16] = {};
+        const void* isrc = nullptr;
+        uint32_t icount = 0, ibytes = 0;
+        uint64_t isample = 0;
+        VkBuffer ib = VK_NULL_HANDLE;
+        VkDeviceSize ioff = 0;
+    } same_up_;
+    bool shell_upload_ = false, shell_remember_ = false;  // the draw being recorded is a shell's (Draw), UploadVertexBuffers may share
     MotionKept* MotionEntry(uint32_t n, bool make);
     // the last draw this pass worked out to its end, for the next in its state (DrawMotion): what it was drawn with,
     // and what of the draw decides that; motion_changed_ is MotionChanged's, taken by the next draw
@@ -3995,10 +4014,11 @@ void VulkanBackend::PushRaw(const Bindings& b) {
     const Bindings& was = drawn_.pushed;
     VkDescriptorImageInfo ii[kBindViews];
     VkDescriptorImageInfo si[kBindViews];
-    VkWriteDescriptorSet w[kBindings] = {};
+    VkWriteDescriptorSet w[kBindings];  // each made in write(): the whole array zeroed was a memset a draw
     uint32_t n = 0;
     auto write = [&](uint32_t binding, VkDescriptorType type) -> VkWriteDescriptorSet& {
         VkWriteDescriptorSet& x = w[n++];
+        x = VkWriteDescriptorSet{};
         x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         x.dstBinding = binding;
         x.descriptorCount = 1;
@@ -5475,14 +5495,14 @@ Image* VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureD
         auto perf_t = PerfClock::now();
         uint64_t mark = DirtyEpoch(d.data) ^ palette.hash;
         uint64_t sig = MemSig(d.data, total) ^ mark;
-        uint64_t whole = total > kSigWholeMax && idle && same ? Hash(p, total) ^ mark : 0;
+        uint64_t whole = total > kSigWholeMax && idle && same ? BulkHash(p, total) ^ mark : 0;
         g_perf.sig += PerfMs(perf_t);
         if (sig != tx.sig || (whole && whole != tx.whole) || !same || tx.sign != sign) {
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
             g_perf.texup_bytes += total;
             tx.sig = sig;
-            tx.whole = total > kSigWholeMax ? Hash(p, total) ^ mark : 0;
+            tx.whole = total > kSigWholeMax ? BulkHash(p, total) ^ mark : 0;
             tx.sign = sign;
             UploadTexture(tx, d, p, palette.va ? palette.colors : nullptr);
             tx.repl_checked = false;
@@ -6907,9 +6927,59 @@ void VulkanBackend::SetBlendFactorStencilRef(const State& s) {
 }
 
 // none without vertex inputs: that pipeline takes no strides (CreateDrawPipeline)
+// a few spread samples of the bytes a shell shares (the title writes a buffer between draws only rarely, and then not
+// in the three places)
+static uint64_t UploadSample(const void* p, uint32_t n) {
+    if (n < 96) return Hash(p, n);
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    uint8_t probe[96];
+    for (int i = 0; i < 3; i++) std::memcpy(probe + i * 32, b + (uint64_t(n - 32) * i) / 2, 32);
+    return Hash(probe, sizeof(probe), n);
+}
+
 void VulkanBackend::UploadVertexBuffers(const Assembled& a) {
     geom_.buffers = 0;
     if (!a.buffer_count || !a.regs) return;
+    static const bool shell_share = [] {
+        const char* e = diag::Env("XBE_SHELL_UPLOAD");
+        return !(e && *e == '0');
+    }();
+    SameUpload& su = same_up_;
+    if (shell_upload_ && shell_share && a.buffer_count <= 16) {
+        bool same = su.ring == ring_gen_ && su.buffers == a.buffer_count;
+        uint64_t samples[16];
+        for (uint32_t i = 0; i < a.buffer_count; i++) {
+            const VertexBuffer& b = a.buffers[i];
+            samples[i] = UploadSample(b.src, b.bytes);
+            same = same && su.src[i] == b.src && su.bytes[i] == b.bytes && su.stride[i] == b.stride &&
+                   su.sample[i] == samples[i];
+        }
+        if (same) {
+            VkDeviceSize strides[16];
+            for (uint32_t i = 0; i < a.buffer_count; i++) strides[i] = su.stride[i];
+            vkCmdBindVertexBuffers2(cmd_, 0, a.buffer_count, su.bufs, su.offs, su.sizes, strides);
+            geom_.buffers = a.buffer_count;
+            std::copy(su.bufs, su.bufs + a.buffer_count, geom_.bufs);
+            std::copy(su.offs, su.offs + a.buffer_count, geom_.offs);
+            std::copy(su.sizes, su.sizes + a.buffer_count, geom_.sizes);
+            for (uint32_t i = 0; i < a.buffer_count; i++) geom_.strides[i] = su.stride[i];
+            g_perf.shell_shared++;
+            shell_remember_ = false;
+            return;
+        }
+        su.ring = ring_gen_;
+        su.buffers = a.buffer_count;
+        for (uint32_t i = 0; i < a.buffer_count; i++) {
+            su.src[i] = a.buffers[i].src;
+            su.bytes[i] = a.buffers[i].bytes;
+            su.stride[i] = a.buffers[i].stride;
+            su.sample[i] = samples[i];
+        }
+        su.icount = 0;  // the indices are shared only after their own copy is made in BindGeometry
+        shell_remember_ = true;
+    } else {
+        shell_remember_ = false;
+    }
     VkBuffer bufs[16];
     VkDeviceSize offs[16];
     VkDeviceSize sizes[16];
@@ -6934,6 +7004,11 @@ void VulkanBackend::UploadVertexBuffers(const Assembled& a) {
     std::copy(offs, offs + a.buffer_count, geom_.offs);
     std::copy(sizes, sizes + a.buffer_count, geom_.sizes);
     std::copy(strides, strides + a.buffer_count, geom_.strides);
+    if (shell_remember_) {
+        std::copy(bufs, bufs + a.buffer_count, same_up_.bufs);
+        std::copy(offs, offs + a.buffer_count, same_up_.offs);
+        std::copy(sizes, sizes + a.buffer_count, same_up_.sizes);
+    }
 }
 
 void VulkanBackend::DrawGeometry(const Assembled& a) {
@@ -7214,12 +7289,32 @@ void VulkanBackend::BindGeometry(const Assembled& a) {
     geom_.base_vertex = a.base_vertex;
     if (a.index_count) {
         uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-        Alloc ib = Upload(ibytes, 4);
-        std::memcpy(ib.cpu, a.index_src, ibytes);
         geom_.itype = a.index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-        vkCmdBindIndexBuffer(cmd_, ib.buf, ib.off, geom_.itype);
-        geom_.ib = ib.buf;
-        geom_.ioff = ib.off;
+        SameUpload& su = same_up_;
+        // a shell's: the indices the shell before it copied, when the vertices were shared too
+        const bool share = shell_upload_ && shell_remember_ == false && su.ring == ring_gen_ && su.icount == a.index_count &&
+                           su.ibytes == ibytes && su.isrc == a.index_src && su.ib != VK_NULL_HANDLE &&
+                           su.isample == UploadSample(a.index_src, ibytes) && geom_.buffers == su.buffers;
+        if (share) {
+            vkCmdBindIndexBuffer(cmd_, su.ib, su.ioff, geom_.itype);
+            geom_.ib = su.ib;
+            geom_.ioff = su.ioff;
+            g_perf.shell_shared++;
+        } else {
+            Alloc ib = Upload(ibytes, 4);
+            std::memcpy(ib.cpu, a.index_src, ibytes);
+            vkCmdBindIndexBuffer(cmd_, ib.buf, ib.off, geom_.itype);
+            geom_.ib = ib.buf;
+            geom_.ioff = ib.off;
+            if (shell_upload_ && su.ring == ring_gen_) {
+                su.icount = a.index_count;
+                su.ibytes = ibytes;
+                su.isrc = a.index_src;
+                su.isample = UploadSample(a.index_src, ibytes);
+                su.ib = ib.buf;
+                su.ioff = ib.off;
+            }
+        }
     }
 }
 
@@ -11050,10 +11145,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     uint32_t query = BeginCountedDraw(s);
     prog_scope.counted = query != kNoQuery;
     prog_scope.Rec(2);
-    if (bound)
+    if (bound) {
         IssueGeometry(a);
-    else
+    } else {
+        shell_upload_ = zps && zps->depth_alpha > 0;
         DrawGeometry(a);
+        shell_upload_ = false;
+    }
     prog_scope.Rec(3);
     EndCountedDraw(query);
     prog_scope.Rec(4);
