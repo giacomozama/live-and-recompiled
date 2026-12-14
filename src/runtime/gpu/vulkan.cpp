@@ -2334,8 +2334,14 @@ private:
     std::array<uint32_t, 4> xr_fg_made_[2] = {};  // render and display sizes each was made for (0: none)
     ImageRef xr_fg_prev_[2];                       // the eye's picture before, a copy of the one made last
     ImageRef xr_fg_out_[kXrSlots][2][fsr3::kMaxBetween];
+    // what is composed of each: the picture made with the frame's own 2D laid back over it where the mask says it
+    // drew (xr_fg_mix_), else the picture made itself. The generator sees the whole picture, and the menu's text and
+    // the HUD, which have no motion, would ghost in what it makes
+    ImageRef xr_fg_mix_[kXrSlots][2][fsr3::kMaxBetween];
+    Image* xr_fg_show_[kXrSlots][2][fsr3::kMaxBetween] = {};
     bool XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
-    bool XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot, float picture_ms);
+    bool XrGenerateEye(uint32_t eye, Image& current, Image* mask, uint32_t out_slot, uint32_t pic_slot,
+                       float picture_ms);
     void ReleaseXrFrameGen();
     bool xr_fg_reset_ = true;
     std::chrono::steady_clock::time_point xr_fg_last_{};
@@ -13131,7 +13137,7 @@ bool VulkanBackend::XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uin
 }
 
 // the pictures between this eye's picture and the one before, into the slot's, which the picture after holds
-bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot,
+bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uint32_t out_slot, uint32_t pic_slot,
                                    float picture_ms) {
     if (eye > 1 || !xr_fg_gen_[eye] || !xr_fg_made_[eye][0]) return false;
     // this eye's own depth and vectors when its pass was drawn this picture (StashMotion), else the slot's
@@ -13215,6 +13221,27 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slo
     Blit(current.view, uv, {.alpha = true});
     Transition(*xr_fg_prev_[eye], kRead);
     for (uint32_t k = 0; k < between; k++) Transition(*xr_fg_out_[out_slot][eye][k], kRead);
+    // the frame's own 2D over each picture made, where the mask says it drew (as the monitor's hudmix)
+    const bool mix = made && mask && mask->w == current.w && mask->h == current.h;
+    for (uint32_t k = 0; k < between; k++) {
+        Image& out = *xr_fg_out_[out_slot][eye][k];
+        xr_fg_show_[out_slot][eye][k] = &out;
+        if (!mix) continue;
+        ImageRef& dst = xr_fg_mix_[out_slot][eye][k];
+        if (!dst || dst->w != dw || dst->h != dh) {
+            if (dst) Retire(std::exchange(dst, nullptr));
+            dst = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = dw, .h = dh,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
+            if (!dst) continue;
+        }
+        Transition(current, kRead);
+        Transition(*mask, kRead);
+        const VkImageView views[3] = {out.view, current.Sampled(), mask->view};
+        const float p[8] = {1.0f / float(dw), 1.0f / float(dh), float(current.w), float(current.h), 0, 0};
+        Pass(kHudApartHlsl, "hudmix", dst->format, *dst, dw, dh, views, p, -1);
+        Transition(*dst, kRead);
+        xr_fg_show_[out_slot][eye][k] = dst.get();
+    }
     static bool told = false;
     if (!told) {
         told = true;
@@ -13234,6 +13261,8 @@ void VulkanBackend::ReleaseXrFrameGen() {
         xr_fg_made_[eye] = {};
         xr_fg_prev_[eye].reset();
         for (auto& by_slot : xr_fg_out_)
+            for (auto& out : by_slot[eye]) out.reset();
+        for (auto& by_slot : xr_fg_mix_)
             for (auto& out : by_slot[eye]) out.reset();
     }
     xr_fg_reset_ = true;
@@ -14499,15 +14528,15 @@ void VulkanBackend::Present(const Surface& front) {
                     xr_fg_last_ = fg_now;
                     bool made = right != nullptr;
                     for (uint32_t eye = 0; eye < 2 && made; eye++)
-                        made = XrGenerateEye(eye, eye ? *right : *left, slot, pic_slot, picture_ms);
+                        made = XrGenerateEye(eye, eye ? *right : *left, eye ? at(right_masks) : at(masks), slot, pic_slot,
+                                             picture_ms);
                     // the picture before is this one now: no reset the frame after (both eyes saw the same reset)
                     if (made) xr_fg_reset_ = false;
                     // each made picture composed into a slot of its own, so the screen pass draws it as the frame's
                     for (uint32_t k = 0; k < xr_between && made; k++) {
                         uint32_t gs = 0;
                         if (!XrTakeSlot(gs)) break;
-                        XrCompose(gs, xr_fg_out_[slot][0][k].get(), xr_fg_out_[slot][1][k].get(), at(masks),
-                                  at(right_masks));
+                        XrCompose(gs, xr_fg_show_[slot][0][k], xr_fg_show_[slot][1][k], at(masks), at(right_masks));
                         made_slot[n++] = gs;
                     }
                     XrCompose(slot, left, right, at(masks), at(right_masks));  // the frame's own, last
