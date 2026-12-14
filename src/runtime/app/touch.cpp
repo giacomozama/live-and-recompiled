@@ -1,6 +1,6 @@
 // The on-screen controller for phones and tablets: two sticks that appear where a thumb lands (the left one on the
-// left of the screen, the right one anywhere else free), A B X Y, black and white, the triggers, the d-pad, Back and
-// Start, and a button that opens the menu. Its report goes to the first player while no controller drives that
+// left of the screen, the right one anywhere else free), A B X Y, black and white, the triggers and Start (a frontend screen has Back and
+// an Options button that opens the menu). Its report goes to the first player while no controller drives that
 // player; a controller plugged in hides it, the menu hides it too (its own taps are ImGui's, from the mouse SDL makes
 // of them).
 //
@@ -94,7 +94,6 @@ std::vector<Button> Layout(float w, float h) {
     if (Covered()) return {};
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
-    float dx = 1.9f * u, dy = h * 0.40f;          // the d-pad's
     return {
         {kA, "A", cx, cy + 1.0f * u, 0.62f * u},
         {kB, "B", cx + 1.0f * u, cy, 0.62f * u},
@@ -104,13 +103,7 @@ std::vector<Button> Layout(float w, float h) {
         {kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u},
         {kLt, "LT", 1.3f * u, 1.3f * u, 0.75f * u},
         {kRt, "RT", w - 1.3f * u, 1.3f * u, 0.75f * u},
-        {kUp, "", dx, dy - 0.75f * u, 0.42f * u},
-        {kDown, "", dx, dy + 0.75f * u, 0.42f * u},
-        {kLeft, "", dx - 0.75f * u, dy, 0.42f * u},
-        {kRight, "", dx + 0.75f * u, dy, 0.42f * u},
-        {kBack, "Back", w / 2 - 1.5f * u, 0.7f * u, 0.45f * u},
-        {kStart, "Start", w / 2 + 1.5f * u, 0.7f * u, 0.45f * u},
-        options,
+        {kStart, "Pause", w / 2, 0.7f * u, 0.45f * u, 1.25f * u},
     };
 }
 
