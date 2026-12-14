@@ -133,11 +133,41 @@ std::span<const app::Setting> Registry() {
         },
 
         // VR theater mode's screen (gpu/openxr.h)
-        Setting{"vr_height", &s.vr_height, 1080, kNo}.Range(360, 2160),
-        Setting{"vr_distance", &s.vr_distance, 300, kNo}.Range(100, 1000),
-        Setting{"vr_screen_width", &s.vr_screen_width, 320, kNo}.Range(100, 1000),
-        Setting{"vr_curvature", &s.vr_curvature, 0, kNo}.Range(0, 100),
-        Setting{"vr_corner_radius", &s.vr_corner_radius, 0, kNo}.Range(0, 50),
+        {
+            .key = "vr_height",
+            .storage = &s.vr_height,
+            .def = 1080,
+            .min = 360,
+            .max = 2160,
+        },
+        {
+            .key = "vr_distance",
+            .storage = &s.vr_distance,
+            .def = 300,
+            .min = 100,
+            .max = 1000,
+        },
+        {
+            .key = "vr_screen_width",
+            .storage = &s.vr_screen_width,
+            .def = 320,
+            .min = 100,
+            .max = 1000,
+        },
+        {
+            .key = "vr_curvature",
+            .storage = &s.vr_curvature,
+            .def = 0,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "vr_corner_radius",
+            .storage = &s.vr_corner_radius,
+            .def = 0,
+            .min = 0,
+            .max = 50,
+        },
 
         // tone and calibration
         {

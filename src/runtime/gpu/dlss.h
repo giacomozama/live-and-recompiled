@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define XBE_DLSS_API_VERSION 5
+#define XBE_DLSS_API_VERSION 6
 #define XBE_DLSS_API_EXPORT "xbe_dlss_api"
 
 // DLSS's quality modes, the render size's share of the output's from all to least
@@ -100,6 +100,9 @@ typedef struct XbeDlssApi {
     void (*fg_release)(void);
     // the most pictures NGX makes between two (1 on a GPU without multi frame generation; after init)
     int (*fg_max_between)(void);
+    // the upscaler the create, evaluate and release calls act on: 0, the one (the left eye's), or 1, the right eye's,
+    // each with a history of its own (stereoscopic 3D)
+    void (*select)(int eye);
 } XbeDlssApi;
 
 typedef const XbeDlssApi* (*PFN_xbe_dlss_api)(uint32_t version);

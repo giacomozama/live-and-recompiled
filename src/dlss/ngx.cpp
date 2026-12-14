@@ -42,8 +42,13 @@ const wchar_t* g_data_dir = L".";
 VkDevice g_device = VK_NULL_HANDLE;
 bool g_init = false;
 NVSDK_NGX_Parameter* g_caps = nullptr;    // what NGX can do on this GPU
-NVSDK_NGX_Parameter* g_params = nullptr;  // the upscaler's, made and evaluated with
-NVSDK_NGX_Handle* g_feature = nullptr;
+// the upscaler's, made and evaluated with: one of each for an eye (stereoscopic 3D keeps a history per eye), the one
+// Select chose the one the calls act on
+NVSDK_NGX_Parameter* g_params_eye[2] = {};
+NVSDK_NGX_Handle* g_feature_eye[2] = {};
+int g_eye = 0;
+#define g_params g_params_eye[g_eye]
+#define g_feature g_feature_eye[g_eye]
 bool g_fg_available = false;
 unsigned g_fg_multi = 1;  // DLSSG.MultiFrameCountMax
 NVSDK_NGX_Parameter* g_fg_params = nullptr;  // frame generation's
@@ -248,7 +253,8 @@ int Init(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, PFN_vkGetIn
             g_fg_multi = multi;
         Log("dlss: frame generation makes up to %u pictures between two", g_fg_multi);
     }
-    if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&g_params))) {
+    if (NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&g_params_eye[0])) ||
+        NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_AllocateParameters(&g_params_eye[1]))) {
         Log("dlss: NGX has no parameters to give");
         Shutdown();
         return 0;
@@ -290,6 +296,9 @@ int RenderSize(uint32_t out_w, uint32_t out_h, int quality, uint32_t* w, uint32_
     return 1;
 }
 
+void Select(int eye) { g_eye = eye == 1 ? 1 : 0; }
+
+// the selected upscaler released
 void Release() {
     if (g_feature) NVSDK_NGX_VULKAN_ReleaseFeature(g_feature);
     g_feature = nullptr;
@@ -464,17 +473,22 @@ void Shutdown() {
     if (g_fg_params) NVSDK_NGX_VULKAN_DestroyParameters(g_fg_params);
     g_fg_params = nullptr;
     g_fg_available = false;
-    Release();
-    if (g_params) NVSDK_NGX_VULKAN_DestroyParameters(g_params);
+    for (int eye = 0; eye < 2; eye++) {
+        g_eye = eye;
+        Release();
+        if (g_params) NVSDK_NGX_VULKAN_DestroyParameters(g_params);
+        g_params = nullptr;
+    }
+    g_eye = 0;
     if (g_caps) NVSDK_NGX_VULKAN_DestroyParameters(g_caps);
-    g_params = g_caps = nullptr;
+    g_caps = nullptr;
     if (g_init) NVSDK_NGX_VULKAN_Shutdown1(g_device);
     g_init = false;
     g_device = VK_NULL_HANDLE;
 }
 
 const XbeDlssApi kApi = {XBE_DLSS_API_VERSION, Setup, InstanceExtensions, DeviceExtensions, Init, RenderSize,
-                         Create, Evaluate, Release, Shutdown, FgAvailable, FgCreate, FgEvaluate, FgRelease, FgMaxBetween};
+                         Create, Evaluate, Release, Shutdown, FgAvailable, FgCreate, FgEvaluate, FgRelease, FgMaxBetween, Select};
 
 }  // namespace
 

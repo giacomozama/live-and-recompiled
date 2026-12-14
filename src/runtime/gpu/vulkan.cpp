@@ -1263,7 +1263,9 @@ private:
             const char* e = diag::Env("XBE_HUD_NATIVE");
             return e && *e == '0';
         }();
-        return HudApart() && !off;
+        // not in stereoscopic 3D: its upscaler and generator take the 2D with the picture, and recording every draw
+        // after the copy, for each eye, is for nothing
+        return HudApart() && !off && !StereoOn();
     }
     bool HudNative() const { return HudNativeWanted() && hud_draw_; }
     void SetHudDraw(HudDraw draw, void* self) override {
@@ -1356,10 +1358,11 @@ private:
         const uint32_t p = s.upscaler_percent;
         return p >= 100 ? 0 : p >= 63 ? 1 : p >= 54 ? 2 : p >= 42 ? 3 : 4;
     }
-    bool EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h);
+    bool EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, int eye = 0);
     // FSR 3.1's camera for the picture in slot (view_cam_)
     void Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const;
-    void Upscale(std::vector<Image*>& shows, const std::vector<Image*>& sources, const std::vector<Image*>& copies,
+    void Upscale(std::vector<Image*>& shows, std::vector<Image*>& rights, ImageRef& last_right,
+                 const std::vector<Image*>& sources, const std::vector<Image*>& copies,
                  const std::vector<Image*>& masks, const std::vector<uint32_t>& slots, ImageRef& last);
     bool EnsureSmaaTextures();
     // Draw, in call order, each callee right after its caller
@@ -2554,6 +2557,7 @@ private:
     // FSR 3.1 (gpu/fsr3.h): made with the device when the GPU can run it, its shaders compiled when first asked for;
     // whether it is the upscaler of the frame's pictures rather than DLSS, and when the last pictures were upscaled
     std::unique_ptr<fsr3::Upscaler> fsr3_;
+    std::unique_ptr<fsr3::Upscaler> fsr3_right_;  // the right eye's in stereoscopic 3D: a history of its own
     bool fsr3_on_ = false;
     // FSR 3's frame generation (app::Settings::frame_generator "fsr3", frame_generation 2 to 4): on for the frames to come
     // (UpdateFrameGen), its pictures the frame's own and the one before (fg_prev_, a copy of what the frame before
@@ -2687,7 +2691,10 @@ private:
     int dlss_init_ = 0;
     bool upscale_ = false;
     std::array<uint32_t, 7> dlss_made_{};  // and 1 DLSS, 2 FSR 3.1
+    std::array<uint32_t, 7> dlss_made_right_{};  // the right eye's (stereoscopic 3D)
     std::array<ImageRef, kMaxGen> dlss_out_;
+    std::array<ImageRef, kMaxGen> dlss_out_right_;
+    std::array<Image*, kMaxGen> dlss_src_right_{};
     std::array<ImageRef, kMaxGen> dlss_raw_;  // HudApart: the upscaler's own, before the 2D goes over it into dlss_out_
     std::array<Image*, kMaxGen> dlss_src_{};  // the picture each was made from, for its fur mark; this Present's only
     ImageRef dlss_still_depth_, dlss_still_motion_;
@@ -2815,6 +2822,7 @@ VulkanBackend::~VulkanBackend() {
     if (dev_) vkDeviceWaitIdle(dev_);
     if (dlss_ && dlss_init_ > 0) dlss_->shutdown();
     fsr3_.reset();
+    fsr3_right_.reset();
     fg_.reset();
     if (ui_) ImGui_ImplVulkan_Shutdown();
     if (cap_) fclose(cap_);
@@ -2857,6 +2865,7 @@ VulkanBackend::~VulkanBackend() {
     motion_view_ = {};
     motion_before_.reset();
     dlss_out_ = {};
+    dlss_out_right_ = {};
     dlss_raw_ = {};
     dlss_still_depth_.reset();
     dlss_still_motion_.reset();
@@ -8562,7 +8571,7 @@ void VulkanBackend::TrackPost(const State& s, bool flat, bool can_copy) {
         pt.solid++;
         post_rt_ = rt->data;
         TrackView(s);
-        if (fsr3_on_) Fsr3Opaque(s, *rt, can_copy);
+        if (fsr3_on_ && !StereoOn()) Fsr3Opaque(s, *rt, can_copy);
         if (s.rs[kRsZEnable]) {
             motion_rs_ = s.rt;
             motion_zs_ = s.zs;
@@ -8848,7 +8857,7 @@ void VulkanBackend::ApplyOcclusion() {
     occlusion_done_ = true;
     KeepMotionDepth();
     ReadNearest();
-    if (fsr3_on_) Fsr3Reactive();
+    if (fsr3_on_ && !StereoOn()) Fsr3Reactive();
     const app::Settings& set = app::Get();
     if (!set.ambient_occlusion || !view_ok_ || (light_ && !replay_)) return;
     Target* t = FindTarget(post_surf_, false);
@@ -9176,9 +9185,9 @@ bool VulkanBackend::MotionInDraw() {
     return vel_ms_ok_;
 }
 
-// VR with frame generation and stereoscopic 3D: the eyes' velocity and depth are kept apart. Not with an upscaler, which
-// reads the slot's own
-bool VulkanBackend::MotionEyes() { return xr::Active() && StereoOn() && fg_on_ && !upscale_ && MotionInDraw(); }
+// stereoscopic 3D with an upscaler, or VR with frame generation: the eyes' velocity and depth are kept apart, each
+// against its own picture (the upscaler of an eye reads them, as the eye's generator does)
+bool VulkanBackend::MotionEyes() { return StereoOn() && (upscale_ || (xr::Active() && fg_on_)) && MotionInDraw(); }
 
 // the eye's picture just drawn has its velocity filled in and is its own: the slot's images change places with the
 // eye's (the next eye's draws write into the images the swap left, not into those the generator reads)
@@ -9543,9 +9552,11 @@ bool VulkanBackend::EnsureNgx() {
 // whether the frame to come is upscaled, and by which: DLSS asked for and there, NGX started the first time, or FSR
 // 3.1 asked for and its shaders compiled the first time; the LOD bias and the jitter's cycle for the sizes it takes
 void VulkanBackend::UpdateUpscaler() {
-    // in stereoscopic 3D none: each keeps one history of the pictures before, and the eyes' would be mixed in it
+    // in stereoscopic 3D one upscaler an eye (each keeps a history, and the eyes' would be mixed in one), each eye's
+    // picture with its own depth and vectors (MotionEyes), which only the frame's own picture has: none with pictures
+    // drawn again between (frame generation by FSR 3 makes them from the one)
     static const std::string kNone = "off";
-    const std::string& asked = StereoOn() ? kNone : app::Get().upscaler;
+    const std::string& asked = StereoOn() && Pictures() > 1 ? kNone : app::Get().upscaler;
     bool want = asked == "dlss" && dlss_ && dlss_device_ && dlss_init_ >= 0 && !minimised_;
     if (want) want = EnsureNgx();
     bool fsr3 = false;
@@ -9580,8 +9591,21 @@ app::Scale VulkanBackend::UpscaleScale() {
         h = std::max(out.height * percent / 100, 1u);
     } else if (fsr3_on_) {
         fsr3::RenderSize(out.width, out.height, app::Get().upscaler_quality, w, h);
-    } else if (!dlss_->render_size(out.width, out.height, int(app::Get().upscaler_quality), &w, &h)) {
-        return {0, 0};
+    } else {
+        // NGX is asked once a size and quality, not every frame
+        static std::array<uint32_t, 5> asked{};
+        static std::array<uint32_t, 2> given{};
+        const std::array<uint32_t, 5> key{out.width, out.height, app::Get().upscaler_quality, 1u, 0u};
+        if (key != asked) {
+            uint32_t rw = 0, rh = 0;
+            given = dlss_->render_size(out.width, out.height, int(app::Get().upscaler_quality), &rw, &rh)
+                        ? std::array<uint32_t, 2>{rw, rh}
+                        : std::array<uint32_t, 2>{0, 0};
+            asked = key;
+        }
+        w = given[0];
+        h = given[1];
+        if (!w || !h) return {0, 0};
     }
     if (!w || !h) return {0, 0};
     const app::Scale scale{float(w) / float(guest_w_), float(h) / float(guest_h_)};
@@ -9599,20 +9623,37 @@ app::Scale VulkanBackend::UpscaleScale() {
     return scale;
 }
 
-// the upscaler made for these sizes, made again (the device idle) when they change; false when it can't be
-bool VulkanBackend::EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) {
+// the upscaler made for these sizes, made again (the device idle) when they change; false when it can't be. An eye's
+// (stereoscopic 3D's right eye is 1) is its own, with its own history
+bool VulkanBackend::EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h, int eye) {
     const uint32_t quality = DlssQuality(), model = fsr3_on_ || !DlssCnn(app::Get().dlss_network) ? 0u : uint32_t(XBE_DLSS_MODEL_CNN);
     std::array<uint32_t, 7> want{w, h, out_w, out_h, quality + 1, model, fsr3_on_ ? 2u : 1u};
-    if (want == dlss_made_) return true;
-    if (dlss_made_[4]) {
+    std::array<uint32_t, 7>& made_for = eye ? dlss_made_right_ : dlss_made_;
+    if (want == made_for) return true;
+    // FSR 3.1's right eye is a second upscaler, its shaders compiled the first time
+    fsr3::Upscaler* fsr = eye ? fsr3_right_.get() : fsr3_.get();
+    if (fsr3_on_ && eye && !fsr) {
+        fsr3_right_ = fsr3::Upscaler::Make(phys_, dev_, vma_);
+        fsr = fsr3_right_.get();
+        if (!fsr || !fsr->Prepare()) {
+            fsr3_right_.reset();
+            LOGR("upscaler: FSR 3.1 for the right eye could not be made");
+            return false;
+        }
+    }
+    if (dlss_ && dlss_init_ > 0) dlss_->select(eye);
+    if (made_for[4]) {
         Flush();
         vkDeviceWaitIdle(dev_);
-        if (dlss_made_[6] == 2) fsr3_->Release();
-        else dlss_->release();
+        if (made_for[6] == 2) {
+            if (fsr) fsr->Release();
+        } else {
+            dlss_->release();
+        }
     }
-    dlss_made_ = {};
+    made_for = {};
     EndRendering();
-    const bool made = fsr3_on_ ? fsr3_->Create(cmd_, w, h, out_w, out_h)
+    const bool made = fsr3_on_ ? fsr->Create(cmd_, w, h, out_w, out_h)
                                : dlss_->create(cmd_, w, h, out_w, out_h, int(quality), int(model));
     if (!made) {
         // a size past what the upscaler takes (XBE_UPSCALE_PERCENT) is refused here, told once a size
@@ -9622,7 +9663,7 @@ bool VulkanBackend::EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t 
         return false;
     }
     ForgetDrawCmd();
-    dlss_made_ = want;
+    made_for = want;
     dlss_reset_ = true;
     return true;
 }
@@ -9669,12 +9710,19 @@ void VulkanBackend::Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const {
 // each picture through DLSS or FSR 3.1 at the picture's size, in the order they are shown: its own depth and motion
 // when its motion pass drew them, else (no 3D) none, and no history either. With the HUD kept apart (HudApart) a picture
 // with its 3D copy and mask hands them the copy, and its 2D goes over their result after
-void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*>& sources,
-                            const std::vector<Image*>& copies, const std::vector<Image*>& masks,
+void VulkanBackend::Upscale(std::vector<Image*>& shows, std::vector<Image*>& rights, ImageRef& last_right,
+                            const std::vector<Image*>& sources, const std::vector<Image*>& copies, const std::vector<Image*>& masks,
                             const std::vector<uint32_t>& slots, ImageRef& last) {
     VkExtent2D out = UpscaleExtent();
     Image& first = *sources[0];
     if (!EnsureDlss(first.w, first.h, out.width, out.height)) return;
+    // stereoscopic 3D: the right eye's pictures through an upscaler of their own (its history, its depth and vectors)
+    const bool stereo = StereoOn();
+    bool eyes = stereo && rights.size() == sources.size();
+    for (size_t i = 0; eyes && i < rights.size(); i++) eyes = rights[i] != nullptr;
+    if (eyes && !EnsureDlss(first.w, first.h, out.width, out.height, 1)) eyes = false;
+    // each eye's history starts over when its upscaler was made again
+    bool reset[2] = {dlss_reset_, dlss_reset_};
     // FSR's frame time: since the pictures before, shared among these
     const auto now = std::chrono::steady_clock::now();
     float picture_ms = std::chrono::duration<float, std::milli>(now - fsr3_last_).count() / float(sources.size());
@@ -9693,11 +9741,14 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         ClearWhole(*dlss_still_depth_);
         ClearWhole(*dlss_still_motion_);
     }
-    for (size_t i = 0; i < sources.size(); i++) {
-        Image& color = *sources[i];
+    for (size_t n = 0; n < sources.size() * (eyes ? 2 : 1); n++) {
+        const size_t i = eyes ? n / 2 : n;
+        const int eye = eyes ? int(n % 2) : 0;
+        Image& color = *(eye ? rights[i] : sources[i]);
         if (color.w != first.w || color.h != first.h) continue;
-        ResolveVelocity(slots[i]);
-        const MotionSlot& m = motion_[slots[i] % kMaxGen];
+        // an eye's own velocity and depth in stereoscopic 3D (StashMotion, which filled the velocity in)
+        if (!stereo) ResolveVelocity(slots[i]);
+        const MotionSlot& m = stereo ? xr_motion_[eye] : motion_[slots[i] % kMaxGen];
         bool moved = m.drawn == presents_ + 1 && m.velocity && m.depth && m.velocity->w == color.w &&
                      m.velocity->h == color.h;
         // XBE_DLSS_DEPTH=0 hands it the far plane everywhere, for finding what the depth brings out
@@ -9707,14 +9758,15 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         }();
         Image& depth = moved && !no_depth ? *m.depth : *dlss_still_depth_;
         Image& motion = moved ? *m.velocity : *dlss_still_motion_;
-        Image* copy = i < copies.size() ? copies[i] : nullptr;
-        Image* mask = i < masks.size() ? masks[i] : nullptr;
+        // the HUD kept apart is the left eye's alone: in stereoscopic 3D the 2D goes through with the picture
+        Image* copy = !stereo && i < copies.size() ? copies[i] : nullptr;
+        Image* mask = !stereo && i < masks.size() ? masks[i] : nullptr;
         const bool copied = HudApart() && copy && mask && copy->w == color.w && copy->h == color.h &&
                             mask->w == color.w && mask->h == color.h;
         // HudNative: what came after the picture's first copy (all of a picture without 3D) drawn again over the
         // upscaled 3D, into an image of the frame target's format (the draws' pipelines are made for it)
         const HudAt& hud = hud_at_[slots[i] % kMaxGen];
-        bool native = HudNative() && hud.ok && (hud.whole || copied);
+        bool native = !stereo && HudNative() && hud.ok && (hud.whole || copied);
         VkFormat dst_fmt = VK_FORMAT_R8G8B8A8_UNORM;
         if (native) {
             auto it = targets_.find(SizedTargetKey(hud.rt, false, 0, 0));
@@ -9726,7 +9778,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         const bool via_raw = split || native;  // the upscaler's into raw, then into dst
         Image& input = split ? *copy : color;
         HudTrace(slots[i], split, native, hud);
-        ImageRef& dst = dlss_out_[i % kMaxGen];
+        ImageRef& dst = (eye ? dlss_out_right_ : dlss_out_)[i % kMaxGen];
         ImageRef& raw = dlss_raw_[i % kMaxGen];
         for (ImageRef* r : {&dst, &raw}) {
             if (r == &raw && !via_raw) continue;
@@ -9759,7 +9811,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
         e.jitter[1] = jitter[1];
         e.motion_scale[0] = float(color.w);
         e.motion_scale[1] = float(color.h);
-        e.reset = dlss_reset_ || !moved;
+        e.reset = reset[eye] || !moved;
         bool ok;
         if (fsr3_on_) {
             fsr3::Evaluate f;
@@ -9781,13 +9833,19 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
             Fsr3Camera(f, slots[i]);
             EndRendering();
             f.timer = FsrTimer();
-            ok = fsr3_->Run(cmd_, f);
+            ok = (eye ? fsr3_right_ : fsr3_)->Run(cmd_, f);
         } else {
+            dlss_->select(eye);
+            // XBE_PERF: timed as FSR 3's passes are (perf: gpu passes, 'fsr dlss left')
+            const fsr3::Timer timer = FsrTimer();
+            if (timer.fn) EndRendering();
+            timer(eye ? "dlss right" : "dlss left");
             ok = dlss_->evaluate(cmd_, &e);
+            timer(nullptr);
         }
         ForgetDrawCmd();  // NGX or FSR bound its own pipeline and descriptors
         if (!ok) continue;
-        dlss_reset_ = false;
+        reset[eye] = false;
         if (via_raw) {
             // XBE_HUD_SPLIT_VIEW=1 tints what came from the picture itself, the 2D and what it covers
             static const float view = diag::Env("XBE_HUD_SPLIT_VIEW") ? 1.0f : 0.0f;
@@ -9815,11 +9873,13 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
             }
         }
         Transition(*dst, kRead);
-        shows[i] = dst.get();
+        (eye ? rights : shows)[i] = dst.get();
         if (split && via_raw && i == 0) fg_raw_ = raw.get();
-        dlss_src_[i % kMaxGen] = &color;
-        if (i + 1 == sources.size()) last = dst;
+        (eye ? dlss_src_right_ : dlss_src_)[i % kMaxGen] = &color;
+        if (i + 1 == sources.size()) (eye ? last_right : last) = dst;
     }
+    // what an eye that didn't go through is still owed: its reset stays
+    dlss_reset_ = reset[0] || (eyes && reset[1]);
 }
 
 // whether the frames to come have a generator make the picture between: FSR 3 or DLSS asked for, with the setting at two
@@ -12185,7 +12245,18 @@ VkExtent2D VulkanBackend::UpscaleExtent() const {
     // stretched to the window; else on a Retina screen its points
     const float density = app::PixelDensity();
     const float share = app::ResolutionShare();
-    const float k = share < 1.0f ? share : 1.0f / (density < 1.5f ? 1.0f : density);
+    float k = share < 1.0f ? share : 1.0f / (density < 1.5f ? 1.0f : density);
+    // VR theater mode: no more than the headset can show of the screen, seated (no margin to lean in): the upscaler,
+    // frame generation and the composed pictures all scale with it, and the picture's pixels past what covers the
+    // screen in the headset are lost
+    if (xr::Active()) {
+        const app::Settings& set = app::Get();
+        const float shown = xr::ScreenPixelsAcross(float(set.vr_screen_width) / 100.0f, float(set.vr_distance) / 100.0f);
+        constexpr float kMargin = 1.0f;
+        // in steps of 64 pixels: the frustum moves a little with the eyes, and each size is an upscaler made again
+        const float cap = std::floor(shown * kMargin / 64.0f) * 64.0f;
+        if (shown > 0 && cap >= 256.0f && float(pic.width) > cap) k = std::min(k, cap / float(pic.width));
+    }
     if (k == 1.0f) return pic;
     return {std::max(1u, uint32_t(std::lround(float(pic.width) * k))),
             std::max(1u, uint32_t(std::lround(float(pic.height) * k)))};
@@ -12263,6 +12334,11 @@ void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after
         if (dlss_out_[i].get() != picture) continue;
         upscaled = true;
         mark = dlss_src_[i];
+    }
+    for (size_t i = 0; picture && i < dlss_out_right_.size(); i++) {
+        if (dlss_out_right_[i].get() != picture) continue;
+        upscaled = true;
+        mark = dlss_src_right_[i];
     }
     // a picture frame generation made between two of the upscaler's: sharpened as they are (at Retina sizes brought to
     // the screen as they are, UpscaleExtent), so the pictures shown in turn don't alternate soft and sharp
@@ -12589,7 +12665,7 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
     }
 }
 
-// the theater screen's constants (kXrScreenHlsl's b1) for an eye: the screen as set (distance, width, curve, corner
+// the theater screen's constants (kXrScreenGlsl's b1) for an eye: the screen as set (distance, width, curve, corner
 // radius), its height the picture's shape, the eye's pose and frustum folded into one matrix, depth as a perspective
 // projection's (what the runtime reads the depth image as, with nearZ and farZ)
 static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, float u0, float u1, bool srgb) {
@@ -13214,6 +13290,7 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uin
     std::copy_n(cam.depth_to_view, 4, g.depth_to_view);
     g.meters_per_unit = cam.meters_per_unit;
     EndRendering();
+    g.timer = FsrTimer();
     const bool made = xr_fg_gen_[eye]->Run(cmd_, g);
     ForgetDrawCmd();
     // this picture kept for the next
@@ -13239,7 +13316,7 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uin
         Transition(*mask, kRead);
         const VkImageView views[3] = {out.view, current.Sampled(), mask->view};
         const float p[8] = {1.0f / float(dw), 1.0f / float(dh), float(current.w), float(current.h), 0, 0};
-        Pass(kHudApartHlsl, "hudmix", dst->format, *dst, dw, dh, views, p, -1);
+        Pass(kHudApartGlsl, "hudmix", dst->format, *dst, dw, dh, views, p, -1);
         Transition(*dst, kRead);
         xr_fg_show_[out_slot][eye][k] = dst.get();
     }
@@ -14389,7 +14466,7 @@ void VulkanBackend::Present(const Surface& front) {
     std::vector<Image*> shows = sources;
     perf_t = PerfClock::now();
     fg_raw_ = nullptr;
-    if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, sources, copies, masks, slots, last);
+    if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, rights, last_right, sources, copies, masks, slots, last);
     g_perf.p_dlss += PerfLap(perf_t);
     // VR: from here the pictures are shown by the presenter thread, one a display frame, while this one draws the next
     if (xr::Active() && !xr_presenter_.started) StartXrPresenter();
@@ -14466,8 +14543,9 @@ void VulkanBackend::Present(const Surface& front) {
     trace_images_.clear();
     g_perf.p_submit += PerfLap(perf_t);
 
-    // the overlay is laid out at the picture the frame composes (the render scale), as the eye pass draws it
-    if (xr::Active() && !sources.empty() && sources[0]) xr::SetEyeSize(sources[0]->w, sources[0]->h);
+    // the overlay is laid out at the picture the frame composes (the render scale's, or the upscaler's output), as the
+    // eye pass draws it
+    if (xr::Active() && !shows.empty() && shows[0]) xr::SetEyeSize(shows[0]->w, shows[0]->h);
     BuildUi();
     g_perf.p_ui += PerfLap(perf_t);
     ph_next(2);
@@ -14678,6 +14756,7 @@ void VulkanBackend::Present(const Surface& front) {
     ResetFrame();
     g_perf.p_end += PerfLap(perf_t);
     dlss_src_ = {};  // the pictures they point at are this Present's
+    dlss_src_right_ = {};
     if (diag::Perf()) LogPerf();
     ApplySettings();
     pic_slot_ = Pictures() - 1;  // frame generation by FSR 3 may have changed the count

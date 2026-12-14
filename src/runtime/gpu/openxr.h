@@ -75,6 +75,10 @@ void SetEyeSize(uint32_t width, uint32_t height);
 uint32_t ContentWidth();
 uint32_t ContentHeight();
 
+// how many pixels across an eye's image a flat screen of this width (m), straight ahead at this distance (m), covers
+// where it is nearest the viewer's gaze (the frusta of the frame last located); 0 when not known
+float ScreenPixelsAcross(float width, float distance);
+
 void Stop();
 
 }  // namespace gpu::xr

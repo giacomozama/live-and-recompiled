@@ -608,6 +608,16 @@ bool EyeViews(EyeView* out, uint32_t count) {
     return true;
 }
 
+float ScreenPixelsAcross(float width, float distance) {
+    if (g_view_count < 2 || !g_render_w || width <= 0 || distance <= 0) return 0.0f;
+    // the projection layer is linear in the tangent of the angle: the screen's half width over its distance is the
+    // tangent of its edge, the image's width the span of the two edge tangents of the frustum
+    const XrFovf& f = g_views[0].fov;
+    const float span = std::tan(f.angleRight) - std::tan(f.angleLeft);
+    if (!(span > 0)) return 0.0f;
+    return float(g_render_w) * (width / distance) / span;
+}
+
 bool AcquireImage(uint32_t& index) {
     if (!g_frame_begun || !g_view_count) {
         EndFrameWithNoImage();
@@ -771,6 +781,7 @@ void* SwapchainImage(uint32_t) { return nullptr; }
 void* DepthSwapchainImage(uint32_t) { return nullptr; }
 bool BeginFrame() { return false; }
 bool EyeViews(EyeView*, uint32_t) { return false; }
+float ScreenPixelsAcross(float, float) { return 0.0f; }
 bool AcquireImage(uint32_t&) { return false; }
 uint32_t DepthImageIndex() { return 0; }
 void EndFrame(uint32_t) {}
