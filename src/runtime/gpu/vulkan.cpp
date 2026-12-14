@@ -13181,6 +13181,7 @@ void VulkanBackend::Present(const Surface& front) {
     }
 
     presents_++;
+    app::g_heartbeat.fetch_add(1, std::memory_order_relaxed);
     presents_seen_.store(presents_);
     frame_++;
     shown_base_ += std::max<size_t>(sources.size(), 1);
