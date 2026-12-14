@@ -14,6 +14,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -61,9 +62,11 @@ bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
-float g_tap_x = 0, g_tap_y = 0;
-uint64_t g_tap_ms = 0;
-bool g_tap_set = false;
+// (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
+// asks input, so a lock in Pointer would be taken in the other order)
+std::atomic<float> g_tap_x{0}, g_tap_y{0};
+std::atomic<uint64_t> g_tap_ms{0};
+std::atomic<bool> g_tap_set{false};
 // a pinch on a frontend screen: the fingers' distance when the second landed, and whether it shrank enough (Back, held
 // for kClickMs from g_back_ms)
 float g_pinch_d0 = 0;
@@ -158,11 +161,10 @@ void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 
 bool Pointer(float& x, float& y, bool& down) {
-    std::lock_guard lock(g_lock);
-    if (!g_tap_set) return false;
-    const uint64_t age = SDL_GetTicks() - g_tap_ms;
-    if (age > kHoldMs) return g_tap_set = false;
-    x = g_tap_x, y = g_tap_y;
+    if (!g_tap_set.load()) return false;
+    const uint64_t age = SDL_GetTicks() - g_tap_ms.load();
+    if (age > kHoldMs) return g_tap_set.store(false), false;
+    x = g_tap_x.load(), y = g_tap_y.load();
     down = age < kClickMs;
     return true;
 }
@@ -238,7 +240,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
                 d -= s * step;
             }
         } else if (e.type == SDL_EVENT_FINGER_UP && !f->moved && SDL_GetTicks() - f->down_ms < kTapMs) {
-            g_tap_x = x, g_tap_y = y, g_tap_ms = SDL_GetTicks(), g_tap_set = true;
+            g_tap_x = x, g_tap_y = y, g_tap_ms = SDL_GetTicks(), g_tap_set = true;  // the flag last
         }
     }
     const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
@@ -261,7 +263,7 @@ void Merge(int port, input::Pad& pad) {
         else pad.analog[kB - kA] = 0xFF;
     };
     // a tap over a movie is A, which skips it
-    if (g_tap_set && SDL_GetTicks() - g_tap_ms < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
+    if (g_tap_set && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
