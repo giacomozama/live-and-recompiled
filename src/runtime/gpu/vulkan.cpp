@@ -1114,6 +1114,9 @@ public:
         was_in_ = &was;
         was_paired_ = paired;
     }
+    bool MotionEyes() override;
+    void StashMotion(int eye, uint32_t slot) override;
+    uint32_t PicSlot() override { return pic_slot_; }
     // XBE_INTERP_RECORD: the pictures shown, kept at the console's size w x h, and F4's saving of them
     void RecordPictures(const std::vector<Image*>& sources, const std::vector<std::string>& notes, uint32_t w, uint32_t h);
     void SaveRecorded();
@@ -2487,6 +2490,8 @@ private:
             if (cam < 0 || r < uint32_t(cam) || r >= uint32_t(cam) + 4) return true;
         return false;
     }
+    // VR frame generation: each eye's own depth and vectors for the picture being presented (StashMotion)
+    MotionSlot xr_motion_[2];
     Surface motion_rs_{}, motion_zs_{};
     bool motion_z_ = false;
     // 3D drawn onto the frame after its depth was kept (a character after a 2D draw among the 3D): kept again at the
@@ -9165,6 +9170,22 @@ bool VulkanBackend::MotionInDraw() {
     return vel_ms_ok_;
 }
 
+// VR with frame generation and stereoscopic 3D: the eyes' velocity and depth are kept apart. Not with an upscaler, which
+// reads the slot's own
+bool VulkanBackend::MotionEyes() { return xr::Active() && StereoOn() && fg_on_ && !upscale_ && MotionInDraw(); }
+
+// the eye's picture just drawn has its velocity filled in and is its own: the slot's images change places with the
+// eye's (the next eye's draws write into the images the swap left, not into those the generator reads)
+void VulkanBackend::StashMotion(int eye, uint32_t slot) {
+    if (eye < 0 || eye > 1) return;
+    FlushRun();
+    ResolveVelocity(slot);
+    std::swap(motion_[slot % kMaxGen], xr_motion_[eye]);
+    bound_rt_ = bound_ds_ = nullptr;  // the passes begin again, into the images now the slot's
+    bound_vel_ = nullptr;
+    vel_fresh_ = false;
+}
+
 // The picture's velocity for a draw into rt: the frame's own target, a presented one at the frame's size (what
 // DrawJitter jitters). Made at the picture's first draw and cleared to kNoVelocity, which no pixel's motion is, the
 // same when the frame clears the target again (Clear)
@@ -13113,7 +13134,8 @@ bool VulkanBackend::XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uin
 bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, uint32_t out_slot, uint32_t pic_slot,
                                    float picture_ms) {
     if (eye > 1 || !xr_fg_gen_[eye] || !xr_fg_made_[eye][0]) return false;
-    MotionSlot& m = motion_[pic_slot % kMaxGen];
+    // this eye's own depth and vectors when its pass was drawn this picture (StashMotion), else the slot's
+    MotionSlot& m = xr_motion_[eye].drawn == presents_ + 1 ? xr_motion_[eye] : motion_[pic_slot % kMaxGen];
     // the motion drawn for this picture, not an older one's: a picture without it (the 2D alone, a cut) has no
     // vectors to put its objects where they belong, and the pictures made from them ghost those objects' silhouettes
     if (m.drawn != presents_ + 1 || !m.depth || !m.velocity || m.depth->w != m.velocity->w ||

@@ -109,6 +109,12 @@ public:
     // it was at time before, so its motion is scale = (t - before) / t of that (the own picture: t 1). Told before the
     // picture's draws are finished (slot as Keep and Between number them)
     virtual void MotionScale(uint32_t /*slot*/, float /*scale*/) {}
+    // VR frame generation with stereoscopic 3D: each eye's picture has a velocity and depth of its own, kept by
+    // StashMotion(eye, slot) when the eye's picture is done (the next eye's draws take the same slot). PicSlot: the slot
+    // the last picture drawn again took (the right eye's)
+    virtual bool MotionEyes() { return false; }
+    virtual void StashMotion(int /*eye*/, uint32_t /*slot*/) {}
+    virtual uint32_t PicSlot() { return 0; }
     // the HUD drawn at the output's size: set around Present while the frame's commands can be drawn again (null
     // otherwise). Present, a picture upscaled, calls it for a slot (numbered as Keep and Between do) whose 2D it can
     // take there: the frame's draws from draw from (0 its first) drawn again at that picture's time, the draws before

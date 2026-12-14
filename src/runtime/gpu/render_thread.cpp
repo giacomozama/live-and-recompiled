@@ -885,6 +885,12 @@ private:
                                 inner_->Draw(rs, c.a, c.b, c.c, c.d ? data : nullptr);
                                 break;
                             }
+                            // the other eye's own picture: its motion against the frame before's, as the left eye's draws had
+                            if (in_draw_motion_ && !plain) {
+                                const bool paired = interp::Previous(rs, c.tag, was_, c.c);
+                                if (paired) EyeWas(rs, c, was_, eye);
+                                inner_->DrawWas(paired, was_);
+                            }
                             if (!c.tag.flat) ToEye(rs, eye, eye_undo);
                             if (!plain || eye) inner_->AsDrawn(true);
                             inner_->Draw(rs, c.a, c.b, c.c, c.d ? data : nullptr);
@@ -926,17 +932,20 @@ private:
                             gen_blended_++;
                         }
                         if (!interp::Hidden(how)) {
+                            // its motion against the frame before's, by its tag as the frame's own draw's was (found
+                            // before the eye's shift, which the frame before's constants take too)
+                            bool paired = false;
+                            if (in_draw_motion_) {
+                                paired = interp::Previous(rs, c.tag, was_, c.c);
+                                if (paired) EyeWas(rs, c, was_, eye);
+                            }
                             if (!c.tag.flat) ToEye(rs, eye, eye_undo);
                             inner_->Changed(changed);
                             changed = false;
                             // the frame's own draw but for its constants, unless its vertices were moved
                             inner_->AsDrawn(!moved);
                             auto draw_start = perf ? PerfClock::now() : PerfClock::time_point{};
-                            // its motion against the frame before's, by its tag as the frame's own draw's was
-                            if (in_draw_motion_) {
-                                const bool paired = interp::Previous(rs, c.tag, was_, c.c);
-                                inner_->DrawWas(paired, was_);
-                            }
+                            if (in_draw_motion_) inner_->DrawWas(paired, was_);
                             inner_->Draw(rs, c.a, start, c.c, c.d ? data : nullptr);
                             // and the frame before's indices, when the title left chunks of it out this frame
                             const uint8_t* extra = nullptr;
@@ -1115,6 +1124,36 @@ private:
         if (stereo_.on) stereo::ToEye(s, stereo_, eye, frame_w_, frame_h_, undo);
     }
 
+    // A draw's motion is against the picture before's constants (Before, where they differ from its own), which the
+    // eye's shift (ToEye) must move too, else the shift reads as motion: the picture before's camera row is shifted
+    // as the draw's is. rs holds the draw's own, unshifted; was the picture before's (paired draws only)
+    void EyeWas(State& rs, const Cmd& c, Before& was, int eye) {
+        if (!stereo_.on || c.tag.flat) return;
+        // the picture before's values in place, to be shifted by the same rule
+        interp::Undo put;
+        for (const auto& [r, v] : was.vsc) {
+            put.vsc.emplace_back(r, rs.vsc.v[r]);
+            rs.vsc.v[r] = v;
+        }
+        for (const auto& [i, m] : was.xf) {
+            put.xf.emplace_back(i, rs.transforms[i]);
+            rs.transforms[i] = m;
+        }
+        interp::Undo shifted;
+        interp::g_run_tag = c.tag;
+        ToEye(rs, eye, shifted);
+        for (const auto& [r, v] : shifted.vsc) {
+            const auto at = std::find_if(was.vsc.begin(), was.vsc.end(), [r = r](const auto& e) { return e.first == r; });
+            if (at != was.vsc.end()) at->second = rs.vsc.v[r];  // one the picture before shared stays out: both shift alike
+        }
+        for (const auto& [i, m] : shifted.xf) {
+            const auto at = std::find_if(was.xf.begin(), was.xf.end(), [i = i](const auto& e) { return e.first == i; });
+            if (at != was.xf.end()) at->second = rs.transforms[i];
+        }
+        shifted.Restore(rs);
+        put.Restore(rs);
+    }
+
     // the frame drawn again at t for the right eye, its picture slot's
     void DrawRight(const Batch* last, const Surface& front, float t, uint32_t slot, bool held = false) {
         inner_->Eye(1);
@@ -1176,7 +1215,12 @@ private:
             const uint32_t own_slot = std::max(inner_->Pictures(), 1u) - 1;
             if (in_draw_motion_) inner_->MotionScale(own_slot, 1.0f - before(pictures - 1));
             inner_->Keep(c.s1, own);
+            // stereoscopic 3D with frame generation: each eye's velocity and depth kept apart as its picture is
+            // done, the right eye's drawing again would write over the left's (they take the same slot)
+            const bool eyes = in_draw_motion_ && own && stereo_.on && inner_->MotionEyes();
+            if (eyes) inner_->StashMotion(0, own_slot);
             if (stereo_.on && own) DrawRight(&b, c.s1, 1.0f, own_slot);
+            if (eyes) inner_->StashMotion(1, inner_->PicSlot());  // the slot the right eye's drawing again took
             const uint32_t again = own ? pictures - 1 : pictures;
             for (uint32_t i = 1; i <= again; i++) {
                 float t = times[i - 1];
@@ -1279,6 +1323,7 @@ private:
                 // where the draw was in the frame before, by its tag: its motion is written as it is drawn
                 if (in_draw_motion_) {
                     const bool paired = interp::Previous(state_, c.tag, was_, c.c);
+                    if (paired) EyeWas(state_, c, was_, 0);
                     inner_->DrawWas(paired, was_);
                 }
                 if (!c.tag.flat) ToEye(state_, 0, live_undo_);
