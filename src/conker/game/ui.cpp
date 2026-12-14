@@ -2944,6 +2944,13 @@ void Draw(double fps) {
                 // pick: 0 none, 1 FSR 1.0, 2 FSR 3.1, 3 DLSS, 4 and 5 MetalFX's, 6 Snapdragon's SGSR 1 (FSR 1.0's sharpening over it)
                 int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "sgsr1" && s.fsr ? 6 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
                 bool dlss = pick == 3;
+                // FSR frame generation runs the motion pass, which tests depth a sample at a time: no MSAA with it
+                // (VulkanBackend::WantSamples), SMAA instead of the MSAA chosen
+                const bool fsr_fg = s.frame_generator == "fsr3" && s.frame_generation > 1 && gpu::g_fsr3_fg_state.load() == 1 && !D3d11();
+                if (fsr_fg && s.msaa >= 2) {
+                    s.msaa = 1;
+                    s.smaa = true;
+                }
                 // FSR 3.1 of the Vulkan renderer's runs: its quality and sharpening rows
                 bool fsr3_runs = pick == 2 && fsr3_state != 0 && !D3d11();
                 // MetalFX's temporal scaler chosen (and not failed): it anti-aliases and sets the render size. From the
@@ -3111,7 +3118,9 @@ void Draw(double fps) {
                     int aa = s.smaa ? 1 : s.msaa >= 8 ? 4 : s.msaa >= 4 ? 3 : s.msaa >= 2 ? 2 : 0;
                     const bool metalfx_aa = metalfx_temporal();
                     ImGui::BeginDisabled(dlss || fsr3_runs || metalfx_aa);
-                    if (Segmented("anti_aliasing", &aa, {"off", "SMAA", "MSAA 2x", "MSAA 4x", "MSAA 8x"})) {
+                    // no MSAA with FSR frame generation (fsr_fg): greyed, and SMAA in its place when it comes on
+                    uint32_t aa_off = fsr_fg ? 28u : 0u;
+                    if (Segmented("anti_aliasing", &aa, {"off", "SMAA", "MSAA 2x", "MSAA 4x", "MSAA 8x"}, aa_off)) {
                         s.smaa = aa == 1;
                         s.msaa = aa >= 2 ? kAa[aa] : 1;
                     }
@@ -3119,6 +3128,7 @@ void Draw(double fps) {
                     Hint(fsr3_runs ? "hint_fsr_3_anti_aliases_the_picture"
                          : dlss    ? "hint_dlss_anti_aliases_the_picture"
                          : metalfx_aa ? "hint_metalfx_anti_aliases_the_picture"
+                         : fsr_fg   ? "hint_smooths_jagged_edges_no_msaa"
                                    : "hint_smooths_jagged_edges_smaa_is",
                          true);
                 }
