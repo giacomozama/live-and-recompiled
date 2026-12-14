@@ -13,6 +13,7 @@
 #if defined(__linux__) && defined(XBE_OPENXR)
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -76,8 +77,10 @@ XrSwapchain g_color = XR_NULL_HANDLE;
 XrSwapchain g_depth = XR_NULL_HANDLE;
 std::vector<XrSwapchainImageVulkanKHR> g_color_images, g_depth_images;
 uint32_t g_render_w = 0, g_render_h = 0;  // the projection layer's eye image
-uint32_t g_eye_w = 0, g_eye_h = 0;        // the picture the frame is composed/laid out at
-uint32_t g_content_w = 0, g_content_h = 0;  // the output the render scale is asked for
+// read from the window and game threads (the overlay, the aspect) while the render and presenter threads write them
+std::atomic<uint32_t> g_eye_w{0}, g_eye_h{0};          // the picture the frame is composed/laid out at
+std::atomic<uint32_t> g_content_w{0}, g_content_h{0};  // the output the render scale is asked for
+std::atomic<bool> g_screen{false};                     // the screen's swapchain is made
 int g_color_format = 0, g_depth_format = 0;
 bool g_have_depth = false;
 
@@ -89,7 +92,7 @@ uint32_t g_acquired_color = 0, g_acquired_depth = 0;
 
 bool g_enabled = false;       // --vr, until the runtime says it can't
 bool g_instance_ready = false;
-bool g_active = false;        // a session is there
+std::atomic<bool> g_active{false};  // a session is there
 bool g_running = false;       // the session is running (READY's xrBeginSession)
 bool g_frame_begun = false;
 bool g_image_acquired = false;
@@ -267,7 +270,7 @@ bool MakeSwapchain(XrSwapchain& out, int64_t format, uint32_t w, uint32_t h, XrS
 
 void Enable() { g_enabled = true; }
 bool Wanted() { return g_enabled; }
-bool Active() { return g_active && g_color != XR_NULL_HANDLE; }
+bool Active() { return g_active.load() && g_screen.load(); }
 bool Projection() { return g_have_depth; }
 uint32_t EyeWidth() { return g_eye_w; }
 uint32_t EyeHeight() { return g_eye_h; }
@@ -482,10 +485,10 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
     if (!g_active) return false;
     g_content_w = contentWidth ? contentWidth : 1920;
     g_content_h = contentHeight ? contentHeight : 1080;
-    g_eye_w = g_content_w;
-    g_eye_h = g_content_h;
+    g_eye_w = g_content_w.load();
+    g_eye_h = g_content_h.load();
     uint32_t w = 0, h = 0;
-    if (!RecommendedEyeSize(w, h)) w = g_eye_w, h = g_eye_h;
+    if (!RecommendedEyeSize(w, h)) w = g_eye_w.load(), h = g_eye_h.load();
     g_render_w = std::clamp<uint32_t>(w, 256, 4096);
     g_render_h = std::clamp<uint32_t>(h, 256, 4096);
     int color = 0, depth = 0;
@@ -516,6 +519,7 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
     imageCount = uint32_t(g_color_images.size());
     LOGR("openxr: screen swapchain %ux%u, %u images, color %d, depth %d%s", g_render_w, g_render_h, imageCount,
          g_color_format, g_depth_format, g_have_depth ? "" : " (none)");
+    g_screen = true;
     return true;
 }
 
@@ -543,7 +547,8 @@ bool BeginFrame() {
     }
     XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
     r = g_beginFrame(g_session, &begin);
-    if (r != XR_SUCCESS) {
+    // XR_FRAME_DISCARDED (a success code) still begins this frame
+    if (!XR_SUCCEEDED(r)) {
         LOG_FIRST(8, "openxr: xrBeginFrame failed (%d)", int(r));
         return false;
     }
@@ -559,6 +564,13 @@ bool BeginFrame() {
     if (r != XR_SUCCESS) {
         LOG_FIRST(8, "openxr: xrLocateViews failed (%d)", int(r));
         g_view_count = 0;
+    } else if (!(state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+        g_view_count = 0;  // no pose yet: a black frame, not a screen drawn from a zeroed pose
+    } else {
+        for (uint32_t i = 0; i < g_view_count && i < 2; i++) {
+            const XrFovf& f = g_views[i].fov;
+            if (!(f.angleRight > f.angleLeft && f.angleUp > f.angleDown)) g_view_count = 0;
+        }
     }
     static bool logged_period = false;
     if (!logged_period && g_frame.predictedDisplayPeriod > 0) {
@@ -602,10 +614,11 @@ bool AcquireImage(uint32_t& index) {
     wait.timeout = XR_INFINITE_DURATION;
     uint32_t color = 0;
     XrResult r = g_acquireSwapchainImage(g_color, &acquire, &color);
-    if (r == XR_SUCCESS) r = g_waitSwapchainImage(g_color, &wait);
+    const bool taken = r == XR_SUCCESS;  // image 0 is an image too: whether it was taken, not its index
+    if (taken) r = g_waitSwapchainImage(g_color, &wait);
     if (r != XR_SUCCESS) {
         LOG_FIRST(8, "openxr: the screen image failed (%d)", int(r));
-        if (color) {
+        if (taken) {
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             g_releaseSwapchainImage(g_color, &release);
         }
@@ -616,11 +629,13 @@ bool AcquireImage(uint32_t& index) {
     if (g_have_depth) {
         uint32_t depth = 0;
         r = g_acquireSwapchainImage(g_depth, &acquire, &depth);
-        if (r == XR_SUCCESS) r = g_waitSwapchainImage(g_depth, &wait);
+        const bool depth_taken = r == XR_SUCCESS;
+        if (depth_taken) r = g_waitSwapchainImage(g_depth, &wait);
         if (r != XR_SUCCESS) {
             LOG_FIRST(8, "openxr: the depth image failed (%d)", int(r));
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             g_releaseSwapchainImage(g_color, &release);
+            if (depth_taken) g_releaseSwapchainImage(g_depth, &release);
             EndFrameWithNoImage();
             return false;
         }
@@ -707,7 +722,9 @@ void Stop() {
     g_session = XR_NULL_HANDLE;
     if (g_instance != XR_NULL_HANDLE && g_destroyInstance) g_destroyInstance(g_instance);
     g_instance = XR_NULL_HANDLE;
-    g_active = g_running = g_instance_ready = false;
+    g_screen = false;
+    g_active = false;
+    g_running = g_instance_ready = false;
     g_enabled = false;
     g_view_count = 0;
     g_render_w = g_render_h = g_eye_w = g_eye_h = g_content_w = g_content_h = 0;

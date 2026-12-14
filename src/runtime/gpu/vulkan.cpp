@@ -1570,6 +1570,16 @@ private:
     // queue_
     VkQueue present_queue_ = VK_NULL_HANDLE;
     bool present_apart_ = false;
+    // VR: a queue of the drawing family for the runtime and the presenter thread alone (SteamVR submits to the session's
+    // queue from inside xrWaitFrame and the like), so that the game's submissions never wait on a frame call. Null
+    // where the family has no queue to spare: the one queue is then shared, queue_lock_ serializing the two
+    VkQueue xr_queue_ = VK_NULL_HANDLE;
+    int xr_queue_index_ = -1;
+    std::unique_lock<std::mutex> XrQueueGuard() {
+        std::unique_lock<std::mutex> lock(queue_lock_, std::defer_lock);
+        if (!xr_queue_) lock.lock();
+        return lock;
+    }
     VmaAllocator vma_ = nullptr;
     // device features past the required ones
     bool aniso_ = false;
@@ -2259,6 +2269,11 @@ private:
     void ShowProjection(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask);
     // a side by side picture on the screen (FSR 3's frame generation makes the one between), an eye's half each
     void ShowProjectionSbs(Image& sbs, uint32_t bi);
+    // an XR image as the runtime wants it back after xrReleaseSwapchainImage: the attachment layout it was drawn in
+    void ReleaseLayout(Image& im) {
+        EndRendering();
+        Transition(im, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
     void DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0 = 0.0f,
                     float u1 = 1.0f);
     // FSR 3's picture between the game's frames, made from the two eyes side by side (one history, no eye mixing)
@@ -2703,7 +2718,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     pack::Start();
     stereo::g_supported = true;
     // VR theater mode: the session on the device and queue just made; its swapchain is the screen below
-    if (xr::Wanted() && !xr::StartSession(inst_, phys_, dev_, qfam_, 0)) {
+    if (xr::Wanted() && !xr::StartSession(inst_, phys_, dev_, qfam_, uint32_t(std::max(xr_queue_index_, 0)))) {
         LOGE("vulkan: no OpenXR session, drawing to the window");
     }
     if (!CreateSwapChain() || !CreateLayout() || !CreateFrames()) return false;
@@ -3118,7 +3133,8 @@ bool VulkanBackend::CreateDevice() {
     // the lightmap smoother's queue (LightmapSmoother), at the lowest priority: a family that computes and doesn't
     // draw (the GPU's async compute) else a second queue of the drawing one, else another family that computes, else
     // none and baked shadows aren't smoothed
-    const float priorities[2] = {1, 0};
+    const float priorities[3] = {1, 0, 1};
+    const float xr_priorities[3] = {1, 1, 1};
     VkDeviceQueueCreateInfo qis[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
     VkDeviceQueueCreateInfo& qi = qis[0];
     qi.queueFamilyIndex = qfam_;
@@ -3171,6 +3187,12 @@ bool VulkanBackend::CreateDevice() {
             qi.queueCount = 2;
             qi.pQueuePriorities = both;
             present_apart_ = true;
+        }
+        // VR theater mode: a queue of the drawing family for the runtime's session and the presenter thread, after the
+        // others, at the drawing queue's priority (the smoother's is the family's second, at the lowest)
+        if (xr::Wanted() && qfam_ < qn && qs[qfam_].queueCount > qi.queueCount) {
+            xr_queue_index_ = int(qi.queueCount++);
+            qi.pQueuePriorities = lms_.family == int(qfam_) ? priorities : xr_priorities;
         }
     }
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border_have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
@@ -3337,6 +3359,7 @@ bool VulkanBackend::CreateDevice() {
     present_queue_ = queue_;
     if (present_apart_) vkGetDeviceQueue(dev_, qfam_, 1, &present_queue_);
     LOGR("vulkan: presents on %s", present_apart_ ? "a queue of their own" : "the drawing queue");
+    if (xr_queue_index_ >= 0) vkGetDeviceQueue(dev_, qfam_, uint32_t(xr_queue_index_), &xr_queue_);
     if (lms_.family >= 0) vkGetDeviceQueue(dev_, uint32_t(lms_.family), lms_.index, &lms_.queue);
     if (custom_border_) {
         VkPhysicalDeviceCustomBorderColorPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
@@ -4169,7 +4192,8 @@ uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkS
     VkResult r = VK_SUCCESS;
     {
         std::lock_guard lock(queue_lock_);  // the presenter thread's submissions too
-        r = vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE);
+        // VR without its presenter thread: the frame's own submissions go where the runtime reads the image from
+        r = vkQueueSubmit(xr_queue_ && xr::Active() && !xr_presenter_.started ? xr_queue_ : queue_, 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS) {
         static std::atomic<int> said{0};
@@ -12475,7 +12499,7 @@ void VulkanBackend::ShowProjection(Image* left, Image* right, uint32_t bi, bool 
         if (bi >= xr_color_[eye].size()) continue;
         Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
         DrawScreen(*xr_color_[eye][bi], depth, eye_pics_[eye && right ? 1 : 0].get(), views[eye]);
-        Transition(*xr_color_[eye][bi], kRead);
+        ReleaseLayout(*xr_color_[eye][bi]);
     }
 }
 
@@ -12488,7 +12512,7 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
         if (bi >= xr_color_[eye].size()) continue;
         Image* depth = di < xr_depth_[eye].size() ? xr_depth_[eye][di].get() : nullptr;
         DrawScreen(*xr_color_[eye][bi], depth, &sbs, views[eye], eye ? 0.5f : 0.0f, eye ? 1.0f : 0.5f);
-        Transition(*xr_color_[eye][bi], kRead);
+        ReleaseLayout(*xr_color_[eye][bi]);
     }
 }
 
@@ -12574,21 +12598,21 @@ void VulkanBackend::XrPresent(XrJob& job) {
     // thread at a time. Without that the driver crashed under the two at once
     bool began = false;
     {
-        std::lock_guard lock(queue_lock_);
+        auto lock = XrQueueGuard();
         began = xr::BeginFrame();
     }
     if (!began) return;
     const auto after_wait = now();
     bool acquired = false;
     {
-        std::lock_guard lock(queue_lock_);
+        auto lock = XrQueueGuard();
         acquired = xr::AcquireImage(bi);
     }
     if (!acquired) return;  // the frame ended with no image (shouldRender false, or none made free)
     const auto after_acquire = now();
     xr::EyeView views[2];
     if (!xr::EyeViews(views, 2)) {
-        std::lock_guard lock(queue_lock_);
+        auto lock = XrQueueGuard();
         xr::EndFrame(bi);
         return;
     }
@@ -12605,7 +12629,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
         LOGE("openxr: the VR picture's commands could not begin; the image as it came is shown");
-        std::lock_guard lock(queue_lock_);
+        auto lock = XrQueueGuard();
         xr::EndFrame(bi);
         return;
     }
@@ -12632,8 +12656,8 @@ void VulkanBackend::XrPresent(XrJob& job) {
     si.pCommandBuffers = &cmd;
     VkResult submit_result = VK_SUCCESS;
     {
-        std::lock_guard lock(queue_lock_);
-        submit_result = vkQueueSubmit(queue_, 1, &si, xr_presenter_.fence);
+        auto lock = XrQueueGuard();
+        submit_result = vkQueueSubmit(xr_queue_ ? xr_queue_ : queue_, 1, &si, xr_presenter_.fence);
     }
     const bool submitted = submit_result == VK_SUCCESS;
     if (!submitted) {
@@ -12651,7 +12675,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     // compositor has to distort and encode it in, and at 120 Hz that is 8.3 ms (the image is sampled at its display
     // time, ms later, as the frame's own did before the presenter)
     {
-        std::lock_guard lock(queue_lock_);
+        auto lock = XrQueueGuard();
         xr::EndFrame(bi);
     }
     const auto after_end = now();
@@ -12908,7 +12932,8 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
     vkCmdDraw(cmd, 6, 1, 0, 0);
     vkCmdEndRendering(cmd);
-    to_layout(color, kRead);
+    // the layout the runtime takes the image back in (OpenXR's Vulkan binding): not one a shader reads it in
+    to_layout(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
 // the presenter thread, its command pool, fence, constants and pipelines; nothing of the frame thread's is shared but

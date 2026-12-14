@@ -49,9 +49,10 @@ Cameras FromSettings(float nearest, float automatic) {
     if (!c.on) return c;
     c.shift = Shift();
     // on the VR theater's screen the same share of the width is a different distance across: 8 % of 3.2 m is 26 cm,
-    // four times what the eyes can take without turning outwards, and everything behind the convergence plane would
-    // come out as two pictures. The share is held to a little under the eyes' own separation on that screen
-    if (gpu::xr::Active()) c.shift = std::min(c.shift, 0.8f * kEyeSeparation / kTheaterWidth);
+    // four times what the eyes can take without turning outwards. The slider is scaled to that screen instead of
+    // capped (a cap left it dead past a third of its range): 100 % puts what is infinitely far 3 eye separations
+    // apart, the default (35 %) a little over one, where the eyes are just parallel
+    if (gpu::xr::Active()) c.shift = 3.0f * kEyeSeparation / kTheaterWidth * float(set.stereo_depth) / 100.0f;
     c.converge = float(std::max(set.stereo_convergence, 1u));
     // what comes nearest the camera stays within a quarter of the depth behind the screen in front of it:
     // shift * (converge / nearest - 1) is how far it comes out
