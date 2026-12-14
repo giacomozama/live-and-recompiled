@@ -1539,6 +1539,16 @@ int Hit(const List& l, float x, float y) {
            NowUs() - g_pause_us.load(std::memory_order_relaxed) <= kShownUs;
 }), true);
 
+// the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit
+[[maybe_unused]] const bool g_touch_back_query = (touch::SetBackQuery([] {
+    constexpr uint32_t kZoom = 0x776220, kZoomIn = 0x648D10, kFrontendUi = 0x85E550;
+    constexpr int kFrontend = 29;
+    if (warp::CurrentLevel() != kFrontend || !R32(kFrontendUi)) return false;
+    if (kernel::G<float>(kZoom) >= kernel::G<float>(kZoomIn)) return false;
+    std::lock_guard lock(g_list_lock);
+    return NowUs() - g_shown.shown_us > kShownUs;
+}), true);
+
 void menus::Wheel(int turn, int swipe) {
     if (!ui::Open()) g_swipe.store(swipe), g_wheel.fetch_add(turn);  // the settings menu keeps its own wheel turns
 }

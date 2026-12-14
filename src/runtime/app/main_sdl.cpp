@@ -328,7 +328,7 @@ bool Handle(const SDL_Event& e) {
     // the on-screen controller's fingers, and its menu button
     int touch_wheel = 0;
     bool touch_horizontal = false;
-    if (touch::Handle(&e, touch_wheel, touch_horizontal)) Send(kMsgKeyDown, 0x1B);
+    if (touch::Handle(&e, touch_wheel, touch_horizontal)) Send(kMsgKeyDown, 0x70);  // the Options pill: F1
     // a drag on a frontend screen turns the wheel
     if (touch_wheel)  // lp 1 a drag up or down, 2 across
         Send(kMsgMouseWheel, uintptr_t(uint16_t(int16_t(std::clamp(touch_wheel, -32768, 32767)))) << 16, touch_horizontal ? 2 : 1);

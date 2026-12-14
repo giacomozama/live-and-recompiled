@@ -41,6 +41,7 @@ struct Button {
     int control;
     const char* label;
     float x, y, r;  // centre and radius, in the layout's units
+    float hw = 0;   // a pill: half its width, r its half height; 0 a circle
 };
 
 struct Finger {
@@ -57,6 +58,7 @@ Finger g_fingers[10];
 float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
+bool (*g_back_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 float g_tap_x = 0, g_tap_y = 0;
 uint64_t g_tap_ms = 0;
@@ -82,7 +84,9 @@ float Unit(float w, float h) { return std::min(w, h) / 10; }
 std::vector<Button> Layout(float w, float h) {
     float u = Unit(w, h);
     // a frontend screen keeps Back (B) and Menu
-    if (MenuScreen()) return {{kB, "Back", w / 2 - 1.5f * u, 0.7f * u, 0.45f * u}, {kMenu, "Menu", w / 2, 0.7f * u, 0.45f * u}};
+    // the Options pill; a frontend screen keeps it and a Back arrow in the top left corner
+    const Button options = {kMenu, "Options", w / 2, 0.7f * u, 0.45f * u, 1.25f * u};
+    if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
     float dx = 1.9f * u, dy = h * 0.40f;          // the d-pad's
     return {
@@ -100,7 +104,7 @@ std::vector<Button> Layout(float w, float h) {
         {kRight, "", dx + 0.75f * u, dy, 0.42f * u},
         {kBack, "Back", w / 2 - 1.5f * u, 0.7f * u, 0.45f * u},
         {kStart, "Start", w / 2 + 1.5f * u, 0.7f * u, 0.45f * u},
-        {kMenu, "Menu", w / 2, 0.7f * u, 0.45f * u},
+        options,
     };
 }
 
@@ -151,6 +155,7 @@ void Init() {
 }
 
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
+void SetBackQuery(bool (*query)()) { g_back_query = query; }
 
 bool Pointer(float& x, float& y, bool& down) {
     std::lock_guard lock(g_lock);
@@ -192,7 +197,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         for (const Button& b : Layout(g_w, g_h)) {
             // a little past the drawn circle: thumbs land wide
             float r = b.r * 1.25f;
-            if ((x - b.x) * (x - b.x) + (y - b.y) * (y - b.y) <= r * r) f->control = b.control;
+            const float dx = std::max(std::fabs(x - b.x) - std::max(b.hw - b.r, 0.0f), 0.0f);
+            if (dx * dx + (y - b.y) * (y - b.y) <= r * r) f->control = b.control;
         }
         if (const Finger *a, *b; f->control == kSwipe && Pair(a, b)) {
             // the second finger: a pinch, not a drag or a tap
@@ -249,11 +255,18 @@ void Merge(int port, input::Pad& pad) {
     std::lock_guard lock(g_lock);
     if (!g_shown && !Shown()) return;
     pad.connected = true;
-    if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) pad.analog[kB - kA] = 0xFF;  // a pinch's Back
+    // Back (the arrow or a pinch): B, or the pad's Back where it asks to quit
+    auto back = [&] {
+        if (g_back_query && g_back_query()) pad.buttons |= 1 << kBack;
+        else pad.analog[kB - kA] = 0xFF;
+    };
+    if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
         if (f.control < 8) {
             pad.buttons |= uint16_t(1 << f.control);
+        } else if (f.control == kB && MenuScreen()) {
+            back();
         } else if (f.control < kMenu) {
             pad.analog[f.control - kA] = 0xFF;
         } else if (f.control == kLeftStick || f.control == kRightStick) {
@@ -279,12 +292,34 @@ void Draw() {
     };
     for (const Button& b : Layout(size.x, size.y)) {
         ImVec2 c(b.x, b.y);
-        dl->AddCircleFilled(c, b.r, held(b.control) ? kPressed : kFill);
-        dl->AddCircle(c, b.r, kLine, 0, 2);
-        if (b.control == kMenu) {
-            for (int i = -1; i <= 1; i++)
-                dl->AddLine(ImVec2(c.x - b.r * 0.45f, c.y + i * b.r * 0.32f), ImVec2(c.x + b.r * 0.45f, c.y + i * b.r * 0.32f),
-                            kText, 2);
+        const ImU32 fill = held(b.control) ? kPressed : kFill;
+        if (b.hw > 0) {
+            dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, b.r);
+            dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, b.r, ImDrawFlags_RoundCornersAll, 2.0f);
+        } else {
+            dl->AddCircleFilled(c, b.r, fill);
+            dl->AddCircle(c, b.r, kLine, 0, 2);
+        }
+        if (b.control == kMenu) {  // a gear and the word
+            const float fs = b.r * 1.0f, g = b.r * 0.55f;
+            ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
+            const float total = g * 2 + b.r * 0.4f + ts.x, left = c.x - total / 2;
+            const ImVec2 gc(left + g, c.y);
+            for (int i = 0; i < 8; i++) {  // the teeth
+                const float a = float(i) * 3.14159265f / 4;
+                dl->AddLine(ImVec2(gc.x + std::cos(a) * g * 0.7f, gc.y + std::sin(a) * g * 0.7f),
+                            ImVec2(gc.x + std::cos(a) * g, gc.y + std::sin(a) * g), kText, g * 0.5f);
+            }
+            dl->AddCircle(gc, g * 0.72f, kText, 0, g * 0.28f);
+            dl->AddCircle(gc, g * 0.28f, kText, 0, g * 0.2f);
+            dl->AddText(ImGui::GetFont(), fs, ImVec2(left + g * 2 + b.r * 0.4f, c.y - ts.y / 2), kText, b.label);
+            continue;
+        }
+        if (b.control == kB && !*b.label) {  // the back arrow
+            const float a = b.r * 0.5f;
+            dl->AddLine(ImVec2(c.x + a, c.y), ImVec2(c.x - a, c.y), kText, 3);
+            dl->AddLine(ImVec2(c.x - a * 0.05f, c.y - a * 0.95f), ImVec2(c.x - a, c.y), kText, 3);
+            dl->AddLine(ImVec2(c.x - a * 0.05f, c.y + a * 0.95f), ImVec2(c.x - a, c.y), kText, 3);
             continue;
         }
         if (!*b.label) continue;
@@ -321,6 +356,7 @@ void Init() {}
 bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horizontal = false; }
 void SetMenuQuery(bool (*)()) {}
 bool Pointer(float&, float&, bool&) { return false; }
+void SetBackQuery(bool (*)()) {}
 void Draw() {}
 void Merge(int, input::Pad&) {}
 

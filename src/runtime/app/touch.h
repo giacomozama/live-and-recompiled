@@ -14,6 +14,8 @@ void Init();  // window thread, after input::Init
 bool Handle(const void* sdl_event, int& wheel, bool& horizontal);
 // the game's: true while a frontend screen shows. Any thread
 void SetMenuQuery(bool (*query)());
+// the game's: true while Back asks to quit (the frontend's row of pictures) rather than going back a page. Any thread
+void SetBackQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
