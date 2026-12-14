@@ -1538,6 +1538,9 @@ int Hit(const List& l, float x, float y) {
     constexpr uint32_t kFrontendState = 0x776574;
     constexpr uint8_t kAttract = 0x10;
     if (loading::Active()) return 2;
+    if (!g_booted) return 1;
+    // a cutscene: no controller drawn, a finger held is a button held (the hold to skip)
+    if (mem::Base()[0x76EC82] == 1 || mem::Base()[0x76F0E0] == 1) return 3;
     return !g_booted || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract) ? 1 : 0;
 }), true);
 

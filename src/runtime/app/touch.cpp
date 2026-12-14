@@ -80,6 +80,9 @@ uint64_t g_tap_up_ms = 0;  // when an aim thumb last lifted from a tap, for a do
 constexpr uint64_t kDoubleMs = 300;
 uint64_t g_fire_ms = 0;  // when a fire finger last landed: RT stays down for a tap's moment
 bool g_back_set = false;
+// LT toggled by a pinch in play (spread: on, closed: off), and the fingers' distance when the second landed
+bool g_zoom = false, g_zoom_done = true;
+float g_zoom_d0 = 0;
 constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700;
 
 constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 255, 255, 110),
@@ -87,7 +90,9 @@ constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 25
 
 // over a movie or a load: nothing drawn, taps only
 int CoverKind() { return g_cover_query ? g_cover_query() : 0; }
-bool Covered() { return CoverKind() != 0; }
+bool Covered() { return CoverKind() == 1 || CoverKind() == 2; }
+// a cutscene: nothing drawn, and any finger held is a button held, which skips it
+bool Cutscene() { return CoverKind() == 3; }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
@@ -101,7 +106,7 @@ std::vector<Button> Layout(float w, float h) {
     // a frontend screen keeps Back (B) and Menu
     // the Options pill; a frontend screen keeps it and a Back arrow in the top left corner
     const Button options = {kMenu, "Options", w / 2, 0.7f * u, 0.45f * u, 1.25f * u};
-    if (Covered()) return {};
+    if (Covered() || Cutscene()) return {};
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
     std::vector<Button> buttons = {
@@ -109,9 +114,8 @@ std::vector<Button> Layout(float w, float h) {
         {kB, "B", cx + 1.0f * u, cy, 0.62f * u},
         {kX, "X", cx - 1.0f * u, cy, 0.62f * u},
         {kY, "Y", cx, cy - 1.0f * u, 0.62f * u},
-        {kLt, "LT", 1.3f * u, 1.3f * u, 0.75f * u},
         {kRt, "RT", w - 1.3f * u, 1.3f * u, 0.75f * u},
-        {kStart, "Pause", w / 2, 0.7f * u, 0.45f * u, 1.25f * u},
+        {kStart, "Pause", 2.0f * u, 0.9f * u, 0.45f * u, 1.25f * u},
     };
     if (g_match_query && g_match_query()) {  // Black and White are a match's
         buttons.push_back({kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u});
@@ -140,6 +144,25 @@ bool Pair(const Finger*& a, const Finger*& b) {
 }
 
 float Apart(const Finger& a, const Finger& b) { return std::hypot(a.x - b.x, a.y - b.y); }
+
+bool PlayFinger(const Finger& f) { return f.control == kLeftStick || f.control == kRightStick || f.control == kFire; }
+
+// the two fingers in play, null when there are not two
+bool PlayPair(const Finger*& a, const Finger*& b) {
+    a = b = nullptr;
+    for (const Finger& f : g_fingers) {
+        if (!PlayFinger(f)) continue;
+        if (!a) a = &f;
+        else if (!b) b = &f;
+        else return false;
+    }
+    return b != nullptr;
+}
+
+// the zoom is play's: a menu, a cutscene, a load, the settings menu or no touch controller drop it
+void DropZoom() {
+    if (!g_shown || MenuScreen() || Cutscene()) g_zoom = false;
+}
 
 Finger* Find(SDL_FingerID id) {
     for (Finger& f : g_fingers)
@@ -206,6 +229,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     g_shown = Shown();
     float x = e.tfinger.x * g_w, y = e.tfinger.y * g_h;
     if (e.type == SDL_EVENT_FINGER_DOWN) input::Used(0, input::Source::Controller);
+    DropZoom();
     if (!g_shown) {
         for (Finger& f : g_fingers) f.control = -1;
         return false;
@@ -237,12 +261,19 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             if (f->control == kRightStick && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
             g_tap_up_ms = 0;
         }
+        if (const Finger *a, *b; PlayFinger(*f) && PlayPair(a, b)) g_zoom_d0 = Apart(*a, *b), g_zoom_done = false;
         return f->control == kMenu;
     }
     Finger* f = Find(e.tfinger.fingerID);
     if (!f) return false;
     f->x = x;
     f->y = y;
+    // a pinch in play: spreading holds LT (zoom in) and must start with the fingers close together, closing lets it go
+    if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && PlayFinger(*f) && PlayPair(a, b)) {
+        const float u = Unit(g_w, g_h), d = Apart(*a, *b);
+        if (g_zoom_d0 < 2.5f * u && d > g_zoom_d0 + 1.5f * u) g_zoom = true, g_zoom_done = true;
+        else if (g_zoom_d0 > 3.0f * u && d < g_zoom_d0 * 0.75f) g_zoom = false, g_zoom_done = true;
+    }
     if (const Finger *a, *b; f->control == kSwipe && Pair(a, b)) {
         // closing in by a quarter, from a hand's width or so apart: Back
         if (!g_pinch_done && e.type == SDL_EVENT_FINGER_MOTION && g_pinch_d0 > 1.5f * Unit(g_w, g_h) &&
@@ -292,8 +323,11 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
 void Merge(int port, input::Pad& pad) {
     if (port != 0) return;
     std::lock_guard lock(g_lock);
+    if (!Shown()) g_zoom = false;
     if (!g_shown && !Shown()) return;
+    DropZoom();
     pad.connected = true;
+    if (g_zoom) pad.analog[kLt - kA] = 0xFF;
     // Back (the arrow or a pinch): B, or the pad's Back where it asks to quit
     auto back = [&] {
         if (g_back_query && g_back_query()) pad.buttons |= 1 << kBack;
@@ -303,6 +337,11 @@ void Merge(int port, input::Pad& pad) {
     if (g_tap_set && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
     if (g_fire_ms && SDL_GetTicks() - g_fire_ms < kClickMs) pad.analog[kRt - kA] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
+    if (Cutscene()) {
+        for (const Finger& f : g_fingers)
+            if (f.control != -1) pad.analog[0] = 0xFF;
+        return;
+    }
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
         if (f.control < 8) {
