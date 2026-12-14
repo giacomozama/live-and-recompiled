@@ -141,9 +141,13 @@ Finger* Find(SDL_FingerID id) {
     return nullptr;
 }
 
-// a stick's deflection, -1 to 1 each way, y up; the full throw is a unit and a third from where the thumb landed
+// how far a thumb goes from where it landed for the full throw: the camera's stick is short, the game turns the
+// camera slowly until a stick is nearly full
+float Range(int control, float u) { return u * (control == kRightStick ? 0.6f : 1.33f); }
+
+// a stick's deflection, -1 to 1 each way, y up
 void Deflection(const Finger& f, float& x, float& y) {
-    float range = Unit(g_w, g_h) * 1.33f;
+    float range = Range(f.control, Unit(g_w, g_h));
     x = (f.x - f.x0) / range;
     y = (f.y0 - f.y) / range;
     float len = std::sqrt(x * x + y * y);
@@ -163,6 +167,12 @@ void Init() {
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
+
+bool Active(int port) {
+    if (port != 0) return false;
+    std::lock_guard lock(g_lock);
+    return g_shown || Shown();
+}
 void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 
 bool Pointer(float& x, float& y, bool& down) {
@@ -343,7 +353,7 @@ void Draw() {
         left |= f.control == kLeftStick;
         float x, y;
         Deflection(f, x, y);
-        float range = u * 1.33f;
+        float range = Range(f.control, u);
         dl->AddCircleFilled(ImVec2(f.x0, f.y0), range, kFill);
         dl->AddCircle(ImVec2(f.x0, f.y0), range, kLine, 0, 2);
         dl->AddCircleFilled(ImVec2(f.x0 + x * range, f.y0 - y * range), u * 0.55f, kPressed);
@@ -367,6 +377,8 @@ void SetMenuQuery(bool (*)()) {}
 bool Pointer(float&, float&, bool&) { return false; }
 void SetBackQuery(bool (*)()) {}
 void SetCoverQuery(int (*)()) {}
+void SetMatchQuery(bool (*)()) {}
+bool Active(int) { return false; }
 void Draw() {}
 void Merge(int, input::Pad&) {}
 

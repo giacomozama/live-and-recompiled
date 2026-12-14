@@ -24,6 +24,8 @@ void SetMatchQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
+// any thread: true while the on-screen controller drives the port
+bool Active(int port);
 // render thread, inside the overlay's ImGui frame
 void Draw();
 // any thread: the controller's report into the first player's, when it is shown

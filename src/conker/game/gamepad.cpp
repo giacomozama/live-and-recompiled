@@ -11,6 +11,7 @@
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 
+#include "app/touch.h"
 #include "common/gamepad.h"
 #include "common/keyboard.h"
 #include "common/menus.h"
@@ -119,7 +120,10 @@ void gamepad::Sticks(int port, input::Pad& pad, bool southpaw) {
     const float move_power = Power(g_move_stick_percent[port]);
     const Shape move = {DeadZone(g_move_stick_dead_zone[port]), move_power, move_power, true};
     // the camera's stick keeps the game's curve (its speed is Turn's), its own dead zone
-    const Shape look = {DeadZone(g_look_stick_dead_zone[port]), 1.0f, 1.0f, false};
+    // the touch controller's camera finger (touch.cpp: its speed is the tilt) turns the camera at any movement at all,
+    // so no dead zone eats a slow drag
+    const bool thumb = !southpaw && touch::Active(port);
+    const Shape look = {thumb ? 0.0f : DeadZone(g_look_stick_dead_zone[port]), 1.0f, 1.0f, false};
     Bend(pad.lx, pad.ly, southpaw ? look : move);
     Bend(pad.rx, pad.ry, southpaw ? move : look);
 }
@@ -137,7 +141,11 @@ void gamepad::Turn(uint32_t actions, uint32_t turn, float pitch_was) {
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     if (port >= uint32_t(input::kPorts)) return;
-    const float kx = float(std::clamp(g_look_stick_x_percent[port], kStickMin, kLookXMax)) / 100.0f;
+    // the short throw of the touch controller's camera finger reaches the game's fast turn at once: its sideways turn
+    // is slowed to this share of what the setting says
+    constexpr float kTouchSideways = 0.5f;
+    const float kx = float(std::clamp(g_look_stick_x_percent[port], kStickMin, kLookXMax)) / 100.0f *
+                     (touch::Active(int(port)) ? kTouchSideways : 1.0f);
     const float ky = float(std::clamp(g_look_stick_y_percent[port], kStickMin, kLookYMax)) / 100.0f;
     if (kx == 1.0f && ky == 1.0f) return;
     auto readable = [](uint32_t va, uint32_t size) {
