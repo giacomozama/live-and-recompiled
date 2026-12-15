@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -55,6 +56,7 @@ extern char** environ;
 #include "apkbuilder.h"
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
+#include "setup/mspack/mspack.h"
 #include "setup/store.h"
 
 namespace fs = std::filesystem;
@@ -99,7 +101,7 @@ void Say(const char* fmt, ...) {
 struct Kit {
     std::string title, xbe, sha1;
     std::vector<std::string> also_sha1;  // releases with the same code and another header
-    fs::path config, xdk, recomp, cxx, sysroot, base_apk;
+    fs::path config, xdk, recomp, cxx, sysroot, base_apk, trebuc;
     int api = 0;
     std::vector<fs::path> include;
     std::vector<std::string> driver;  // the compiler's own first arguments (zig's "c++"), before every command
@@ -295,6 +297,7 @@ bool LoadKit(const fs::path& kit_dir, Kit& k, std::string& error) {
     k.sysroot = kit_dir / o["sysroot"].value_or(std::string("sysroot"));
     k.api = o["api"].value_or(0);
     k.base_apk = kit_dir / "apk" / "base.apk";
+    k.trebuc = kit_dir / "trebuc";
     k.driver = Strings(o["driver"], kit_dir);
     k.cxxflags = Strings(o["cxxflags"], kit_dir);
     k.ldflags = Strings(o["ldflags"], kit_dir);
@@ -542,6 +545,57 @@ void ShowLog(const fs::path& log, size_t max_lines = 30) {
 }
 
 // runs one command to the end
+// The game's text font, Trebuchet MS Bold, for the APK's assets. Windows has it: the system's copy. Elsewhere it is
+// taken out of the kit's trebuc32.exe (Microsoft's installer of it, a CAB, which the builder carries whole) as Setup
+// does on Linux, with THIRD_PARTY.txt, its licence, beside it. Never one without the other; none when the kit has no
+// installer or it cannot be read, and the game uses its own font
+bool SameName(const char* a, const char* b) {
+    for (; *a && *b; a++, b++)
+        if (std::tolower(static_cast<unsigned char>(*a)) != *b) return false;
+    return !*a && !*b;
+}
+
+std::vector<apk::Extra> TextFont(const fs::path& dir, const fs::path& work) {
+    std::error_code ec;
+#ifdef _WIN32
+    const char* windir = std::getenv("WINDIR");
+    std::ifstream in(fs::path(windir && *windir ? windir : "C:\\Windows") / "Fonts" / "trebucbd.ttf", std::ios::binary);
+    std::vector<uint8_t> ttf((std::istreambuf_iterator<char>(in)), {});
+    if (ttf.empty()) {
+        Say("  (this PC has no Trebuchet MS font; the game uses its own)\n");
+        return {};
+    }
+    return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}};
+#else
+    if (!fs::exists(dir / "trebuc32.exe", ec)) return {};
+    auto read = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), {});
+    };
+    fs::create_directories(work, ec);
+    // libmspack keeps the names' pointers while the cabinet is open
+    const std::string exe = (dir / "trebuc32.exe").string(), font = (work / "Trebucbd.ttf").string();
+    bool ok = false;
+    if (mscab_decompressor* cab = mspack_create_cab_decompressor(nullptr)) {
+        if (mscabd_cabinet* found = cab->search(cab, exe.c_str())) {
+            for (mscabd_file* f = found->files; f && !ok; f = f->next)
+                if (SameName(f->filename, "trebucbd.ttf"))
+                    ok = cab->extract(cab, f, font.c_str()) == MSPACK_ERR_OK;
+            cab->close(cab, found);
+        }
+        mspack_destroy_cab_decompressor(cab);
+    }
+    std::vector<uint8_t> ttf = ok ? read(font) : std::vector<uint8_t>(), licence = read(dir / "THIRD_PARTY.txt");
+    fs::remove(font, ec);
+    if (ttf.empty() || licence.empty()) {
+        Say("  (could not take the Trebuchet MS font out of its installer; the game uses its own)\n");
+        return {};
+    }
+    Say("  The Trebuchet MS font goes in under Microsoft's licence (assets/fonts/THIRD_PARTY.txt in the APK)\n");
+    return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}, {"assets/fonts/THIRD_PARTY.txt", std::move(licence)}};
+#endif
+}
+
 bool Run(const char* what, const fs::path& exe, const std::vector<std::string>& args, const fs::path& log) {
     Child c;
     if (!Spawn(exe, args, log, c)) {
@@ -1032,11 +1086,12 @@ bool Build(const Options& opt) {
 
     // 5. the APK, signed with the player's key
     Say("Step 4 of 4: making the APK and signing it ...\n");
+    std::vector<apk::Extra> extras = TextFont(k.trebuc, work);
     apk::Key key;
     fs::path key_path = opt.key.empty() ? SettingsDir(opt.root) / "android-signing.toml" : opt.key;
     bool new_key = !fs::exists(key_path, ec);
     fs::path apk_path = out_dir / apkbuilder::kApkName;
-    if (!apk::LoadOrMakeKey(key_path, key, error) || !apk::Build(k.base_apk, so, apk_path, key, error)) {
+    if (!apk::LoadOrMakeKey(key_path, key, error) || !apk::Build(k.base_apk, so, apk_path, key, extras, error)) {
         Say("%s\n", error.c_str());
         return fail();
     }

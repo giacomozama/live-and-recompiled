@@ -287,7 +287,7 @@ endif()
 # The APK builder, Setup's sibling for Android: recompiles the game on the PC, links libmain.so with the Android kit
 # (add_xbe_android_kit) and puts it in the release's base APK, signed with the player's key
 add_executable(apkbuilder ${XBE_ROOT_DIR}/src/apkbuilder/main.cpp ${XBE_ROOT_DIR}/src/apkbuilder/gui.cpp
-    ${XBE_ROOT_DIR}/src/apkbuilder/apk.cpp
+    ${XBE_ROOT_DIR}/src/apkbuilder/apk.cpp ${XBE_ROOT_DIR}/src/setup/mspack/mspack.c
     ${XBE_ROOT_DIR}/src/setup/store.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp

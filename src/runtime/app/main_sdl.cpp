@@ -1012,6 +1012,16 @@ std::filesystem::path AndroidDir(int kind) {
     const char* p = kind == 2 ? SDL_GetAndroidExternalStoragePath() : kind == 3 ? SDL_GetAndroidCachePath() : nullptr;
     return p ? std::filesystem::path(p) : ExeDir();
 }
+
+std::vector<uint8_t> ReadApkAsset(const char* name) {
+    std::vector<uint8_t> data;
+    size_t size = 0;
+    if (void* p = SDL_LoadFile(name, &size)) {  // a relative name is the APK's assets for SDL on Android
+        data.assign(static_cast<uint8_t*>(p), static_cast<uint8_t*>(p) + size);
+        SDL_free(p);
+    }
+    return data;
+}
 #endif
 
 bool SurfacePaused() { return g_surface_paused.load(); }

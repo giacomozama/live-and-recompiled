@@ -85,7 +85,9 @@ const uint8_t kTitleFont[] = {
 namespace fs = std::filesystem;
 
 fs::path TextFontPath() {
-#ifdef _WIN32
+#if defined(__ANDROID__)
+    return "fonts/Trebucbd.ttf";  // in the APK's assets (the builder puts it there), read through SDL
+#elif defined(_WIN32)
     const wchar_t* windir = _wgetenv(L"WINDIR");
     return fs::path(windir && *windir ? windir : L"C:\\Windows") / L"Fonts" / L"trebucbd.ttf";
 #elif defined(__APPLE__)
@@ -103,9 +105,13 @@ fs::path TextFontPath() {
 std::span<const uint8_t> FontFile(int kind) {
     if (kind == kTitle) return kTitleFont;
     static const std::vector<uint8_t> text = [] {
-        std::ifstream in(TextFontPath(), std::ios::binary);
         std::vector<uint8_t> data;
+#ifdef __ANDROID__
+        data = app::ReadApkAsset(TextFontPath().string().c_str());
+#else
+        std::ifstream in(TextFontPath(), std::ios::binary);
         if (in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+#endif
         return data;
     }();
     return text;

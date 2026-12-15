@@ -406,7 +406,8 @@ bool LoadOrMakeKey(const fs::path& path, Key& key, std::string& error) {
     return true;
 }
 
-bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const Key& key, std::string& error) {
+bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const Key& key, const std::vector<Extra>& extras,
+           std::string& error) {
     mz_zip_archive z{};
     if (!mz_zip_reader_init_file(&z, base.string().c_str(), 0)) {
         error = "cannot read the base APK " + base.string();
@@ -467,6 +468,14 @@ bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const 
         Bytes h = LocalHeader(e, at, 16384);
         write(h.data(), h.size());
         write(data.data(), data.size());
+        entries.push_back(e);
+    }
+    for (const Extra& x : extras) {
+        Entry e{x.name, 0, uint32_t(mz_crc32(MZ_CRC32_INIT, x.data.data(), x.data.size())), x.data.size(),
+                x.data.size(), at};
+        Bytes h = LocalHeader(e, at, 4);
+        write(h.data(), h.size());
+        write(x.data.data(), x.data.size());
         entries.push_back(e);
     }
     const uint64_t entries_end = at;

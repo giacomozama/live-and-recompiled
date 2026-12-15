@@ -336,6 +336,8 @@ void SurfaceReleased();
 // where ConfigDir, DataDir, StateDir and CacheDir (0 to 3) are: the app's internal files for the first two, its
 // external files for the logs and captures (a file manager or adb reaches them), its cache
 std::filesystem::path AndroidDir(int kind);
+// a file of the APK's assets by its name there, empty when it has none
+std::vector<uint8_t> ReadApkAsset(const char* name);
 #endif
 void OpenGameWindow(bool apply = true);  // any thread but the window thread's; returns once the window is up
 // relaunched: the previous instance keeps its window up until this one has shown its first frames (handover.cpp)

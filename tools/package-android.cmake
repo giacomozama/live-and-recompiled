@@ -91,6 +91,11 @@ file(COPY ${XBE_BUILDS}/zig-android/package/Game-android/ DESTINATION ${DEST})
 file(COPY ${XBE_ROOT}/LICENSE DESTINATION ${DEST})
 file(MAKE_DIRECTORY ${DEST}/kit/apk)
 file(COPY_FILE ${base_apk} ${DEST}/kit/apk/base.apk)
+# the text font. Windows has Trebuchet MS Bold of its own, which that builder copies. The Linux builder carries
+# Microsoft's installer of it, whole and unaltered, with its licence, which allows passing it on that way and never for
+# profit, and takes the font out of it for the APK it makes
+include(${XBE_ROOT}/tools/trebuc.cmake)
+file(COPY ${TREBUC_EXE} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${DEST}/kit/trebuc)
 file(MAKE_DIRECTORY ${DEST}/kit/bin)
 file(COPY ${XBE_BUILDS}/zig-windows/xbe_recomp.exe ${XBE_BUILDS}/zig-windows/apk-builder-windows.exe
     DESTINATION ${DEST}/kit/bin)
@@ -115,14 +120,17 @@ function(embed_kit builder recomp)
     foreach(f kit.toml android.toml)
         file(COPY ${DEST}/kit/${f} DESTINATION ${stage})
     endforeach()
-    foreach(d config xdk include lib sysroot apk)
+    set(dirs config xdk include lib sysroot apk)
+    if(builder STREQUAL "apk-builder-linux")
+        list(APPEND dirs trebuc)
+    endif()
+    foreach(d ${dirs})
         file(COPY ${DEST}/kit/${d} DESTINATION ${stage})
     endforeach()
     file(COPY ${DEST}/kit/bin/${recomp} DESTINATION ${stage}/bin)
     set(zip ${OUT}/.apk-kit.zip)
     file(REMOVE ${zip})
-    execute_process(COMMAND ${CMAKE_COMMAND} -E tar cf ${zip} --format=zip kit.toml android.toml config xdk include lib
-            sysroot apk bin
+    execute_process(COMMAND ${CMAKE_COMMAND} -E tar cf ${zip} --format=zip kit.toml android.toml ${dirs} bin
         WORKING_DIRECTORY ${stage} COMMAND_ERROR_IS_FATAL ANY)
     file(SIZE ${zip} size)
     string(LENGTH "${size}" digits)
