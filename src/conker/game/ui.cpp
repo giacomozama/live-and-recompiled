@@ -2970,6 +2970,10 @@ void Draw(double fps) {
                 const int dlss_state = gpu::g_dlss_state.load();
                 const int fsr3_state = gpu::g_fsr3_state.load();
                 // pick: 0 none, 1 FSR 1.0, 2 FSR 3.1, 3 DLSS, 4 and 5 MetalFX's, 6 Snapdragon's SGSR 1 (FSR 1.0's sharpening over it)
+#ifndef __ANDROID__
+                // SGSR 1 is Android's alone: a setting carried over from there is FSR 1.0 (s.fsr) here
+                if (s.upscaler == "sgsr1") s.upscaler = "off";
+#endif
                 int pick = s.upscaler == "dlss" ? 3 : s.upscaler == "fsr3" ? 2 : s.upscaler == "sgsr1" && s.fsr ? 6 : s.upscaler == "metalfx" ? 4 : s.upscaler == "metalfx_temporal" ? 5 : s.fsr ? 1 : 0;
 #ifdef __ANDROID__
                 constexpr bool kNoFsr3 = true;
@@ -3025,7 +3029,7 @@ void Draw(double fps) {
                                            {"upscaler_none", "upscaler_fsr1", "upscaler_metalfx", "upscaler_metalfx_temporal"});
                         if (picked) pick = kMetalPicks[mi];
                     } else {
-                        // the row's order is pick's, but for SGSR 1 (last, pick 6)
+                        // the row's order is pick's (Android's adds SGSR 1 last, pick 6)
 #ifdef __ANDROID__
                         static constexpr int kPicks[] = {0, 1, 6};
                         int vi = 0;
@@ -3034,21 +3038,19 @@ void Draw(double fps) {
                         picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_sgsr1"},
                                            pick != 6 && !vk ? 4u : 0u);
 #elif defined(__APPLE__)
-                        static constexpr int kPicks[] = {0, 1, 2, 6};
+                        static constexpr int kPicks[] = {0, 1, 2};
+                        int vi = 0;
+                        for (int i = 0; i < 3; i++)
+                            if (kPicks[i] == pick) vi = i;
+                        picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3"},
+                                           pick != 2 && !fsr3_can ? 4u : 0u);
+#else
+                        static constexpr int kPicks[] = {0, 1, 2, 3};
                         int vi = 0;
                         for (int i = 0; i < 4; i++)
                             if (kPicks[i] == pick) vi = i;
-                        picked = Segmented("upscaling", &vi,
-                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_sgsr1"},
-                                           (pick != 2 && !fsr3_can ? 4u : 0u) | (pick != 6 && !vk ? 8u : 0u));
-#else
-                        static constexpr int kPicks[] = {0, 1, 2, 3, 6};
-                        int vi = 0;
-                        for (int i = 0; i < 5; i++)
-                            if (kPicks[i] == pick) vi = i;
-                        picked = Segmented("upscaling", &vi,
-                                           {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss", "upscaler_sgsr1"},
-                                           greyed);
+                        picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"},
+                                           greyed & ~16u);
 #endif
                         if (picked) pick = kPicks[vi];
                     }
