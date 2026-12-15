@@ -631,6 +631,7 @@ void Draw() {
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
     }
     // the sticks under their thumbs, and where the left one is when no thumb holds it
+    if (Cutscene()) return;  // a cutscene shows nothing, not even a stick a thumb still holds
     bool left = false;
     for (const Finger& f : g_fingers) {
         if (f.control == kRightStick) {  // no stick: a ring under the thumb
