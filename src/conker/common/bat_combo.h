@@ -23,6 +23,10 @@ extern bool g_sneeker;
 // ticks after its last call: the touch controller's tap is a swing then
 bool Melee();
 
+// any thread: true while the first player's equipped weapon has a magazine (the game's X reloads it), a few ticks after
+// the weapon state last ran: the touch controller's Reload shows then
+bool Reloadable();
+
 // from ui::Draw, render thread: the timing ring at the centre of the screen (kIndicator, g_sneeker)
 void Draw();
 

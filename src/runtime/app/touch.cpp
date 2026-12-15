@@ -22,6 +22,8 @@
 #include <mutex>
 #include <vector>
 
+#include <string_view>
+
 #include "app/app.h"
 #include "core/input.h"
 #include "kernel/kernel.h"
@@ -45,6 +47,12 @@ struct Button {
     const char* label;
     float x, y, r;  // centre and radius, in the layout's units
     float hw = 0;   // a pill: half its width, r its half height; 0 a circle
+    // a ring segment (shape 3): about (sx, sy) between radii r0 and r1, from angle a0 to a1 (radians, y down); x, y is where
+    // its picture sits and r the picture's size
+    int shape = 0;
+    // o0, o1: how far its first and last edge (radial lines at a0, a1) are moved inwards, so two segments leave a straight gap
+    // between them; rho: its corners' radius
+    float sx = 0, sy = 0, r0 = 0, r1 = 0, a0 = 0, a1 = 0, o0 = 0, o1 = 0, rho = 0;
 };
 
 struct Finger {
@@ -68,6 +76,7 @@ bool (*g_back_query)() = nullptr;
 bool (*g_match_query)() = nullptr;
 void (*g_look_sink)(int, int) = nullptr;
 bool (*g_melee_query)() = nullptr;
+bool (*g_gun_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -115,6 +124,78 @@ bool Ducking(const Finger& f) {
     return f.control == kCrouch || (f.control == kLeftStick && f.latched);
 }
 
+// a ring segment about (sx, sy) from degrees from to to
+Button Segment(int control, const char* label, float sx, float sy, float r0, float r1, float from, float to, float o0, float o1, float u) {
+    const float rad = 3.14159265f / 180, mid = (from + to) / 2 * rad, rm = (r0 + r1) / 2;
+    Button b = {control, label, sx + std::cos(mid) * rm, sy + std::sin(mid) * rm, 0.42f * u};
+    b.shape = 3, b.sx = sx, b.sy = sy, b.r0 = r0, b.r1 = r1, b.a0 = from * rad, b.a1 = to * rad, b.o0 = o0, b.o1 = o1, b.rho = 0.2f * u;
+    return b;
+}
+
+// a ring segment's two straight edges: a point on each, the way it runs out from the centre, and the normal into the segment
+struct Edge {
+    ImVec2 p, d, n;
+};
+void SegmentEdges(const Button& b, Edge& first, Edge& last) {
+    first.d = ImVec2(std::cos(b.a0), std::sin(b.a0));
+    first.n = ImVec2(-std::sin(b.a0), std::cos(b.a0));
+    first.p = ImVec2(b.sx + first.n.x * b.o0, b.sy + first.n.y * b.o0);
+    last.d = ImVec2(std::cos(b.a1), std::sin(b.a1));
+    last.n = ImVec2(std::sin(b.a1), -std::cos(b.a1));
+    last.p = ImVec2(b.sx + last.n.x * b.o1, b.sy + last.n.y * b.o1);
+}
+
+// where an edge moved in by rho meets the circle of radius R about the centre, the far one
+ImVec2 EdgeCorner(const Button& b, const Edge& e, float R) {
+    const ImVec2 q(e.p.x + e.n.x * b.rho, e.p.y + e.n.y * b.rho), w(q.x - b.sx, q.y - b.sy);
+    const float bq = e.d.x * w.x + e.d.y * w.y, c = w.x * w.x + w.y * w.y - R * R;
+    const float t = -bq + std::sqrt(std::max(bq * bq - c, 0.0f));
+    return ImVec2(q.x + e.d.x * t, q.y + e.d.y * t);
+}
+
+// the segment with its corners rounded: the shape shrunk by rho, its edges moved back out and a quarter circle round each
+// of its corners
+void SegmentPath(ImDrawList* dl, const Button& b) {
+    Edge ea, eb;
+    SegmentEdges(b, ea, eb);
+    const ImVec2 o(b.sx, b.sy);
+    const ImVec2 aout = EdgeCorner(b, ea, b.r1 - b.rho), ain = EdgeCorner(b, ea, b.r0 + b.rho);
+    const ImVec2 bout = EdgeCorner(b, eb, b.r1 - b.rho), bin = EdgeCorner(b, eb, b.r0 + b.rho);
+    auto angle = [](ImVec2 v) { return std::atan2(v.y, v.x); };
+    // in turns about the segment's own middle, so an arc across the atan2's wrap (180 degrees) is not the long way round
+    const float mid = (b.a0 + b.a1) / 2;
+    auto from_o = [&](ImVec2 p) {
+        float a = angle(ImVec2(p.x - o.x, p.y - o.y));
+        while (a < mid - 3.14159265f) a += 6.2831853f;
+        while (a >= mid + 3.14159265f) a -= 6.2831853f;
+        return a;
+    };
+    auto to_o = [&](ImVec2 p) { return angle(ImVec2(o.x - p.x, o.y - p.y)); };
+    // a corner's arc, turning on from one direction to another
+    auto fillet = [&](ImVec2 c, float from, float to) {
+        float d = std::fmod(to - from, 6.2831853f);
+        if (d < 0) d += 6.2831853f;
+        dl->PathArcTo(c, b.rho, from, from + d, 8);
+    };
+    const float out_a = angle(ImVec2(-ea.n.x, -ea.n.y)), out_b = angle(ImVec2(-eb.n.x, -eb.n.y));
+    dl->PathArcTo(o, b.r1, from_o(aout), from_o(bout), 24);
+    fillet(bout, from_o(bout), out_b);
+    fillet(bin, out_b, to_o(bin));
+    dl->PathArcTo(o, b.r0, from_o(bin), from_o(ain), 24);
+    fillet(ain, to_o(ain), out_a);
+    fillet(aout, out_a, from_o(aout));
+    // each arc ends where the next begins, and the last where the first began: the doubled points make the stroke overlap
+    // itself there (whiter dabs on the border)
+    ImVector<ImVec2>& path = dl->_Path;
+    int n = 0;
+    for (int i = 0; i < path.Size; i++) {
+        if (n > 0 && std::fabs(path[i].x - path[n - 1].x) < 0.01f && std::fabs(path[i].y - path[n - 1].y) < 0.01f) continue;
+        path[n++] = path[i];
+    }
+    while (n > 1 && std::fabs(path[n - 1].x - path[0].x) < 0.01f && std::fabs(path[n - 1].y - path[0].y) < 0.01f) n--;
+    path.Size = n;
+}
+
 // the buttons where they sit on a w by h screen
 std::vector<Button> Layout(float w, float h) {
     float u = Unit(w, h);
@@ -124,15 +205,25 @@ std::vector<Button> Layout(float w, float h) {
     if (Covered() || Cutscene()) return {};
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
-    std::vector<Button> buttons = {
-        {kA, "A", cx, cy + 1.0f * u, 0.62f * u},
-        {kB, "B", cx + 1.0f * u, cy, 0.62f * u},
-        {kX, "X", cx - 1.0f * u, cy, 0.62f * u},
-        {kY, "Y", cx, cy - 1.0f * u, 0.62f * u},
-        {kStart, "Pause", 2.0f * u, 0.9f * u, 0.45f * u, 1.25f * u},
-    };
+    const bool match = g_match_query && g_match_query();
+    std::vector<Button> buttons = {{kStart, "Pause", 2.0f * u, 0.9f * u, 0.45f * u, 1.25f * u}};
+    if (match) {
+        buttons.push_back({kA, "A", cx, cy + 1.0f * u, 0.62f * u});
+        buttons.push_back({kB, "B", cx + 1.0f * u, cy, 0.62f * u});
+        buttons.push_back({kX, "X", cx - 1.0f * u, cy, 0.62f * u});
+        buttons.push_back({kY, "Y", cx, cy - 1.0f * u, 0.62f * u});
+    } else {
+        // single player: Jump the big one in the corner under the thumb, Combat above it up the edge, Reload (with a
+        // magazine to fill) beside it
+        const float jx = w - 2.0f * u, jy = h - 1.9f * u, gap = 0.2f * u, in = 0.95f * u + gap, out = in + 0.9f * u;  // one gap everywhere: Jump to the ring, between its segments, the stick to Duck
+        buttons.push_back({kA, "Jump", jx, jy, 0.95f * u});
+        // 75 degree segments round Jump towards the middle of the screen, with a straight gap between: Reload below (left),
+        // Combat above
+        buttons.push_back(Segment(kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
+        if (g_gun_query && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
+    }
     // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
-    if (CrouchCorner()) buttons.push_back({kCrouch, "Duck", 0.8f * u, h - 0.8f * u, 0.55f * u});
+    if (CrouchCorner()) buttons.push_back(Segment(kCrouch, "Duck", 2.6f * u, h - 2.6f * u, 1.33f * u + 0.2f * u, 1.33f * u + 0.95f * u, 97.5f, 172.5f, 0, 0, u));
     if (g_match_query && g_match_query()) {  // Black and White are a match's
         buttons.push_back({kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u});
         buttons.push_back({kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u});
@@ -230,6 +321,7 @@ void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
 void SetLookSink(void (*sink)(int, int)) { g_look_sink = sink; }
 void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
+void SetGunQuery(bool (*query)()) { g_gun_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -277,6 +369,15 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         *f = {e.tfinger.fingerID, menu_screen ? kSwipe : StickAt(x, y, g_w, g_h), x, y, x, y, false, false, SDL_GetTicks()};
         f->lx = x, f->ly = y;
         for (const Button& b : Layout(g_w, g_h)) {
+            if (b.shape == 3) {  // a ring segment, a little wide all round
+                Edge ea, eb;
+                SegmentEdges(b, ea, eb);
+                const float dx = x - b.sx, dy = y - b.sy, d = std::sqrt(dx * dx + dy * dy), slack = 0.3f * b.r;
+                if (d >= b.r0 - slack && d <= b.r1 + slack && (x - ea.p.x) * ea.n.x + (y - ea.p.y) * ea.n.y >= -slack &&
+                    (x - eb.p.x) * eb.n.x + (y - eb.p.y) * eb.n.y >= -slack)
+                    f->control = b.control;
+                continue;
+            }
             // a little past the drawn circle: thumbs land wide
             float r = b.r * 1.25f;
             const float dx = std::max(std::fabs(x - b.x) - std::max(b.hw - b.r, 0.0f), 0.0f);
@@ -429,6 +530,46 @@ void Merge(int port, input::Pad& pad) {
     }
 }
 
+// a face button's picture instead of its word: Jump an arrow up, Combat crossed swords' stand-in (a fist-sized gun
+// sight), Reload a circling arrow, Duck a bent arrow down
+bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
+    const float r = b.r * 0.5f, t = std::max(2.5f, b.r * 0.12f);
+    const std::string_view name = b.label;
+    if (name == "Jump") {  // an arrow up with a spring under it
+        dl->AddLine(ImVec2(c.x, c.y + r * 0.9f), ImVec2(c.x, c.y - r), kText, t);
+        dl->AddLine(ImVec2(c.x - r * 0.7f, c.y - r * 0.3f), ImVec2(c.x, c.y - r), kText, t);
+        dl->AddLine(ImVec2(c.x + r * 0.7f, c.y - r * 0.3f), ImVec2(c.x, c.y - r), kText, t);
+        return true;
+    }
+    if (name == "Combat") {  // a sight: ring, ticks, dot
+        dl->AddCircle(c, r * 0.65f, kText, 0, t);
+        dl->AddCircleFilled(c, t * 0.8f, kText);
+        for (int i = 0; i < 4; i++) {
+            const float a = float(i) * 3.14159265f / 2;
+            const ImVec2 d(std::cos(a), std::sin(a));
+            dl->AddLine(ImVec2(c.x + d.x * r * 0.4f, c.y + d.y * r * 0.4f), ImVec2(c.x + d.x * r * 1.05f, c.y + d.y * r * 1.05f), kText, t);
+        }
+        return true;
+    }
+    if (name == "Reload") {  // a circling arrow
+        const float a0 = -0.6f, a1 = 4.7f;
+        dl->PathArcTo(c, r * 0.85f, a0, a1);
+        dl->PathStroke(kText, 0, t);
+        const ImVec2 tip(c.x + std::cos(a0) * r * 0.85f, c.y + std::sin(a0) * r * 0.85f);
+        dl->AddTriangleFilled(ImVec2(tip.x + r * 0.55f, tip.y - r * 0.05f), ImVec2(tip.x - r * 0.35f, tip.y - r * 0.45f),
+                              ImVec2(tip.x - r * 0.05f, tip.y + r * 0.5f), kText);
+        return true;
+    }
+    if (name == "Duck") {  // an arrow down onto a bar
+        dl->AddLine(ImVec2(c.x, c.y - r * 0.9f), ImVec2(c.x, c.y + r * 0.5f), kText, t);
+        dl->AddLine(ImVec2(c.x - r * 0.6f, c.y), ImVec2(c.x, c.y + r * 0.6f), kText, t);
+        dl->AddLine(ImVec2(c.x + r * 0.6f, c.y), ImVec2(c.x, c.y + r * 0.6f), kText, t);
+        dl->AddLine(ImVec2(c.x - r * 0.8f, c.y + r), ImVec2(c.x + r * 0.8f, c.y + r), kText, t);
+        return true;
+    }
+    return false;
+}
+
 void Draw() {
     std::lock_guard lock(g_lock);
     g_shown = Shown();
@@ -447,6 +588,11 @@ void Draw() {
         if (b.hw > 0) {
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, b.r);
             dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, b.r, ImDrawFlags_RoundCornersAll, 2.0f);
+        } else if (b.shape == 3) {
+            SegmentPath(dl, b);
+            dl->PathFillConcave(fill);
+            SegmentPath(dl, b);
+            dl->PathStroke(kLine, ImDrawFlags_Closed, 2.0f);
         } else {
             dl->AddCircleFilled(c, b.r, fill);
             dl->AddCircle(c, b.r, kLine, 0, 2);
@@ -474,6 +620,7 @@ void Draw() {
             continue;
         }
         if (!*b.label) continue;
+        if (DrawIcon(dl, b, c)) continue;
         float fs = b.r * (b.hw > 0 ? 1.0f : std::strlen(b.label) > 2 ? 0.55f : 0.8f);  // a pill's word is as big as Options
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
@@ -517,6 +664,7 @@ void SetCoverQuery(int (*)()) {}
 void SetMatchQuery(bool (*)()) {}
 void SetLookSink(void (*)(int, int)) {}
 void SetMeleeQuery(bool (*)()) {}
+void SetGunQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void Draw() {}
 void Merge(int, input::Pad&) {}

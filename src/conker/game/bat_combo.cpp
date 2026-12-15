@@ -62,12 +62,13 @@ constexpr uint32_t kMatchFlag = 0x7819D5;
 constexpr uint32_t kViewsLess1 = 0x84A144;  // the views on screen, less one
 constexpr uint32_t kActions = 0x763260, kActionsSize = 0x1B0, kActionSlots = 21;
 constexpr uint32_t kPress = 0x24, kHeld = 0x28, kAttack = 0x8000;
-constexpr uint32_t kWeapon = 0x568, kClip = 0xA4;
+constexpr uint32_t kWeapon = 0x568, kClip = 0xA4, kMode = 0xA0;
 constexpr uint32_t kGroup = 0x548, kSwing = 0x54C, kBlock = 0x558, kLockout = 0x55C, kLeft = 0x560, kWindow = 0x564,
                    kQueued = 0x568;
 
 // when the first player's combo function last ran, host seconds
 std::atomic<double> g_melee_at{-1};
+std::atomic<double> g_reload_at{-1};
 
 bool Tracing() {
     static const bool on = [] {
@@ -225,6 +226,31 @@ X86_FUNC(sub_00321990) { ClassCombo(ctx, base, __imp__sub_00321990, ctx.eax == 0
 
 X86_EXTERN_FUNC(__imp__sub_00322BF0);
 X86_FUNC(sub_00322BF0) { ClassCombo(ctx, base, __imp__sub_00322BF0, ctx.eax != 9, "saber"); }
+
+// The weapon in hand's state (0x32E6F0, eax the player's weapon list): X reloads (0x3319F0) the weapon's ammo record, found
+// by the slot's [+0x7C]: 0 the list's own at +0x29C, 1 the slot's at +0x30, else none. A magazine's record has a size
+// at +0xC (the clip at +8)
+X86_EXTERN_FUNC(__imp__sub_0032E6F0);
+X86_FUNC(sub_0032E6F0) {
+    const uint32_t list = ctx.eax;
+    if (list && !G<uint8_t>(kMatchFlag) && kernel::R32(list + 0x30) == 0) {
+        const uint32_t player = kernel::R32(list + 0xC);
+        const uint32_t entry = list + 0x40 + kernel::R32(list + 0x34) * 0x38;
+        const uint32_t table = kernel::R32(entry + 0x1C);
+        if (player && table && (kernel::R32(player + 0x60) & 0xFFFF) == 0) {
+            const uint32_t slot = table + kernel::R32(entry + 8) * 0xD8;
+            const uint32_t which = kernel::R32(slot + 0x7C);
+            const uint32_t record = which == 0 ? table + 0x29C : which == 1 ? slot + 0x30 : 0;
+            // combat mode is the control mode W+0xA0 (0 out of it, the weapon's state in it; the bat's is 0x75)
+            const uint32_t w = kernel::R32(player + kWeapon);
+            // not full: the clip (+8) short of its size, which is what 0x3319F0 asks too
+            if (record && kernel::R32(record + 0xC) != 0 && kernel::R32(record + 8) != kernel::R32(record + 0xC) && w && kernel::R32(w + kMode) != 0) g_reload_at = Now();
+        }
+    }
+    __imp__sub_0032E6F0(ctx, base);
+}
+
+bool bat_combo::Reloadable() { return Now() - g_reload_at.load() < 0.3; }
 
 bool bat_combo::Melee() { return Now() - g_melee_at.load() < 0.3; }
 
