@@ -114,7 +114,7 @@ constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 25
 // over a movie or a load: nothing drawn, taps only
 int CoverKind() { return g_cover_query ? g_cover_query() : 0; }
 bool Covered() { return CoverKind() == 1 || CoverKind() == 2; }
-// a cutscene: nothing drawn, and any finger held is a button held, which skips it
+// a cutscene: only Pause drawn, and any other finger held is a button held, which skips it
 bool Cutscene() { return CoverKind() == 3; }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
@@ -213,7 +213,8 @@ std::vector<Button> Layout(float w, float h) {
     // a frontend screen keeps Back (B) and Menu
     // the Options circle (a gear) in the top right corner, the Back arrow's size; a frontend screen keeps it and a Back arrow in the top left corner
     const Button options = {kMenu, "Options", w - 0.9f * u, 0.9f * u, 0.55f * u};
-    if (Covered() || Cutscene()) return {};
+    if (Covered()) return {};
+    if (Cutscene()) return {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};  // a cutscene keeps Pause alone
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
     const bool match = g_match_query && g_match_query();
@@ -601,7 +602,7 @@ void Merge(int port, input::Pad& pad) {
     if (g_start_ms && SDL_GetTicks() - g_start_ms < kClickMs) pad.buttons |= 1 << kStart;
     if (Cutscene()) {
         for (const Finger& f : g_fingers)
-            if (f.control != -1) pad.analog[0] = 0xFF;
+            if (f.control != -1 && f.control != kStart) pad.analog[0] = 0xFF;  // any other finger skips it
         return;
     }
     for (const Finger& f : g_fingers) {
@@ -632,8 +633,8 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconCount };
-constexpr int kAtlasCols = 4, kAtlasRows = 2;
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconCount };
+constexpr int kAtlasCols = 4, kAtlasRows = 3;
 ImTextureData* g_atlas = nullptr;
 
 bool AtlasReady() {
@@ -724,8 +725,9 @@ void Draw() {
             DrawAtlasIcon(dl, kIconGear, c, b.r * 1.2f);
             continue;
         }
-        if (b.control == kB && !*b.label) {  // the back arrow
-            DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
+        if (b.control == kB && !*b.label) {  // the back arrow, a door where Back asks to quit
+            if (g_back_query && g_back_query()) DrawAtlasIcon(dl, kIconDoor, c, b.r * 1.2f);
+            else DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
             continue;
         }
         if (b.control == kStart) {  // the Pause circle, Options' size
