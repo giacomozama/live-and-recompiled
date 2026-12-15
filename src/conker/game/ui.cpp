@@ -2494,7 +2494,7 @@ void Draw(double fps) {
         // the tab row is flush: no room over it, none under it before the separator
         g_tab_gap = 0.0f;
         ImGui::SetCursorPosY(0.0f);
-        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 0.4f);  // the bar is as tall as its tabs
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 1.3f);  // the bar is as tall as its tabs
         ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, g_tab_gap * 0.67f);  // the space under the row measured half as much again as over it
 #endif
         const float row_y = ImGui::GetCursorPosY();
@@ -2538,7 +2538,7 @@ void Draw(double fps) {
                 ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.x * 1.4f);
 #endif
 #ifdef __ANDROID__
-                ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 0.4f);  // a slimmer tab row
+                ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 1.3f);  // a slimmer tab row, a little roomier inside for a thumb
                 ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, 0.0f);  // a tab moves the cursor on by its height and this: none under the row
 #endif
                 const bool selected =
@@ -3852,8 +3852,8 @@ void Draw(double fps) {
 #ifdef __ANDROID__
                     // a separator between neighbours, none beside the selected tab (its block is the divide)
                     if (i > 0 && i != shown && i - 1 != shown) {
-                        const float x = std::round(p.lo.x) + 0.5f, inset = (p.hi.y - p.lo.y) * 0.25f;
-                        dl->AddLine(ImVec2(x, p.lo.y + inset), ImVec2(x, p.hi.y - inset), ImGui::GetColorU32(ImGuiCol_Separator));
+                        const float x = std::round(p.lo.x) + 0.5f;  // the tab's whole height
+                        dl->AddLine(ImVec2(x, p.lo.y), ImVec2(x, p.hi.y), ImGui::GetColorU32(ImGuiCol_Separator));
                     }
 #else
                     // every tab is outlined like the widgets, selected or not (the Close button's is its frame's own)
@@ -3873,23 +3873,48 @@ void Draw(double fps) {
             // pad's cursor never lands on it
             const ImVec2 after = ImGui::GetCursorPos();
             const ImGuiStyle& st = ImGui::GetStyle();
+#ifdef __ANDROID__
+            const float pad_x = st.FramePadding.x * 0.7f;  // the tabs' padding there (tab, above)
+#else
             const float pad_x = st.FramePadding.x * 1.4f;  // the tabs' roomier padding (tab, above)
+#endif
             const float width = ImGui::CalcTextSize(T("close")).x + pad_x * 2.0f;
             ImGui::SetCursorPos(ImVec2(after.x + ImGui::GetContentRegionAvail().x - width, row_y));
             ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, pad_x);
 #ifdef __ANDROID__
-            ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, st.FramePadding.y * 0.4f);  // as tall as the tabs
+            ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, st.FramePadding.y * 1.3f);  // as tall as the tabs
 #endif
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.07f));
+            // a hover that was there as the menu opened is not shown until the mouse moves (as the tabs'): the button sits
+            // under the corner where the menu was opened from, so it would look focused
+            static ImVec2 open_anchor;
+            static bool open_hush = true;
+            const ImVec2 open_mouse = ImGui::GetIO().MousePos;
+            if (ImGui::IsWindowAppearing()) open_anchor = open_mouse, open_hush = true;
+            else if (open_hush && (open_mouse.x != open_anchor.x || open_mouse.y != open_anchor.y)) open_hush = false;
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, open_hush ? ImVec4(0, 0, 0, 0) : ImVec4(1.0f, 1.0f, 1.0f, 0.07f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
             ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+#ifdef __ANDROID__
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);  // a flat block like the tabs
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // no frame lines: the separator on its left is its only one
+            {
+                // a separator on its left, as between the tabs
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                const float h = ImGui::GetFrameHeight(), x = std::round(at.x) + 0.5f;
+                ImGui::GetWindowDrawList()->AddLine(ImVec2(x, at.y), ImVec2(x, at.y + h), ImGui::GetColorU32(ImGuiCol_Separator));
+            }
+#else
             ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ImGui::GetFrameHeight() * 0.5f);  // a pill like the tabs
+#endif
             if (ImGui::Button(T("close"))) Close();
 #ifdef __ANDROID__
             ImGui::PopStyleVar();
 #endif
             ImGui::PopStyleVar(2);
+#ifdef __ANDROID__
+            ImGui::PopStyleVar();
+#endif
             ImGui::PopItemFlag();
             ImGui::PopStyleColor(3);
             ImGui::SetCursorPos(after);
