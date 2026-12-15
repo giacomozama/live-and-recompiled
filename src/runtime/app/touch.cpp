@@ -212,7 +212,7 @@ std::vector<Button> Layout(float w, float h) {
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
     const bool match = g_match_query && g_match_query();
-    std::vector<Button> buttons = {{kStart, "Pause", 2.0f * u, 0.9f * u, 0.45f * u, 1.25f * u}};
+    std::vector<Button> buttons = {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};
     if (match) {
         buttons.push_back({kA, "A", cx, cy + 1.0f * u, 0.62f * u});
         buttons.push_back({kB, "B", cx + 1.0f * u, cy, 0.62f * u});
@@ -628,8 +628,8 @@ void Draw() {
             DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
             continue;
         }
-        if (b.control == kStart) {  // the Pause pill
-            DrawAtlasIcon(dl, kIconPause, c, b.r * 2.0f);
+        if (b.control == kStart) {  // the Pause circle, Options' size
+            DrawAtlasIcon(dl, kIconPause, c, b.r * 1.2f);
             continue;
         }
         if (!*b.label) continue;
