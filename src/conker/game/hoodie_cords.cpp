@@ -435,9 +435,6 @@ void Patch(Mesh& m) {
         const uint8_t w[4] = {255, 0, 0, 0};
         std::memcpy(kernel::g_base + m.weight_at + v * m.weight_stride, w, sizeof(w));
     }
-    LOGR("cords: hoodie cords weighted to their ropes (%zu + %zu vertices, streams %08X %08X, anchor slot %u), "
-         "zipper pull %zu vertices",
-         m.cord[0].verts.size(), m.cord[1].verts.size(), m.index_at, m.weight_at, m.anchor / 3, m.tab.size());
 }
 
 // the bone whose palette entry the draw's slot has (its three rows), 0 if none of the frame's palettes has it

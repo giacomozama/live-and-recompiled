@@ -289,7 +289,7 @@ void ApplyNow() {
     }
     StoreDesktop();
     const Mode d = Desktop();
-    LOGR("window: %s at %ux%u%s (desktop %ux%u, pixel density %.2f; borderless draws %.0f%% of the window's pixels "
+    LOGI("window: %s at %ux%u%s (desktop %ux%u, pixel density %.2f; borderless draws %.0f%% of the window's pixels "
          "across)",
          s.display_mode == DisplayMode::Fullscreen ? "fullscreen" : "borderless", s.width, s.height,
          change ? ", the display's mode changed" : (s.display_mode == DisplayMode::Fullscreen ? ", the desktop's mode" : ""),
@@ -632,7 +632,7 @@ void TagGameContent() {
         set_queue(type, nullptr);
         marshal(found.manager, wl::kManagerDestroy, nullptr, version(found.manager), wl::kMarshalDestroy);
         flush(display);
-        LOGR("Wayland: window marked as game content");
+        LOGI("Wayland: window marked as game content");
     } else {
         LOGI("Wayland: the compositor has no content-type-v1");
     }
@@ -683,7 +683,7 @@ void ReadDisplayHdr() {
     static bool told = false;
     if (!std::exchange(told, true) || paper != DisplayHdrPaperWhite() || peak != DisplayHdrPeak()) {
         if (hdr) LOGR("Wayland: the compositor's HDR levels: SDR white %u nits, peak %u nits", paper, peak);
-        else LOGR("Wayland: the compositor's preferred image description is %s", d.done ? "not HDR" : "not known");
+        else LOGI("Wayland: the compositor's preferred image description is %s", d.done ? "not HDR" : "not known");
     }
     SetDisplayHdr(paper, peak);
 }

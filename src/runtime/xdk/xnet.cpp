@@ -293,7 +293,7 @@ void Init() {
             uint32_t p = app::PortArg() ? uint32_t(app::PortArg()) : app::Get().system_link_port;
             if (p && p <= 0xFFFF) g_port = uint16_t(p);
         }
-        LOGR("xnet: %s address %s, system link on UDP %u", g_instance ? "loopback instance" : "LAN",
+        LOGI("xnet: %s address %s, system link on UDP %u", g_instance ? "loopback instance" : "LAN",
              Ip(g_local).c_str(), g_port);
         g_link = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         BOOL on = 1, off = FALSE;
@@ -972,7 +972,7 @@ HLE_STDCALL(bind, 3) {
     sockaddr_in at = GuestAddr(a[1]);
     if (k.udp) {
         if (!at.sin_port) {
-            LOGR("xnet: bind %X to link port %u", a[0], ntohs(AutoBind(a[0])));
+            LOGI("xnet: bind %X to link port %u", a[0], ntohs(AutoBind(a[0])));
             return 0;
         }
         std::lock_guard<std::mutex> lock(g_lock);
@@ -983,7 +983,7 @@ HLE_STDCALL(bind, 3) {
             return Fail(WSAEADDRINUSE);
         }
         it->second.vport = at.sin_port;
-        LOGR("xnet: bind %X to link port %u (on UDP %u)", a[0], ntohs(at.sin_port), g_port);
+        LOGI("xnet: bind %X to link port %u (on UDP %u)", a[0], ntohs(at.sin_port), g_port);
         return 0;
     }
     if (g_instance && at.sin_addr.s_addr == INADDR_ANY) at.sin_addr.s_addr = g_local;
@@ -992,7 +992,7 @@ HLE_STDCALL(bind, 3) {
         LOGR("xnet: bind %X (TCP) to %s failed (%d)", a[0], Addr(at).c_str(), e);
         return Fail(e);
     }
-    LOGR("xnet: bind %X (TCP) to %s", a[0], Addr(at).c_str());
+    LOGI("xnet: bind %X (TCP) to %s", a[0], Addr(at).c_str());
     return 0;
 }
 HLE_STDCALL(connect, 3) {

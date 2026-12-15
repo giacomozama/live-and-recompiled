@@ -404,7 +404,7 @@ void Poll(X86Context& ctx) {
         if (!InFrontend(level) && g_warped_from_frontend) {
             g_warped_from_frontend = false;
             if (kernel::G<uint8_t>(kFrontendFade)) {
-                LOGR("warp: the frontend's fade (%u) cleared for %s", kernel::G<uint8_t>(kFrontendFade),
+                LOGI("warp: the frontend's fade (%u) cleared for %s", kernel::G<uint8_t>(kFrontendFade),
                      LevelLabel(level).c_str());
                 kernel::G<uint8_t>(kFrontendFade) = 0;
             }
