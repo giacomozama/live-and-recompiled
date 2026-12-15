@@ -11968,6 +11968,8 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
             }
             if (fsr_easu_) {
+                // Snapdragon's SGSR 1 in EASU's place (the upscaler setting "sgsr1"): the input's texel size and size
+                const bool sgsr = set.upscaler == "sgsr1";
                 float con[20] = {
                     float(picture->w) / float(out_w),
                     float(picture->h) / float(out_h),
@@ -12017,8 +12019,6 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     const float level = float(set.brightness) / 100.0f;
     const uint32_t cvd = g_cvd_sim.load(std::memory_order_relaxed);
     // RCAS's constants: the texel of the image it reads, at the size it draws
-                // Snapdragon's SGSR 1 in EASU's place (the upscaler setting "sgsr1"): the input's texel size and size
-                const bool sgsr = set.upscaler == "sgsr1";
     auto rcas_params = [&](float* p, uint32_t tw, uint32_t th) {
         const float q[12] = {1.0f / float(tw), 1.0f / float(th), sharpness, gamma_ ? 1.0f : 0.0f,
                              fur_share, power, level, swap_hdr_ ? 0.0f : float(cvd),
