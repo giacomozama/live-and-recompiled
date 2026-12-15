@@ -20,6 +20,7 @@
 #include "app/app.h"
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
+#include "kernel/kernel.h"
 #include "setup/store.h"
 
 extern const char kImageSha1[];             // the xbe recompiled into this library, written by CMake
@@ -145,6 +146,12 @@ uint64_t TotalSize(const kernel::Disc::Entry& dir) {
 }  // namespace
 
 extern "C" {
+
+// the activity's onPause and onResume: the game is held as the F1 menu holds it (kernel::Hold), its clocks and sound
+// stopped, until the app is back
+JNIEXPORT void JNICALL Java_org_liveandrecompiled_app_Native_setPaused(JNIEnv*, jclass, jboolean paused) {
+    kernel::HoldFor(kernel::kHoldBackground, paused);
+}
 
 // the panel's HDR peak: the game's peak setting at 0 follows it
 JNIEXPORT void JNICALL Java_org_liveandrecompiled_app_Native_setDisplayHdr(JNIEnv*, jclass, jint peak) {

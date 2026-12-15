@@ -24,6 +24,9 @@ object Native {
     // the digital release's Data0000, Data0001, ..., open as fds in that order, unpacked into out
     @JvmStatic external fun unpackPackage(fds: IntArray, out: String, progress: Progress): String
 
+    // the game activity is out of the foreground (true) or back (false): the game is held while it is out
+    @JvmStatic external fun setPaused(paused: Boolean)
+
     // the panel's HDR peak in nits (0 unknown), for the HDR settings' defaults
     @JvmStatic external fun setDisplayHdr(peak: Int)
 }

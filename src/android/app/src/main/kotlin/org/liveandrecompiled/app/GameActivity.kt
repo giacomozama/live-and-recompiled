@@ -74,6 +74,16 @@ class GameActivity : SDLActivity() {
         if (peak > 0) Native.setDisplayHdr(peak.toInt())
     }
 
+    override fun onPause() {
+        Native.setPaused(true)
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        Native.setPaused(false)
+    }
+
     override fun onDestroy() {
         sampler?.interrupt()
         sampler = null
