@@ -275,9 +275,10 @@ bool bat_combo::Ranged() { return Now() - g_combat_at.load() < 0.3 && !IsMelee(g
 bool bat_combo::MeleeCombat() { return Now() - g_combat_at.load() < 0.3 && IsMelee(g_combat_code.load()); }
 
 bool bat_combo::Melee() {
-    const double now = Now();
-    if (now - g_slot_at.load() < 0.3) { const uint32_t code = g_slot_code.load(); return code == 0x75 || code == 0x76; }
-    return now - g_melee_at.load() < 0.3;
+    // a sight only for a ranged weapon seen in hand (the held slot's state names one); anything else, empty hands before the
+    // pan included, is the sword
+    if (Now() - g_slot_at.load() < 0.3) { const uint32_t code = g_slot_code.load(); return code == 0 || IsMelee(code); }
+    return true;
 }
 
 #if __has_include(<imgui.h>) && !defined(XBE_HEADLESS)
