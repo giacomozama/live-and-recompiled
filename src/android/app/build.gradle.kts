@@ -3,6 +3,8 @@
 //                _deps/sdl3-src/android-project/app/src/main/java, which is the default
 //   nativeLibs   a folder with arm64-v8a/libmain.so to put in the APK (a developer build); without it the APK has no
 //                native code, the base APK the release ships
+//   fontAssets   a folder with fonts/Trebucbd.ttf (Trebuchet MS Bold, the game's text font) to add to the APK's assets
+//                (a developer build: the release's APK builder puts the font in itself)
 //   versionName, versionCode
 plugins {
     id("com.android.application")
@@ -12,6 +14,7 @@ val repo = rootDir.resolve("../..").canonicalFile
 val sdlJava = (findProperty("sdlJava") as String?)?.let(::file)
     ?: repo.resolve("out/build/zig-android/_deps/sdl3-src/android-project/app/src/main/java")
 val nativeLibs = (findProperty("nativeLibs") as String?)?.let(::file)
+val fontAssets = (findProperty("fontAssets") as String?)?.let(::file)
 
 layout.buildDirectory.set(repo.resolve("out/build/android/app"))
 
@@ -29,6 +32,7 @@ android {
     }
 
     sourceSets["main"].java.directories.add(sdlJava.path)
+    if (fontAssets != null) sourceSets["main"].assets.directories.add(fontAssets.path)
     if (nativeLibs != null) sourceSets["main"].jniLibs.directories.add(nativeLibs.path)
 
     buildTypes {

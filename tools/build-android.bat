@@ -49,8 +49,15 @@ if not exist "%ROOT%\out\build\zig-android\apk\arm64-v8a" mkdir "%ROOT%\out\buil
 copy /y "%ROOT%\out\build\zig-android\libmain.so" "%ROOT%\out\build\zig-android\apk\arm64-v8a\" >nul || goto :fail
 
 echo [3/3] The app
+rem the text font is Windows' own Trebuchet MS Bold
+set "FONTARG="
+if exist "%WINDIR%\Fonts\trebucbd.ttf" (
+    if not exist "%ROOT%\out\build\zig-android\font-assets\fonts" mkdir "%ROOT%\out\build\zig-android\font-assets\fonts"
+    copy /y "%WINDIR%\Fonts\trebucbd.ttf" "%ROOT%\out\build\zig-android\font-assets\fonts\" >nul
+    set "FONTARG=-PfontAssets=%ROOT%\out\build\zig-android\font-assets"
+)
 pushd "%ROOT%\src\android"
-call gradlew.bat -q assembleDebug "-PnativeLibs=%ROOT%\out\build\zig-android\apk"
+call gradlew.bat -q assembleDebug "-PnativeLibs=%ROOT%\out\build\zig-android\apk" %FONTARG%
 set "ERR=%errorlevel%"
 popd
 if not "%ERR%"=="0" goto :fail

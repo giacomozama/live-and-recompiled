@@ -117,7 +117,23 @@ if [ "$ANDROID" = 1 ]; then
     mkdir -p "$ROOT/out/build/zig-android/apk/arm64-v8a"
     cp "$ROOT/out/build/zig-android/libmain.so" "$ROOT/out/build/zig-android/apk/arm64-v8a/"
     [ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ] || [ ! -d "$HOME/Android/Sdk" ] || export ANDROID_HOME="$HOME/Android/Sdk"
-    (cd "$ROOT/src/android" && ./gradlew -q assembleDebug -PnativeLibs="$ROOT/out/build/zig-android/apk")
+    # the text font, out of Microsoft's installer (downloaded once) as the release's builder does, with its licence; without
+    # cabextract the game's own font is shown
+    FONTS="$ROOT/out/build/zig-android/font-assets"
+    if [ ! -e "$FONTS/fonts/Trebucbd.ttf" ]; then
+        rm -rf "$FONTS"
+        if ! command -v cabextract >/dev/null; then
+            echo "      no cabextract: Trebuchet MS not in the app"
+        elif cmake -P "$ROOT/tools/trebuc.cmake" && cabextract -q -F Trebucbd.ttf -d "$FONTS/fonts" \
+                "${XBE_TOOLCHAIN_ROOT:-$ROOT/toolchain}/archives/trebuc32.exe"; then
+            cp "$ROOT/THIRD_PARTY.txt" "$FONTS/fonts/"
+        else
+            rm -rf "$FONTS"
+            echo "      Trebuchet MS not in the app"
+        fi
+    fi
+    (cd "$ROOT/src/android" && ./gradlew -q assembleDebug -PnativeLibs="$ROOT/out/build/zig-android/apk" \
+        ${FONTS:+-PfontAssets="$FONTS"})
     echo "      $ROOT/out/build/android/app/outputs/apk/debug/app-debug.apk (adb install -r it)"
 fi
 
