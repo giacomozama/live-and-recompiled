@@ -109,6 +109,19 @@ X86_FUNC(sub_000601D0) {
 // so nothing else reads it a second time. A left click (any player's mouse, the settings menu shut) skips as A does
 // (0x100): the mouse's buttons are bound to actions, not to A. menus::SkipIntro (skip_intro_fmvs): the press is made
 // for the player, so the movies end as a skip does, in the menu, not as failed movies do, in the bar cutscene.
+namespace {
+std::atomic<int64_t> g_cache_copy_seen{INT64_MIN};  // the intro's last update that found the cache copy queued
+int64_t CopyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
+
+bool cutscenes::InitializingData() {
+    const int64_t seen = g_cache_copy_seen.load();
+    return seen != INT64_MIN && CopyNowUs() - seen <= 250000;  // (INT64_MIN: never seen; the subtraction would wrap)
+}
+
 X86_EXTERN_FUNC(__imp__sub_001F6C50);
 X86_FUNC(sub_001F6C50) {
     using kernel::R32;
@@ -127,6 +140,19 @@ X86_FUNC(sub_001F6C50) {
     click |= !ui::Open() && app::KeyDown(kMouse1);  // a tap, on a phone
     if (click && !clicked) held |= kA;  // pressed now, not held from before
     clicked = click;
+    // the cache copy's bytes still queued (0x5FD30 of the queue's kind 3, as the movies' skip test reads it): the
+    // overlay's "Initializing game data" while it runs, the movies' skip locked until it is done
+    const uint32_t queue = kernel::CallGuest(ctx, 0x5F5F0, {3});  // the queue for kind 3, as the intro asks
+    static bool copying = false;
+    if (kernel::CallGuest(ctx, 0x5FD30, {queue, 3}) != 0) {
+        g_cache_copy_seen.store(CopyNowUs());
+        copying = true;
+    } else if (copying) {
+        // the first launch's copy has just finished: the movies are not played again unless the player turns them on
+        copying = false;
+        menus::g_skip_intro = true;
+        app::SaveChanged();
+    }
     kernel::W32(pad + 8, pressed | held);
     __imp__sub_001F6C50(ctx, base);
     kernel::W32(pad + 8, pressed);

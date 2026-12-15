@@ -15,4 +15,8 @@ extern bool g_english_bubbles;
 // how far the hold to skip has come, 0 to 1; 0 when nothing is held or no cutscene is testing for it. Any thread
 float Hold();
 
+// the first launch's hard disk cache copy is still running under the intro's movies, which take no skip until it is
+// done (hooks.cpp, the intro's update 0x1F6C50). Any thread
+bool InitializingData();
+
 }  // namespace cutscenes

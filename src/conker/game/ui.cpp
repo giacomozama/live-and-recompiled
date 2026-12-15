@@ -2357,12 +2357,17 @@ void Draw(double fps) {
     // it has come, so a first run's slower frames have a reason on screen. Shown only once something is compiled
     // (g_work_real): a run whose shaders and pipelines all come from the caches shows nothing
     const auto work = gpu::shader_record::g_work.load();
-    if (work != gpu::shader_record::Work::None && gpu::shader_record::g_work_real.load() && !quit) {
+    // the first launch's game data copy under the intro's movies has priority over it
+    const bool initializing = cutscenes::InitializingData();
+    const bool compiling = work != gpu::shader_record::Work::None && gpu::shader_record::g_work_real.load();
+    if ((initializing || compiling) && !quit) {
         ImDrawList* dl = ImGui::GetForegroundDrawList();
         const ImVec2 display = ImGui::GetIO().DisplaySize;
         const float font = ImGui::GetFontSize() * 1.1f;
         char label[96];
-        if (work == gpu::shader_record::Work::Generating) {
+        if (initializing) {
+            std::snprintf(label, sizeof label, "%s", T("initializing_game_data"));
+        } else if (work == gpu::shader_record::Work::Generating) {
             std::snprintf(label, sizeof label, "%s", T("finding_shaders"));
         } else {
             const uint32_t total = std::max(gpu::shader_record::g_work_total.load(), 1u);
