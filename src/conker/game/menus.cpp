@@ -1539,8 +1539,20 @@ int Hit(const List& l, float x, float y) {
     constexpr uint8_t kAttract = 0x10;
     if (loading::Active()) return 2;
     if (!g_booted) return 1;
-    // a cutscene: no controller drawn, a finger held is a button held (the hold to skip)
-    if (mem::Base()[0x76EC82] == 1 || mem::Base()[0x76F0E0] == 1) return 3;
+    // a cutscene (4: one in the frontend, the intro, where the game ignores Pause): no controller drawn, a finger held is a button held (the hold to skip)
+    // (the flags drop for a few frames between back-to-back cutscenes: held for a moment so the controller stays hidden)
+    static std::atomic<int64_t> last_cutscene_us{0};
+    constexpr int64_t kCutsceneGapUs = 600000;
+    const int64_t now = NowUs();
+    // the pause screen is up (it is drawn each frame it runs): its Back and Options are wanted, cutscene or not
+    if (now - g_pause_us.load(std::memory_order_relaxed) <= kShownUs || mem::Base()[0x862D90])
+        return !g_booted || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract) ? 1 : 0;
+    if (mem::Base()[0x76EC82] == 1 || mem::Base()[0x76F0E0] == 1) {
+        last_cutscene_us.store(now, std::memory_order_relaxed);
+        return warp::Frontend() ? 4 : 3;
+    }
+    const int64_t last = last_cutscene_us.load(std::memory_order_relaxed);
+    if (last && now - last < kCutsceneGapUs) return warp::Frontend() ? 4 : 3;
     return !g_booted || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract) ? 1 : 0;
 }), true);
 

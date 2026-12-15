@@ -115,7 +115,7 @@ constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 25
 int CoverKind() { return g_cover_query ? g_cover_query() : 0; }
 bool Covered() { return CoverKind() == 1 || CoverKind() == 2; }
 // a cutscene: only Pause drawn, and any other finger held is a button held, which skips it
-bool Cutscene() { return CoverKind() == 3; }
+bool Cutscene() { return CoverKind() == 3 || CoverKind() == 4; }  // 4: the frontend's, where the game ignores Pause
 
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
@@ -214,6 +214,7 @@ std::vector<Button> Layout(float w, float h) {
     // the Options circle (a gear) in the top right corner, the Back arrow's size; a frontend screen keeps it and a Back arrow in the top left corner
     const Button options = {kMenu, "Options", w - 0.9f * u, 0.9f * u, 0.55f * u};
     if (Covered()) return {};
+    if (CoverKind() == 4) return {};  // the intro cutscenes ignore Pause: nothing to press
     if (Cutscene()) return {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};  // a cutscene keeps Pause alone
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
