@@ -222,12 +222,35 @@ Pad Poll(int port) {
     return p;
 }
 
-// the motors run until set again
+// the motors run until set again. While held (a menu is up) they stay still, and the game's last speeds come back as the
+// hold lifts
+namespace {
+uint16_t g_motor[kPorts][2];  // the game's last speeds, scaled (g_lock)
+bool g_rumble_held = false;   // (g_lock)
+
+void DriveMotors(int port, uint16_t left, uint16_t right) {
+    if (SDL_Gamepad* pad = PadOf(port)) SDL_RumbleGamepad(pad, left, right, 0);
+    touch::Rumble(port, left, right);
+}
+}  // namespace
+
 void Rumble(int port, uint16_t left, uint16_t right) {
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
-    touch::Rumble(port, left, right);
+    if (port < 0 || port >= kPorts) return;
     std::lock_guard lock(g_lock);
-    if (SDL_Gamepad* pad = PadOf(port)) SDL_RumbleGamepad(pad, left, right, 0);
+    g_motor[port][0] = left;
+    g_motor[port][1] = right;
+    if (!g_rumble_held) DriveMotors(port, left, right);
+}
+
+void HoldRumble(bool hold) {
+    std::lock_guard lock(g_lock);
+    if (g_rumble_held == hold) return;
+    g_rumble_held = hold;
+    for (int port = 0; port < kPorts; port++) {
+        if (hold) DriveMotors(port, 0, 0);
+        else if (g_motor[port][0] || g_motor[port][1]) DriveMotors(port, g_motor[port][0], g_motor[port][1]);
+    }
 }
 
 std::vector<Device> Devices(Kind kind) {

@@ -284,7 +284,10 @@ void DrawWindowFrame(float fade) {
 
 // the game is held while the menu or the prompt is up (kernel::Hold), but for a multiplayer match, which runs on for
 // the other players (Draw lets go or holds again as a match starts or ends under the menu)
-void Hold() { kernel::Hold((g_open.load() || g_quit.load()) && !warp::Multiplayer()); }
+void Hold() {
+    input::HoldRumble(g_open.load() || g_quit.load());
+    kernel::Hold((g_open.load() || g_quit.load()) && !warp::Multiplayer());
+}
 
 // the menu shows or goes
 void SetOpen(bool open) {
