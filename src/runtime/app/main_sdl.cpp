@@ -325,6 +325,11 @@ bool Handle(const SDL_Event& e) {
         std::lock_guard lock(UiLock());
         ImGui_ImplSDL3_ProcessEvent(&e);
     }
+    // a real keyboard or mouse (not a touch's mouse, nor the system's Back key) puts the on-screen controller away
+    if ((e.type == SDL_EVENT_KEY_DOWN && e.key.scancode != SDL_SCANCODE_AC_BACK) ||
+        (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.which != SDL_TOUCH_MOUSEID && e.button.which != SDL_PEN_MOUSEID) ||
+        (e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which != SDL_TOUCH_MOUSEID && e.motion.which != SDL_PEN_MOUSEID))
+        touch::OtherUsed();
     // the on-screen controller's fingers, and its menu button
     int touch_wheel = 0;
     bool touch_horizontal = false;

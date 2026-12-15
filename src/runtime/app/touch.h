@@ -31,6 +31,10 @@ void SetGunQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
+// any thread: a connected controller's real input; hides the controls a touch brought back
+void ControllerUsed();
+// window thread: a real keyboard or mouse was used; hides the controls until a finger lands
+void OtherUsed();
 // any thread: true while the on-screen controller drives the port
 bool Active(int port);
 // render thread, inside the overlay's ImGui frame

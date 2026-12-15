@@ -205,7 +205,10 @@ Pad Raw(int port) {
         bool used = p.buttons || p.analog[6] > kTrigger || p.analog[7] > kTrigger;
         for (int i = 0; i < 6; i++) used |= p.analog[i] != 0;
         for (int v : {int(p.lx), int(p.ly), int(p.rx), int(p.ry)}) used |= v > kStick || v < -kStick;
-        if (used) Used(port, Source::Controller);
+        if (used) {
+            Used(port, Source::Controller);
+            if (port == 0) touch::ControllerUsed();
+        }
     }
 #ifdef XBE_SDL
     touch::Merge(port, p);  // the on-screen controller, Android's (the settings menu reads Raw too)

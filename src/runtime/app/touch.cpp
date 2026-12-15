@@ -234,8 +234,10 @@ std::vector<Button> Layout(float w, float h) {
 // the stick that appears under a thumb landing at x, y: the left one in the lower left, the right one elsewhere
 int StickAt(float x, float y, float w, float h) { return x < w * 0.4f && y > h * 0.5f ? kLeftStick : kRightStick; }
 
-// shown while no controller drives the first player and the menu is shut
-bool Shown() { return !input::Has(0, input::Kind::Controller) && !kernel::Held(); }
+// shown while no controller drives the first player (or a finger landed since it was last used) and the menu is shut
+std::atomic<bool> g_touched{false};  // a finger landed since a connected controller was last used
+std::atomic<bool> g_other{false};    // a real keyboard or mouse was used since a finger last landed
+bool Shown() { return !g_other && (g_touched || !input::Has(0, input::Kind::Controller)) && !kernel::Held(); }
 
 
 // the two fingers on a frontend screen, null when there are not two
@@ -329,6 +331,8 @@ bool Active(int port) {
     return g_shown || Shown();
 }
 void SetCoverQuery(int (*query)()) { g_cover_query = query; }
+void ControllerUsed() { g_touched = false; }
+void OtherUsed() { g_other = true; }
 
 bool Pointer(float& x, float& y, bool& down) {
     if (!g_tap_set.load()) return false;
@@ -348,6 +352,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         return false;
     int w = 0, h = 0;
     SDL_GetWindowSize(static_cast<SDL_Window*>(app::Window()), &w, &h);
+    if (e.type == SDL_EVENT_FINGER_DOWN) g_touched = true, g_other = false;  // a touch brings the controls back
     std::lock_guard lock(g_lock);
     g_w = float(w);
     g_h = float(h);
@@ -666,6 +671,8 @@ void SetLookSink(void (*)(int, int)) {}
 void SetMeleeQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
 bool Active(int) { return false; }
+void ControllerUsed() {}
+void OtherUsed() {}
 void Draw() {}
 void Merge(int, input::Pad&) {}
 
