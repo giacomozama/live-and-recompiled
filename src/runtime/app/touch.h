@@ -26,8 +26,12 @@ void SetMatchQuery(bool (*query)());
 void SetLookSink(void (*sink)(int, int));
 // the game's: true while a melee weapon (bat, sword) is in hand, where a single tap on the right half is a swing. Any thread
 void SetMeleeQuery(bool (*query)());
+// the game's: true in combat mode with a melee weapon: a tap on the right half swings it and RT is not Duck. Any thread
+void SetMeleeCombatQuery(bool (*query)());
 // the game's: true while a reloadable gun is up (combat mode with one), when Reload is drawn. Any thread
 void SetGunQuery(bool (*query)());
+// the game's: true in combat mode with a ranged weapon, where RT fires and the Duck corner is not drawn. Any thread
+void SetRangedQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);

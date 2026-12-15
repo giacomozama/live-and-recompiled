@@ -1556,10 +1556,12 @@ int Hit(const List& l, float x, float y) {
 [[maybe_unused]] const bool g_touch_match_query = (touch::SetMatchQuery([] { return mem::Base()[0x7819D5] != 0; }), true);
 
 // a tap is a swing while the bat or a sword is in hand
+[[maybe_unused]] const bool g_touch_melee_combat_query = (touch::SetMeleeCombatQuery([] { return bat_combo::MeleeCombat(); }), true);
 [[maybe_unused]] const bool g_touch_melee_query = (touch::SetMeleeQuery([] { return bat_combo::Melee(); }), true);
 
 // X is Reload: drawn while the equipped weapon has a magazine
 [[maybe_unused]] const bool g_touch_gun_query = (touch::SetGunQuery([] { return bat_combo::Reloadable(); }), true);
+[[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit
 [[maybe_unused]] const bool g_touch_back_query = (touch::SetBackQuery([] {

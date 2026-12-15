@@ -69,6 +69,8 @@ constexpr uint32_t kGroup = 0x548, kSwing = 0x54C, kBlock = 0x558, kLockout = 0x
 // when the first player's combo function last ran, host seconds
 std::atomic<double> g_melee_at{-1};
 std::atomic<double> g_reload_at{-1};
+std::atomic<double> g_combat_at{-1};
+std::atomic<uint32_t> g_combat_code{0};
 // the weapon in hand's state key, as the game derives it (0x32FDA0 finds the list entry whose weapon id [[entry+0x1C]] maps
 // through the table at 0x74B2F0 (8 bytes an id) to the key a state passes in, [state+0x30]; the bat's 0x32A300 is run for the
 // keys 0x75 and 0x76), and when it was read. Taken from the list itself every tick, so it holds out of combat mode too
@@ -253,6 +255,10 @@ X86_FUNC(sub_0032E6F0) {
             const uint32_t record = which == 0 ? table + 0x29C : which == 1 ? slot + 0x30 : 0;
             // combat mode is the control mode W+0xA0 (0 out of it, the weapon's state in it; the bat's is 0x75)
             const uint32_t w = kernel::R32(player + kWeapon);
+            // in combat mode with the weapon in hand (W+0xA0 holds its state key, and stays holding it with the weapon away: the
+            // stage W+0x1F8 is 1 or 2 only with it drawn, as the game's own state 9 reads it)
+            const uint32_t code = g_slot_code.load(), stage = w ? kernel::R32(w + 0x1F8) : 0;
+            if (w && code != 0 && kernel::R32(w + kMode) == code && (stage == 1 || stage == 2)) g_combat_at = Now(), g_combat_code = code;
             // not full: the clip (+8) short of its size, which is what 0x3319F0 asks too
             if (record && kernel::R32(record + 0xC) != 0 && kernel::R32(record + 8) != kernel::R32(record + 0xC) && w && kernel::R32(w + kMode) != 0) g_reload_at = Now();
         }
@@ -261,6 +267,12 @@ X86_FUNC(sub_0032E6F0) {
 }
 
 bool bat_combo::Reloadable() { return Now() - g_reload_at.load() < 0.3; }
+
+static bool IsMelee(uint32_t code) { return code == 0x75 || code == 0x76; }
+
+bool bat_combo::Ranged() { return Now() - g_combat_at.load() < 0.3 && !IsMelee(g_combat_code.load()); }
+
+bool bat_combo::MeleeCombat() { return Now() - g_combat_at.load() < 0.3 && IsMelee(g_combat_code.load()); }
 
 bool bat_combo::Melee() {
     const double now = Now();

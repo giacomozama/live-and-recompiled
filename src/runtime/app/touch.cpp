@@ -78,8 +78,10 @@ bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
 bool (*g_match_query)() = nullptr;
 void (*g_look_sink)(int, int) = nullptr;
-bool (*g_melee_query)() = nullptr;
+bool (*g_melee_query)() = nullptr;        // a melee weapon is in hand: Combat's picture
+bool (*g_melee_combat_query)() = nullptr;  // combat mode with one: a tap swings, RT is not Duck
 bool (*g_gun_query)() = nullptr;
+bool (*g_ranged_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -116,9 +118,10 @@ bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
 // the unit everything is measured in, a tenth of the short side
 float Unit(float w, float h) { return std::min(w, h) / 10; }
 
-// the crouch corner is there in single player's play with no melee weapon out (a match's posture is B)
+// the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B)
 bool CrouchCorner() {
-    return !MenuScreen() && !Cutscene() && !(g_match_query && g_match_query()) && !(g_melee_query && g_melee_query());
+    return !MenuScreen() && !Cutscene() && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
+           !(g_ranged_query && g_ranged_query());
 }
 
 // a finger that ducks: one that began on the corner, on it or on its way to the stick
@@ -332,7 +335,9 @@ void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
 void SetLookSink(void (*sink)(int, int)) { g_look_sink = sink; }
 void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
+void SetMeleeCombatQuery(bool (*query)()) { g_melee_combat_query = query; }
 void SetGunQuery(bool (*query)()) { g_gun_query = query; }
+void SetRangedQuery(bool (*query)()) { g_ranged_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -469,7 +474,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         if (SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
             g_tap_up_ms = SDL_GetTicks();
             // with a melee weapon in hand the tap itself is the swing, on the lift: a look drag starts as a touch too
-            if (g_melee_query && g_melee_query()) g_fire_ms = g_tap_up_ms;
+            if (g_melee_combat_query && g_melee_combat_query()) g_fire_ms = g_tap_up_ms;
         }
     }
     const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
@@ -673,7 +678,9 @@ void SetCoverQuery(int (*)()) {}
 void SetMatchQuery(bool (*)()) {}
 void SetLookSink(void (*)(int, int)) {}
 void SetMeleeQuery(bool (*)()) {}
+void SetMeleeCombatQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
+void SetRangedQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void ControllerUsed() {}
 void OtherUsed() {}

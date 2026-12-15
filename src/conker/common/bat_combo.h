@@ -27,6 +27,14 @@ bool Melee();
 // the weapon state last ran: the touch controller's Reload shows then
 bool Reloadable();
 
+// any thread: true while the first player is in combat mode with a ranged weapon (RT fires it), a few ticks after the
+// weapon state last ran
+bool Ranged();
+
+// any thread: true while the first player is in combat mode with the bat (or another melee weapon): a tap is a swing and
+// RT is not Duck. Melee() above is only that one is in hand
+bool MeleeCombat();
+
 // from ui::Draw, render thread: the timing ring at the centre of the screen (kIndicator, g_sneeker)
 void Draw();
 
