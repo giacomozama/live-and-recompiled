@@ -69,6 +69,11 @@ constexpr uint32_t kGroup = 0x548, kSwing = 0x54C, kBlock = 0x558, kLockout = 0x
 // when the first player's combo function last ran, host seconds
 std::atomic<double> g_melee_at{-1};
 std::atomic<double> g_reload_at{-1};
+// the weapon in hand's state key, as the game derives it (0x32FDA0 finds the list entry whose weapon id [[entry+0x1C]] maps
+// through the table at 0x74B2F0 (8 bytes an id) to the key a state passes in, [state+0x30]; the bat's 0x32A300 is run for the
+// keys 0x75 and 0x76), and when it was read. Taken from the list itself every tick, so it holds out of combat mode too
+std::atomic<double> g_slot_at{-1};
+std::atomic<uint32_t> g_slot_code{0};
 
 bool Tracing() {
     static const bool on = [] {
@@ -234,6 +239,11 @@ X86_EXTERN_FUNC(__imp__sub_0032E6F0);
 X86_FUNC(sub_0032E6F0) {
     const uint32_t list = ctx.eax;
     if (list && !G<uint8_t>(kMatchFlag) && kernel::R32(list + 0x30) == 0) {
+        const uint32_t held = list + 0x40 + kernel::R32(list + 0x34) * 0x38;
+        const uint32_t def = kernel::R32(held + 0x1C);
+        const uint32_t id = def ? kernel::R32(def) : 0xFFFFFFFF;
+        g_slot_code = id < 0x4C ? kernel::R32(0x74B2F0 + id * 8) : 0;
+        g_slot_at = Now();
         const uint32_t player = kernel::R32(list + 0xC);
         const uint32_t entry = list + 0x40 + kernel::R32(list + 0x34) * 0x38;
         const uint32_t table = kernel::R32(entry + 0x1C);
@@ -252,7 +262,11 @@ X86_FUNC(sub_0032E6F0) {
 
 bool bat_combo::Reloadable() { return Now() - g_reload_at.load() < 0.3; }
 
-bool bat_combo::Melee() { return Now() - g_melee_at.load() < 0.3; }
+bool bat_combo::Melee() {
+    const double now = Now();
+    if (now - g_slot_at.load() < 0.3) { const uint32_t code = g_slot_code.load(); return code == 0x75 || code == 0x76; }
+    return now - g_melee_at.load() < 0.3;
+}
 
 #if __has_include(<imgui.h>) && !defined(XBE_HEADLESS)
 
