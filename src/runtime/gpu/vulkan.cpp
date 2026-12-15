@@ -1006,21 +1006,28 @@ int MotionView() {
 
 bool MotionWanted() { return MotionView() != 0; }
 
-void DlssLog(const char* line) { LOGI("%s", line); }
+// the module's lines: what goes wrong or is missing is for the user's log, what runs as it should only for debug builds
+void DlssLog(const char* line) {
+    static const char* const trouble[] = {"failed", "refused", "isn't available", "no ", "missing", "too old", "not "};
+    bool bad = false;
+    for (const char* t : trouble) bad = bad || strstr(line, t);
+    if (bad) LOGR("%s", line);
+    else LOGI("%s", line);
+}
 
 // the DLSS module beside the executable (gpu/dlss.h), null when it isn't there or is of another version
 const XbeDlssApi* LoadDlss() {
 #ifdef _WIN32
     HMODULE m = LoadLibraryW((app::ExeDir() / L"xbe_dlss.dll").c_str());
     if (!m) {
-        LOGI("dlss: no DLSS module beside the game (xbe_dlss.dll, error %lu)", GetLastError());
+        LOGR("dlss: no DLSS module beside the game (xbe_dlss.dll, error %lu)", GetLastError());
         return nullptr;
     }
     auto get = reinterpret_cast<PFN_xbe_dlss_api>(reinterpret_cast<void*>(GetProcAddress(m, XBE_DLSS_API_EXPORT)));
 #else
     void* m = dlopen((app::ExeDir() / "libxbe_dlss.so").c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!m) {
-        LOGI("dlss: no DLSS module beside the game (%s)", dlerror());
+        LOGR("dlss: no DLSS module beside the game (%s)", dlerror());
         return nullptr;
     }
     auto get = reinterpret_cast<PFN_xbe_dlss_api>(dlsym(m, XBE_DLSS_API_EXPORT));
@@ -1036,7 +1043,7 @@ bool HasAll(const std::vector<VkExtensionProperties>& there, uint32_t n, const c
         bool found = false;
         for (const VkExtensionProperties& e : there) found = found || std::strcmp(e.extensionName, names[i]) == 0;
         if (!found) {
-            LOGI("dlss: %s missing", names[i]);
+            LOGR("dlss: %s missing", names[i]);
             return false;
         }
     }
@@ -3135,7 +3142,7 @@ bool VulkanBackend::CreateDevice() {
         exts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
         exts.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
     }
-    LOGR("vulkan: present waits %s (the FPS counter counts %s)", present_wait_ ? "on" : "unsupported",
+    LOGI("vulkan: present waits %s (the FPS counter counts %s)", present_wait_ ? "on" : "unsupported",
          present_wait_ ? "the pictures the display showed" : "the pictures queued on time");
     AddDlssDeviceExtensions(exts);
     VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f};
@@ -3278,7 +3285,7 @@ bool VulkanBackend::CreateSwapChain() {
     if (swap_hdr_) app::ReadDisplayHdr();  // an auto HDR compositor may have turned the display's HDR on for it
     if (swap_hdr_) fmt = *hdr;
     if (swap_hdr_want_ && !swap_hdr_) LOG_FIRST(1, "vulkan: HDR is on but the surface offers no HDR10 format, SDR");
-    LOGR("vulkan: %s swap chain (format %d, %ux%u, %s)", swap_scrgb_ ? "HDR scRGB" : swap_hdr_ ? "HDR10" : "SDR", int(fmt.format), ext.width,
+    LOGI("vulkan: %s swap chain (format %d, %ux%u, %s)", swap_scrgb_ ? "HDR scRGB" : swap_hdr_ ? "HDR10" : "SDR", int(fmt.format), ext.width,
          ext.height, swap_why_);
     vkGetPhysicalDeviceSurfacePresentModesKHR(phys_, surface_, &n, nullptr);
     std::vector<VkPresentModeKHR> modes(n);
@@ -3295,7 +3302,7 @@ bool VulkanBackend::CreateSwapChain() {
     // that held three pictures a frame a little under the refresh rate, with or without VRR
     uint32_t count = std::max<uint32_t>(caps.minImageCount, kFrames) + 2 * (swap_gen_ - 1);
     if (caps.maxImageCount) count = std::min(count, caps.maxImageCount);
-    LOGR("vulkan: swap chain of %u images (the surface's least %u, most %u) for %u pictures a frame", count,
+    LOGI("vulkan: swap chain of %u images (the surface's least %u, most %u) for %u pictures a frame", count,
          caps.minImageCount, caps.maxImageCount, swap_gen_);
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = surface_;
@@ -8465,12 +8472,12 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
             motion_cam_told_ = true;
             static MotionCam logged = kCamUndecided;
             if (std::exchange(logged, motion_cam_) != motion_cam_)
-                LOGR("motion: the world's draws %s", motion_cam_ == kCamPassed  ? "left to the camera's pass"
+                LOGI("motion: the world's draws %s", motion_cam_ == kCamPassed  ? "left to the camera's pass"
                                                      : motion_cam_ == kCamStill ? "left out, the camera still"
                                                                                 : "drawn, no camera pass");
             static int told = -1;
             if (motion_cam_ == kCamOff && std::exchange(told, motion_cam_why_) != motion_cam_why_)
-                LOGR("motion: no camera pass: reason %d", motion_cam_why_);
+                LOGI("motion: no camera pass: reason %d", motion_cam_why_);
         }
         if (motion_cam_ == kCamOff && MotionTraceOn()) interp::Unmoved(n, 0, 0);  // the counts alone
         if (motion_cam_ == kCamPassed || motion_cam_ == kCamStill) {
@@ -9712,6 +9719,17 @@ void VulkanBackend::UpdateFrameGen() {
             fg_failed_ = true;
             g_fsr3_fg_state = 2;
             want = false;
+        }
+    }
+    // ask NGX once at the start, so the setting greys DLSS before it is chosen, not after
+    static bool asked = false;
+    if (dlss_ && dlss_device_ && swap_ && !asked) {
+        asked = true;
+        if (!EnsureNgx() || !dlss_->fg_available()) {
+            dg_failed_ = true;
+            g_dlssg_state = 2;
+        } else {
+            g_dlssg_between = dlss_->fg_max_between();
         }
     }
     bool ngx = false;
@@ -12468,7 +12486,7 @@ void VulkanBackend::QueuePresent(uint32_t bi) {
         // a few milestones, so a log tells a renderer that draws nothing from one whose pictures never reach the screen
         static uint64_t presented = 0;
         if (++presented == 1 || presented == 60 || presented == 600)
-            LOGR("vulkan: %llu pictures presented (%s)", (unsigned long long)presented,
+            LOGI("vulkan: %llu pictures presented (%s)", (unsigned long long)presented,
                  r == VK_SUCCESS ? "ok" : r == VK_SUBOPTIMAL_KHR ? "suboptimal" : "failed");
     }
     if (next) {

@@ -95,6 +95,18 @@ else()
     target_link_libraries(xbe_dlss PRIVATE ${XBE_DLSS_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a ${XBE_LIBSTDCXX}
         ${CMAKE_DL_LIBS})
     target_link_options(xbe_dlss PRIVATE -Wl,--version-script=${exports} -Wl,--allow-shlib-undefined)
+    # frame generation on an RTX 30 card: the kernels' rewriting in the module, and the NVML shim it loads beside it
+    # (retarget.h)
+    target_sources(xbe_dlss PRIVATE ${XBE_ROOT_DIR}/src/dlss/retarget.cpp)
+    add_library(xbe_nvml_shim SHARED ${XBE_ROOT_DIR}/src/dlss/nvml_shim.c)
+    file(WRITE ${CMAKE_BINARY_DIR}/xbe_nvml_shim.map
+        "{ global: nvmlInit; nvmlInit_v2; nvmlInitWithFlags; nvmlInternalGetExportTable; nvmlShutdown; nvmlDeviceGetCount; nvmlDeviceGetCount_v2; nvmlDeviceGetHandleByIndex; nvmlDeviceGetHandleByIndex_v2; nvmlDeviceGetUUID; nvmlSystemGetDriverVersion; nvmlDeviceGetName; nvmlDeviceGetPciInfo_v3; nvmlDeviceGetCudaComputeCapability; nvmlErrorString; nvmlDeviceGetArchitecture; local: *; };\n")
+    set_target_properties(xbe_nvml_shim PROPERTIES PREFIX "" NO_SONAME ON LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    target_link_libraries(xbe_nvml_shim PRIVATE ${CMAKE_DL_LIBS})
+    target_link_options(xbe_nvml_shim PRIVATE -Wl,-soname,libnvidia-ml.so.1
+        -Wl,--version-script=${CMAKE_BINARY_DIR}/xbe_nvml_shim.map)
+    add_dependencies(xbe_dlss xbe_nvml_shim)
+    list(APPEND XBE_DLSS_RUNTIME ${CMAKE_BINARY_DIR}/xbe_nvml_shim.so)
 endif()
 
 # NVIDIA's DLSS libraries beside the module, as the game finds them

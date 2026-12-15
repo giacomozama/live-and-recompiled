@@ -3,6 +3,14 @@
 // msvc_runtime.cpp) and is NVIDIA's code under NVIDIA's licence. No C++ library in here either: only C.
 #include "gpu/dlss.h"
 
+#ifdef __linux__
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <wchar.h>
+
+#include "retarget.h"
+#endif
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +26,8 @@
 #else
 #define XBE_DLSS_EXPORT __attribute__((visibility("default")))
 #endif
+
+void DlssLogf(const char* fmt, ...);
 
 namespace {
 
@@ -49,9 +59,10 @@ void Log(const char* fmt, ...) {
     g_log(line);
 }
 
-// NGX's own lines, warnings and errors only unless XBE_DLSS_LOG asks for more
+// NGX's own lines (hundreds at every start, mostly about config files it doesn't need): only when XBE_DLSS_LOG asks
 void NVSDK_CONV NgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
-    if (!g_log) return;
+    static const bool wanted = getenv("XBE_DLSS_LOG") != nullptr;
+    if (!g_log || !wanted) return;
     char line[512];
     snprintf(line, sizeof(line), "dlss: ngx: %s", message);
     size_t n = strlen(line);
@@ -151,8 +162,39 @@ int DeviceExtensions(VkInstance instance, VkPhysicalDevice gpu, uint32_t* count,
 
 void Shutdown();
 
+#ifdef __linux__
+// An RTX 30 card (GA10x) is turned away from frame generation by policy, not by what it can do: NGX asks NVML for the
+// architecture and its kernels are built for Ada. Answered here as Ada by the NVML shim beside the module, with the
+// kernels' sm_86 versions in their place (retarget.cpp); true when that is in place
+bool FoolAmpere(VkInstance instance, VkPhysicalDevice gpu, PFN_vkGetInstanceProcAddr gipa) {
+    auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(instance, "vkGetPhysicalDeviceProperties"));
+    if (!props) return false;
+    VkPhysicalDeviceProperties p{};
+    props(gpu, &p);
+    if (p.vendorID != 0x10DE || p.deviceID < 0x2200 || p.deviceID >= 0x2600) return false;  // GA102 to GA107
+    if (getenv("XBE_NO_AMPERE_FG")) return false;
+    char dir[1024] = {};
+    if (!g_library_dirs[0] || wcstombs(dir, g_library_dirs[0], sizeof(dir) - 32) == size_t(-1)) return false;
+    strcat(dir, "/xbe_nvml_shim.so");
+    setenv("XBE_NVML_ARCH", "8", 1);  // NVML_DEVICE_ARCH_ADA
+    if (!dlopen(dir, RTLD_NOW | RTLD_GLOBAL)) {
+        Log("dlss: no NVML shim beside the game for frame generation on this GPU (%s)", dlerror());
+        return false;
+    }
+    Log("dlss: frame generation asked for as an Ada GPU (GPU %04X)", unsigned(p.deviceID));
+    return true;
+}
+#endif
+
 int Init(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
          PFN_vkGetDeviceProcAddr gdpa) {
+#ifdef __linux__
+    if (FoolAmpere(instance, gpu, gipa)) {
+        RetargetStart(86, gipa, gdpa);
+        gipa = RetargetGetInstanceProcAddr;
+        gdpa = RetargetGetDeviceProcAddr;
+    }
+#endif
     NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, kEngineVersion,
                                                               g_data_dir, instance, gpu, device, gipa, gdpa, Common(),
                                                               NVSDK_NGX_Version_API);
@@ -350,8 +392,13 @@ int FgCreate(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t
     NVSDK_NGX_Parameter_SetUI(g_fg_params, NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, 0);
     NVSDK_NGX_Result r = NGX_VK_CREATE_DLSSG(cmd, 1, 1, &g_fg_feature, g_fg_params, &p);
     if (NVSDK_NGX_FAILED(r)) {
-        Log("dlss: frame generation for %ux%u (render %ux%u, format %d) failed (%08X)", w, h, render_w, render_h, int(format),
-            unsigned(r));
+        static unsigned told[5];
+        const unsigned now[5] = {w, h, render_w, render_h, unsigned(r)};
+        if (memcmp(told, now, sizeof(now)) != 0) {
+            memcpy(told, now, sizeof(now));
+            Log("dlss: frame generation for %ux%u (render %ux%u, format %d) failed (%08X)", w, h, render_w, render_h, int(format),
+                unsigned(r));
+        }
         g_fg_feature = nullptr;
         return 0;
     }
@@ -433,4 +480,14 @@ const XbeDlssApi kApi = {XBE_DLSS_API_VERSION, Setup, InstanceExtensions, Device
 
 extern "C" XBE_DLSS_EXPORT const XbeDlssApi* xbe_dlss_api(uint32_t version) {
     return version == XBE_DLSS_API_VERSION ? &kApi : nullptr;
+}
+
+void DlssLogf(const char* fmt, ...) {
+    if (!g_log) return;
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    g_log(line);
 }
