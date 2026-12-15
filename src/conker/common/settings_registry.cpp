@@ -191,7 +191,7 @@ std::span<const app::Setting> Registry() {
             .key = "upscaler",
             .storage = &s.upscaler,
             .def = "off",
-            .presets = app::Presets::Same("off"),
+            .presets = {.low = "off", .medium = "off", .high = "off", .ultra = "off", .android = "sgsr1"},
         },
         {
             .key = "upscaler_quality",
@@ -235,13 +235,14 @@ std::span<const app::Setting> Registry() {
                 .medium = false,
                 .high = true,
                 .ultra = true,
+                .android = true,
             },
         },
         {
             .key = "fsr_sharpness",
             .storage = &s.fsr_sharpness,
             .def = 80,
-            .presets = app::Presets::Same(80),
+            .presets = {.low = 80, .medium = 80, .high = 80, .ultra = 80, .android = 100},
             .min = 0,
             .max = 100,
         },
@@ -374,6 +375,7 @@ std::span<const app::Setting> Registry() {
                 .medium = false,
                 .high = true,
                 .ultra = true,
+                .android = true,
             },
         },
         // edges lit against the background, per pixel lighting
@@ -386,6 +388,7 @@ std::span<const app::Setting> Registry() {
                 .medium = 0,
                 .high = 50,
                 .ultra = 50,
+                .android = 50,
             },
             .min = 0,
             .max = 100,
@@ -400,6 +403,7 @@ std::span<const app::Setting> Registry() {
                 .medium = false,
                 .high = true,
                 .ultra = true,
+                .android = false,
             },
         },
         {
@@ -657,6 +661,7 @@ std::span<const app::Setting> Registry() {
                 .medium = true,
                 .high = true,
                 .ultra = true,
+                .android = true,
             },
         },
         // distant grass fades out, else solid however far (hooks.cpp)
@@ -669,6 +674,7 @@ std::span<const app::Setting> Registry() {
                 .medium = false,
                 .high = false,
                 .ultra = false,
+                .android = false,
             },
         },
         // flowing, rippling water (water.cpp)
@@ -681,6 +687,7 @@ std::span<const app::Setting> Registry() {
                 .medium = true,
                 .high = true,
                 .ultra = true,
+                .android = true,
             },
         },
         // blasts drawn by the runtime (explosions.cpp)
@@ -705,6 +712,7 @@ std::span<const app::Setting> Registry() {
                 .medium = true,
                 .high = true,
                 .ultra = true,
+                .android = true
             },
         },
         // HUD art drawn from vector pictures (hud_art.cpp)
