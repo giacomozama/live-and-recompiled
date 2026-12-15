@@ -1533,13 +1533,20 @@ int Hit(const List& l, float x, float y) {
 
 }  // namespace
 
+// the game ignores Start (0x1F77F9): a cutscene script switched pausing off ([0x849870], op 0x62), or it is the level 0x18
+// cutscene with [0x7655D7] set
+bool PauseOff() {
+    const uint8_t* m = mem::Base();
+    return m[0x849870] || (m[0x7FA1F8] == 0x18 && m[0x76F0E0] == 1 && m[0x76F0DC] == 1 && m[0x7655D7]);
+}
+
 // the touch controller is gone, taps still read, over the launch movies, a load and the frontend's attract video
 [[maybe_unused]] const bool g_touch_cover_query = (touch::SetCoverQuery([] {
     constexpr uint32_t kFrontendState = 0x776574;
     constexpr uint8_t kAttract = 0x10;
     if (loading::Active()) return 2;
     if (!g_booted) return 1;
-    // a cutscene (4: one in the frontend, the intro, where the game ignores Pause): no controller drawn, a finger held is a button held (the hold to skip)
+    // a cutscene (4: one where the game ignores Pause): no controller drawn, a finger held is a button held (the hold to skip)
     // (the flags drop for a few frames between back-to-back cutscenes: held for a moment so the controller stays hidden)
     static std::atomic<int64_t> last_cutscene_us{0};
     constexpr int64_t kCutsceneGapUs = 600000;
@@ -1549,10 +1556,10 @@ int Hit(const List& l, float x, float y) {
         return !g_booted || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract) ? 1 : 0;
     if (mem::Base()[0x76EC82] == 1 || mem::Base()[0x76F0E0] == 1) {
         last_cutscene_us.store(now, std::memory_order_relaxed);
-        return warp::Frontend() ? 4 : 3;
+        return PauseOff() ? 4 : 3;
     }
     const int64_t last = last_cutscene_us.load(std::memory_order_relaxed);
-    if (last && now - last < kCutsceneGapUs) return warp::Frontend() ? 4 : 3;
+    if (last && now - last < kCutsceneGapUs) return PauseOff() ? 4 : 3;
     return !g_booted || (warp::Frontend() && mem::Base()[kFrontendState] == kAttract) ? 1 : 0;
 }), true);
 
