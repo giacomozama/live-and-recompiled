@@ -98,6 +98,7 @@ std::atomic<bool> g_tap_set{false};
 float g_pinch_d0 = 0;
 bool g_pinch_done = false;
 uint64_t g_back_ms = 0;
+uint64_t g_start_ms = 0;  // when Pause was last released: Start stays down for a tap's moment
 uint64_t g_tap_up_ms = 0;  // when an aim thumb last lifted from a tap, for a double tap to catch
 constexpr uint64_t kDoubleMs = 300;
 uint64_t g_fire_ms = 0;  // when a fire finger last landed: RT stays down for a tap's moment
@@ -472,12 +473,28 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             g_tap_up_ms = 0;
         }
         if (const Finger *a, *b; PlayFinger(*f) && PlayPair(a, b)) g_zoom_d0 = Apart(*a, *b), g_zoom_done = false;
-        return f->control == kMenu;
+        return false;  // Options, Back and Pause act on the lift (below)
     }
     Finger* f = Find(e.tfinger.fingerID);
     if (!f) return false;
     f->x = x;
     f->y = y;
+    // Options, Back (a frontend screen's) and Pause act when the finger lifts over the button it landed on, not when it lands
+    if (e.type == SDL_EVENT_FINGER_UP && (f->control == kMenu || f->control == kStart || (f->control == kB && MenuScreen()))) {
+        const int control = f->control;
+        bool inside = false;
+        for (const Button& b : Layout(g_w, g_h)) {
+            if (b.control != control || b.shape == 3) continue;
+            const float r = b.r * 1.25f, dx = std::max(std::fabs(x - b.x) - std::max(b.hw - b.r, 0.0f), 0.0f);
+            inside = dx * dx + (y - b.y) * (y - b.y) <= r * r;
+        }
+        f->control = -1;
+        if (inside) {
+            if (control == kStart) g_start_ms = SDL_GetTicks();
+            else if (control == kB) g_back_ms = SDL_GetTicks(), g_back_set = true;
+        }
+        return inside && control == kMenu;
+    }
     // dragged from the corner into the stick's area: the finger is the left stick from there (no movement before), and
     // keeps ducking until it lifts
     // the button rides the finger (Draw): once its centre is at the stick's centre it is crouch mode, and the button is gone
@@ -581,6 +598,7 @@ void Merge(int port, input::Pad& pad) {
     if (g_tap_set && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
     if (g_fire_ms && SDL_GetTicks() - g_fire_ms < kClickMs) pad.analog[kRt - kA] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
+    if (g_start_ms && SDL_GetTicks() - g_start_ms < kClickMs) pad.buttons |= 1 << kStart;
     if (Cutscene()) {
         for (const Finger& f : g_fingers)
             if (f.control != -1) pad.analog[0] = 0xFF;
@@ -590,10 +608,12 @@ void Merge(int port, input::Pad& pad) {
         if (f.control == -1) continue;
         if (Ducking(f)) pad.analog[kRt - kA] = 0xFF;
         if (f.control == kCrouch) continue;
-        if (f.control < 8) {
+        if (f.control == kStart) {
+            // Pause: pressed on release (Handle)
+        } else if (f.control < 8) {
             pad.buttons |= uint16_t(1 << f.control);
         } else if (f.control == kB && MenuScreen()) {
-            back();
+            // Back: pressed on release (Handle)
         } else if (f.control < kMenu) {
             pad.analog[f.control - kA] = 0xFF;
         } else if (f.control == kFire) {
