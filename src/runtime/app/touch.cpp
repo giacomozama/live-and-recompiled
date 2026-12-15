@@ -1,6 +1,6 @@
 // The on-screen controller for phones and tablets: two sticks that appear where a thumb lands (the left one on the
 // left of the screen, the right one anywhere else free), A B X Y, black and white, the triggers and Start (a frontend screen has Back and
-// an Options button that opens the menu). Its report goes to the first player while no controller drives that
+// a gear button in the top right corner that opens the menu). Its report goes to the first player while no controller drives that
 // player; a controller plugged in hides it, the menu hides it too (its own taps are ImGui's, from the mouse SDL makes
 // of them).
 //
@@ -12,6 +12,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +32,8 @@
 namespace touch {
 
 namespace {
+
+#include "app/touch_icons.inc"
 
 // the controls: the pad's digital buttons by their bit, the analog ones (A B X Y black white LT RT) after them
 enum Control : int {
@@ -200,8 +203,8 @@ void SegmentPath(ImDrawList* dl, const Button& b) {
 std::vector<Button> Layout(float w, float h) {
     float u = Unit(w, h);
     // a frontend screen keeps Back (B) and Menu
-    // the Options pill; a frontend screen keeps it and a Back arrow in the top left corner
-    const Button options = {kMenu, "Options", w / 2, 0.7f * u, 0.45f * u, 1.25f * u};
+    // the Options circle (a gear) in the top right corner, the Back arrow's size; a frontend screen keeps it and a Back arrow in the top left corner
+    const Button options = {kMenu, "Options", w - 0.9f * u, 0.9f * u, 0.55f * u};
     if (Covered() || Cutscene()) return {};
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
@@ -223,7 +226,13 @@ std::vector<Button> Layout(float w, float h) {
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
     }
     // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
-    if (CrouchCorner()) buttons.push_back(Segment(kCrouch, "Duck", 2.6f * u, h - 2.6f * u, 1.33f * u + 0.2f * u, 1.33f * u + 0.95f * u, 97.5f, 172.5f, 0, 0, u));
+    // (a wedge straight below the resting stick, 0.15 units short of the screen's bottom; the wide picture sits in it,
+    // 1.3 units wide)
+    if (CrouchCorner()) {
+        buttons.push_back(Segment(kCrouch, "Duck", 2.6f * u, h - 2.6f * u, 1.33f * u + 0.2f * u, 2.45f * u, 52.5f, 127.5f, 0, 0, u));
+        Button& duck = buttons.back();
+        duck.x = 2.6f * u, duck.y = h - 0.65f * u, duck.r = 1.3f * u / 1.15f;
+    }
     if (g_match_query && g_match_query()) {  // Black and White are a match's
         buttons.push_back({kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u});
         buttons.push_back({kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u});
@@ -535,44 +544,48 @@ void Merge(int port, input::Pad& pad) {
     }
 }
 
-// a face button's picture instead of its word: Jump an arrow up, Combat crossed swords' stand-in (a fist-sized gun
-// sight), Reload a circling arrow, Duck a bent arrow down
+// the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
+// tool's
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconCount };
+constexpr int kAtlasCols = 4, kAtlasRows = 2;
+ImTextureData* g_atlas = nullptr;
+
+bool AtlasReady() {
+    if (g_atlas) return true;
+    SDL_Surface* png = SDL_LoadPNG_IO(SDL_IOFromConstMem(kIconAtlasPng, sizeof(kIconAtlasPng)), true);
+    if (!png) return false;
+    SDL_Surface* rgba = SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(png);
+    if (!rgba) return false;
+    g_atlas = IM_NEW(ImTextureData)();
+    g_atlas->Create(ImTextureFormat_RGBA32, rgba->w, rgba->h);
+    for (int y = 0; y < rgba->h; y++)
+        std::memcpy(g_atlas->GetPixelsAt(0, y), static_cast<const unsigned char*>(rgba->pixels) + size_t(y) * rgba->pitch, size_t(rgba->w) * 4);
+    SDL_DestroySurface(rgba);
+    ImGui::RegisterUserTexture(g_atlas);
+    return true;
+}
+
+// an icon `side` wide about c
+void DrawAtlasIcon(ImDrawList* dl, int icon, ImVec2 c, float side) {
+    if (!AtlasReady()) return;
+    const float cw = 1.0f / kAtlasCols, ch = 1.0f / kAtlasRows;
+    const float u0 = float(icon % kAtlasCols) * cw, v0 = float(icon / kAtlasCols) * ch;
+    const float h = side * 0.5f;
+    dl->AddImage(g_atlas->GetTexRef(), ImVec2(c.x - h, c.y - h), ImVec2(c.x + h, c.y + h), ImVec2(u0, v0), ImVec2(u0 + cw, v0 + ch), kText);
+}
+
+// a face button's picture instead of its word: Jump a leaping man, Duck a crouching one, Combat a sword (a melee
+// weapon in hand) or a sight (a ranged one), Reload a circling arrow with a magazine
 bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
-    const float r = b.r * 0.5f, t = std::max(2.5f, b.r * 0.12f);
     const std::string_view name = b.label;
-    if (name == "Jump") {  // an arrow up with a spring under it
-        dl->AddLine(ImVec2(c.x, c.y + r * 0.9f), ImVec2(c.x, c.y - r), kText, t);
-        dl->AddLine(ImVec2(c.x - r * 0.7f, c.y - r * 0.3f), ImVec2(c.x, c.y - r), kText, t);
-        dl->AddLine(ImVec2(c.x + r * 0.7f, c.y - r * 0.3f), ImVec2(c.x, c.y - r), kText, t);
-        return true;
-    }
-    if (name == "Combat") {  // a sight: ring, ticks, dot
-        dl->AddCircle(c, r * 0.65f, kText, 0, t);
-        dl->AddCircleFilled(c, t * 0.8f, kText);
-        for (int i = 0; i < 4; i++) {
-            const float a = float(i) * 3.14159265f / 2;
-            const ImVec2 d(std::cos(a), std::sin(a));
-            dl->AddLine(ImVec2(c.x + d.x * r * 0.4f, c.y + d.y * r * 0.4f), ImVec2(c.x + d.x * r * 1.05f, c.y + d.y * r * 1.05f), kText, t);
-        }
-        return true;
-    }
-    if (name == "Reload") {  // a circling arrow
-        const float a0 = -0.6f, a1 = 4.7f;
-        dl->PathArcTo(c, r * 0.85f, a0, a1);
-        dl->PathStroke(kText, 0, t);
-        const ImVec2 tip(c.x + std::cos(a0) * r * 0.85f, c.y + std::sin(a0) * r * 0.85f);
-        dl->AddTriangleFilled(ImVec2(tip.x + r * 0.55f, tip.y - r * 0.05f), ImVec2(tip.x - r * 0.35f, tip.y - r * 0.45f),
-                              ImVec2(tip.x - r * 0.05f, tip.y + r * 0.5f), kText);
-        return true;
-    }
-    if (name == "Duck") {  // an arrow down onto a bar
-        dl->AddLine(ImVec2(c.x, c.y - r * 0.9f), ImVec2(c.x, c.y + r * 0.5f), kText, t);
-        dl->AddLine(ImVec2(c.x - r * 0.6f, c.y), ImVec2(c.x, c.y + r * 0.6f), kText, t);
-        dl->AddLine(ImVec2(c.x + r * 0.6f, c.y), ImVec2(c.x, c.y + r * 0.6f), kText, t);
-        dl->AddLine(ImVec2(c.x - r * 0.8f, c.y + r), ImVec2(c.x + r * 0.8f, c.y + r), kText, t);
-        return true;
-    }
-    return false;
+    const float side = b.r * 1.15f;
+    if (name == "Jump") DrawAtlasIcon(dl, kIconJump, c, side);
+    else if (name == "Duck") DrawAtlasIcon(dl, kIconCrouch, c, side);
+    else if (name == "Reload") DrawAtlasIcon(dl, kIconReload, c, side);
+    else if (name == "Combat") DrawAtlasIcon(dl, g_melee_query && g_melee_query() ? kIconSword : kIconCrosshair, c, side);
+    else return false;
+    return true;
 }
 
 void Draw() {
@@ -602,26 +615,16 @@ void Draw() {
             dl->AddCircleFilled(c, b.r, fill);
             dl->AddCircle(c, b.r, kLine, 0, 2);
         }
-        if (b.control == kMenu) {  // a gear and the word
-            const float fs = b.r * 1.0f, g = b.r * 0.55f;
-            ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
-            const float total = g * 2 + b.r * 0.4f + ts.x, left = c.x - total / 2;
-            const ImVec2 gc(left + g, c.y);
-            for (int i = 0; i < 8; i++) {  // the teeth
-                const float a = float(i) * 3.14159265f / 4;
-                dl->AddLine(ImVec2(gc.x + std::cos(a) * g * 0.7f, gc.y + std::sin(a) * g * 0.7f),
-                            ImVec2(gc.x + std::cos(a) * g, gc.y + std::sin(a) * g), kText, g * 0.5f);
-            }
-            dl->AddCircle(gc, g * 0.72f, kText, 0, g * 0.28f);
-            dl->AddCircle(gc, g * 0.28f, kText, 0, g * 0.2f);
-            dl->AddText(ImGui::GetFont(), fs, ImVec2(left + g * 2 + b.r * 0.4f, c.y - ts.y / 2), kText, b.label);
+        if (b.control == kMenu) {
+            DrawAtlasIcon(dl, kIconGear, c, b.r * 1.2f);
             continue;
         }
         if (b.control == kB && !*b.label) {  // the back arrow
-            const float a = b.r * 0.5f;
-            dl->AddLine(ImVec2(c.x + a, c.y), ImVec2(c.x - a, c.y), kText, 3);
-            dl->AddLine(ImVec2(c.x - a * 0.05f, c.y - a * 0.95f), ImVec2(c.x - a, c.y), kText, 3);
-            dl->AddLine(ImVec2(c.x - a * 0.05f, c.y + a * 0.95f), ImVec2(c.x - a, c.y), kText, 3);
+            DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
+            continue;
+        }
+        if (b.control == kStart) {  // the Pause pill
+            DrawAtlasIcon(dl, kIconPause, c, b.r * 2.0f);
             continue;
         }
         if (!*b.label) continue;
