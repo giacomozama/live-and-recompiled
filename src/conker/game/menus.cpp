@@ -1580,6 +1580,7 @@ bool PauseOff() {
 
 // X is Reload: drawn while the equipped weapon has a magazine
 [[maybe_unused]] const bool g_touch_gun_query = (touch::SetGunQuery([] { return bat_combo::Reloadable(); }), true);
+[[maybe_unused]] const bool g_touch_tank_query = (touch::SetTankQuery([] { return mouse::InTank(0); }), true);
 [[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit

@@ -41,7 +41,7 @@ namespace {
 
 // the controls: the pad's digital buttons by their bit, the analog ones (A B X Y black white LT RT) after them
 enum Control : int {
-    kUp, kDown, kLeft, kRight, kStart, kBack,
+    kUp, kDown, kLeft, kRight, kStart, kBack, kLs, kRs,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
     kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch,  // kSwipe: a finger on a frontend screen, which drags or taps
@@ -86,6 +86,7 @@ bool (*g_melee_query)() = nullptr;        // a melee weapon is in hand: Combat's
 bool (*g_melee_combat_query)() = nullptr;  // combat mode with one: a tap swings, RT is not Duck
 bool (*g_gun_query)() = nullptr;
 bool (*g_ranged_query)() = nullptr;
+bool (*g_tank_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -117,6 +118,9 @@ bool Covered() { return CoverKind() == 1 || CoverKind() == 2; }
 // a cutscene: only Pause drawn, and any other finger held is a button held, which skips it
 bool Cutscene() { return CoverKind() == 3 || CoverKind() == 4; }  // 4: the frontend's, where the game ignores Pause
 
+// in a tank the Combat button is the aim button (the right stick's click, held), shown as a crosshair, and a pinch does nothing
+bool InTank() { return g_tank_query && g_tank_query(); }
+
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
 
@@ -125,7 +129,7 @@ float Unit(float w, float h) { return std::min(w, h) / 10; }
 
 // the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B)
 bool CrouchCorner() {
-    return !MenuScreen() && !Cutscene() && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
+    return !MenuScreen() && !Cutscene() && !InTank() && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
            !(g_ranged_query && g_ranged_query());
 }
 
@@ -232,7 +236,7 @@ std::vector<Button> Layout(float w, float h) {
         buttons.push_back({kA, "Jump", jx, jy, 0.95f * u});
         // 75 degree segments round Jump towards the middle of the screen, with a straight gap between: Reload below (left),
         // Combat above
-        buttons.push_back(Segment(kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
+        buttons.push_back(Segment(InTank() ? kRs : kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
     }
     // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
@@ -289,7 +293,7 @@ bool PlayPair(const Finger*& a, const Finger*& b) {
 
 // the zoom is play's: a menu, a cutscene, a load, the settings menu or no touch controller drop it
 void DropZoom() {
-    if (!g_shown || MenuScreen() || Cutscene()) g_zoom = false;
+    if (!g_shown || MenuScreen() || Cutscene() || InTank()) g_zoom = false;
 }
 
 Finger* Find(SDL_FingerID id) {
@@ -386,6 +390,7 @@ void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
 void SetMeleeCombatQuery(bool (*query)()) { g_melee_combat_query = query; }
 void SetGunQuery(bool (*query)()) { g_gun_query = query; }
 void SetRangedQuery(bool (*query)()) { g_ranged_query = query; }
+void SetTankQuery(bool (*query)()) { g_tank_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -471,7 +476,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             for (const Finger& g : g_fingers)
                 if (&g != f && g.control == kRightStick) f->control = kFire, g_fire_ms = SDL_GetTicks();
             // tap, then touch again and stay: this thumb aims and holds RT, for a bat swing or an uzi
-            if (f->control == kRightStick && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
+            if (f->control == kRightStick && !InTank() && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
             g_tap_up_ms = 0;
         }
         if (const Finger *a, *b; PlayFinger(*f) && PlayPair(a, b)) g_zoom_d0 = Apart(*a, *b), g_zoom_done = false;
@@ -515,7 +520,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         f->lx = x, f->ly = y;
     }
     // a pinch in play: spreading holds LT (zoom in) and must start with the fingers close together, closing lets it go
-    if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && PlayFinger(*f) && PlayPair(a, b)) {
+    if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && !InTank() && PlayFinger(*f) && PlayPair(a, b)) {
         const float u = Unit(g_w, g_h), d = Apart(*a, *b);
         if (g_zoom_d0 < 8.0f * u && d > g_zoom_d0 + 1.5f * u) g_zoom = true, g_zoom_done = true;
         else if (g_zoom_d0 > 3.0f * u && d < g_zoom_d0 * 0.75f) g_zoom = false, g_zoom_done = true;
@@ -553,8 +558,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         const float u = Unit(g_w, g_h);
         if (SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
             g_tap_up_ms = SDL_GetTicks();
-            // with a melee weapon in hand the tap itself is the swing, on the lift: a look drag starts as a touch too
-            if (g_melee_combat_query && g_melee_combat_query()) g_fire_ms = g_tap_up_ms;
+            // with a melee weapon in hand, or in a tank (a shot is a click, not a hold), the tap itself is the swing, on the lift: a look drag starts as a touch too
+            if ((g_melee_combat_query && g_melee_combat_query()) || InTank()) g_fire_ms = g_tap_up_ms;
         }
     }
     const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
@@ -671,7 +676,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     if (name == "Jump") DrawAtlasIcon(dl, kIconJump, c, side);
     else if (name == "Duck") DrawAtlasIcon(dl, kIconCrouch, c, side);
     else if (name == "Reload") DrawAtlasIcon(dl, kIconReload, c, side);
-    else if (name == "Combat") DrawAtlasIcon(dl, g_melee_query && g_melee_query() ? kIconSword : kIconCrosshair, c, side);
+    else if (name == "Combat") DrawAtlasIcon(dl, g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair, c, side);
     else return false;
     return true;
 }
@@ -784,6 +789,7 @@ void SetMeleeQuery(bool (*)()) {}
 void SetMeleeCombatQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
 void SetRangedQuery(bool (*)()) {}
+void SetTankQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}

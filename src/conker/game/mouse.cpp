@@ -198,6 +198,7 @@ void InMenu() { g_menu_us.store(Now(), std::memory_order_relaxed); }
 
 bool GameMenu() { return g_game_menu.load(std::memory_order_relaxed); }
 
+
 void Refresh(void* window) {
     (void)window;
     const bool want = AnyLook() && !ui::Open() && !g_game_menu.load() && app::Focused();
@@ -588,6 +589,8 @@ bool InvertTurn(int port) { return warp::Multiplayer() ? gamepad::MatchInvert(po
 
 }  // namespace
 
+bool InTank(int port) { return port >= 0 && port < kPorts && InTank(port, Now()); }
+
 namespace {
 
 // the wheel held open: the weapons', the items' or the chosen slot's own
@@ -790,6 +793,7 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     constexpr uint32_t kPitchMin = 0x18, kPitchMax = 0x1C;  // in the camera's settings, [turn]
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
+    if (port < uint32_t(kPorts) && ret == kTankTurnReturn) g_tank_us[port].store(Now(), std::memory_order_relaxed);  // touch too
     if (port >= uint32_t(kPorts) || !Looks(int(port)) || !Readable(turn, kPitchEased + 4)) return;
     if (WheelOpen(int(port), Now())) return;  // the mouse points the weapon wheel (Pad)
     if (ret == kWeaponTurnReturn && warp::Multiplayer()) {
@@ -1158,6 +1162,8 @@ void Message(void*, uint32_t, uintptr_t, intptr_t) {}
 void InMenu() {}
 
 bool GameMenu() { return false; }
+
+bool InTank(int) { return false; }
 
 void Refresh(void*) {}
 

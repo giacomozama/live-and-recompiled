@@ -35,6 +35,9 @@ void InMenu();
 // within the last fifth of a second (InMenu); as the last poll found it
 bool GameMenu();
 
+// the player's driver cameras turned within the last quarter second: they are in a tank
+bool InTank(int port);
+
 // from keyboard::Pad: the last frame's motion of the port's mice as the camera's stick, while the cursor is held
 // (none while photo mode flies the camera: PhotoLook takes it)
 void Pad(int port, input::Pad& pad);
