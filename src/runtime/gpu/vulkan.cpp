@@ -7196,10 +7196,14 @@ void VulkanBackend::FlushRun() {
         const uint64_t rbytes = run_.regs.size() * sizeof(run_.regs[0]), dbytes = run_.draw_of.size() * 4;
         Alloc ra = Upload(std::max<uint64_t>(rbytes, 16), kCbAlign);
         std::memcpy(ra.cpu, run_.regs.data(), rbytes);
-        Alloc da = Upload(std::max<uint64_t>(dbytes, 16), kCbAlign);
-        std::memcpy(da.cpu, run_.draw_of.data(), dbytes);
+        // rv[0] the last draw, then each vertex's draw (RunConstantsHlsl)
+        const uint64_t hbytes = dbytes + 4;
+        Alloc da = Upload(std::max<uint64_t>(hbytes, 16), kCbAlign);
+        const uint32_t last = uint32_t(run_.regs.size() / consts->regs.size()) - 1;
+        std::memcpy(da.cpu, &last, 4);
+        std::memcpy(da.cpu + 4, run_.draw_of.data(), dbytes);
         VkDescriptorBufferInfo bi[2] = {{ra.buf, ra.off, std::max<uint64_t>(rbytes, 16)},
-                                        {da.buf, da.off, std::max<uint64_t>(dbytes, 16)}};
+                                        {da.buf, da.off, std::max<uint64_t>(hbytes, 16)}};
         VkWriteDescriptorSet w[2] = {};
         for (uint32_t i = 0; i < 2; i++) {
             w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -11279,18 +11283,11 @@ static bool KeptConstantsOn() {
     return on;
 }
 
-// XBE_RUN_CONSTANTS=0: draws differing in their registers alone each drawn on their own, as before. Off on Android
-// unless XBE_RUN_CONSTANTS=1: on a Pixel's Mali-G715 the first frames of Lift Tunnel (warp checkpoint 142) lost the
-// device (VK_ERROR_DEVICE_LOST at the first present, then no swap chain could be made: the game frozen with its audio
-// playing), and with this off, or XBE_KEPT_CONSTANTS=0, it loads. The draw that faults is not found yet
+// XBE_RUN_CONSTANTS=0: draws differing in their registers alone each drawn on their own, as before
 static bool RunConstantsOn() {
     static const bool on = [] {
         const char* e = diag::Env("XBE_RUN_CONSTANTS");
-#ifdef __ANDROID__
-        return e && *e == '1';
-#else
         return !(e && *e == '0');
-#endif
     }();
     return on;
 }

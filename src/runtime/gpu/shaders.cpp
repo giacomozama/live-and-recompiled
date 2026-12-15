@@ -978,8 +978,10 @@ std::string RunConstantsHlsl(const std::string& s, const std::vector<uint16_t>& 
     out.replace(at, head.size(),
                 // each vertex's draw read as it is: the run's indices name its vertices only. No GetDimensions:
                 // MoltenVK's buffer length came short under push descriptors, the clamp gave a run's vertices its
-                // first draw's registers (the title's letters at their shadow's place in frame generation's pictures)
-                F("VOut main(%s, uint run_vid : SV_VertexID) {\n    rb = rv[run_vid] * %u;",
+                // first draw's registers (the title's letters at their shadow's place in frame generation's pictures).
+                // rv[0] is the last draw: on a Pixel's Mali-G715 a vertex read a draw far past the registers (the
+                // device lost, Lift Tunnel), so the draw is clamped to it
+                F("VOut main(%s, uint run_vid : SV_VertexID) {\n    rb = min(rv[run_vid + 1], rv[0]) * %u;",
                   input.c_str(), uint32_t(regs.size())));
     return out;
 }
