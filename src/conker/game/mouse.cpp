@@ -29,6 +29,7 @@
 //
 // On the headless harness there is no window and no mouse, so everything but the option globals compiles out.
 #include "common/mouse.h"
+#include "app/touch.h"
 #include "common/photo.h"
 #include "core/diag.h"
 
@@ -184,6 +185,12 @@ bool AnyLook() {
 }
 
 void Release() { app::HoldMouse(false); }
+
+// the first player's finger on the touch controller drives the camera as a mouse would (touch.cpp sends its drag as
+// motion): no cursor to hold. Turn, the aim modes and the aim assist take it as they take a held mouse's
+bool Looks(int port) { return g_look[port] && (g_held.load() || touch::Active(port)); }
+
+[[maybe_unused]] const bool g_touch_look = (touch::SetLookSink([](int dx, int dy) { Record(0, dx, dy); }), true);
 
 }  // namespace
 
@@ -783,7 +790,7 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     constexpr uint32_t kPitchMin = 0x18, kPitchMax = 0x1C;  // in the camera's settings, [turn]
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
-    if (port >= uint32_t(kPorts) || !g_look[port] || !g_held.load() || !Readable(turn, kPitchEased + 4)) return;
+    if (port >= uint32_t(kPorts) || !Looks(int(port)) || !Readable(turn, kPitchEased + 4)) return;
     if (WheelOpen(int(port), Now())) return;  // the mouse points the weapon wheel (Pad)
     if (ret == kWeaponTurnReturn && warp::Multiplayer()) {
         // a match's aircraft (the player's state at +0xA4 is in kAircraftFirst..
@@ -922,7 +929,7 @@ void AimAssist(uint32_t actions, uint32_t assist) {
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     if (port >= uint32_t(kPorts)) return;
-    const bool mouse = g_look[port] && g_held.load() && input::Has(int(port), input::Kind::Mouse);
+    const bool mouse = Looks(int(port)) && (g_held.load() ? input::Has(int(port), input::Kind::Mouse) : true);
     if (!mouse && gamepad::g_aim_assist[port]) return;
     if (!Readable(assist + kFriction, kPullPitch + 4 - kFriction)) return;
     for (uint32_t at = kFriction; at <= kPullPitch; at += 4) WF(assist + at, 0.0f);
@@ -949,7 +956,7 @@ void TankAim(uint32_t player) {
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     const int64_t now = Now();
-    if (port >= uint32_t(kPorts) || !g_look[port] || !g_held.load() || WheelOpen(int(port), now)) return;
+    if (port >= uint32_t(kPorts) || !Looks(int(port)) || WheelOpen(int(port), now)) return;
     if (!Readable(player + kView, 4)) return;
     const uint32_t view = R32(player + kView);
     if (!Readable(view + kAimMode, 1) || !mem::Base()[view + kAimMode]) return;
@@ -1001,7 +1008,8 @@ void Pad(int port, input::Pad& pad) {
     const bool calibrating = port == 0 && Calibrate(pad, now);
     if (calibrating || !g_look[port] || !g_held.load()) {
         l.x.Reset(), l.y.Reset();
-        if (!calibrating) Clear(port);
+        // a finger's drag waits there for Turn, which takes it
+        if (!calibrating && !(g_look[port] && touch::Active(port))) Clear(port);
         g_wheel[port] = {};
         return;
     }

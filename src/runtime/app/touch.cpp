@@ -54,6 +54,7 @@ struct Finger {
     bool turned = false;     // a swipe: it already took its one step across
     uint64_t down_ms = 0;
     bool fire = false;       // an aim thumb that landed on the heels of a tap: it holds RT too
+    float lx = 0, ly = 0;    // the camera thumb: where it was at its last step
 };
 
 std::mutex g_lock;
@@ -63,6 +64,7 @@ bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
 bool (*g_match_query)() = nullptr;
+void (*g_look_sink)(int, int) = nullptr;
 bool (*g_melee_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
@@ -170,13 +172,23 @@ Finger* Find(SDL_FingerID id) {
     return nullptr;
 }
 
-// how far a thumb goes from where it landed for the full throw: the camera's stick is short, the game turns the
-// camera slowly until a stick is nearly full
-float Range(int control, float u) { return u * (control == kRightStick ? 0.6f : 1.33f); }
+// how far the left thumb goes from where it landed for the full throw
+float Range(float u) { return u * 1.33f; }
+
+// the camera thumb is a mouse: its drag is relative motion, in the counts a mouse sends (the game's mouse look turns
+// the camera by them). A unit of drag (a tenth of the short side) is this many counts, 0.04 degrees each at the
+// mouse's sensitivity setting: a swipe across the short side turns about a half turn
+constexpr float kCountsPerUnit = 300.0f;
+// events come in uneven bursts and the game reads once a frame, so the drag waits in a pool that Merge lets out as an
+// exponential ease of this many seconds (a drag stops this long after the finger does)
+constexpr float kLookEase = 0.035f;
+float g_pool_x = 0, g_pool_y = 0;  // counts not let out yet
+float g_rest_x = 0, g_rest_y = 0;  // the fractions of a count let out so far
+uint64_t g_pool_us = 0;            // when Merge last let some out
 
 // a stick's deflection, -1 to 1 each way, y up
 void Deflection(const Finger& f, float& x, float& y) {
-    float range = Range(f.control, Unit(g_w, g_h));
+    float range = Range(Unit(g_w, g_h));
     x = (f.x - f.x0) / range;
     y = (f.y0 - f.y) / range;
     float len = std::sqrt(x * x + y * y);
@@ -196,6 +208,7 @@ void Init() {
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
+void SetLookSink(void (*sink)(int, int)) { g_look_sink = sink; }
 void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
 
 bool Active(int port) {
@@ -242,6 +255,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         if (f == std::end(g_fingers)) return false;
         const bool menu_screen = MenuScreen();
         *f = {e.tfinger.fingerID, menu_screen ? kSwipe : StickAt(x, y, g_w, g_h), x, y, x, y, false, false, SDL_GetTicks()};
+        f->lx = x, f->ly = y;
         for (const Button& b : Layout(g_w, g_h)) {
             // a little past the drawn circle: thumbs land wide
             float r = b.r * 1.25f;
@@ -268,10 +282,16 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     if (!f) return false;
     f->x = x;
     f->y = y;
+    // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
+        const float k = kCountsPerUnit / Unit(g_w, g_h);
+        g_pool_x += (x - f->lx) * k, g_pool_y += (y - f->ly) * k;
+        f->lx = x, f->ly = y;
+    }
     // a pinch in play: spreading holds LT (zoom in) and must start with the fingers close together, closing lets it go
     if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && PlayFinger(*f) && PlayPair(a, b)) {
         const float u = Unit(g_w, g_h), d = Apart(*a, *b);
-        if (g_zoom_d0 < 2.5f * u && d > g_zoom_d0 + 1.5f * u) g_zoom = true, g_zoom_done = true;
+        if (g_zoom_d0 < 8.0f * u && d > g_zoom_d0 + 1.5f * u) g_zoom = true, g_zoom_done = true;
         else if (g_zoom_d0 > 3.0f * u && d < g_zoom_d0 * 0.75f) g_zoom = false, g_zoom_done = true;
     }
     if (const Finger *a, *b; f->control == kSwipe && Pair(a, b)) {
@@ -324,6 +344,23 @@ void Merge(int port, input::Pad& pad) {
     if (port != 0) return;
     std::lock_guard lock(g_lock);
     if (!Shown()) g_zoom = false;
+    // the camera thumb's pool: an ease's share of it goes to the game each poll
+    {
+        const uint64_t now = SDL_GetTicksNS() / 1000;
+        const float dt = std::min(float(now - g_pool_us) * 1e-6f, 0.1f);
+        g_pool_us = now;
+        if (!Shown() || Cutscene() || !g_look_sink) {
+            g_pool_x = g_pool_y = g_rest_x = g_rest_y = 0;
+        } else if (g_pool_x != 0 || g_pool_y != 0) {
+            const float share = 1.0f - std::exp(-dt / kLookEase);
+            float ox = g_pool_x * share, oy = g_pool_y * share;
+            g_pool_x -= ox, g_pool_y -= oy;
+            ox += g_rest_x, oy += g_rest_y;
+            const int dx = int(ox), dy = int(oy);
+            g_rest_x = ox - float(dx), g_rest_y = oy - float(dy);
+            if (dx || dy) g_look_sink(dx, dy);
+        }
+    }
     if (!g_shown && !Shown()) return;
     DropZoom();
     pad.connected = true;
@@ -352,13 +389,14 @@ void Merge(int port, input::Pad& pad) {
             pad.analog[f.control - kA] = 0xFF;
         } else if (f.control == kFire) {
             pad.analog[kRt - kA] = 0xFF;
-        } else if (f.control == kLeftStick || f.control == kRightStick) {
+        } else if (f.control == kRightStick) {  // the camera thumb moves no stick: Handle sends its drag as mouse motion
+            if (f.fire) pad.analog[kRt - kA] = 0xFF;
+        } else if (f.control == kLeftStick) {
             float x, y;
             Deflection(f, x, y);
-            if (f.fire) pad.analog[kRt - kA] = 0xFF;
             // not plain negation, as input::Poll has it: the console's range is -32768 to 32767
-            (f.control == kLeftStick ? pad.lx : pad.rx) = Axis(x);
-            (f.control == kLeftStick ? pad.ly : pad.ry) = Axis(y);
+            pad.lx = Axis(x);
+            pad.ly = Axis(y);
         }
     }
 }
@@ -415,11 +453,16 @@ void Draw() {
     // the sticks under their thumbs, and where the left one is when no thumb holds it
     bool left = false;
     for (const Finger& f : g_fingers) {
-        if (f.control != kLeftStick && f.control != kRightStick) continue;
-        left |= f.control == kLeftStick;
+        if (f.control == kRightStick) {  // no stick: a ring under the thumb
+            dl->AddCircleFilled(ImVec2(f.x, f.y), u * 0.55f, kFill);
+            dl->AddCircle(ImVec2(f.x, f.y), u * 0.55f, kLine, 0, 2);
+            continue;
+        }
+        if (f.control != kLeftStick) continue;
+        left = true;
         float x, y;
         Deflection(f, x, y);
-        float range = Range(f.control, u);
+        float range = Range(u);
         dl->AddCircleFilled(ImVec2(f.x0, f.y0), range, kFill);
         dl->AddCircle(ImVec2(f.x0, f.y0), range, kLine, 0, 2);
         dl->AddCircleFilled(ImVec2(f.x0 + x * range, f.y0 - y * range), u * 0.55f, kPressed);
@@ -444,6 +487,7 @@ bool Pointer(float&, float&, bool&) { return false; }
 void SetBackQuery(bool (*)()) {}
 void SetCoverQuery(int (*)()) {}
 void SetMatchQuery(bool (*)()) {}
+void SetLookSink(void (*)(int, int)) {}
 void SetMeleeQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void Draw() {}

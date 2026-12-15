@@ -21,6 +21,9 @@ void SetCoverQuery(int (*query)());
 void SetBackQuery(bool (*query)());
 // the game's: true while a multiplayer match runs, the only place Black and White are used. Any thread
 void SetMatchQuery(bool (*query)());
+// the game's: where the camera thumb's drag goes, as the counts of a mouse's motion (x right, y down), whole counts
+// each call. Called on the window thread, with the controller's lock held: the sink must take no lock that calls back
+void SetLookSink(void (*sink)(int, int));
 // the game's: true while a melee weapon (bat, sword) is in hand, where a single tap on the right half is a swing. Any thread
 void SetMeleeQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
