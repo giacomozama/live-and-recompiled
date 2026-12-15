@@ -7,8 +7,9 @@
 #   tools/build.sh --game DIR      first copy extracted files into assets/ (default.xbe, dvddata/, media/)
 #   tools/build.sh --linux         also build the native Linux port, out/build/zig-glibc/Game (SDL3, Vulkan)
 #   tools/build.sh --android       also build the Android port, out/build/zig-android/libmain.so, and the app with it in,
-#                                  out/build/android/app/outputs/apk/debug/app-debug.apk (Gradle's debug key; needs the
-#                                  NDK, the SDK and a JDK 17 to 21: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
+#                                  out/build/android/app/outputs/apk/debug/app-debug.apk (Gradle's debug key, with the
+#                                  debug features: XBE_* variables, F3-F8, the Debug tab;
+#                                  needs the NDK, the SDK and a JDK 17 to 21: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
 #   tools/build.sh --harness       also build the Linux headless harness, out/harness/conker
 #   tools/build.sh --pdb           also write Game.pdb (off again: cmake -DXBE_PDB=OFF out/build/zig-windows)
 #   tools/build.sh -j N            parallel jobs (default: nproc)
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
         --android) ANDROID=1 ;;
         --pdb) PDB=1 ;;
         -j) JOBS="${2:-}"; [ -n "$JOBS" ] || { echo "-j needs a number" >&2; exit 2; }; shift ;;
-        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -110,6 +111,8 @@ fi
 if [ "$ANDROID" = 1 ]; then
     echo "[+] Android port"
     cmake -DWHAT=zig-android -P "$ROOT/tools/configure.cmake"
+    # with the debug features (XBE_* variables, F3-F8, the Debug tab); set in the cache so a configured folder takes it too
+    cmake -DXBE_DEBUG_FEATURES=ON "$ROOT/out/build/zig-android" >/dev/null
     cmake --build "$ROOT/out/build/zig-android" --target Game -j "$JOBS"
     mkdir -p "$ROOT/out/build/zig-android/apk/arm64-v8a"
     cp "$ROOT/out/build/zig-android/libmain.so" "$ROOT/out/build/zig-android/apk/arm64-v8a/"

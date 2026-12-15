@@ -2491,16 +2491,19 @@ void Draw(double fps) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(base.ItemSpacing.x, base.ItemSpacing.y * kRowGap));
         bool keys_shown = false;
 #ifdef __ANDROID__
-        // as much room over the tab row as under it (the bar's item spacing, the air, the spacing after that)
-        g_tab_gap = std::round((ImGui::GetStyle().ItemSpacing.y + ImGui::GetFontSize() * 0.125f) * 0.27f);
-        ImGui::SetCursorPosY(g_tab_gap * 2.0f + std::round(ImGui::GetFontSize() * 0.1f));  // a hair more over it: it read high
+        // the tab row is flush: no room over it, none under it before the separator
+        g_tab_gap = 0.0f;
+        ImGui::SetCursorPosY(0.0f);
         ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 0.4f);  // the bar is as tall as its tabs
         ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, g_tab_gap * 0.67f);  // the space under the row measured half as much again as over it
 #endif
         const float row_y = ImGui::GetCursorPosY();
-        const bool tab_bar = ImGui::BeginTabBar("##tabs");
 #ifdef __ANDROID__
-        ImGui::PopStyleVar(2);
+        ImGui::PushStyleVarX(ImGuiStyleVar_ItemInnerSpacing, 0.0f);  // the tabs touch: a separator sits between them (below)
+#endif
+        const bool tab_bar = ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTooltip);
+#ifdef __ANDROID__
+        ImGui::PopStyleVar(3);
 #endif
         if (tab_bar) {
             // each tab scrolls on its own above the footer line
@@ -2528,14 +2531,20 @@ void Draw(double fps) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));  // its label is drawn with the pills, once (below)
                 const std::string label = std::string(T(name)) + "##" + name;  // the English name is the ID
                 // roomier tabs: ImGui sizes a tab from the frame padding as it is begun
+#ifdef __ANDROID__
+                // flat blocks need no room for a pill's curve
+                ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.x * 0.7f);
+#else
                 ImGui::PushStyleVarX(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.x * 1.4f);
+#endif
 #ifdef __ANDROID__
                 ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, ImGui::GetStyle().FramePadding.y * 0.4f);  // a slimmer tab row
+                ImGui::PushStyleVarY(ImGuiStyleVar_ItemSpacing, 0.0f);  // a tab moves the cursor on by its height and this: none under the row
 #endif
                 const bool selected =
                     ImGui::BeginTabItem(label.c_str(), nullptr, target == mine ? ImGuiTabItemFlags_SetSelected : 0);
 #ifdef __ANDROID__
-                ImGui::PopStyleVar();
+                ImGui::PopStyleVar(2);
 #endif
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor(2);
@@ -3834,13 +3843,25 @@ void Draw(double fps) {
                         ImVec4 fill = danger ? kDanger : st.Colors[ImGuiCol_CheckMark];
                         fill.w = i == shown ? 0.80f : 0.0f;
                         if (i != shown) fill = danger ? ImVec4(kDanger.x, kDanger.y, kDanger.z, 0.16f) : ImVec4(1.0f, 1.0f, 1.0f, 0.07f);
+#ifdef __ANDROID__
+                        dl->AddRectFilled(p.lo, p.hi, ImGui::GetColorU32(fill));  // a flat block, not a pill
+#else
                         dl->AddRectFilled(p.lo, p.hi, ImGui::GetColorU32(fill), (p.hi.y - p.lo.y) * 0.5f);  // a pill
+#endif
                     }
+#ifdef __ANDROID__
+                    // a separator between neighbours, none beside the selected tab (its block is the divide)
+                    if (i > 0 && i != shown && i - 1 != shown) {
+                        const float x = std::round(p.lo.x) + 0.5f, inset = (p.hi.y - p.lo.y) * 0.25f;
+                        dl->AddLine(ImVec2(x, p.lo.y + inset), ImVec2(x, p.hi.y - inset), ImGui::GetColorU32(ImGuiCol_Separator));
+                    }
+#else
                     // every tab is outlined like the widgets, selected or not (the Close button's is its frame's own)
                     if (g_decorations)
                         // over the selected tab's bright fill the lines need more to show
                         DrawFrame(dl, p.lo, p.hi, (p.hi.y - p.lo.y) * 0.5f, st.Alpha, 0, 0.0f, i == shown ? 200.0f : 120.0f,
                                   i == shown ? 55.0f : 24.0f);
+#endif
                     const ImVec2 size = ImGui::CalcTextSize(p.name);
                     dl->AddText(ImVec2(std::round((p.lo.x + p.hi.x - size.x) * 0.5f), std::round((p.lo.y + p.hi.y - size.y) * 0.5f)),
                                 ImGui::GetColorU32(i == kQuitTab && i != shown ? kDanger : st.Colors[ImGuiCol_Text]), p.name);
