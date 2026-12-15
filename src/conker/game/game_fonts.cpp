@@ -108,6 +108,7 @@ std::span<const uint8_t> FontFile(int kind) {
         std::vector<uint8_t> data;
 #ifdef __ANDROID__
         data = app::ReadApkAsset(TextFontPath().string().c_str());
+        if (data.empty()) LOGR("fonts: the APK has no assets/fonts/Trebucbd.ttf (the game uses its own text font)");
 #else
         std::ifstream in(TextFontPath(), std::ios::binary);
         if (in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -386,8 +387,12 @@ void Pick(uint32_t f, uint32_t map) {
 
 bool game_fonts::TextInstalled() {
     static const bool installed = [] {
+#ifdef __ANDROID__
+        return !FontFile(kText).empty();  // in the APK's assets, not a file of the file system
+#else
         std::error_code ec;
         return fs::is_regular_file(TextFontPath(), ec);
+#endif
     }();
     return installed;
 }
