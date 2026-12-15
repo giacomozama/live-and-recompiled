@@ -191,7 +191,7 @@ protected:
                                 known ? (vo[2] - vs[2] * vz[2]) / post_zscale_ : 0.0f,
                                 known ? vs[2] * vz[3] / post_zscale_ : 0.0f,
                                 known ? 1.0f : 0.0f,
-                                float(g_team_colors.load(std::memory_order_relaxed))};
+                                g_silhouette.load(std::memory_order_relaxed) ? 2.0f : float(g_team_colors.load(std::memory_order_relaxed))};
         Self& self = Backend();
         const Input stencil = self.StencilIn(marks);
         return self.FullScreenPass(Self::OutlineSource(), "outline", destination,

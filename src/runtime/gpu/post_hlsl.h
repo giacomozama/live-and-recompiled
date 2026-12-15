@@ -493,6 +493,7 @@ float4 outline(O i) : SV_Target {
     uint2 dim;
     sten.GetDimensions(dim.x, dim.y);
     int2 size = int2(dim);
+    if (opts.w > 1.5) return float4(markat(p, size) != 0 ? float3(1, 1, 1) : float3(0, 0, 0), c.a);  // XBE_SILHOUETTE
     if (markat(p, size) != 0) return c;
     uint mark = 0;
     int2 at = p;

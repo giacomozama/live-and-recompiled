@@ -10497,7 +10497,7 @@ void VulkanBackend::ApplyPost(Target& t) {
         const float op[8] = {1.0f / t.w, 1.0f / t.h, width, 600.0f,
                              known ? (vo[2] - vs[2] * vz[2]) / post_zscale_ : 0.0f,
                              known ? vs[2] * vz[3] / post_zscale_ : 0.0f, known ? 1.0f : 0.0f,
-                             float(g_team_colors.load(std::memory_order_relaxed))};
+                             g_silhouette.load(std::memory_order_relaxed) ? 2.0f : float(g_team_colors.load(std::memory_order_relaxed))};
         const VkImageView views[3] = {src->view, marks->res->stencil_view,
                                       marks->res->depth_view ? marks->res->depth_view : src->view};
         Pass(kOutlineHlsl, "outline", t.fmt, dst, t.w, t.h, views, op, -1);
@@ -10588,7 +10588,7 @@ void VulkanBackend::OutlinesAgain() {
     const float op[8] = {1.0f / t->w, 1.0f / t->h, width, 600.0f,
                          known ? (vo[2] - vs[2] * vz[2]) / post_zscale_ : 0.0f,
                          known ? vs[2] * vz[3] / post_zscale_ : 0.0f, known ? 1.0f : 0.0f,
-                         float(g_team_colors.load(std::memory_order_relaxed))};
+                         g_silhouette.load(std::memory_order_relaxed) ? 2.0f : float(g_team_colors.load(std::memory_order_relaxed))};
     const VkImageView views[3] = {outline_tmp_->view, marks->res->stencil_view,
                                   marks->res->depth_view ? marks->res->depth_view : outline_tmp_->view};
     Pass(kOutlineHlsl, "outline", t->fmt, *t->res, t->w, t->h, views, op, -1);
@@ -10949,6 +10949,19 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (sh.prog) EnsureProgramHash(s);
     sh.shading = DrawShading(s, sh);
     prog_scope.shading = sh.shading;
+    // XBE_SILHOUETTE: a fur character's shells but the first of each run left out (a tail has no skin under its shells,
+    // so its first shell is its shape): a shell is the draw whose x in top is above the one before it in its run, which
+    // begins at a draw with x 0 or one that does not rise
+    if (sh.shading && g_silhouette.load(std::memory_order_relaxed)) {
+        const ProgramShading& ps = g_program_shading[sh.shading - 1];
+        if (ps.depth_alpha > 0 && ps.top >= 0) {
+            static float before = 1e9f;
+            const float x = s.vsc[size_t(ps.top)][0];
+            const bool skip = x > 0 && x > before;
+            before = x > 0 ? x : 1e9f;
+            if (skip) return CountedSkip(s, "silhouette");
+        }
+    }
     if (FurOcclusion(s, sh.shading) && !BindTargets(s)) return CountedSkip(s, "targets");  // its passes unbound them
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);

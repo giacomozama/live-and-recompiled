@@ -422,7 +422,10 @@ X86_FUNC(sub_002A7B60) {
     achievements::Poll(ctx);
     hud_art::Poll();  // the redrawn HUD art's textures, by name
     gpu::g_hud_split.store(display::HudSplit(), std::memory_order_relaxed);
-    gpu::g_outlines.store(display::g_player_outlines && warp::Multiplayer() && !warp::Frontend(),
+    // XBE_SILHOUETTE: the players painted white and the rest black (gpu::g_silhouette), in any mode
+    static const bool silhouette = diag::Env("XBE_SILHOUETTE") != nullptr;
+    gpu::g_silhouette.store(silhouette, std::memory_order_relaxed);
+    gpu::g_outlines.store(silhouette || (display::g_player_outlines && warp::Multiplayer() && !warp::Frontend()),
                           std::memory_order_relaxed);
     gpu::g_team_colors.store(display::g_team_colors, std::memory_order_relaxed);
     gpu::g_frame_grab.store(DroneGrabWanted() ? kernel::R32(display::kFrameGrab) : 0, std::memory_order_relaxed);

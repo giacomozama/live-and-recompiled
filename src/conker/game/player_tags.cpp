@@ -715,6 +715,12 @@ X86_EXTERN_FUNC(sub_003488E0);
 X86_EXTERN_FUNC(__imp__sub_0007F4D0);
 X86_FUNC(sub_0007F4D0) {
     if (!gpu::g_outlines.load(std::memory_order_relaxed)) return __imp__sub_0007F4D0(ctx, base);
+    if (gpu::g_silhouette.load(std::memory_order_relaxed)) {  // XBE_SILHOUETTE: every player and bot, the view's own too
+        d3d::OutlineMark(1);
+        __imp__sub_0007F4D0(ctx, base);
+        d3d::OutlineMark(0);
+        return;
+    }
     const uint32_t site = kernel::R32(ctx.esp), kind = kernel::R32(ctx.esp + 8);
     const uint32_t view = uint32_t(int16_t(ctx.eax));
     const uint32_t index = kernel::R32(ctx.esp + 4);

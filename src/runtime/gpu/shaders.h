@@ -302,6 +302,10 @@ inline std::atomic<bool> g_hud_split{false};
 // still in front, and the effects over the 3D picture draw a line round each marked shape. The game sets it each
 // frame, game thread
 inline std::atomic<bool> g_outlines{false};
+// XBE_SILHOUETTE (a tool for drawing the touch controller's icons): the outline pass paints every marked pixel white and
+// every other black, over the whole 3D picture, instead of drawing outlines; g_outlines is on for it in any mode. The
+// game sets it each frame, game thread
+inline std::atomic<bool> g_silhouette{false};
 // the outlines' colours: 0 green teammates, red opponents, light blue neutrals; 1 blue, orange, light grey (for red-green
 // colour blindness). The game sets it each frame, game thread
 inline std::atomic<uint32_t> g_team_colors{0};
