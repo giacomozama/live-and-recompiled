@@ -3987,7 +3987,12 @@ bool Welcome() {
     app::Settings& s = app::Get();
     static constexpr uint32_t kRates[] = {30, 60, 120, 180, 240};
     static int preset = presets::kHigh;
-    static int rate = -1, shape = 0, hud = 1, fur_tech = 0;
+#ifdef __ANDROID__
+    static int shape = 2;  // 16:9, the shape the game is made for (a phone's own is longer; fill is the other choice)
+#else
+    static int shape = 0;
+#endif
+    static int rate = -1, hud = 1, fur_tech = 0;
     if (rate < 0) {
         const uint32_t now_rate = std::min(display::g_frame_rate, display::MostFrameRate());
         rate = 0;
@@ -4101,9 +4106,20 @@ bool Welcome() {
         }
         gap(0.8f);
 
-        heading("aspect_ratio");
-        Segmented("##shape", &shape, {"fill_the_screen", "4_3_original"});
-        gap(0.8f);
+        // fill the screen is the screen's own shape: 16:9 is offered where that is another, and nothing at all on a
+        // 4:3 screen, where every choice is the same picture
+        const app::Mode desk = app::Desktop();
+        const float screen = desk.height ? float(desk.width) / float(desk.height) : 16.0f / 9.0f;
+        const bool screen_43 = std::fabs(screen - 4.0f / 3.0f) < 0.02f;
+        const bool screen_169 = std::fabs(screen - 16.0f / 9.0f) < 0.02f;
+        if (!screen_43) {
+            heading("aspect_ratio");
+            if (screen_169)
+                Segmented("##shape", &shape, {"fill_the_screen", "4_3_original"});
+            else
+                Segmented("##shape", &shape, {"fill_the_screen", "4_3_original", "16_9"});
+            gap(0.8f);
+        }
 
         heading("hud_and_text");
         Segmented("##hud", &hud, {"original", "enhanced"});
@@ -4138,7 +4154,21 @@ bool Welcome() {
                 s.retina_default_done = true;
             }
             display::SetFrameRate(std::min(kRates[rate], display::MostFrameRate()));
-            s.aspect = shape == 1 ? "4:3" : "auto";
+            s.aspect = screen_43 ? "auto" : shape == 1 ? "4:3" : shape == 2 && !screen_169 ? "16:9" : "auto";
+#ifdef __ANDROID__
+            {
+                // the render size holds as many pixels as 16:9 720p does at the desktop's resolution (the frame
+                // letterboxed in the output, as RenderScale has it, in the shape just chosen); a screen smaller than that stays at 100 %
+                const app::Mode out = app::Output();
+                const float aspect = app::FrameAspect();
+                const float fw = std::min(float(out.width), float(out.height) * aspect);
+                const float fh = fw / aspect;
+                if (fw > 0.0f && fh > 0.0f) {
+                    const float k = std::sqrt(1280.0f * 720.0f / (fw * fh)) * 100.0f;
+                    s.render_percent = uint32_t(std::clamp(std::lround(k), long(app::SettingAt(&s.render_percent).min), 100l));
+                }
+            }
+#endif
             fur::g_strands = fur_tech == 1;
             hud_art::g_on = game_fonts::g_title = game_fonts::g_text = subtitles::g_redraw = hud == 1;
             // High with super fur takes the cheaper anti-aliasing
