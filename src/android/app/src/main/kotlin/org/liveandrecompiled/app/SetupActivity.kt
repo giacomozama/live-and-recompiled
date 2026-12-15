@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.StatFs
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -91,7 +92,22 @@ class SetupActivity : Activity() {
         column.addView(status)
         return ScrollView(this).apply {
             setBackgroundColor(Color.rgb(0x1B, 0x1F, 0x24))
+            clipToPadding = false
             addView(column)
+            // targeting API 35+ the window is edge to edge: keep the content out from under the system bars, the
+            // display cutout and the keyboard
+            setOnApplyWindowInsetsListener { v, insets ->
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    val i = insets.getInsets(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                    v.setPadding(i.left, i.top, i.right, i.bottom)
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                        insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                }
+                WindowInsets.CONSUMED
+            }
         }
     }
 
