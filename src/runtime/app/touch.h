@@ -1,6 +1,8 @@
 #pragma once
 // The on-screen controller (touch.cpp): Android's, drawn over the game while no controller drives the first player
 // and the menu is shut. Elsewhere it is never shown and these do nothing.
+#include <cstdint>
+
 namespace input {
 struct Pad;
 }
@@ -41,6 +43,8 @@ void ControllerUsed();
 void OtherUsed();
 // any thread: true while the on-screen controller drives the port
 bool Active(int port);
+// game thread: the game's rumble (motor speeds, 0..65535) on the phone's vibrator while the controller drives the port
+void Rumble(int port, uint16_t left, uint16_t right);
 // render thread, inside the overlay's ImGui frame
 void Draw();
 // any thread: the controller's report into the first player's, when it is shown

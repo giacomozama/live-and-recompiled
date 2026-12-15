@@ -225,6 +225,7 @@ Pad Poll(int port) {
 // the motors run until set again
 void Rumble(int port, uint16_t left, uint16_t right) {
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
+    touch::Rumble(port, left, right);
     std::lock_guard lock(g_lock);
     if (SDL_Gamepad* pad = PadOf(port)) SDL_RumbleGamepad(pad, left, right, 0);
 }

@@ -296,8 +296,9 @@ Finger* Find(SDL_FingerID id) {
 // how far the left thumb goes from where it landed for the full throw
 float Range(float u) { return u * 1.33f; }
 
-// a very short buzz of the device's vibrator (the Duck button reaching the stick). Window thread
-void Tick() {
+// the device's vibrator: a one-shot of ms at amplitude 1..255 (-1 the default strength), or cancel when ms is 0.
+// Any thread (SDL attaches it to the VM)
+void Vibrate(long ms, int amplitude) {
     JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
     if (!env || !activity) return;
@@ -308,23 +309,32 @@ void Tick() {
     jobject vib = get ? env->CallObjectMethod(activity, get, name) : nullptr;
     clear();
     if (vib) {
-        jclass fx = env->FindClass("android/os/VibrationEffect");
-        jmethodID make = fx ? env->GetStaticMethodID(fx, "createOneShot", "(JI)Landroid/os/VibrationEffect;") : nullptr;
-        jobject effect = make ? env->CallStaticObjectMethod(fx, make, jlong(18), jint(-1)) : nullptr;  // -1: the default strength
-        clear();
         jclass vc = env->GetObjectClass(vib);
-        jmethodID vibrate = effect ? env->GetMethodID(vc, "vibrate", "(Landroid/os/VibrationEffect;)V") : nullptr;
-        if (vibrate) env->CallVoidMethod(vib, vibrate, effect);
-        clear();
+        if (ms <= 0) {
+            jmethodID cancel = env->GetMethodID(vc, "cancel", "()V");
+            if (cancel) env->CallVoidMethod(vib, cancel);
+            clear();
+        } else {
+            jclass fx = env->FindClass("android/os/VibrationEffect");
+            jmethodID make = fx ? env->GetStaticMethodID(fx, "createOneShot", "(JI)Landroid/os/VibrationEffect;") : nullptr;
+            jobject effect = make ? env->CallStaticObjectMethod(fx, make, jlong(ms), jint(amplitude)) : nullptr;
+            clear();
+            jmethodID vibrate = effect ? env->GetMethodID(vc, "vibrate", "(Landroid/os/VibrationEffect;)V") : nullptr;
+            if (vibrate) env->CallVoidMethod(vib, vibrate, effect);
+            clear();
+            if (effect) env->DeleteLocalRef(effect);
+            if (fx) env->DeleteLocalRef(fx);
+        }
         env->DeleteLocalRef(vc);
-        if (effect) env->DeleteLocalRef(effect);
-        if (fx) env->DeleteLocalRef(fx);
         env->DeleteLocalRef(vib);
     }
     env->DeleteLocalRef(name);
     env->DeleteLocalRef(ac);
     env->DeleteLocalRef(activity);
 }
+
+// a very short buzz (the Duck button reaching the stick). Window thread
+void Tick() { Vibrate(18, -1); }
 
 // the Duck button as a finger drags it from where it landed: the corner's wedge, moved with the finger
 bool DuckDragged(const Finger& f) { return f.control == kCrouch; }
@@ -376,6 +386,17 @@ bool Active(int port) {
     if (port != 0) return false;
     std::lock_guard lock(g_lock);
     return g_shown || Shown();
+}
+
+// the game's rumble on the phone while the on-screen controller drives the port: the stronger motor sets the strength,
+// and the game's zero stops it. The game thread; only a change reaches the vibrator, and the one-shot's length is a
+// backstop should the game never send the zero
+void Rumble(int port, uint16_t left, uint16_t right) {
+    static std::atomic<int> last{0};
+    const int strength = (std::max(left, right) * 255 + 32767) / 65535;
+    if (strength != 0 && !Active(port)) return;
+    if (last.exchange(strength) == strength) return;
+    Vibrate(strength ? 1500 : 0, std::max(strength, 1));
 }
 void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 void ControllerUsed() { g_touched = false; }
@@ -739,6 +760,7 @@ void SetMeleeCombatQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
 void SetRangedQuery(bool (*)()) {}
 bool Active(int) { return false; }
+void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}
 void OtherUsed() {}
 void Draw() {}
