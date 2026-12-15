@@ -25,6 +25,8 @@
 
 #include <string_view>
 
+#include <jni.h>
+
 #include "app/app.h"
 #include "core/input.h"
 #include "kernel/kernel.h"
@@ -294,11 +296,42 @@ Finger* Find(SDL_FingerID id) {
 // how far the left thumb goes from where it landed for the full throw
 float Range(float u) { return u * 1.33f; }
 
-// the resting stick's area, where the drag from the crouch corner turns into the stick
-bool InStickArea(float x, float y) {
-    const float u = Unit(g_w, g_h);
-    return std::hypot(x - 2.6f * u, y - (g_h - 2.6f * u)) <= Range(u);
+// a very short buzz of the device's vibrator (the Duck button reaching the stick). Window thread
+void Tick() {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return;
+    auto clear = [&] { if (env->ExceptionCheck()) env->ExceptionClear(); };
+    jclass ac = env->GetObjectClass(activity);
+    jmethodID get = env->GetMethodID(ac, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    jstring name = env->NewStringUTF("vibrator");
+    jobject vib = get ? env->CallObjectMethod(activity, get, name) : nullptr;
+    clear();
+    if (vib) {
+        jclass fx = env->FindClass("android/os/VibrationEffect");
+        jmethodID make = fx ? env->GetStaticMethodID(fx, "createOneShot", "(JI)Landroid/os/VibrationEffect;") : nullptr;
+        jobject effect = make ? env->CallStaticObjectMethod(fx, make, jlong(18), jint(-1)) : nullptr;  // -1: the default strength
+        clear();
+        jclass vc = env->GetObjectClass(vib);
+        jmethodID vibrate = effect ? env->GetMethodID(vc, "vibrate", "(Landroid/os/VibrationEffect;)V") : nullptr;
+        if (vibrate) env->CallVoidMethod(vib, vibrate, effect);
+        clear();
+        env->DeleteLocalRef(vc);
+        if (effect) env->DeleteLocalRef(effect);
+        if (fx) env->DeleteLocalRef(fx);
+        env->DeleteLocalRef(vib);
+    }
+    env->DeleteLocalRef(name);
+    env->DeleteLocalRef(ac);
+    env->DeleteLocalRef(activity);
 }
+
+// the Duck button as a finger drags it from where it landed: the corner's wedge, moved with the finger
+bool DuckDragged(const Finger& f) { return f.control == kCrouch; }
+// how far a finger drags the button for it to have bent into the stick's ring (then it is crouch mode)
+float DuckTravel(float u) { return 0.99f * u; }
+// how far it has moved: straight up the way the stick is, never below where it began
+float DuckRise(const Finger& f) { return std::min(f.y - f.y0, 0.0f); }
 
 // the camera thumb is a mouse: its drag is relative motion, in the counts a mouse sends (the game's mouse look turns
 // the camera by them). A unit of drag (a tenth of the short side) is this many counts, 0.04 degrees each at the
@@ -424,9 +457,14 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     f->y = y;
     // dragged from the corner into the stick's area: the finger is the left stick from there (no movement before), and
     // keeps ducking until it lifts
-    if (f->control == kCrouch && e.type == SDL_EVENT_FINGER_MOTION && InStickArea(x, y)) {
-        f->control = kLeftStick, f->latched = true;
-        f->x0 = x, f->y0 = y;
+    // the button rides the finger (Draw): once its centre is at the stick's centre it is crouch mode, and the button is gone
+    if (f->control == kCrouch && e.type == SDL_EVENT_FINGER_MOTION) {
+        const float u = Unit(g_w, g_h);
+        if (-DuckRise(*f) >= DuckTravel(u)) {
+            f->control = kLeftStick, f->latched = true;
+            f->x0 = x, f->y0 = y;
+            Tick();
+        }
     }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
     if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
@@ -605,7 +643,26 @@ void Draw() {
         return std::any_of(std::begin(g_fingers), std::end(g_fingers), [&](const Finger& f) { return f.control == control; });
     };
     const bool fire_held = std::any_of(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == kRightStick && f.fire; });
-    for (const Button& b : Layout(size.x, size.y)) {
+    float duck_dy = 0, ring = Range(u);  // ring: the resting stick's outer ring
+    bool duck_latched = false;
+    for (const Finger& f : g_fingers) {
+        if (DuckDragged(f)) duck_dy = DuckRise(f);
+        if (f.control == kLeftStick && f.latched) duck_latched = true;
+    }
+    for (Button b : Layout(size.x, size.y)) {
+        if (b.control == kCrouch) {
+            if (duck_latched) continue;  // crouch mode: the button is gone until the finger lifts
+            // the wedge keeps its size (its middle line's length, its thickness) and rides the finger up, bending as it goes: the
+            // centre it curves about comes down to the stick's centre, so it ends as a piece of the stick's ring, which has
+            // grown by then to just hold it
+            const float tr = DuckTravel(u), t = std::clamp(-duck_dy / tr, 0.0f, 1.0f);
+            const float thick = b.r1 - b.r0, rm0 = (b.r0 + b.r1) / 2, rho = rm0 - t * tr, mid = (b.a0 + b.a1) / 2;
+            const float half = (b.a1 - b.a0) / 2 * rm0 / rho;
+            ring = Range(u) + (rho + thick / 2 + 0.1f * u - Range(u)) * t;
+            ring = std::max(ring, Range(u));
+            b.y += duck_dy, b.sy += duck_dy + t * tr;  // the centre: with the wedge, then down to the stick's
+            b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
+        }
         ImVec2 c(b.x, b.y);
         const ImU32 fill = held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
@@ -658,7 +715,7 @@ void Draw() {
     }
     if (!left && !MenuScreen()) {
         ImVec2 c(2.6f * u, size.y - 2.6f * u);
-        dl->AddCircle(c, u * 1.33f, kLine, 0, 2);
+        dl->AddCircle(c, ring, kLine, 0, 2);
         dl->AddCircleFilled(c, u * 0.55f, kFill);
     }
 }
