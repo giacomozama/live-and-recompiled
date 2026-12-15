@@ -35,8 +35,9 @@ enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick, kSwipe, kFire,  // kSwipe: a finger on a frontend screen, which drags or taps
+    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch,  // kSwipe: a finger on a frontend screen, which drags or taps
     // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
+    // kCrouch: a finger that landed on the crouch corner: RT (single player's duck) until it leaves, then it is the left stick
 };
 
 struct Button {
@@ -55,6 +56,7 @@ struct Finger {
     uint64_t down_ms = 0;
     bool fire = false;       // an aim thumb that landed on the heels of a tap: it holds RT too
     float lx = 0, ly = 0;    // the camera thumb: where it was at its last step
+    bool latched = false;    // the left thumb began on the crouch corner: it ducks until it lifts
 };
 
 std::mutex g_lock;
@@ -102,6 +104,17 @@ bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
 // the unit everything is measured in, a tenth of the short side
 float Unit(float w, float h) { return std::min(w, h) / 10; }
 
+// the crouch corner is there in single player's play with no melee weapon out (a match's posture is B)
+bool CrouchCorner() {
+    return !MenuScreen() && !Cutscene() && !(g_match_query && g_match_query()) && !(g_melee_query && g_melee_query());
+}
+
+// a finger that ducks: one that began on the corner, on it or on its way to the stick
+bool Ducking(const Finger& f) {
+    if (!CrouchCorner()) return false;
+    return f.control == kCrouch || (f.control == kLeftStick && f.latched);
+}
+
 // the buttons where they sit on a w by h screen
 std::vector<Button> Layout(float w, float h) {
     float u = Unit(w, h);
@@ -116,9 +129,10 @@ std::vector<Button> Layout(float w, float h) {
         {kB, "B", cx + 1.0f * u, cy, 0.62f * u},
         {kX, "X", cx - 1.0f * u, cy, 0.62f * u},
         {kY, "Y", cx, cy - 1.0f * u, 0.62f * u},
-        {kRt, "RT", w - 1.3f * u, 1.3f * u, 0.75f * u},
         {kStart, "Pause", 2.0f * u, 0.9f * u, 0.45f * u, 1.25f * u},
     };
+    // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
+    if (CrouchCorner()) buttons.push_back({kCrouch, "Duck", 0.8f * u, h - 0.8f * u, 0.55f * u});
     if (g_match_query && g_match_query()) {  // Black and White are a match's
         buttons.push_back({kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u});
         buttons.push_back({kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u});
@@ -174,6 +188,12 @@ Finger* Find(SDL_FingerID id) {
 
 // how far the left thumb goes from where it landed for the full throw
 float Range(float u) { return u * 1.33f; }
+
+// the resting stick's area, where the drag from the crouch corner turns into the stick
+bool InStickArea(float x, float y) {
+    const float u = Unit(g_w, g_h);
+    return std::hypot(x - 2.6f * u, y - (g_h - 2.6f * u)) <= Range(u);
+}
 
 // the camera thumb is a mouse: its drag is relative motion, in the counts a mouse sends (the game's mouse look turns
 // the camera by them). A unit of drag (a tenth of the short side) is this many counts, 0.04 degrees each at the
@@ -282,6 +302,12 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     if (!f) return false;
     f->x = x;
     f->y = y;
+    // dragged from the corner into the stick's area: the finger is the left stick from there (no movement before), and
+    // keeps ducking until it lifts
+    if (f->control == kCrouch && e.type == SDL_EVENT_FINGER_MOTION && InStickArea(x, y)) {
+        f->control = kLeftStick, f->latched = true;
+        f->x0 = x, f->y0 = y;
+    }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
     if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
         const float k = kCountsPerUnit / Unit(g_w, g_h);
@@ -381,6 +407,8 @@ void Merge(int port, input::Pad& pad) {
     }
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
+        if (Ducking(f)) pad.analog[kRt - kA] = 0xFF;
+        if (f.control == kCrouch) continue;
         if (f.control < 8) {
             pad.buttons |= uint16_t(1 << f.control);
         } else if (f.control == kB && MenuScreen()) {
@@ -415,7 +443,7 @@ void Draw() {
     const bool fire_held = std::any_of(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == kRightStick && f.fire; });
     for (const Button& b : Layout(size.x, size.y)) {
         ImVec2 c(b.x, b.y);
-        const ImU32 fill = held(b.control) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
+        const ImU32 fill = held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, b.r);
             dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, b.r, ImDrawFlags_RoundCornersAll, 2.0f);
