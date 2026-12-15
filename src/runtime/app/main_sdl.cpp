@@ -315,6 +315,60 @@ void PushUser(int32_t code, uintptr_t data) {
 // pointer reads must not: on Android every tap would be a left click, and an A press in the menus)
 std::atomic<bool> g_touch_mouse{false};
 
+// the event to ImGui (UiLock held). On Android a finger's press is held back: a tap is a press and a lift together, a
+// drag mostly sideways starts the press where the finger began (a slider takes it), and one mostly vertical never
+// presses anything but scrolls the page (touch::FingerScrolling), so starting a drag no longer operates what is under it
+void FeedUi(const SDL_Event& e) {
+#ifdef __ANDROID__
+    static SDL_Event down;
+    static bool held = false, scrolling = false;
+    auto replay = [&] {  // the pointer back at the start, the press, then on with the event
+        SDL_Event at{};
+        at.type = SDL_EVENT_MOUSE_MOTION;
+        at.motion.windowID = down.button.windowID;
+        at.motion.which = SDL_TOUCH_MOUSEID;
+        at.motion.x = down.button.x;
+        at.motion.y = down.button.y;
+        ImGui_ImplSDL3_ProcessEvent(&at);
+        ImGui_ImplSDL3_ProcessEvent(&down);
+        held = false;
+    };
+    const bool finger_button = (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                               e.button.which == SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT;
+    if (finger_button && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        down = e;
+        held = true;
+        scrolling = false;
+        touch::SetFingerScroll(false);
+        return;
+    }
+    if (finger_button) {  // the lift
+        const bool swallow = scrolling;
+        if (held) replay();
+        held = scrolling = false;
+        touch::SetFingerScroll(false);
+        if (!swallow) ImGui_ImplSDL3_ProcessEvent(&e);
+        return;
+    }
+    if (held && e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which == SDL_TOUCH_MOUSEID) {
+        const float dx = e.motion.x - down.button.x, dy = e.motion.y - down.button.y;
+        int w = 0, h = 0;
+        SDL_GetWindowSize(g_window, &w, &h);
+        const float slop = float(std::min(w, h)) * 0.015f;
+        if (std::fabs(dx) <= slop && std::fabs(dy) <= slop) return;
+        if (std::fabs(dy) > std::fabs(dx)) {
+            held = false;
+            scrolling = true;
+            touch::SetFingerScroll(true);
+        } else {
+            replay();
+        }
+    }
+    if (scrolling && e.type == SDL_EVENT_MOUSE_MOTION && e.motion.which != SDL_TOUCH_MOUSEID) scrolling = false;
+#endif
+    ImGui_ImplSDL3_ProcessEvent(&e);
+}
+
 // false once the window is to close
 bool Handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP)
@@ -323,7 +377,7 @@ bool Handle(const SDL_Event& e) {
         g_touch_mouse = e.motion.which == SDL_TOUCH_MOUSEID || e.motion.which == SDL_PEN_MOUSEID;
     {
         std::lock_guard lock(UiLock());
-        ImGui_ImplSDL3_ProcessEvent(&e);
+        FeedUi(e);
     }
     // a real keyboard or mouse (not a touch's mouse, nor the system's Back key) puts the on-screen controller away
     if ((e.type == SDL_EVENT_KEY_DOWN && e.key.scancode != SDL_SCANCODE_AC_BACK) ||

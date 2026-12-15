@@ -47,6 +47,11 @@ bool Active(int port);
 void Rumble(int port, uint16_t left, uint16_t right);
 // render thread, inside the overlay's ImGui frame
 void Draw();
+
+// a finger's drag on the menu has turned into a page scroll (main_sdl.cpp holds the press back from ImGui until the finger
+// has lifted or moved past a small slop); the menu's page follows it (TouchScroll)
+void SetFingerScroll(bool on);
+bool FingerScrolling();
 // any thread: the controller's report into the first player's, when it is shown
 void Merge(int port, input::Pad& pad);
 

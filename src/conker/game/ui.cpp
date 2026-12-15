@@ -30,6 +30,7 @@
 
 #include "app/app.h"
 #include "app/savestate.h"
+#include "app/touch.h"
 #include "audio/audio.h"
 #include "common/achievements.h"
 #include "common/bat_combo.h"
@@ -120,26 +121,19 @@ bool g_touch_scrolling = false;  // a finger's drag is scrolling the page (Touch
 // a finger's drag scrolls the page under it, as on a phone: a mostly vertical drag past a small slop takes over from
 // the widget it began on (a slider still gets the sideways ones), then the page coasts on after the lift
 static void TouchScroll() {
-    static ImVec2 start;
-    static bool armed = false, scrolling = false;
+    static bool armed = false, was = false;
     static float vel = 0.0f;
     ImGuiIO& io = ImGui::GetIO();
-    const float slop = ImGui::GetFontSize() * 0.6f;
-    if (ImGui::IsMouseClicked(0)) {
+    const bool scrolling = touch::FingerScrolling();  // the press is held back from ImGui, so nothing under the finger took it
+    if (scrolling && !was) {
         const float bar = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize * 1.5f;
         armed = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MousePos.x < bar;
-        scrolling = false;
         vel = 0.0f;
-        start = io.MousePos;
     }
-    if (armed && ImGui::IsMouseDown(0)) {
-        const ImVec2 d(io.MousePos.x - start.x, io.MousePos.y - start.y);
-        if (!scrolling && std::fabs(d.y) > slop && std::fabs(d.y) > std::fabs(d.x)) scrolling = true;
-        if (scrolling) {
-            ImGui::ClearActiveID();  // the press under the finger is no click or drag of its widget now
-            ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-            vel = io.MouseDelta.y / std::max(io.DeltaTime, 1e-3f);
-        }
+    was = scrolling;
+    if (armed && scrolling) {
+        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+        vel = io.MouseDelta.y / std::max(io.DeltaTime, 1e-3f);
     } else {
         armed = false;
         if (std::fabs(vel) > 20.0f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
@@ -149,7 +143,6 @@ static void TouchScroll() {
         } else {
             vel = 0.0f;
         }
-        scrolling = false;
     }
     g_touch_scrolling = scrolling;
 }

@@ -61,8 +61,8 @@ void Log(const char* fmt, ...) {
 
 // NGX's own lines (hundreds at every start, mostly about config files it doesn't need): only when XBE_DLSS_LOG asks
 void NVSDK_CONV NgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
-    static const bool wanted = getenv("XBE_DLSS_LOG") != nullptr;
-    if (!g_log || !wanted) return;
+    // read each time, not kept in a function static: the MinGW build has no C++ static-init guard here
+    if (!g_log || !getenv("XBE_DLSS_LOG")) return;
     char line[512];
     snprintf(line, sizeof(line), "dlss: ngx: %s", message);
     size_t n = strlen(line);

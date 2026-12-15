@@ -8,6 +8,8 @@
 // positions are fractions of), sized by the screen's short side so it is the same under the thumbs on any screen.
 #include "app/touch.h"
 
+#include <atomic>
+
 #ifdef __ANDROID__
 
 #include <SDL3/SDL.h>
@@ -769,3 +771,9 @@ void Merge(int, input::Pad&) {}
 }  // namespace touch
 
 #endif
+
+namespace touch {
+static std::atomic<bool> g_finger_scroll{false};
+void SetFingerScroll(bool on) { g_finger_scroll = on; }
+bool FingerScrolling() { return g_finger_scroll; }
+}  // namespace touch
