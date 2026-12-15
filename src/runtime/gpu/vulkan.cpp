@@ -11279,11 +11279,18 @@ static bool KeptConstantsOn() {
     return on;
 }
 
-// XBE_RUN_CONSTANTS=0: draws differing in their registers alone each drawn on their own, as before
+// XBE_RUN_CONSTANTS=0: draws differing in their registers alone each drawn on their own, as before. Off on Android
+// unless XBE_RUN_CONSTANTS=1: on a Pixel's Mali-G715 the first frames of Lift Tunnel (warp checkpoint 142) lost the
+// device (VK_ERROR_DEVICE_LOST at the first present, then no swap chain could be made: the game frozen with its audio
+// playing), and with this off, or XBE_KEPT_CONSTANTS=0, it loads. The draw that faults is not found yet
 static bool RunConstantsOn() {
     static const bool on = [] {
         const char* e = diag::Env("XBE_RUN_CONSTANTS");
+#ifdef __ANDROID__
+        return e && *e == '1';
+#else
         return !(e && *e == '0');
+#endif
     }();
     return on;
 }
