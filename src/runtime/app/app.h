@@ -364,7 +364,7 @@ void UiFontResize();  // each frame before ImGui's, UiLock held
 // The settings file's registry: every setting that is one value, the host's (Settings) and the game's alike, each
 // with its key, storage, default, what the welcome screen's presets make it and its range. The game defines it once
 // (GameInfo::settings); the file's loading and saving, the defaults, the menu's sliders and the presets go by it
-inline constexpr int kPresets = 4;
+inline constexpr int kPresets = 5;  // the welcome screen offers the first four; the fifth is the phone's, set without a choice
 // a setting's value, or none: a preset that leaves the setting as it is
 struct Value {
     std::variant<std::monostate, bool, int64_t, const char*, DisplayMode, Fog> v;
@@ -377,36 +377,32 @@ struct Value {
     Value(Fog f) : v(f) {}
     explicit operator bool() const { return v.index() != 0; }
 };
+// what each preset makes a setting, by name: {.medium = 8, .high = 16} sets two and leaves the others as they are.
+// Android's, when not given, is Low's
 struct Presets {
-    Value value[kPresets];
-    Presets(Value a, Value b, Value c, Value d) : value{a, b, c, d} {}
-    static Presets None() { return {{}, {}, {}, {}}; }
+    Value low, medium, high, ultra, android;
+    static Presets None() { return {}; }
+    static Presets Same(Value v) { return {v, v, v, v, {}}; }  // the same in all four the welcome screen offers
+    // preset: an index of presets::Preset
+    const Value& For(int preset) const {
+        switch (preset) {
+            case 0: return low;
+            case 1: return medium;
+            case 2: return high;
+            case 3: return ultra;
+            default: return android ? android : low;
+        }
+    }
 };
 struct Setting {
     using Storage = std::variant<bool*, uint32_t*, int32_t*, std::string*, DisplayMode*, Fog*>;
     const char* key;
     Storage storage;
     Value def;
-    Presets presets;
+    Presets presets = {};  // none: the presets leave it
     int64_t min = 0, max = 0;  // equal: no range
     bool zero_ok = false;      // 0 stands outside the range
     bool mix = false;          // one of the audio Mix section's, which its reset button takes back
-
-    Setting Range(int64_t lo, int64_t hi) const {
-        Setting s = *this;
-        s.min = lo, s.max = hi;
-        return s;
-    }
-    Setting OrZero() const {
-        Setting s = *this;
-        s.zero_ok = true;
-        return s;
-    }
-    Setting Mix() const {
-        Setting s = *this;
-        s.mix = true;
-        return s;
-    }
 
     // a value written to the storage; none leaves it
     void Set(const Value& value) const {
@@ -486,7 +482,7 @@ inline const Setting& SettingAt(const void* storage) {
 inline void ApplyPreset(int preset) {
     if (preset < 0 || preset >= kPresets) return;
     for (const Setting& s : kGame.settings()) {
-        const Value& value = s.presets.value[preset];
+        const Value& value = s.presets.For(preset);
         if (value) s.Set(value);
     }
 }

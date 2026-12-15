@@ -1,7 +1,7 @@
 // the settings registry (app::Setting): every setting of the settings file that is one value, in the settings menu's
-// order. A new setting is a row here, its storage declared without a value: the default is the row's. Each row says
-// what the welcome screen's presets (common/presets.h) make it, in order Low, Medium, High, Ultra: {} leaves it as it is
-// in that one, kNo in all four
+// order. A new setting is a row here, its storage declared without a value: the default is the row's. A row's
+// .presets say what the welcome screen's presets (common/presets.h) make it, by name (.low, .medium, .high, .ultra,
+// .android): one left out leaves it as it is in that preset (Android's, as Low's), no .presets in all of them
 #include "common/settings_registry.h"
 
 #include "common/achievements.h"
@@ -44,185 +44,1110 @@ std::span<const app::Setting> Registry() {
 #else
     constexpr int kDefaultRate = 30;
 #endif
-    static const app::Presets kNo = app::Presets::None();
     app::Settings& s = app::Get();
+    // A row: .key, .storage, .def, then if it has them .presets (Presets::Same(v) is v in all four the welcome screen
+    // offers) and .min and .max, .zero_ok (0 stands outside the range), .mix (the audio Mix section's). A comment sits
+    // on the line above the row, or after it when it is short
     static const Setting kSettings[] = {
         // display
-        {"display_mode", &s.display_mode, DisplayMode::Borderless, kNo},
-        {"monitor", &s.monitor, "", kNo},
-        {"width", &s.width, 0, kNo},
-        {"height", &s.height, 0, kNo},
-        {"aspect", &s.aspect, "auto", kNo},
-        {"gpu", &s.gpu, "", kNo},
+        {
+            .key = "display_mode",
+            .storage = &s.display_mode,
+            .def = DisplayMode::Borderless,
+        },
+        {
+            .key = "monitor",
+            .storage = &s.monitor,
+            .def = "",
+        },
+        {
+            .key = "width",
+            .storage = &s.width,
+            .def = 0,
+        },
+        {
+            .key = "height",
+            .storage = &s.height,
+            .def = 0,
+        },
+        {
+            .key = "aspect",
+            .storage = &s.aspect,
+            .def = "auto",
+        },
+        {
+            .key = "gpu",
+            .storage = &s.gpu,
+            .def = "",
+        },
 #ifdef __APPLE__
-        {"renderer", &s.renderer, "metal", kNo},  // gpu::RendererName: "opengl", "moltenvk" or Metal
+        // gpu::RendererName: "opengl", "moltenvk" or Metal
+        {
+            .key = "renderer",
+            .storage = &s.renderer,
+            .def = "metal",
+        },
 #else
-        {"renderer", &s.renderer, "vulkan", kNo},
+        {
+            .key = "renderer",
+            .storage = &s.renderer,
+            .def = "vulkan",
+        },
 #endif
 
         // tone and calibration
-        {"hdr", &s.hdr, false, kNo},
-        Setting{"hdr_paper_white", &s.hdr_paper_white, 0, kNo}.Range(kPaperWhiteMin, kPaperWhiteMax).OrZero(),
-        Setting{"hdr_highlights", &s.hdr_highlights, 50, kNo}.Range(0, 100),
-        Setting{"hdr_peak", &s.hdr_peak, 0, kNo}.Range(kPeakMin, kPeakMax).OrZero(),
-        Setting{"gamma", &s.gamma, 220, kNo}.Range(180, 260),
-        Setting{"brightness", &s.brightness, 0, kNo}.Range(-20, 20),
+        {
+            .key = "hdr",
+            .storage = &s.hdr,
+            .def = false,
+        },
+        {
+            .key = "hdr_paper_white",
+            .storage = &s.hdr_paper_white,
+            .def = 0,
+            .min = kPaperWhiteMin,
+            .max = kPaperWhiteMax,
+            .zero_ok = true,
+        },
+        {
+            .key = "hdr_highlights",
+            .storage = &s.hdr_highlights,
+            .def = 50,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "hdr_peak",
+            .storage = &s.hdr_peak,
+            .def = 0,
+            .min = kPeakMin,
+            .max = kPeakMax,
+            .zero_ok = true,
+        },
+        {
+            .key = "gamma",
+            .storage = &s.gamma,
+            .def = 220,
+            .min = 180,
+            .max = 260,
+        },
+        {
+            .key = "brightness",
+            .storage = &s.brightness,
+            .def = 0,
+            .min = -20,
+            .max = 20,
+        },
 
         // frame rate. frame_rate: 30, 60, 120, 180 or 240; 0, the old Highest, moves to a rate (display.cpp). It sets
         // fps_cap and the runtime's frame_generation
-        {"frame_rate", &display::g_frame_rate, kDefaultRate, kNo},
-        {"fps_cap", &s.fps_cap, 60, kNo},
-        {"vsync", &s.vsync, true, kNo},
-        {"picture_timing_exact", &s.picture_timing_exact, false, kNo},
-        {"frame_generator", &s.frame_generator, "game", {"game", "game", "game", "game"}},
-        {"adaptive_interp", &s.adaptive_interp, true, kNo},
-        {"fps_overlay", &ui::g_fps_overlay, false, kNo},
+        {
+            .key = "frame_rate",
+            .storage = &display::g_frame_rate,
+            .def = kDefaultRate,
+        },
+        {
+            .key = "fps_cap",
+            .storage = &s.fps_cap,
+            .def = 60,
+        },
+        {
+            .key = "vsync",
+            .storage = &s.vsync,
+            .def = true,
+        },
+        {
+            .key = "picture_timing_exact",
+            .storage = &s.picture_timing_exact,
+            .def = false,
+        },
+        {
+            .key = "frame_generator",
+            .storage = &s.frame_generator,
+            .def = "game",
+            .presets = app::Presets::Same("game"),
+        },
+        {
+            .key = "adaptive_interp",
+            .storage = &s.adaptive_interp,
+            .def = true,
+        },
+        {
+            .key = "fps_overlay",
+            .storage = &ui::g_fps_overlay,
+            .def = false,
+        },
 
         // upscaling and sharpening
-        Setting{"render_percent", &s.render_percent, 100, {100, 100, 100, 100}}.Range(25, 200),
-        {"upscaler", &s.upscaler, "off", {"off", "off", "off", "off"}},
-        Setting{"upscaler_quality", &s.upscaler_quality, 1, kNo}.Range(0, 5),
-        Setting{"upscaler_percent", &s.upscaler_percent, 33, kNo}.Range(10, 100),
-        {"retina_default_done", &s.retina_default_done, false, kNo},
-        Setting{"dlss_network", &s.dlss_network, 0, kNo}.Range(0, 2),
-        Setting{"dlss_sharpness", &s.dlss_sharpness, 0, kNo}.Range(0, 100),
-        {"fsr", &s.fsr, false, {false, false, true, true}},
-        Setting{"fsr_sharpness", &s.fsr_sharpness, 80, {80, 80, 80, 80}}.Range(0, 100),
-        Setting{"fur_sharpness", &s.fur_sharpness, 0, {0, 0, 0, 0}}.Range(0, 100),
+        {
+            .key = "render_percent",
+            .storage = &s.render_percent,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 25,
+            .max = 200,
+        },
+        {
+            .key = "upscaler",
+            .storage = &s.upscaler,
+            .def = "off",
+            .presets = app::Presets::Same("off"),
+        },
+        {
+            .key = "upscaler_quality",
+            .storage = &s.upscaler_quality,
+            .def = 1,
+            .min = 0,
+            .max = 5,
+        },
+        {
+            .key = "upscaler_percent",
+            .storage = &s.upscaler_percent,
+            .def = 33,
+            .min = 10,
+            .max = 100,
+        },
+        {
+            .key = "retina_default_done",
+            .storage = &s.retina_default_done,
+            .def = false,
+        },
+        {
+            .key = "dlss_network",
+            .storage = &s.dlss_network,
+            .def = 0,
+            .min = 0,
+            .max = 2,
+        },
+        {
+            .key = "dlss_sharpness",
+            .storage = &s.dlss_sharpness,
+            .def = 0,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "fsr",
+            .storage = &s.fsr,
+            .def = false,
+            .presets = {
+                .low = false,
+                .medium = false,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        {
+            .key = "fsr_sharpness",
+            .storage = &s.fsr_sharpness,
+            .def = 80,
+            .presets = app::Presets::Same(80),
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "fur_sharpness",
+            .storage = &s.fur_sharpness,
+            .def = 0,
+            .presets = app::Presets::Same(0),
+            .min = 0,
+            .max = 100,
+        },
 
         // quality and post processing
-        {"anisotropic_filtering", &s.aniso, 0, {0, 8, 16, 16}},
-        {"msaa", &s.msaa, 1, {1, 2, 4, 4}},
-        {"smaa", &s.smaa, false, {false, false, false, false}},
-        {"vignette", &vignette::g_on, true, {true, true, true, true}},  // the game's darkened screen edges (vignette.cpp)
-        Setting{"film_grain", &s.film_grain, 0, {0, 0, 0, 0}}.Range(0, 100),
-        Setting{"chromatic_aberration", &s.chromatic_aberration, 0, {0, 0, 0, 0}}.Range(0, 100),
-        Setting{"ambient_occlusion", &s.ambient_occlusion, 0, {0, 0, 50, 100}}.Range(0, 100),
-        Setting{"ambient_occlusion_radius", &s.ambient_occlusion_radius, 30, {50, 50, 50, 50}}.Range(5, 200),
-        Setting{"glow", &glow::g_percent, 100, {100, 100, 100, 100}}.Range(0, 200),  // the game's glow, % of its strength (glow.cpp)
-        Setting{"motion_blur", &s.motion_blur, 0, {0, 0, 0, 0}}.Range(0, 100),
-        {"smooth_depth_of_field", &s.smooth_depth_of_field, true, {false, true, true, true}},
+        {
+            .key = "anisotropic_filtering",
+            .storage = &s.aniso,
+            .def = 0,
+            .presets = {
+                .low = 0,
+                .medium = 8,
+                .high = 16,
+                .ultra = 16,
+                .android = 4,
+            },
+        },
+        {
+            .key = "msaa",
+            .storage = &s.msaa,
+            .def = 1,
+            .presets = {
+                .low = 1,
+                .medium = 1,
+                .high = 1,
+                .ultra = 4,
+            },
+        },
+        {
+            .key = "smaa",
+            .storage = &s.smaa,
+            .def = false,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = false,
+                .android = true
+            },
+        },
+        // the game's darkened screen edges (vignette.cpp)
+        {
+            .key = "vignette",
+            .storage = &vignette::g_on,
+            .def = true,
+            .presets = app::Presets::Same(true),
+        },
+        {
+            .key = "film_grain",
+            .storage = &s.film_grain,
+            .def = 0,
+            .presets = app::Presets::Same(0),
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "chromatic_aberration",
+            .storage = &s.chromatic_aberration,
+            .def = 0,
+            .presets = app::Presets::Same(0),
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "ambient_occlusion",
+            .storage = &s.ambient_occlusion,
+            .def = 0,
+            .presets = {
+                .low = 0,
+                .medium = 0,
+                .high = 50,
+                .ultra = 100,
+            },
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "ambient_occlusion_radius",
+            .storage = &s.ambient_occlusion_radius,
+            .def = 30,
+            .presets = app::Presets::Same(50),
+            .min = 5,
+            .max = 200,
+        },
+        // the game's glow, % of its strength (glow.cpp)
+        {
+            .key = "glow",
+            .storage = &glow::g_percent,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "motion_blur",
+            .storage = &s.motion_blur,
+            .def = 0,
+            .presets = app::Presets::Same(0),
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "smooth_depth_of_field",
+            .storage = &s.smooth_depth_of_field,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+            },
+        },
 
         // lighting
-        {"per_pixel_lighting", &lighting::g_per_pixel, true, {false, false, true, true}},  // lit per pixel (lighting.cpp)
-        Setting{"rim_light", &lighting::g_rim, 0, {0, 0, 50, 50}}.Range(0, 100),  // edges lit against the background, per pixel lighting
-        {"eye_shading", &lighting::g_eyes, true, {false, false, true, true}},  // procedural eyes, per pixel lighting (lighting.cpp)
-        Setting{"eye_pupil_width", &lighting::g_eye.pupil_width, 130, {130, 130, 130, 130}}.Range(0, 200),
-        Setting{"eye_pupil_height", &lighting::g_eye.pupil_height, 92, {92, 92, 92, 92}}.Range(0, 200),
-        Setting{"eye_iris_width", &lighting::g_eye.iris_width, 110, {110, 110, 110, 110}}.Range(20, 200),
-        Setting{"eye_iris_height", &lighting::g_eye.iris_height, 104, {104, 104, 104, 104}}.Range(20, 200),
-        Setting{"eye_pupil_reaction", &lighting::g_eye.pupil_reaction, 100, {100, 100, 100, 100}}.Range(0, 200),
-        Setting{"eye_iris_detail", &lighting::g_eye.iris_detail, 35, {35, 35, 35, 35}}.Range(0, 200),
-        Setting{"eye_inner_ring", &lighting::g_eye.inner_ring, 37, {37, 37, 37, 37}}.Range(20, 150),
-        Setting{"eye_ring_tuck", &lighting::g_eye.ring_tuck, 57, {57, 57, 57, 57}}.Range(0, 90),
-        Setting{"eye_iris_brightness", &lighting::g_eye.iris_brightness, 95, {95, 95, 95, 95}}.Range(30, 150),
-        Setting{"eye_depth", &lighting::g_eye.depth, 100, {100, 100, 100, 100}}.Range(0, 200),
-        Setting{"eye_crescent", &lighting::g_eye.caustic, 200, {200, 200, 200, 200}}.Range(0, 200),
-        Setting{"eye_sparkle", &lighting::g_eye.sparkle, 100, {100, 100, 100, 100}}.Range(0, 200),
-        Setting{"eye_reflection", &lighting::g_eye.reflection, 100, {100, 100, 100, 100}}.Range(0, 200),
-        Setting{"eye_roundness", &lighting::g_eye.roundness, 100, {100, 100, 100, 100}}.Range(0, 200),
-        Setting{"eye_catchlights", &lighting::g_eye.catchlights, 0, {0, 0, 0, 0}}.Range(0, 200),
-        {"smooth_lightmaps", &s.smooth_lightmaps, true, {false, true, true, true}},
-        Setting{"lightmap_smoothing", &s.lightmap_smoothing, 5, {5, 5, 5, 5}}.Range(1, 10),
-        {"lightmap_size", &s.lightmap_size, 512, {512, 512, 512, 1024}},
-        {"smooth_character_shadows", &s.smooth_character_shadows, true, {false, true, true, true}},
-        {"fog", &s.fog, Fog::Enabled, {Fog::Enabled, Fog::Enabled, Fog::Enabled, Fog::Enabled}},
+        // lit per pixel (lighting.cpp)
+        {
+            .key = "per_pixel_lighting",
+            .storage = &lighting::g_per_pixel,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = false,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        // edges lit against the background, per pixel lighting
+        {
+            .key = "rim_light",
+            .storage = &lighting::g_rim,
+            .def = 0,
+            .presets = {
+                .low = 0,
+                .medium = 0,
+                .high = 50,
+                .ultra = 50,
+            },
+            .min = 0,
+            .max = 100,
+        },
+        // procedural eyes, per pixel lighting (lighting.cpp)
+        {
+            .key = "eye_shading",
+            .storage = &lighting::g_eyes,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = false,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        {
+            .key = "eye_pupil_width",
+            .storage = &lighting::g_eye.pupil_width,
+            .def = 130,
+            .presets = app::Presets::Same(130),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_pupil_height",
+            .storage = &lighting::g_eye.pupil_height,
+            .def = 92,
+            .presets = app::Presets::Same(92),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_iris_width",
+            .storage = &lighting::g_eye.iris_width,
+            .def = 110,
+            .presets = app::Presets::Same(110),
+            .min = 20,
+            .max = 200,
+        },
+        {
+            .key = "eye_iris_height",
+            .storage = &lighting::g_eye.iris_height,
+            .def = 104,
+            .presets = app::Presets::Same(104),
+            .min = 20,
+            .max = 200,
+        },
+        {
+            .key = "eye_pupil_reaction",
+            .storage = &lighting::g_eye.pupil_reaction,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_iris_detail",
+            .storage = &lighting::g_eye.iris_detail,
+            .def = 35,
+            .presets = app::Presets::Same(35),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_inner_ring",
+            .storage = &lighting::g_eye.inner_ring,
+            .def = 37,
+            .presets = app::Presets::Same(37),
+            .min = 20,
+            .max = 150,
+        },
+        {
+            .key = "eye_ring_tuck",
+            .storage = &lighting::g_eye.ring_tuck,
+            .def = 57,
+            .presets = app::Presets::Same(57),
+            .min = 0,
+            .max = 90,
+        },
+        {
+            .key = "eye_iris_brightness",
+            .storage = &lighting::g_eye.iris_brightness,
+            .def = 95,
+            .presets = app::Presets::Same(95),
+            .min = 30,
+            .max = 150,
+        },
+        {
+            .key = "eye_depth",
+            .storage = &lighting::g_eye.depth,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_crescent",
+            .storage = &lighting::g_eye.caustic,
+            .def = 200,
+            .presets = app::Presets::Same(200),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_sparkle",
+            .storage = &lighting::g_eye.sparkle,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_reflection",
+            .storage = &lighting::g_eye.reflection,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_roundness",
+            .storage = &lighting::g_eye.roundness,
+            .def = 100,
+            .presets = app::Presets::Same(100),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "eye_catchlights",
+            .storage = &lighting::g_eye.catchlights,
+            .def = 0,
+            .presets = app::Presets::Same(0),
+            .min = 0,
+            .max = 200,
+        },
+        {
+            .key = "smooth_lightmaps",
+            .storage = &s.smooth_lightmaps,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+                .android = false,
+            },
+        },
+        {
+            .key = "lightmap_smoothing",
+            .storage = &s.lightmap_smoothing,
+            .def = 5,
+            .presets = app::Presets::Same(5),
+            .min = 1,
+            .max = 10,
+        },
+        {
+            .key = "lightmap_size",
+            .storage = &s.lightmap_size,
+            .def = 512,
+            .presets = {
+                .low = 512,
+                .medium = 512,
+                .high = 512,
+                .ultra = 1024,
+            },
+        },
+        {
+            .key = "smooth_character_shadows",
+            .storage = &s.smooth_character_shadows,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+                .android = false,
+            },
+        },
+        {
+            .key = "fog",
+            .storage = &s.fog,
+            .def = Fog::Enabled,
+            .presets = app::Presets::Same(Fog::Enabled),
+        },
 
         // fur and detail
-        {"fur_strands", &fur::g_strands, false, kNo},  // super fur: procedural strands; each model's look in [fur_models] (fur.cpp)
-        {"fur_distant", &fur::g_distant, true, {false, true, true, true}},  // distant fur keeps all its shells (hooks.cpp)
-        {"dlss_fur_auto", &s.dlss_fur_auto, true, {true, true, true, true}},
-        {"character_max_lod", &characters::g_max_lod, true, {false, false, false, true}},  // characters keep their full model (hooks.cpp)
-        {"character_smooth_animation", &characters::g_smooth_animation, true, {false, true, true, true}},  // far players animate every frame (hooks.cpp)
-        {"character_menu_models", &characters::g_menu_models, false, {false, false, false, true}},  // the classes' character select models (hooks.cpp)
-        {"grass_wind", &grass::g_wind, true, {false, true, true, true}},  // distant grass sways too (hooks.cpp)
-        {"grass_max_lod", &grass::g_max_lod, true, {false, true, true, true}},  // distant grass keeps all its blades (hooks.cpp)
-        {"grass_fade", &grass::g_fade, false, {true, false, false, false}},  // distant grass fades out, else solid however far (hooks.cpp)
-        {"dynamic_water", &water::g_dynamic, false, {false, true, true, true}},  // flowing, rippling water (water.cpp)
-        {"modern_explosions", &explosions::g_on, false, kNo},  // blasts drawn by the runtime (explosions.cpp)
-        {"solid_lasers", &lasers::g_on, true, kNo},  // laser sights drawn as solid beams (lasers.cpp)
-        {"floor_depth", &reflection::g_floor_depth, true, {false, true, true, true}},  // floors over reflections blur by their own depth (reflection.cpp)
-        {"redrawn_hud", &hud_art::g_on, true, kNo},  // HUD art drawn from vector pictures (hud_art.cpp)
-        {"texture_pack", &s.texture_pack, true, kNo},  // a texture pack's pictures drawn, where one is installed (gpu/texture_pack.h)
-        {"shader_warmup", &s.shader_warmup, true, kNo},
+        // super fur: procedural strands; each model's look in [fur_models] (fur.cpp)
+        {
+            .key = "fur_strands",
+            .storage = &fur::g_strands,
+            .def = false,
+        },
+        // distant fur keeps all its shells (hooks.cpp)
+        {
+            .key = "fur_distant",
+            .storage = &fur::g_distant,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        {
+            .key = "dlss_fur_auto",
+            .storage = &s.dlss_fur_auto,
+            .def = true,
+            .presets = app::Presets::Same(true),
+        },
+        // characters keep their full model (hooks.cpp)
+        {
+            .key = "character_max_lod",
+            .storage = &characters::g_max_lod,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = false,
+                .high = false,
+                .ultra = true,
+            },
+        },
+        // far players animate every frame (hooks.cpp)
+        {
+            .key = "character_smooth_animation",
+            .storage = &characters::g_smooth_animation,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+                .android = true,
+            },
+        },
+        // the classes' character select models (hooks.cpp)
+        {
+            .key = "character_menu_models",
+            .storage = &characters::g_menu_models,
+            .def = false,
+            .presets = {
+                .low = false,
+                .medium = false,
+                .high = false,
+                .ultra = true,
+            },
+        },
+        // distant grass sways too (hooks.cpp)
+        {
+            .key = "grass_wind",
+            .storage = &grass::g_wind,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+                .android = true,
+            },
+        },
+        // distant grass keeps all its blades (hooks.cpp)
+        {
+            .key = "grass_max_lod",
+            .storage = &grass::g_max_lod,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        // distant grass fades out, else solid however far (hooks.cpp)
+        {
+            .key = "grass_fade",
+            .storage = &grass::g_fade,
+            .def = false,
+            .presets = {
+                .low = true,
+                .medium = false,
+                .high = false,
+                .ultra = false,
+            },
+        },
+        // flowing, rippling water (water.cpp)
+        {
+            .key = "dynamic_water",
+            .storage = &water::g_dynamic,
+            .def = false,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        // blasts drawn by the runtime (explosions.cpp)
+        {
+            .key = "modern_explosions",
+            .storage = &explosions::g_on,
+            .def = false,
+        },
+        // laser sights drawn as solid beams (lasers.cpp)
+        {
+            .key = "solid_lasers",
+            .storage = &lasers::g_on,
+            .def = true,
+        },
+        // floors over reflections blur by their own depth (reflection.cpp)
+        {
+            .key = "floor_depth",
+            .storage = &reflection::g_floor_depth,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+            },
+        },
+        // HUD art drawn from vector pictures (hud_art.cpp)
+        {
+            .key = "redrawn_hud",
+            .storage = &hud_art::g_on,
+            .def = true,
+        },
+        // a texture pack's pictures drawn, where one is installed (gpu/texture_pack.h)
+        {
+            .key = "texture_pack",
+            .storage = &s.texture_pack,
+            .def = true,
+        },
+        {
+            .key = "shader_warmup",
+            .storage = &s.shader_warmup,
+            .def = true,
+        },
 
         // tweaks
-        Setting{"fov", &display::g_fov, display::kFov, kNo}.Range(display::kFovMin, display::kFovMax),  // the view's height in degrees in play, 50 the console's
-        Setting{"look_up", &display::g_look_up, 0, kNo}.Range(0, display::kLookUpMax),  // degrees the third person camera tilts up past the console's
-        {"skip_intro_fmvs", &menus::g_skip_intro, false, kNo},  // the launch movies skipped (menus.cpp, hooks.cpp)
-        {"attract_video", &menus::g_attract, true, kNo},  // the idle menu's attract video (menus.cpp)
-        {"keyboard_prompts", &prompts::g_on, true, kNo},  // button icons drawn as keys on kb+mouse (prompts.cpp)
-        {"hq_title_font", &game_fonts::g_title, true, kNo},  // the title font drawn from Reloaded Serif (game_fonts.cpp)
-        {"hq_text_font", &game_fonts::g_text, true, kNo},  // the text font drawn from Trebuchet MS Bold
-        {"skippable_cutscenes", &cutscenes::g_skippable, true, kNo},  // LT skips any cutscene (hooks.cpp)
-        {"english_bubbles", &cutscenes::g_english_bubbles, true, kNo},  // the throne monologues' bubbles in English (hooks.cpp)
-        {"speech_subtitles", &subtitles::g_on, false, kNo},  // speech bubbles shown as subtitles instead (subtitles.cpp)
-        {"redrawn_bubbles", &subtitles::g_redraw, true, kNo},  // speech bubbles drawn again by the runtime, never with subtitles (bubbles.cpp)
-        {"fade_loads", &loading::g_fade, true, kNo},  // a fade to black instead of loading screens (hooks.cpp)
-        {"rope_physics", &rope::g_physics, true, {false, true, true, true}},  // ropes swing as a weighted chain (rope.cpp)
-        {"hoodie_physics", &cords::g_on, true, {false, true, true, true}},  // Conker's hoodie cords and zipper pull swing (hoodie_cords.cpp)
+        // the view's height in degrees in play, 50 the console's
+        {
+            .key = "fov",
+            .storage = &display::g_fov,
+            .def = display::kFov,
+            .min = display::kFovMin,
+            .max = display::kFovMax,
+        },
+        // degrees the third person camera tilts up past the console's
+        {
+            .key = "look_up",
+            .storage = &display::g_look_up,
+            .def = 0,
+            .min = 0,
+            .max = display::kLookUpMax,
+        },
+        // the launch movies skipped (menus.cpp, hooks.cpp)
+        {
+            .key = "skip_intro_fmvs",
+            .storage = &menus::g_skip_intro,
+            .def = false,
+        },
+        // the idle menu's attract video (menus.cpp)
+        {
+            .key = "attract_video",
+            .storage = &menus::g_attract,
+            .def = true,
+        },
+        // button icons drawn as keys on kb+mouse (prompts.cpp)
+        {
+            .key = "keyboard_prompts",
+            .storage = &prompts::g_on,
+            .def = true,
+        },
+        // the title font drawn from Reloaded Serif (game_fonts.cpp)
+        {
+            .key = "hq_title_font",
+            .storage = &game_fonts::g_title,
+            .def = true,
+        },
+        // the text font drawn from Trebuchet MS Bold
+        {
+            .key = "hq_text_font",
+            .storage = &game_fonts::g_text,
+            .def = true,
+        },
+        // LT skips any cutscene (hooks.cpp)
+        {
+            .key = "skippable_cutscenes",
+            .storage = &cutscenes::g_skippable,
+            .def = true,
+        },
+        // the throne monologues' bubbles in English (hooks.cpp)
+        {
+            .key = "english_bubbles",
+            .storage = &cutscenes::g_english_bubbles,
+            .def = true,
+        },
+        // speech bubbles shown as subtitles instead (subtitles.cpp)
+        {
+            .key = "speech_subtitles",
+            .storage = &subtitles::g_on,
+            .def = false,
+        },
+        // speech bubbles drawn again by the runtime, never with subtitles (bubbles.cpp)
+        {
+            .key = "redrawn_bubbles",
+            .storage = &subtitles::g_redraw,
+            .def = true,
+        },
+        // a fade to black instead of loading screens (hooks.cpp)
+        {
+            .key = "fade_loads",
+            .storage = &loading::g_fade,
+            .def = true,
+        },
+        // ropes swing as a weighted chain (rope.cpp)
+        {
+            .key = "rope_physics",
+            .storage = &rope::g_physics,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+                .android = true,
+            },
+        },
+        // Conker's hoodie cords and zipper pull swing (hoodie_cords.cpp)
+        {
+            .key = "hoodie_physics",
+            .storage = &cords::g_on,
+            .def = true,
+            .presets = {
+                .low = false,
+                .medium = true,
+                .high = true,
+                .ultra = true,
+                .android = true,
+            },
+        },
         // Conker's colours, "#rrggbb" or "" for the game's (conker_colors.cpp)
-        {"conker_colors", &conker_colors::g_on, false, kNo},
-        {"conker_hoodie", &conker_colors::g_color[conker_colors::kHoodie], "", kNo},
-        {"conker_hood", &conker_colors::g_color[conker_colors::kHood], "", kNo},
-        {"conker_hoodie_trim", &conker_colors::g_color[conker_colors::kTrim], "", kNo},
-        {"conker_cords", &conker_colors::g_color[conker_colors::kCords], "", kNo},
-        {"conker_shorts", &conker_colors::g_color[conker_colors::kShorts], "", kNo},
-        {"conker_shoes", &conker_colors::g_color[conker_colors::kShoes], "", kNo},
-        {"conker_shoe_tips", &conker_colors::g_color[conker_colors::kShoeTip], "", kNo},
-        {"conker_soles", &conker_colors::g_color[conker_colors::kSole], "", kNo},
-        {"conker_fur", &conker_colors::g_color[conker_colors::kFur], "", kNo},
-        {"conker_fur_light", &conker_colors::g_color[conker_colors::kFurLight], "", kNo},
-        {"conker_fur_white", &conker_colors::g_color[conker_colors::kFurWhite], "", kNo},
-        {"conker_irises", &conker_colors::g_color[conker_colors::kIris], "", kNo},
-        Setting{"bat_combo", &bat_combo::g_mode, bat_combo::kOriginal, kNo}.Range(0, bat_combo::kModes - 1),  // the bat's three-hit combo: 0 the game's timing, 1 hold, 2 mash, 3 indicator (bat_combo.cpp)
-        {"achievements", &achievements::g_enabled, true, kNo},  // achievements are earned, locally (achievements.cpp)
+        {
+            .key = "conker_colors",
+            .storage = &conker_colors::g_on,
+            .def = false,
+        },
+        {
+            .key = "conker_hoodie",
+            .storage = &conker_colors::g_color[conker_colors::kHoodie],
+            .def = "",
+        },
+        {
+            .key = "conker_hood",
+            .storage = &conker_colors::g_color[conker_colors::kHood],
+            .def = "",
+        },
+        {
+            .key = "conker_hoodie_trim",
+            .storage = &conker_colors::g_color[conker_colors::kTrim],
+            .def = "",
+        },
+        {
+            .key = "conker_cords",
+            .storage = &conker_colors::g_color[conker_colors::kCords],
+            .def = "",
+        },
+        {
+            .key = "conker_shorts",
+            .storage = &conker_colors::g_color[conker_colors::kShorts],
+            .def = "",
+        },
+        {
+            .key = "conker_shoes",
+            .storage = &conker_colors::g_color[conker_colors::kShoes],
+            .def = "",
+        },
+        {
+            .key = "conker_shoe_tips",
+            .storage = &conker_colors::g_color[conker_colors::kShoeTip],
+            .def = "",
+        },
+        {
+            .key = "conker_soles",
+            .storage = &conker_colors::g_color[conker_colors::kSole],
+            .def = "",
+        },
+        {
+            .key = "conker_fur",
+            .storage = &conker_colors::g_color[conker_colors::kFur],
+            .def = "",
+        },
+        {
+            .key = "conker_fur_light",
+            .storage = &conker_colors::g_color[conker_colors::kFurLight],
+            .def = "",
+        },
+        {
+            .key = "conker_fur_white",
+            .storage = &conker_colors::g_color[conker_colors::kFurWhite],
+            .def = "",
+        },
+        {
+            .key = "conker_irises",
+            .storage = &conker_colors::g_color[conker_colors::kIris],
+            .def = "",
+        },
+        // the bat's three-hit combo: 0 the game's timing, 1 hold, 2 mash, 3 indicator (bat_combo.cpp)
+        {
+            .key = "bat_combo",
+            .storage = &bat_combo::g_mode,
+            .def = bat_combo::kOriginal,
+            .min = 0,
+            .max = bat_combo::kModes - 1,
+        },
+        // achievements are earned, locally (achievements.cpp)
+        {
+            .key = "achievements",
+            .storage = &achievements::g_enabled,
+            .def = true,
+        },
 
         // multiplayer
-        {"join_ip", &s.join_ip, "", kNo},
-        {"system_link_port", &s.system_link_port, 3074, kNo},
-        {"hud_split", &display::g_hud_split, true, kNo},  // a match's HUD unstretched, at the display's edges (display.cpp)
-        Setting{"player_tags", &display::g_player_tags, display::kTagNames, kNo}.Range(0, display::kTagOff),  // over other players: 0 names, 1 markers, 2 off (player_tags.cpp)
-        {"player_ranks", &display::g_player_ranks, true, kNo},  // the rank emblem in the tag over other players
-        Setting{"health_bars", &display::g_health_bars, display::kBarsBeside, kNo}.Range(0, display::kBarsOff),  // other players' health bars: 0 beside them, 1 instead of the name or marker, 2 none
-        {"player_outlines", &display::g_player_outlines, false, kNo},  // other players outlined in a match
-        Setting{"team_colors", &display::g_team_colors, display::kTeamGreenRed, kNo}.Range(0, display::kTeamBlueOrange),  // a match's team colours: 0 green/red, 1 blue/orange
-        {"medgun_beam", &medbeam::g_enabled, true, kNo},  // the medgun's heal beam in a match (medbeam.cpp)
-        {"sharp_drone_view", &display::g_sharp_drone, true, kNo},  // the Sneeker drone's view sharp, no haze (display.cpp)
-        {"no_friendly_fire", &syslink::g_no_friendly_fire, false, kNo},  // a match's teammates don't hurt each other; online the host's (friendly_fire.cpp)
-        {"sneeker_indicator", &bat_combo::g_sneeker, false, kNo},  // a ring times the Sneeker's katana and saber combo in a match (bat_combo.cpp)
-        {"grenade_alert", &grenade_alert::g_enabled, true, kNo},  // a match's "grenade nearby" icons round the view's centre (grenade_alert.cpp)
-        {"bright_menu_hints", &menus::g_bright_hints, true, kNo},  // solid page hints (menus.cpp)
+        {
+            .key = "join_ip",
+            .storage = &s.join_ip,
+            .def = "",
+        },
+        {
+            .key = "system_link_port",
+            .storage = &s.system_link_port,
+            .def = 3074,
+        },
+        // a match's HUD unstretched, at the display's edges (display.cpp)
+        {
+            .key = "hud_split",
+            .storage = &display::g_hud_split,
+            .def = true,
+        },
+        // over other players: 0 names, 1 markers, 2 off (player_tags.cpp)
+        {
+            .key = "player_tags",
+            .storage = &display::g_player_tags,
+            .def = display::kTagNames,
+            .min = 0,
+            .max = display::kTagOff,
+        },
+        // the rank emblem in the tag over other players
+        {
+            .key = "player_ranks",
+            .storage = &display::g_player_ranks,
+            .def = true,
+        },
+        // other players' health bars: 0 beside them, 1 instead of the name or marker, 2 none
+        {
+            .key = "health_bars",
+            .storage = &display::g_health_bars,
+            .def = display::kBarsBeside,
+            .min = 0,
+            .max = display::kBarsOff,
+        },
+        // other players outlined in a match
+        {
+            .key = "player_outlines",
+            .storage = &display::g_player_outlines,
+            .def = false,
+        },
+        // a match's team colours: 0 green/red, 1 blue/orange
+        {
+            .key = "team_colors",
+            .storage = &display::g_team_colors,
+            .def = display::kTeamGreenRed,
+            .min = 0,
+            .max = display::kTeamBlueOrange,
+        },
+        // the medgun's heal beam in a match (medbeam.cpp)
+        {
+            .key = "medgun_beam",
+            .storage = &medbeam::g_enabled,
+            .def = true,
+        },
+        // the Sneeker drone's view sharp, no haze (display.cpp)
+        {
+            .key = "sharp_drone_view",
+            .storage = &display::g_sharp_drone,
+            .def = true,
+        },
+        // a match's teammates don't hurt each other; online the host's (friendly_fire.cpp)
+        {
+            .key = "no_friendly_fire",
+            .storage = &syslink::g_no_friendly_fire,
+            .def = false,
+        },
+        // a ring times the Sneeker's katana and saber combo in a match (bat_combo.cpp)
+        {
+            .key = "sneeker_indicator",
+            .storage = &bat_combo::g_sneeker,
+            .def = false,
+        },
+        // a match's "grenade nearby" icons round the view's centre (grenade_alert.cpp)
+        {
+            .key = "grenade_alert",
+            .storage = &grenade_alert::g_enabled,
+            .def = true,
+        },
+        // solid page hints (menus.cpp)
+        {
+            .key = "bright_menu_hints",
+            .storage = &menus::g_bright_hints,
+            .def = true,
+        },
 
         // audio
-        Setting{"volume", &s.volume, 100, kNo}.Range(0, 100),
-        {"audio_device", &s.audio_device, "", kNo},
-        {"surround", &s.surround, false, kNo},
-        {"mute_in_background", &s.mute_in_background, false, kNo},
-        {"menu_sounds", &s.menu_sounds, true, kNo},
-        {"achievement_sound", &s.achievement_sound, true, kNo},
+        {
+            .key = "volume",
+            .storage = &s.volume,
+            .def = 100,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "audio_device",
+            .storage = &s.audio_device,
+            .def = "",
+        },
+        {
+            .key = "surround",
+            .storage = &s.surround,
+            .def = false,
+        },
+        {
+            .key = "mute_in_background",
+            .storage = &s.mute_in_background,
+            .def = false,
+        },
+        {
+            .key = "menu_sounds",
+            .storage = &s.menu_sounds,
+            .def = true,
+        },
+        {
+            .key = "achievement_sound",
+            .storage = &s.achievement_sound,
+            .def = true,
+        },
 
         // audio: the Mix section
-        Setting{"stereo_full_backs", &s.stereo_full_backs, false, kNo}.Mix(),
-        Setting{"stereo_sub", &s.stereo_sub, false, kNo}.Mix(),
-        Setting{"reverb", &s.reverb, 100, kNo}.Range(0, 200).Mix(),
-        Setting{"crosstalk", &s.crosstalk, true, kNo}.Mix(),
-        Setting{"doppler", &s.doppler, true, kNo}.Mix(),
-        Setting{"distance_filters", &s.distance_filters, true, kNo}.Mix(),
-        Setting{"resampler", &s.resampler, 0, kNo}.Range(0, 2).Mix(),
-        Setting{"voice_headroom", &s.voice_headroom, true, kNo}.Mix(),
-        Setting{"soft_clip", &s.soft_clip, false, kNo}.Mix(),
-        Setting{"envelopes", &s.envelopes, true, kNo}.Mix(),
-        Setting{"lfo", &s.lfo, true, kNo}.Mix(),
-        Setting{"voice_filters", &s.voice_filters, true, kNo}.Mix(),
+        {
+            .key = "stereo_full_backs",
+            .storage = &s.stereo_full_backs,
+            .def = false,
+            .mix = true,
+        },
+        {
+            .key = "stereo_sub",
+            .storage = &s.stereo_sub,
+            .def = false,
+            .mix = true,
+        },
+        {
+            .key = "reverb",
+            .storage = &s.reverb,
+            .def = 100,
+            .min = 0,
+            .max = 200,
+            .mix = true,
+        },
+        {
+            .key = "crosstalk",
+            .storage = &s.crosstalk,
+            .def = true,
+            .mix = true,
+        },
+        {
+            .key = "doppler",
+            .storage = &s.doppler,
+            .def = true,
+            .mix = true,
+        },
+        {
+            .key = "distance_filters",
+            .storage = &s.distance_filters,
+            .def = true,
+            .mix = true,
+        },
+        {
+            .key = "resampler",
+            .storage = &s.resampler,
+            .def = 0,
+            .min = 0,
+            .max = 2,
+            .mix = true,
+        },
+        {
+            .key = "voice_headroom",
+            .storage = &s.voice_headroom,
+            .def = true,
+            .mix = true,
+        },
+        {
+            .key = "soft_clip",
+            .storage = &s.soft_clip,
+            .def = false,
+            .mix = true,
+        },
+        {
+            .key = "envelopes",
+            .storage = &s.envelopes,
+            .def = true,
+            .mix = true,
+        },
+        {
+            .key = "lfo",
+            .storage = &s.lfo,
+            .def = true,
+            .mix = true,
+        },
+        {
+            .key = "voice_filters",
+            .storage = &s.voice_filters,
+            .def = true,
+            .mix = true,
+        },
 
         // language, and the settings menu
-        {"language", &s.language, "english", kNo},
-        {"ui_language", &s.ui_language, "english", kNo},
-        Setting{"ui_accent", &ui::g_accent, 4, kNo}.Range(0, 6),  // the settings menu's accent color, 0 blue to 6 purple, 4 orange (ui_font.cpp)
-        {"menu_decorations", &ui::g_decorations, true, kNo},  // outlines round the settings menu's sections and widgets (ui.cpp)
-        {"menu_resizable", &ui::g_menu_resizable, false, kNo},  // Debug: the settings menu moved and sized by the mouse (ui.cpp)
-        {"fast_forward", &display::g_fast_forward_enabled, false, kNo},  // Debug: F10 and the Debug tab fast forward the game (display.cpp)
+        {
+            .key = "language",
+            .storage = &s.language,
+            .def = "english",
+        },
+        {
+            .key = "ui_language",
+            .storage = &s.ui_language,
+            .def = "english",
+        },
+        // the settings menu's accent color, 0 blue to 6 purple, 4 orange (ui_font.cpp)
+        {
+            .key = "ui_accent",
+            .storage = &ui::g_accent,
+            .def = 4,
+            .min = 0,
+            .max = 6,
+        },
+        // outlines round the settings menu's sections and widgets (ui.cpp)
+        {
+            .key = "menu_decorations",
+            .storage = &ui::g_decorations,
+            .def = true,
+        },
+        // Debug: the settings menu moved and sized by the mouse (ui.cpp)
+        {
+            .key = "menu_resizable",
+            .storage = &ui::g_menu_resizable,
+            .def = false,
+        },
+        // Debug: F10 and the Debug tab fast forward the game (display.cpp)
+        {
+            .key = "fast_forward",
+            .storage = &display::g_fast_forward_enabled,
+            .def = false,
+        },
     };
     return kSettings;
 }

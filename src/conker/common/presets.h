@@ -4,7 +4,10 @@
 // implemented in src/conker/game/presets.cpp
 namespace presets {
 
-enum Preset { kLow, kMedium, kHigh, kUltra, kCount };
+// kAndroid is not on the welcome screen: the phone's build applies it at the first launch (as Low unless a registry row
+// gives it its own, .android)
+enum Preset { kLow, kMedium, kHigh, kUltra, kAndroid, kCount };
+inline constexpr int kChoices = kAndroid;  // the ones the welcome screen offers
 
 const char* Name(int preset);
 void Apply(int preset);               // the preset's settings, live (as the settings menu sets them)

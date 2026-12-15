@@ -126,8 +126,8 @@ static void TouchScroll() {
     ImGuiIO& io = ImGui::GetIO();
     const bool scrolling = touch::FingerScrolling();  // the press is held back from ImGui, so nothing under the finger took it
     if (scrolling && !was) {
-        const float bar = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - ImGui::GetStyle().ScrollbarSize * 1.5f;
-        armed = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MousePos.x < bar;
+        // no scrollbar to leave alone (the pages and the welcome screen draw none): the whole width scrolls
+        armed = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         vel = 0.0f;
     }
     was = scrolling;
@@ -4035,6 +4035,9 @@ bool Welcome() {
     if (ImGui::Begin("##welcome", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+#ifdef __ANDROID__
+                         ImGuiWindowFlags_NoScrollbar |  // dragged by the finger
+#endif
                          ImGuiWindowFlags_AlwaysAutoResize)) {
         // the menu's roomier rows
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(base.FramePadding.x * 1.25f, base.FramePadding.y * kRowPad));
@@ -4054,7 +4057,11 @@ bool Welcome() {
         ImGui::PushFont(nullptr, std::round(base.FontSizeBase * 1.7f));
         ImGui::TextUnformatted(T("welcome_to_live"));
         ImGui::PopFont();
+#ifdef __ANDROID__
+        Hint("hint_pick_a_language_and_a_touch");  // no F1 or controller to name
+#else
         Hint("hint_pick_a_language_and_a");
+#endif
         gap(1.0f);
 
         heading("language");
@@ -4070,6 +4077,7 @@ bool Welcome() {
         }
         gap(0.8f);
 
+#ifndef __ANDROID__  // the phone has the Android preset and the original fur
         heading("graphics_quality");
         Segmented("##preset", &preset,
                   {presets::Name(presets::kLow), presets::Name(presets::kMedium), presets::Name(presets::kHigh),
@@ -4080,6 +4088,7 @@ bool Welcome() {
         Segmented("##fur", &fur_tech, {"vanilla", "super"});
         Hint("hint_vanilla_keeps_the_game_s");
         gap(0.8f);
+#endif
 
         heading("frame_rate");
         {
@@ -4101,11 +4110,15 @@ bool Welcome() {
         Hint("hint_enhanced_redraws_the_hud");
         gap(0.8f);
 
+#ifdef __ANDROID__
+        gap(0.4f);
+#else
         heading("display_calibration");
         ImGui::BeginDisabled(D3d11());
         if (ImGui::Button(T("calibrate_display"), ImVec2(-FLT_MIN, 0.0f)) && start_at < 0.0) g_calib_step.store(0);
         ImGui::EndDisabled();
         gap(1.2f);
+#endif
 
         // Start, the row's width, in the accent
         const ImVec4 accent = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
@@ -4114,7 +4127,11 @@ bool Welcome() {
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, accent);
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // its lines are drawn below, as the segments' track has
         if (ImGui::Button(T("start"), ImVec2(-FLT_MIN, std::round(ImGui::GetFrameHeight() * 1.3f))) && start_at < 0.0) {
+#ifdef __ANDROID__
+            presets::Apply(presets::kAndroid);
+#else
             presets::Apply(preset);
+#endif
             // a Retina screen starts at its points' size, upscaled (the Metal renderer's start-up skips it here)
             if (app::PixelDensity() >= 1.5f) {
                 app::ApplyRetinaDefault(gpu::g_metal.load(std::memory_order_relaxed));
@@ -4138,6 +4155,9 @@ bool Welcome() {
         if (ImGui::Button(T("quit_game"), ImVec2(-FLT_MIN, 0.0f)) && start_at < 0.0) app::Quit();
         PopDangerButton();
         ImGui::PopStyleVar(2);
+#ifdef __ANDROID__
+        TouchScroll();
+#endif
         DrawWindowFrame(fade);
     }
     ImGui::End();
