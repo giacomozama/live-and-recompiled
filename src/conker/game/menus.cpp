@@ -1602,6 +1602,33 @@ X86_FUNC(sub_002CAE00) {
     return kFightTheAlien < int(list.size()) && warp::CurrentLevel() == list[kFightTheAlien].level && !warp::Frontend() &&
            !warp::Multiplayer();
 }), true);
+// swimming, from the game's own flags: the player's record (the first of those at [0x84A5F8], 0x6D0 bytes each) has +0x1B5
+// at 1 in water, and the byte at +0x2D of the state it points to (+0x568) is clear under the surface and set on it (0x2D3CC0
+// tests exactly this, outside a match; 0x2D3CF0, the underwater controls, runs only while it is clear, reading B held as
+// up and A held as down: +30 and -30 on the vertical speed, constants 0x648E5C and 0x649388).
+// On the surface the game lets him under (0x2D6570, which clears +0x2D) only where all of this holds, besides the B press
+// that asks: no match, a level but 0x29, the record's +0x564 set with [[+0x564]+0xC0] not 0x100, bit 0 of the state's +0x2C
+// clear, and bit 0 of [0x801A00] set (the save's, 0x35DA10 sets it from [[0x84B290]+0xF]). Where any fails B does not dive.
+// 0 not swimming, 1 on the surface where he can dive, 2 under it, 3 on the surface where he cannot dive
+[[maybe_unused]] const bool g_touch_swim_query = (touch::SetSwimQuery([] {
+    constexpr uint32_t kPlayers = 0x84A5F8, kInWater = 0x1B5, kState = 0x568, kOnSurface = 0x2D, kNoDive = 0x2C;
+    constexpr uint32_t kHolder = 0x564, kHolderKind = 0xC0, kHolderNoDive = 0x100, kSaved = 0x801A00;
+    constexpr int kNoDiveLevel = 0x29;
+    if (mem::Base()[0x7819D5] || warp::Frontend()) return 0;
+    const uint32_t player = R32(kPlayers);
+    if (!player || !mem::IsCommitted(player + kInWater) || !mem::IsCommitted(player + kState + 3) ||
+        !mem::IsCommitted(player + kHolder + 3))
+        return 0;
+    if (mem::Base()[player + kInWater] != 1) return 0;
+    const uint32_t state = R32(player + kState);
+    if (!state || !mem::IsCommitted(state + kOnSurface)) return 0;
+    if (!mem::Base()[state + kOnSurface]) return 2;
+    const uint32_t holder = R32(player + kHolder);
+    const bool dive = warp::CurrentLevel() != kNoDiveLevel && holder && mem::IsCommitted(holder + kHolderKind + 3) &&
+                      R32(holder + kHolderKind) != kHolderNoDive && !(mem::Base()[state + kNoDive] & 1) &&
+                      (mem::Base()[kSaved] & 1);
+    return dive ? 1 : 3;
+}), true);
 [[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit

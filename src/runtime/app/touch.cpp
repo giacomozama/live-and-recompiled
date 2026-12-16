@@ -61,6 +61,9 @@ struct Button {
     // o0, o1: how far its first and last edge (radial lines at a0, a1) are moved inwards, so two segments leave a straight gap
     // between them; rho: its corners' radius
     float sx = 0, sy = 0, r0 = 0, r1 = 0, a0 = 0, a1 = 0, o0 = 0, o1 = 0, rho = 0;
+    // a half of an upright pill (shape 4): about (sx, sy), half width r1 and half height r0, its flat edge o0 from the
+    // centre on side (-1 above it, 1 below), the two corners at that edge rounded by rho
+    float side = 0;
 };
 
 struct Finger {
@@ -90,6 +93,7 @@ bool (*g_ranged_query)() = nullptr;
 bool (*g_pad_query)() = nullptr;           // standing on a context-sensitive (B button) pad: Combat is a lightbulb
 bool (*g_tank_query)() = nullptr;
 bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat is the parry (LT), and a pinch does nothing
+int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -127,15 +131,20 @@ bool InTank() { return g_tank_query && g_tank_query(); }
 // the alien fight: Combat is a shield that holds LT (Conker's parry), so the pinch's LT is off
 bool InAlien() { return g_alien_query && g_alien_query(); }
 
+// swimming: 1 on the surface, where Combat (B) dives, 2 under it, where B swims up and A down, 3 on a surface he cannot dive from
+// (no Combat)
+int Swim() { return g_swim_query ? g_swim_query() : 0; }
+
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
 
 // the unit everything is measured in, a tenth of the short side
 float Unit(float w, float h) { return std::min(w, h) / 10; }
 
-// the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B)
-bool CrouchCorner() {
-    return !MenuScreen() && !Cutscene() && !InTank() && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
+// the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B), and not
+// in the water, on its surface or under it (in_water: as if it were out of it, for the corner shrinking away)
+bool CrouchCorner(bool in_water = false) {
+    return !MenuScreen() && !Cutscene() && !InTank() && (in_water || Swim() == 0) && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
            !(g_ranged_query && g_ranged_query());
 }
 
@@ -174,6 +183,19 @@ ImVec2 EdgeCorner(const Button& b, const Edge& e, float R) {
     return ImVec2(q.x + e.d.x * t, q.y + e.d.y * t);
 }
 
+// a path's doubled points removed (each arc ends where the next begins, and the last where the first began): left in, the
+// stroke overlaps itself there, whiter dabs on the border
+void DropDoubledPoints(ImDrawList* dl) {
+    ImVector<ImVec2>& path = dl->_Path;
+    int n = 0;
+    for (int i = 0; i < path.Size; i++) {
+        if (n > 0 && std::fabs(path[i].x - path[n - 1].x) < 0.01f && std::fabs(path[i].y - path[n - 1].y) < 0.01f) continue;
+        path[n++] = path[i];
+    }
+    while (n > 1 && std::fabs(path[n - 1].x - path[0].x) < 0.01f && std::fabs(path[n - 1].y - path[0].y) < 0.01f) n--;
+    path.Size = n;
+}
+
 // the segment with its corners rounded: the shape shrunk by rho, its edges moved back out and a quarter circle round each
 // of its corners
 void SegmentPath(ImDrawList* dl, const Button& b) {
@@ -205,20 +227,33 @@ void SegmentPath(ImDrawList* dl, const Button& b) {
     dl->PathArcTo(o, b.r0, from_o(bin), from_o(ain), 24);
     fillet(ain, to_o(ain), out_a);
     fillet(aout, out_a, from_o(aout));
-    // each arc ends where the next begins, and the last where the first began: the doubled points make the stroke overlap
-    // itself there (whiter dabs on the border)
-    ImVector<ImVec2>& path = dl->_Path;
-    int n = 0;
-    for (int i = 0; i < path.Size; i++) {
-        if (n > 0 && std::fabs(path[i].x - path[n - 1].x) < 0.01f && std::fabs(path[i].y - path[n - 1].y) < 0.01f) continue;
-        path[n++] = path[i];
-    }
-    while (n > 1 && std::fabs(path[n - 1].x - path[0].x) < 0.01f && std::fabs(path[n - 1].y - path[0].y) < 0.01f) n--;
-    path.Size = n;
+    DropDoubledPoints(dl);
 }
 
-// the buttons where they sit on a w by h screen
-std::vector<Button> Layout(float w, float h) {
+// a half of a capsule (shape 4): the top or bottom of an upright pill about (sx, sy), r1 its half width and r0 its half height.
+// The end is a half circle, the sides run straight, and the cut across the middle (o0 off the centre) has its corners rounded
+void HalfPillPath(ImDrawList* dl, const Button& b) {
+    constexpr float kPi = 3.14159265f;
+    const float W = b.r1, rho = b.rho;
+    const float edge = b.sy + b.side * b.o0;       // the cut
+    const float cap = b.sy + b.side * (b.r0 - W);  // the end's circle
+    const ImVec2 end(b.sx, cap), right(b.sx + W - rho, edge + b.side * rho), left(b.sx - W + rho, edge + b.side * rho);  // inside, away from the cut
+    if (b.side < 0) {  // the top: over the end from the left side to the right, down it and back along the cut
+        dl->PathArcTo(end, W, kPi, 2 * kPi, 24);
+        dl->PathArcTo(right, rho, 0, kPi / 2, 8);
+        dl->PathArcTo(left, rho, kPi / 2, kPi, 8);
+    } else {  // the bottom: round the end from the right side to the left, up it and back along the cut
+        dl->PathArcTo(end, W, 0, kPi, 24);
+        dl->PathArcTo(left, rho, kPi, 1.5f * kPi, 8);
+        dl->PathArcTo(right, rho, 1.5f * kPi, 2 * kPi, 8);
+    }
+    DropDoubledPoints(dl);
+}
+
+// the buttons where they sit on a w by h screen; under: 1 lays out the underwater pair, 0 the usual buttons, -1 as the game
+// has it now
+// duck, combat: 1 has the Duck corner (the Combat segment), 0 not, -1 as the game has it now
+std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int combat = -1) {
     float u = Unit(w, h);
     // a frontend screen keeps Back (B) and Menu
     // the Options circle (a gear) in the top right corner, the Back arrow's size; a frontend screen keeps it and a Back arrow in the top left corner
@@ -235,6 +270,15 @@ std::vector<Button> Layout(float w, float h) {
         buttons.push_back({kB, "B", cx + 1.0f * u, cy, 0.62f * u});
         buttons.push_back({kX, "X", cx - 1.0f * u, cy, 0.62f * u});
         buttons.push_back({kY, "Y", cx, cy - 1.0f * u, 0.62f * u});
+    } else if (under < 0 ? Swim() == 2 : under == 1) {
+        // under water Jump and Combat give way to the two halves of one upright pill, with a gap between: B swims up (the top),
+        // A dives (the bottom), as the game reads them there
+        const float cx2 = w - 2.0f * u, cy2 = h - 2.0f * u, half_w = 0.95f * u, half_h = 1.45f * u, gap = 0.2f * u;
+        for (const int up : {1, 0}) {
+            Button b = {up ? kB : kA, up ? "Up" : "Down", cx2, cy2 + (up ? -1 : 1) * (gap / 2 + half_h) / 2, 0.62f * u};
+            b.shape = 4, b.sx = cx2, b.sy = cy2, b.r1 = half_w, b.r0 = half_h, b.o0 = gap / 2, b.rho = 0.2f * u, b.side = up ? -1.0f : 1.0f;
+            buttons.push_back(b);
+        }
     } else {
         // single player: Jump the big one in the corner under the thumb, Combat above it up the edge, Reload (with a
         // magazine to fill) beside it
@@ -242,13 +286,14 @@ std::vector<Button> Layout(float w, float h) {
         buttons.push_back({kA, "Jump", jx, jy, 0.95f * u});
         // 75 degree segments round Jump towards the middle of the screen, with a straight gap between: Reload below (left),
         // Combat above
-        buttons.push_back(Segment(InTank() ? kRs : InAlien() ? kLt : kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
+        if (combat < 0 ? Swim() != 3 : combat == 1)
+            buttons.push_back(Segment(InTank() ? kRs : InAlien() ? kLt : kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
     }
     // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
     // (a wedge straight below the resting stick, 0.15 units short of the screen's bottom; the wide picture sits in it,
     // 1.3 units wide)
-    if (CrouchCorner()) {
+    if (duck < 0 ? CrouchCorner() : duck == 1) {
         buttons.push_back(Segment(kCrouch, "Duck", 2.6f * u, h - 2.6f * u, 1.33f * u + 0.2f * u, 2.45f * u, 52.5f, 127.5f, 0, 0, u));
         Button& duck = buttons.back();
         duck.x = 2.6f * u, duck.y = h - 0.65f * u, duck.r = 1.3f * u / 1.15f;
@@ -399,6 +444,7 @@ void SetRangedQuery(bool (*query)()) { g_ranged_query = query; }
 void SetPadQuery(bool (*query)()) { g_pad_query = query; }
 void SetTankQuery(bool (*query)()) { g_tank_query = query; }
 void SetAlienQuery(bool (*query)()) { g_alien_query = query; }
+void SetSwimQuery(int (*query)()) { g_swim_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -487,6 +533,11 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
                     f->control = b.control;
                 continue;
             }
+            if (b.shape == 4) {  // a half pill, a little wide all round; the gap goes to the nearer half
+                const float dx = x - b.sx, dy = (y - b.sy) * b.side, slack = 0.3f * b.r;
+                if (std::fabs(dx) <= b.r1 + slack && dy >= 0 && dy <= b.r0 + slack) f->control = b.control;
+                continue;
+            }
             // a little past the drawn circle: thumbs land wide
             float r = b.r * 1.25f;
             const float dx = std::max(std::fabs(x - b.x) - std::max(b.hw - b.r, 0.0f), 0.0f);
@@ -517,7 +568,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         const int control = f->control;
         bool inside = false;
         for (const Button& b : Layout(g_w, g_h)) {
-            if (b.control != control || b.shape == 3) continue;
+            if (b.control != control || b.shape >= 3) continue;
             const float r = b.r * 1.25f, dx = std::max(std::fabs(x - b.x) - std::max(b.hw - b.r, 0.0f), 0.0f);
             inside = dx * dx + (y - b.y) * (y - b.y) <= r * r;
         }
@@ -669,7 +720,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 4;
 ImTextureData* g_atlas = nullptr;
 
@@ -707,7 +758,9 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     if (name == "Jump") icon = kIconJump;
     else if (name == "Duck") icon = kIconCrouch;
     else if (name == "Reload") icon = kIconReload;
-    else if (name == "Combat") icon = InAlien() ? kIconShield : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
+    else if (name == "Up") icon = kIconArrowUp;
+    else if (name == "Down") icon = kIconArrowDown;
+    else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
     struct Swap { int cur = -1, prev = -1; float t = 1; };
@@ -720,6 +773,24 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else if (w.t < 0.5f) DrawAtlasIcon(dl, w.prev, c, side * (1 - 2 * w.t));
     else DrawAtlasIcon(dl, w.cur, c, side * (2 * w.t - 1));
     return true;
+}
+
+// a button at s of its size, about its own centre: a circle about its middle, a segment or a half pill about the point its
+// shape is cut about (its picture riding with it)
+Button Shrunk(Button b, float s) {
+    if (b.shape >= 3) {
+        b.x = b.sx + (b.x - b.sx) * s, b.y = b.sy + (b.y - b.sy) * s;
+        b.r0 *= s, b.r1 *= s, b.o0 *= s, b.o1 *= s, b.rho *= s;
+    }
+    b.r *= s, b.hw *= s;
+    return b;
+}
+
+// a button at s of its size about the point p: its shape and picture shrink towards it
+Button ShrunkAbout(Button b, float px, float py, float s) {
+    b.sx = px + (b.sx - px) * s, b.sy = py + (b.sy - py) * s;
+    b.r0 *= s, b.r1 *= s, b.o0 *= s, b.o1 *= s, b.rho *= s, b.r *= s;
+    return b;
 }
 
 void Draw() {
@@ -740,7 +811,28 @@ void Draw() {
         if (DuckDragged(f)) duck_dy = DuckRise(f);
         if (f.control == kLeftStick && f.latched) duck_latched = true;
     }
-    for (Button b : Layout(size.x, size.y)) {
+    // Jump and its ring give way to the underwater pair and back: the old buttons shrink away, then the new ones grow in
+    static bool shown_under = false;
+    static float grown = 1;
+    const float dt_cluster = std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.12f;
+    if (shown_under != (Swim() == 2)) {
+        grown -= dt_cluster;
+        if (grown <= 0) grown = 0, shown_under = !shown_under;
+    } else {
+        grown = std::min(1.0f, grown + dt_cluster);
+    }
+    const float cluster = grown * grown * (3 - 2 * grown);
+    // the Duck corner goes the same way when the water takes it away and comes back with the land
+    static float duck_grown = 1;
+    duck_grown = CrouchCorner() ? std::min(1.0f, duck_grown + dt_cluster) : CrouchCorner(true) ? std::max(0.0f, duck_grown - dt_cluster) : 0.0f;
+    const float duck_scale = duck_grown * duck_grown * (3 - 2 * duck_grown);
+    // and Combat where he cannot dive
+    static float combat_grown = 1;
+    combat_grown = Swim() != 3 ? std::min(1.0f, combat_grown + dt_cluster) : std::max(0.0f, combat_grown - dt_cluster);
+    const float combat_scale = combat_grown * combat_grown * (3 - 2 * combat_grown);
+    for (Button b : Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0)) {
+        if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
+        if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch) b = Shrunk(b, cluster);
         if (b.control == kCrouch) {
             if (duck_latched) continue;  // crouch mode: the button is gone until the finger lifts
             // the wedge keeps its size (its middle line's length, its thickness) and rides the finger up, bending as it goes: the
@@ -753,16 +845,18 @@ void Draw() {
             ring = std::max(ring, Range(u));
             b.y += duck_dy, b.sy += duck_dy + t * tr;  // the centre: with the wedge, then down to the stick's
             b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
+            if (duck_scale < 1) b = ShrunkAbout(b, b.x, b.y, duck_scale);
         }
         ImVec2 c(b.x, b.y);
         const ImU32 fill = held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, b.r);
             dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, b.r, ImDrawFlags_RoundCornersAll, 2.0f);
-        } else if (b.shape == 3) {
-            SegmentPath(dl, b);
+        } else if (b.shape == 3 || b.shape == 4) {
+            const auto path = b.shape == 3 ? SegmentPath : HalfPillPath;
+            path(dl, b);
             dl->PathFillConcave(fill);
-            SegmentPath(dl, b);
+            path(dl, b);
             dl->PathStroke(kLine, ImDrawFlags_Closed, 2.0f);
         } else {
             dl->AddCircleFilled(c, b.r, fill);
@@ -850,6 +944,7 @@ void SetRangedQuery(bool (*)()) {}
 void SetPadQuery(bool (*)()) {}
 void SetTankQuery(bool (*)()) {}
 void SetAlienQuery(bool (*)()) {}
+void SetSwimQuery(int (*)()) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}

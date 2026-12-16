@@ -6,7 +6,7 @@ rasterizer; run this after changing an SVG:
     tools/touch_icons.py
 
 Needs resvg on PATH and Pillow. The SVGs are white shapes on clear; the order below is the atlas's cells, left to right,
-top to bottom (touch.cpp's Icon enum). Sources: sword, crosshair, gear, pause, door, lightbulb: Phosphor Icons (MIT, fill weight; shield too); sword_off, crosshair_off: bespoke (Combat while combat mode is on); back: Tabler
+top to bottom (touch.cpp's Icon enum). Sources: sword, crosshair, gear, pause, door, lightbulb: Phosphor Icons (MIT, fill weight; shield too, and the fat arrow-up and arrow-down); sword_off, crosshair_off: bespoke (Combat while combat mode is on); back: Tabler
 Icons (MIT, arrow-left); jump, crouch, reload (Phosphor's arrow-counter-clockwise bold with a magazine): drawn here.
 """
 import os
@@ -18,7 +18,7 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src", "runtime", "app")
-NAMES = ["jump", "crouch", "reload", "sword", "crosshair", "gear", "back", "pause", "door", "lightbulb", "sword_off", "crosshair_off", "shield"]
+NAMES = ["jump", "crouch", "reload", "sword", "crosshair", "gear", "back", "pause", "door", "lightbulb", "sword_off", "crosshair_off", "shield", "arrow_up", "arrow_down"]
 CELL, COLS = 256, 4
 
 rows = (len(NAMES) + COLS - 1) // COLS

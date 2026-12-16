@@ -40,6 +40,10 @@ void SetPadQuery(bool (*query)());
 void SetTankQuery(bool (*query)());
 // the game's: true during the fight with the alien, where Combat is a shield that presses LT (the parry) and a pinch does nothing. Any thread
 void SetAlienQuery(bool (*query)());
+// the game's: 0 while the first player is not swimming, 1 on the water's surface where he can dive, where Combat (B) is a down arrow,
+// 2 under it, where Jump and Combat give way to an up arrow (B) over a down arrow (A), 3 on a surface he cannot dive from, where Combat
+// is gone. Any thread
+void SetSwimQuery(int (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
