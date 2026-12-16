@@ -94,6 +94,7 @@ bool (*g_pad_query)() = nullptr;           // standing on a context-sensitive (B
 bool (*g_tank_query)() = nullptr;
 bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat is the parry (LT), and a pinch does nothing
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
+bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
@@ -134,6 +135,9 @@ bool InAlien() { return g_alien_query && g_alien_query(); }
 // swimming: 1 on the surface, where Combat (B) dives, 2 under it, where B swims up and A down, 3 on a surface he cannot dive from
 // (no Combat)
 int Swim() { return g_swim_query ? g_swim_query() : 0; }
+// in the air on land: the game's own test for standing on the ground gives no Duck and no Combat (not in the water, which has its
+// own buttons, nor in a tank or the alien fight, where Combat is aim and parry)
+bool Air() { return g_air_query && Swim() == 0 && !InTank() && !InAlien() && g_air_query(); }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
@@ -144,7 +148,7 @@ float Unit(float w, float h) { return std::min(w, h) / 10; }
 // the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B), and not
 // in the water, on its surface or under it (in_water: as if it were out of it, for the corner shrinking away)
 bool CrouchCorner(bool in_water = false) {
-    return !MenuScreen() && !Cutscene() && !InTank() && (in_water || Swim() == 0) && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
+    return !MenuScreen() && !Cutscene() && !InTank() && (in_water || (Swim() == 0 && !Air())) && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
            !(g_ranged_query && g_ranged_query());
 }
 
@@ -445,6 +449,7 @@ void SetPadQuery(bool (*query)()) { g_pad_query = query; }
 void SetTankQuery(bool (*query)()) { g_tank_query = query; }
 void SetAlienQuery(bool (*query)()) { g_alien_query = query; }
 void SetSwimQuery(int (*query)()) { g_swim_query = query; }
+void SetAirQuery(bool (*query)()) { g_air_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -826,9 +831,9 @@ void Draw() {
     static float duck_grown = 1;
     duck_grown = CrouchCorner() ? std::min(1.0f, duck_grown + dt_cluster) : CrouchCorner(true) ? std::max(0.0f, duck_grown - dt_cluster) : 0.0f;
     const float duck_scale = duck_grown * duck_grown * (3 - 2 * duck_grown);
-    // and Combat where he cannot dive
+    // and Combat where he cannot dive, and in the air
     static float combat_grown = 1;
-    combat_grown = Swim() != 3 ? std::min(1.0f, combat_grown + dt_cluster) : std::max(0.0f, combat_grown - dt_cluster);
+    combat_grown = Swim() != 3 && !Air() ? std::min(1.0f, combat_grown + dt_cluster) : std::max(0.0f, combat_grown - dt_cluster);
     const float combat_scale = combat_grown * combat_grown * (3 - 2 * combat_grown);
     for (Button b : Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0)) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
@@ -945,6 +950,7 @@ void SetPadQuery(bool (*)()) {}
 void SetTankQuery(bool (*)()) {}
 void SetAlienQuery(bool (*)()) {}
 void SetSwimQuery(int (*)()) {}
+void SetAirQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}

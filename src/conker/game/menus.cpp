@@ -1629,6 +1629,15 @@ X86_FUNC(sub_002CAE00) {
                       (mem::Base()[kSaved] & 1);
     return dive ? 1 : 3;
 }), true);
+// off the ground: 0x2D5340 takes the character as standing on it when the height above it, [player+0xDC] (0x2ED170 writes it
+// each tick: the height less the ground under, and zero once within 0.1 of it), is at most the float at 0x648CE4 (10.0)
+[[maybe_unused]] const bool g_touch_air_query = (touch::SetAirQuery([] {
+    constexpr uint32_t kPlayers = 0x84A5F8, kHeight = 0xDC, kStanding = 0x648CE4;
+    if (mem::Base()[0x7819D5] || warp::Frontend()) return false;
+    const uint32_t player = R32(kPlayers);
+    if (!player || !mem::IsCommitted(player + kHeight + 3)) return false;
+    return kernel::G<float>(player + kHeight) > kernel::G<float>(kStanding);
+}), true);
 [[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit

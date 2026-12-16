@@ -44,6 +44,7 @@ void SetAlienQuery(bool (*query)());
 // 2 under it, where Jump and Combat give way to an up arrow (B) over a down arrow (A), 3 on a surface he cannot dive from, where Combat
 // is gone. Any thread
 void SetSwimQuery(int (*query)());
+void SetAirQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
