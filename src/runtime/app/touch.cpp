@@ -292,6 +292,8 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         // Combat above
         if (combat < 0 ? Swim() != 3 : combat == 1)
             buttons.push_back(Segment(InTank() ? kRs : InAlien() ? kLt : kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
+        // the camera's far and near (the right stick's click, the middle mouse button's): a small circle below and right of Jump
+        if (!InTank() && !InAlien()) buttons.push_back({kRs, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
     }
     // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
@@ -725,7 +727,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 4;
 ImTextureData* g_atlas = nullptr;
 
@@ -765,6 +767,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else if (name == "Reload") icon = kIconReload;
     else if (name == "Up") icon = kIconArrowUp;
     else if (name == "Down") icon = kIconArrowDown;
+    else if (name == "Zoom") icon = kIconZoom;
     else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
