@@ -749,28 +749,44 @@ void Draw() {
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
     }
     // the sticks under their thumbs, and where the left one is when no thumb holds it
+    // the left stick is drawn from an eased state, not from where the thumb is: its centre, ring, knob and brightness
+    // glide to their targets (the thumb landing off the rest spot, the Duck button merging into it, a lift back to rest),
+    // where the game's own stick (Deflection) stays exact
+    static float sx = 0, sy = 0, sring = 0, sdx = 0, sdy = 0, spress = 0;
+    static bool svalid = false;
+    const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
+    if (Cutscene() || MenuScreen()) svalid = false;
     if (Cutscene()) return;  // a cutscene shows nothing, not even a stick a thumb still holds
-    bool left = false;
+    const Finger* lf = nullptr;
     for (const Finger& f : g_fingers) {
         if (f.control == kRightStick) {  // no stick: a ring under the thumb
             dl->AddCircleFilled(ImVec2(f.x, f.y), u * 0.55f, kFill);
             dl->AddCircle(ImVec2(f.x, f.y), u * 0.55f, kLine, 0, 2);
-            continue;
+        } else if (f.control == kLeftStick) {
+            lf = &f;
         }
-        if (f.control != kLeftStick) continue;
-        left = true;
+    }
+    float tx = 2.6f * u, ty = size.y - 2.6f * u, tring = ring, tdx = 0, tdy = 0, tpress = 0;
+    if (lf) {
         float x, y;
-        Deflection(f, x, y);
-        float range = Range(u);
-        dl->AddCircleFilled(ImVec2(f.x0, f.y0), range, kFill);
-        dl->AddCircle(ImVec2(f.x0, f.y0), range, kLine, 0, 2);
-        dl->AddCircleFilled(ImVec2(f.x0 + x * range, f.y0 - y * range), u * 0.55f, kPressed);
+        Deflection(*lf, x, y);
+        tx = lf->x0, ty = lf->y0, tring = Range(u), tdx = x, tdy = y, tpress = 1;
     }
-    if (!left && !MenuScreen()) {
-        ImVec2 c(2.6f * u, size.y - 2.6f * u);
-        dl->AddCircle(c, ring, kLine, 0, 2);
-        dl->AddCircleFilled(c, u * 0.55f, kFill);
+    if (!lf && MenuScreen()) return;
+    if (!svalid) sx = tx, sy = ty, sring = tring, sdx = tdx, sdy = tdy, spress = tpress, svalid = true;
+    else {
+        const float k = 1.0f - std::exp(-dt / 0.05f);  // the ease: a time constant of 50 ms
+        sx += (tx - sx) * k, sy += (ty - sy) * k, sring += (tring - sring) * k;
+        spress += (tpress - spress) * k;
+        // the knob's deflection follows the thumb closely (a faster ease), so it never trails the finger
+        const float kd = 1.0f - std::exp(-dt / 0.02f);
+        sdx += (tdx - sdx) * kd, sdy += (tdy - sdy) * kd;
     }
+    const float srange = lf ? sring : Range(u);
+    const float held_t = std::clamp(spress, 0.0f, 1.0f);
+    if (held_t > 0.01f) dl->AddCircleFilled(ImVec2(sx, sy), sring, IM_COL32(255, 255, 255, int(40 * held_t)));
+    dl->AddCircle(ImVec2(sx, sy), sring, kLine, 0, 2);
+    dl->AddCircleFilled(ImVec2(sx + sdx * srange, sy - sdy * srange), u * 0.55f, IM_COL32(255, 255, 255, int(40 + 70 * held_t)));
 }
 
 }  // namespace touch
