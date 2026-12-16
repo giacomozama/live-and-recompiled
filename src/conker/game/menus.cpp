@@ -1339,6 +1339,8 @@ struct Pointer {
     int steps = 0;  // presses toward it so far
     int jump = -1;  // the item a frontend list was sent to (g_jump), -1 none
     int64_t jump_us = 0;  // when
+    int64_t swipe_us = 0;  // when a finger's swipe last stepped a list
+    int64_t miss_us = 0;  // a finger's tap off every item of a list, when (a second one soon after is A), 0 none
     float drag = 0;  // a frontend screen without a list: the mouse's motion up (-) or down not stepped yet, 480 high
     float drag_y = -1;  // and the cursor's y in the frame when last seen there, -1 none
 };
@@ -1888,11 +1890,26 @@ void menus::Pad(int port, input::Pad& pad) {
             g_wheel.store(w > 0 ? kNotch : -kNotch);
             return;
         }
+        // a fling's notches come faster than the list shows the step: each waits for the one before to be taken, or
+        // the cursor it reads is stale and a short list's end is stepped past
+        if (!pub && g_swipe.load() != 0 && now - p.swipe_us < 250000) return;
         g_wheel.fetch_sub(w > 0 ? kNotch : -kNotch);
         p.target = -1, p.pick = false;
+        // a finger's swipe on the multiplayer screens is not natural scrolling: a swipe up steps up, down steps down,
+        // and across the carousel the way it goes (the pub's pictures keep the swipe moving them)
+        const bool swiped = !pub && g_swipe.load() != 0;
+        const int turn = swiped ? -w : w;
+        if (swiped) {
+            // the list as last drawn (a swipe's step is held until it shows, below, so this is not stale)
+            if (list && l.count > 0 && l.cursor >= 0 && (turn > 0 ? l.cursor <= 0 : l.cursor >= l.count - 1)) {
+                g_wheel.store(0);  // the rest of the fling is dropped at the end
+                return;  // no wrapping round the list's ends
+            }
+            p.swipe_us = now;
+        }
         p.press = chapter_step > 0 ? uint16_t(chapter_step)
-                  : pub || carousel ? (w > 0 ? kPadLeft : kPadRight)
-                                   : w > 0 ? kPadUp : kPadDown;
+                  : pub || carousel ? (turn > 0 ? kPadLeft : kPadRight)
+                                   : turn > 0 ? kPadUp : kPadDown;
         p.from = -1;  // a step past the end is no reason to stop anything
         p.press_us = now;
         pad.buttons |= p.press;
@@ -2074,6 +2091,25 @@ void menus::Pad(int port, input::Pad& pad) {
              "on item %d (cursor %d)",
              wx, wy, x, y, bw, bh, quad, tx, ty, hit, l.cursor);
 
+    // a double tap of a finger off every item (or on a greyed one) is A, as a double tap off a button is on a phone
+    if (clicked) {
+        float tx0, ty0;
+        bool tap_down;
+        if (touch::Pointer(tx0, ty0, tap_down) && (hit < 0 || l.items[hit].greyed)) {
+            constexpr int64_t kDoubleUs = 400000;
+            if (p.miss_us && now - p.miss_us <= kDoubleUs) {
+                p.miss_us = 0;
+                p.face = 0;
+                p.target = -1, p.pick = false;
+                p.press_us = now;
+                pad.analog[0] = 0xFF;
+                return;
+            }
+            p.miss_us = now;
+        } else {
+            p.miss_us = 0;
+        }
+    }
     if (p.target < 0 || p.target >= l.count) {
         p.target = -1, p.pick = false;
         return;
