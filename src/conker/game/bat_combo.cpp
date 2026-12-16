@@ -259,8 +259,10 @@ X86_FUNC(sub_0032E6F0) {
             // stage W+0x1F8 is 1 or 2 only with it drawn, as the game's own state 9 reads it)
             const uint32_t code = g_slot_code.load(), stage = w ? kernel::R32(w + 0x1F8) : 0;
             if (w && code != 0 && kernel::R32(w + kMode) == code && (stage == 1 || stage == 2)) g_combat_at = Now(), g_combat_code = code;
-            // not full: the clip (+8) short of its size, which is what 0x3319F0 asks too
-            if (record && kernel::R32(record + 0xC) != 0 && kernel::R32(record + 8) != kernel::R32(record + 0xC) && w && kernel::R32(w + kMode) != 0) g_reload_at = Now();
+            // not full: the clip (+8) short of its size (a size of 1, the musket's, never shows it), and not already reloading: 0x3327A0, which the game asks before 0x3319F0,
+            // is true while the slot's timer [slot+0x98] differs from the constant at 0x648CF8
+            const bool reloading = G<float>(slot + 0x98) != G<float>(0x648CF8);
+            if (record && !reloading && kernel::R32(record + 0xC) > 1 && kernel::R32(record + 8) != kernel::R32(record + 0xC) && w && kernel::R32(w + kMode) != 0) g_reload_at = Now();
         }
     }
     __imp__sub_0032E6F0(ctx, base);
