@@ -89,6 +89,7 @@ Finger g_fingers[10];
 float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
+bool (*g_host_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
 bool (*g_match_query)() = nullptr;
 void (*g_look_sink)(int, int) = nullptr;
@@ -392,7 +393,7 @@ int StickAt(float x, float y, float w, float h) { return x < w * 0.4f && y > h *
 // shown while no controller drives the first player (or a finger landed since it was last used) and the menu is shut
 std::atomic<bool> g_touched{false};  // a finger landed since a connected controller was last used
 std::atomic<bool> g_other{false};    // a real keyboard or mouse was used since a finger last landed
-bool Shown() { return !g_other && (g_touched || !input::Has(0, input::Kind::Controller)) && !kernel::Held(); }
+bool Shown() { return !g_other && (g_touched || !input::Has(0, input::Kind::Controller)) && !kernel::Held() && !(g_host_menu_query && g_host_menu_query()); }
 
 
 // the two fingers on a frontend screen, null when there are not two
@@ -522,6 +523,7 @@ void Init() {
 }
 
 void SetMenuQuery(bool (*query)()) { g_menu_query = query; }
+void SetHostMenuQuery(bool (*query)()) { g_host_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
 void SetLookSink(void (*sink)(int, int)) { g_look_sink = sink; }
@@ -1171,6 +1173,7 @@ namespace touch {
 void Init() {}
 bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horizontal = false; }
 void SetMenuQuery(bool (*)()) {}
+void SetHostMenuQuery(bool (*)()) {}
 bool Pointer(float&, float&, bool&) { return false; }
 bool BackPressed() { return false; }
 void SetBackQuery(bool (*)()) {}

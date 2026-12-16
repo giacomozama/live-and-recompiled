@@ -4344,6 +4344,8 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
 
 bool Open() { return g_open.load() || g_quit.load(); }
 
+[[maybe_unused]] const bool g_touch_host_query = (touch::SetHostMenuQuery([] { return Open(); }), true);
+
 void Show(Tab tab, int port) {
     if (tab == Tab::Controls) g_tab_target.store(kControlsTab);
     else if (tab == Tab::Multiplayer) g_tab_target.store(kMultiplayerTab);

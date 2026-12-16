@@ -20,6 +20,8 @@ void Init();  // window thread, after input::Init
 bool Handle(const void* sdl_event, int& wheel, bool& horizontal);
 // the game's: true while a frontend screen shows. Any thread
 void SetMenuQuery(bool (*query)());
+// the game's: true while the F1 menu is up, which hides the controls even where it does not hold the game (a match). Any thread
+void SetHostMenuQuery(bool (*query)());
 // the game's: while the controller is gone and only taps read, 1 over a movie (a tap presses A, which skips it), 2 over a
 // load; 0 otherwise. Any thread
 void SetCoverQuery(int (*query)());
