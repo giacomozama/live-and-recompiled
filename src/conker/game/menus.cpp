@@ -1816,7 +1816,7 @@ bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
     if (const int b = id(keyboard::Drives(scheme, keyboard::kAim)); b >= 0) c.zoom = b;
     c.southpaw = keyboard::Southpaw(scheme);
 }), true);
-[[maybe_unused]] const bool g_touch_aim_query = (touch::SetAimQuery([] { return bat_combo::Aiming(); }), true);
+[[maybe_unused]] const bool g_touch_aim_query = (touch::SetAimQuery([] { return bat_combo::Aiming() || touch_wheel::SingleTap(); }), true);
 // the modes a context-sensitive pad starts, which B leaves (bat_combo::Aiming)
 [[maybe_unused]] const bool g_touch_toggle_query = (touch::SetToggleQuery([] { return bat_combo::Aiming(true); }), true);
 [[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);

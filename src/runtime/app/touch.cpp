@@ -664,7 +664,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             for (const Finger& g : g_fingers)
                 if (&g != f && g.control == kRightStick) f->control = kFire, g_fire_ms = SDL_GetTicks();
             // tap, then touch again and stay: this thumb aims and holds RT, for a bat swing or an uzi
-            if (f->control == kRightStick && !InTank() && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
+            if (f->control == kRightStick && !InTank() && !(InMatch() && g_aim_query && g_aim_query()) && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
             g_tap_up_ms = 0;
         }
         if (const Finger *a, *b; PlayFinger(*f) && PlayPair(a, b)) g_zoom_d0 = Apart(*a, *b), g_zoom_done = false;

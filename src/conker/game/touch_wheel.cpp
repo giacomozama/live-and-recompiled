@@ -113,6 +113,47 @@ int Count(int kind, int& selected) {
     return List(inventory, kind, ids, selected);
 }
 
+// The weapon list's held slot (inventory +0x34, slots 0x38 apart from +0x40, each with its definition at +0x1C): the definition
+// (built by 0x332000 from the weapon's record, 0x800580 + 4 * id) holds the weapon's id at +0 (the names at 0x74A950: 4 Sturm21,
+// the grunt's uzi, 5 Dagger, 10 Sabre) and its mode count at +0x10. The record has the modes 0xE4 apart, each with its mode id (the names at
+// 0x74A698) at +0xC, and the definition's mode i is the record's mode i (0x332000 leaves one out in place).
+bool SingleTap() {
+    if (!mem::Base()[kMatch]) return false;
+    const uint32_t hud = g_hud.load(std::memory_order_relaxed);
+    const uint32_t inventory = hud ? Inventory(hud) : 0;
+    if (!inventory || !FirstPlayer(inventory)) return false;
+    const uint32_t held = R32(inventory + 0x34);
+    if (held >= 8 || R32(inventory + 0x30) != 0) return false;
+    const uint32_t slot = inventory + 0x40 + held * 0x38;
+    if (!mem::Base()[slot]) return false;
+    const uint32_t def = R32(slot + 0x1C), mode = R32(slot + 8);
+    if (!Readable(def, 0x14)) return false;
+    const uint32_t weapon = R32(def), modes = R32(def + 0x10);
+    if (weapon >= 76 || mode >= modes) return false;
+    const uint32_t record = R32(0x800580 + weapon * 4);
+    if (!Readable(record, 0x10) || mode >= mem::Base()[record + 1] || !Readable(record + mode * 0xE4, 0x10)) return false;
+    // knife (Dagger) and katana (Sabre): every mode
+    if (weapon == 5 || weapon == 10) return true;
+    switch (R32(record + mode * 0xE4 + 0xC)) {
+        case 2:   // DUM-DUM
+        case 3:   // 768MM
+        case 4:   // DU_TIP
+        case 5:   // STANDARD1
+        case 10:  // STANDARD2
+        case 12:  // STANDARD3
+        case 8:   // STAB
+        case 9:   // THROW
+        case 31:  // ROCKETS1
+        case 35:  // ROCKETS2
+        case 36:  // ROCKETS3
+        case 80:  // GRENADE_LAUNCHER_EXPLODE_ON_IMPACT
+        case 81:  // GRENADE_LAUNCHER_EXPLODE_ON_RELEASE
+            return true;
+        default:
+            return false;
+    }
+}
+
 void Select(int kind, int index) {
     g_pending_at.store(index, std::memory_order_relaxed);
     g_pending.store(kind, std::memory_order_release);
