@@ -86,6 +86,7 @@ bool (*g_melee_query)() = nullptr;        // a melee weapon is in hand: Combat's
 bool (*g_melee_combat_query)() = nullptr;  // combat mode with one: a tap swings, RT is not Duck
 bool (*g_gun_query)() = nullptr;
 bool (*g_ranged_query)() = nullptr;
+bool (*g_pad_query)() = nullptr;           // standing on a context-sensitive (B button) pad: Combat is a lightbulb
 bool (*g_tank_query)() = nullptr;
 int (*g_cover_query)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
@@ -390,6 +391,7 @@ void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
 void SetMeleeCombatQuery(bool (*query)()) { g_melee_combat_query = query; }
 void SetGunQuery(bool (*query)()) { g_gun_query = query; }
 void SetRangedQuery(bool (*query)()) { g_ranged_query = query; }
+void SetPadQuery(bool (*query)()) { g_pad_query = query; }
 void SetTankQuery(bool (*query)()) { g_tank_query = query; }
 
 bool Active(int port) {
@@ -639,7 +641,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 3;
 ImTextureData* g_atlas = nullptr;
 
@@ -676,7 +678,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     if (name == "Jump") DrawAtlasIcon(dl, kIconJump, c, side);
     else if (name == "Duck") DrawAtlasIcon(dl, kIconCrouch, c, side);
     else if (name == "Reload") DrawAtlasIcon(dl, kIconReload, c, side);
-    else if (name == "Combat") DrawAtlasIcon(dl, g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair, c, side);
+    else if (name == "Combat") DrawAtlasIcon(dl, g_pad_query && g_pad_query() ? kIconLightbulb : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair, c, side);
     else return false;
     return true;
 }
@@ -789,6 +791,7 @@ void SetMeleeQuery(bool (*)()) {}
 void SetMeleeCombatQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
 void SetRangedQuery(bool (*)()) {}
+void SetPadQuery(bool (*)()) {}
 void SetTankQuery(bool (*)()) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}

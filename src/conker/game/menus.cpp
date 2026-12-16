@@ -1578,6 +1578,20 @@ bool PauseOff() {
 [[maybe_unused]] const bool g_touch_melee_combat_query = (touch::SetMeleeCombatQuery([] { return bat_combo::MeleeCombat(); }), true);
 [[maybe_unused]] const bool g_touch_melee_query = (touch::SetMeleeQuery([] { return bat_combo::Melee(); }), true);
 
+// standing on a context-sensitive pad: 0x2CAE00 (the player's record in ecx, the zone in eax) runs every tick while the
+// player overlaps one, so Combat is a lightbulb for a moment after its last call
+namespace {
+std::atomic<int64_t> g_pad_us{-1000000};
+}
+X86_EXTERN_FUNC(__imp__sub_002CAE00);
+X86_FUNC(sub_002CAE00) {
+    if (ctx.ecx && ctx.ecx == R32(0x84A5F8)) g_pad_us.store(NowUs(), std::memory_order_relaxed);
+    __imp__sub_002CAE00(ctx, base);
+}
+[[maybe_unused]] const bool g_touch_pad_query = (touch::SetPadQuery([] {
+    return NowUs() - g_pad_us.load(std::memory_order_relaxed) < 200000;
+}), true);
+
 // X is Reload: drawn while the equipped weapon has a magazine
 [[maybe_unused]] const bool g_touch_gun_query = (touch::SetGunQuery([] { return bat_combo::Reloadable(); }), true);
 [[maybe_unused]] const bool g_touch_tank_query = (touch::SetTankQuery([] { return mouse::InTank(0); }), true);

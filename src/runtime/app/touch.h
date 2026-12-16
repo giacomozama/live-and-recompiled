@@ -34,6 +34,8 @@ void SetMeleeCombatQuery(bool (*query)());
 void SetGunQuery(bool (*query)());
 // the game's: true in combat mode with a ranged weapon, where RT fires and the Duck corner is not drawn. Any thread
 void SetRangedQuery(bool (*query)());
+// the game's: true while the first player stands on a context-sensitive B button pad, where Combat (B) is drawn as a lightbulb. Any thread
+void SetPadQuery(bool (*query)());
 // the game's: true while the first player drives a tank, where Combat is the aim button (RS click, a crosshair) and a pinch does nothing. Any thread
 void SetTankQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
