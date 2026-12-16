@@ -660,6 +660,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
                 if (g.control == kSwipe) g.moved = true;
             g_pinch_d0 = Apart(*a, *b), g_pinch_done = false;
         }
+        // a match's Fire wedge with a weapon mode a tap fires once (g_aim_query, as the camera side's tap): the touch is the shot, no drag
+        if (f->control == kTrigger && InMatch() && g_aim_query && g_aim_query()) g_fire_ms = SDL_GetTicks();
         if (f->control == kRightStick) {  // the aim thumb is down already: this finger fires
             for (const Finger& g : g_fingers)
                 if (&g != f && g.control == kRightStick) f->control = kFire, g_fire_ms = SDL_GetTicks();
