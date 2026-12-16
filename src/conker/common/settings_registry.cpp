@@ -32,6 +32,7 @@
 #include "common/ui.h"
 #include "common/vignette.h"
 #include "common/water.h"
+#include "app/touch.h"
 
 namespace settings {
 
@@ -779,6 +780,12 @@ std::span<const app::Setting> Registry() {
             .key = "hq_text_font",
             .storage = &game_fonts::g_text,
             .def = true,
+        },
+        // the touch controller's camera thumb as a right stick (touch.cpp)
+        {
+            .key = "touch_analog_look",
+            .storage = &touch::g_analog_look,
+            .def = false,
         },
         // LT skips any cutscene (hooks.cpp)
         {

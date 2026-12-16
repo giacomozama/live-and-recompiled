@@ -9,6 +9,10 @@ struct Pad;
 
 namespace touch {
 
+// settings.toml touch_analog_look: the camera thumb is a right stick (centred where it landed) instead of a drag that
+// turns the camera by the distance it moves
+extern bool g_analog_look;
+
 void Init();  // window thread, after input::Init
 // window thread, each SDL event: the fingers. True when the menu button was tapped, for the caller to open the menu
 // While a frontend screen shows (SetMenuQuery) the controller is gone but for the menu button: a drag steps the menu as

@@ -11,6 +11,10 @@
 #include <atomic>
 #include <chrono>
 
+namespace touch {
+bool g_analog_look = false;
+}
+
 #ifdef __ANDROID__
 
 #include <SDL3/SDL.h>
@@ -608,7 +612,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         }
     }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
-    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !g_analog_look && !Cutscene()) {
         const float k = kCountsPerUnit / Unit(g_w, g_h);
         g_pool_x += (x - f->lx) * k, g_pool_y += (y - f->ly) * k;
         f->lx = x, f->ly = y;
@@ -725,6 +729,12 @@ void Merge(int port, input::Pad& pad) {
             pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kRightStick) {  // the camera thumb moves no stick: Handle sends its drag as mouse motion
             if (f.fire) pad.analog[kRt - kA] = 0xFF;
+            if (g_analog_look) {  // the touch_analog_look setting: it is the right stick, centred where the thumb landed
+                float x, y;
+                Deflection(f, x, y);
+                pad.rx = Axis(x);
+                pad.ry = Axis(y);
+            }
         } else if (f.control == kLeftStick) {
             float x, y;
             Deflection(f, x, y);
@@ -910,7 +920,14 @@ void Draw() {
     if (Cutscene()) return;  // a cutscene shows nothing, not even a stick a thumb still holds
     const Finger* lf = nullptr;
     for (const Finger& f : g_fingers) {
-        if (f.control == kRightStick) {  // no stick: a ring under the thumb
+        if (f.control == kRightStick && g_analog_look) {  // a stick: its ring where the thumb landed, the knob under the thumb
+            float x, y;
+            Deflection(f, x, y);
+            const float r = Range(u);
+            dl->AddCircleFilled(ImVec2(f.x0, f.y0), r, IM_COL32(255, 255, 255, 40));
+            dl->AddCircle(ImVec2(f.x0, f.y0), r, kLine, 0, 2);
+            dl->AddCircleFilled(ImVec2(f.x0 + x * r, f.y0 - y * r), u * 0.55f, IM_COL32(255, 255, 255, 110));
+        } else if (f.control == kRightStick) {  // no stick: a ring under the thumb
             dl->AddCircleFilled(ImVec2(f.x, f.y), u * 0.55f, kFill);
             dl->AddCircle(ImVec2(f.x, f.y), u * 0.55f, kLine, 0, 2);
         } else if (f.control == kLeftStick) {

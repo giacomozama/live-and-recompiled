@@ -3496,6 +3496,13 @@ void Draw(double fps) {
                     Hint("hint_while_you_play_with_the", true);
                 }
 
+#ifdef __ANDROID__
+                if (Section("touch_controls")) {
+                    Check("analog_camera_stick", &touch::g_analog_look);
+                    Hint("hint_analog_camera_stick", true);
+                }
+#endif
+
                 if (Section("fonts")) {
                     // the atlases are bound by the Vulkan and Metal renderers (gpu::FontAtlas)
                     const bool no_fonts = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
