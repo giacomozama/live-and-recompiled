@@ -103,7 +103,7 @@ bool g_pinch_done = false;
 uint64_t g_back_ms = 0;
 uint64_t g_start_ms = 0;  // when Pause was last released: Start stays down for a tap's moment
 uint64_t g_tap_up_ms = 0;  // when an aim thumb last lifted from a tap, for a double tap to catch
-constexpr uint64_t kDoubleMs = 300;
+constexpr uint64_t kDoubleMs = 300, kBurstMs = 500;
 uint64_t g_fire_ms = 0;  // when a fire finger last landed: RT stays down for a tap's moment
 bool g_back_set = false;
 // LT toggled by a pinch in play (spread: on, closed: off), and the fingers' distance when the second landed
@@ -583,6 +583,10 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             if ((g_melee_combat_query && g_melee_combat_query()) || InTank()) g_fire_ms = g_tap_up_ms;
         }
     }
+    // a held shot lifting leaves the same short window: the next touch resumes it, so an odd tap count still fires
+    // (not after half a second of steady fire: that was a burst, and the next touch is a new one)
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && f->fire && SDL_GetTicks() - f->down_ms < kBurstMs)
+        g_tap_up_ms = SDL_GetTicks();
     const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
     if (e.type != SDL_EVENT_FINGER_MOTION) f->control = -1;
     // a finger left alone after a pinch starts its drag from where it is
