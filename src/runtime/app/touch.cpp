@@ -675,11 +675,22 @@ void DrawAtlasIcon(ImDrawList* dl, int icon, ImVec2 c, float side) {
 bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     const std::string_view name = b.label;
     const float side = b.r * 1.15f;
-    if (name == "Jump") DrawAtlasIcon(dl, kIconJump, c, side);
-    else if (name == "Duck") DrawAtlasIcon(dl, kIconCrouch, c, side);
-    else if (name == "Reload") DrawAtlasIcon(dl, kIconReload, c, side);
-    else if (name == "Combat") DrawAtlasIcon(dl, g_pad_query && g_pad_query() ? kIconLightbulb : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair, c, side);
+    int icon;
+    if (name == "Jump") icon = kIconJump;
+    else if (name == "Duck") icon = kIconCrouch;
+    else if (name == "Reload") icon = kIconReload;
+    else if (name == "Combat") icon = g_pad_query && g_pad_query() ? kIconLightbulb : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
+    // a button whose picture changes: the old one shrinks away, then the new one grows in
+    struct Swap { int cur = -1, prev = -1; float t = 1; };
+    static Swap swaps[64];
+    Swap& w = swaps[b.control & 63];
+    if (w.cur < 0) w.cur = icon;
+    else if (w.cur != icon) w.prev = w.cur, w.cur = icon, w.t = 0;
+    w.t = std::min(1.0f, w.t + std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.18f);
+    if (w.t >= 1) DrawAtlasIcon(dl, w.cur, c, side);
+    else if (w.t < 0.5f) DrawAtlasIcon(dl, w.prev, c, side * (1 - 2 * w.t));
+    else DrawAtlasIcon(dl, w.cur, c, side * (2 * w.t - 1));
     return true;
 }
 
