@@ -40,6 +40,8 @@ void SetPadQuery(bool (*query)());
 void SetTankQuery(bool (*query)());
 // the game's: true during the fight with the alien, where Combat is a shield that presses LT (the parry) and a pinch does nothing. Any thread
 void SetAlienQuery(bool (*query)());
+// the game's: true in the lava race (level 50, "VolcanoRace", which holds only the race), where Duck and Combat are not drawn. Any thread
+void SetRaceQuery(bool (*query)());
 // the game's: 0 while the first player is not swimming, 1 on the water's surface where he can dive, where Combat (B) is a down arrow,
 // 2 under it, where Jump and Combat give way to an up arrow (B) over a down arrow (A), 3 on a surface he cannot dive from, where Combat
 // is gone. Any thread

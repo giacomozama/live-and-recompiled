@@ -1602,6 +1602,30 @@ X86_FUNC(sub_002CAE00) {
     return kFightTheAlien < int(list.size()) && warp::CurrentLevel() == list[kFightTheAlien].level && !warp::Frontend() &&
            !warp::Multiplayer();
 }), true);
+// the lava race, from the race task's own script (the task asset of "Ugga Lava Race", checkpoint 131 of VolcanoRace, level 50,
+// run by the task VM 0x35E210). The level begins on foot; the task's per-frame stage tests (script lines 0xE5..0xC3) whether
+// the player stands on the board ([player+0x568]+0x66, the script's query 0x30 on the player) or the race has begun already,
+// and the first frame it does it sets its variable at byte 184 (the record's variables are at [record+0x14] from the record)
+// to 1 and starts the race: the track's zone, the racers, the timer. Nothing clears it until the record is made again (a
+// death loads the level again). The record is the running checkpoint's, found as the achievements do (list [0x801904], count
+// the word [0x801900], next at +0x34, the checkpoint in the low 10 bits of +0, its level at +4, +0xC the variables' size).
+// The race ends with the task's completion, so a set bit for checkpoint 131 ([0x84B290]) is no race either.
+[[maybe_unused]] const bool g_touch_race_query = (touch::SetRaceQuery([] {
+    constexpr int kVolcanoRace = 50, kRaceTask = 131;
+    constexpr uint32_t kTaskCount = 0x801900, kTaskList = 0x801904, kNext = 0x34, kVars = 0x14, kSize = 0xC, kStarted = 184;
+    constexpr uint32_t kCheckpointBits = 0x84B290;
+    if (mem::Base()[0x7819D5] || warp::Frontend() || warp::CurrentLevel() != kVolcanoRace) return false;
+    const uint32_t bits = R32(kCheckpointBits);
+    if (bits && mem::IsCommitted(bits + (kRaceTask >> 3)) && (mem::Base()[bits + (kRaceTask >> 3)] >> (kRaceTask & 7) & 1)) return false;
+    const int n = int(R32(kTaskCount) & 0xFFFF);
+    uint32_t rec = R32(kTaskList);
+    for (int i = 0; i < n && i < 512 && rec && mem::IsCommitted(rec) && mem::IsCommitted(rec + kNext + 3); i++, rec = R32(rec + kNext)) {
+        if ((R32(rec) & 0x3FF) != kRaceTask || R32(rec + 4) != kVolcanoRace) continue;
+        const uint32_t vars = rec + R32(rec + kVars);
+        return R32(rec + kSize) >= kStarted + 4 && mem::IsCommitted(vars + kStarted + 3) && R32(vars + kStarted) != 0;
+    }
+    return false;
+}), true);
 // swimming, from the game's own flags: the player's record (the first of those at [0x84A5F8], 0x6D0 bytes each) has +0x1B5
 // at 1 in water, and the byte at +0x2D of the state it points to (+0x568) is clear under the surface and set on it (0x2D3CC0
 // tests exactly this, outside a match; 0x2D3CF0, the underwater controls, runs only while it is clear, reading B held as
