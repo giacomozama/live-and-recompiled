@@ -18,7 +18,7 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src", "runtime", "app")
-NAMES = ["jump", "crouch", "reload", "sword", "crosshair", "gear", "back", "pause", "door", "lightbulb", "sword_off", "crosshair_off", "shield", "arrow_up", "arrow_down", "zoom"]
+NAMES = ["jump", "crouch", "reload", "sword", "crosshair", "gear", "back", "pause", "door", "lightbulb", "sword_off", "crosshair_off", "shield", "arrow_up", "arrow_down", "zoom", "lightbulb_off"]
 CELL, COLS = 256, 4
 
 rows = (len(NAMES) + COLS - 1) // COLS
