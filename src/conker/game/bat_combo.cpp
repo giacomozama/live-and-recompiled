@@ -267,6 +267,25 @@ X86_FUNC(sub_0032E6F0) {
             if (record && !reloading && kernel::R32(record + 0xC) > 1 && kernel::R32(record + 8) != kernel::R32(record + 0xC) && w && kernel::R32(w + kMode) != 0) g_reload_at = Now();
         }
     }
+    // a match: the first player's weapon, reloadable while its clip is short of its size and it is not reloading (the touch
+    // controller's Reload button). Combat mode is single player's; XBE_AIM_TRACE=1 logs what is read
+    else if (list && G<uint8_t>(kMatchFlag) && kernel::R32(list + 0x30) == 0) {
+        const uint32_t player = kernel::R32(list + 0xC);
+        const uint32_t entry = list + 0x40 + kernel::R32(list + 0x34) * 0x38;
+        const uint32_t table = kernel::R32(entry + 0x1C);
+        if (player && player == kernel::R32(0x84A5F8) && table && (kernel::R32(player + 0x60) & 0xFFFF) == 0) {
+            const uint32_t slot = table + kernel::R32(entry + 8) * 0xD8;
+            const uint32_t which = kernel::R32(slot + 0x7C);
+            const uint32_t record = which == 0 ? table + 0x29C : which == 1 ? slot + 0x30 : 0;
+            const bool reloading = G<float>(slot + 0x98) != G<float>(0x648CF8);
+            const bool ok = record && !reloading && kernel::R32(record + 0xC) > 1 && kernel::R32(record + 8) != kernel::R32(record + 0xC);
+            if (ok) g_reload_at = Now();
+            if (Tracing()) {
+                static double last = 0;
+                if (Now() - last > 1.0) last = Now(), LOGR("bat: match reload read: which %u record %#x clip %u of %u reloading %d -> %s", which, record, record ? kernel::R32(record + 8) : 0, record ? kernel::R32(record + 0xC) : 0, int(reloading), ok ? "shown" : "hidden");
+            }
+        }
+    }
     __imp__sub_0032E6F0(ctx, base);
 }
 

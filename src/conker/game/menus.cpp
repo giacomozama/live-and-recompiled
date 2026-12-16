@@ -1651,7 +1651,8 @@ bool PauseOff() {
 // pause screen (drawn each frame it runs) and a match's pause menu
 [[maybe_unused]] const bool g_touch_query = (touch::SetMenuQuery([] {
     constexpr uint32_t kMatchPaused = 0x862D90;
-    return (warp::CurrentLevel() >= 0 && warp::Frontend()) || mem::Base()[kMatchPaused] ||
+    // (a match's other menus, the spawn point choice among them, are the game's own list menus: mouse::GameMenu)
+    return (warp::CurrentLevel() >= 0 && warp::Frontend()) || mem::Base()[kMatchPaused] || (warp::Multiplayer() && mouse::GameMenu()) ||
            NowUs() - g_pause_us.load(std::memory_order_relaxed) <= kShownUs;
 }), true);
 
@@ -1785,6 +1786,32 @@ bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
     const uint32_t player = R32(kPlayers);
     if (!player || !mem::IsCommitted(player + kHeight + 3)) return false;
     return kernel::G<float>(player + kHeight) > kernel::G<float>(kStanding);
+}), true);
+// a match's camera is zoomed in on foot (a sniper's scope): the view's aim-mode flag is set and the weapon camera's mode is 2, as
+// mouse::TankAim tests it; the touch camera thumb drags then, the game's zoomed aim turning slowly by a stick
+[[maybe_unused]] const bool g_touch_scope_query = (touch::SetScopeQuery([] {
+    constexpr uint32_t kPlayers = 0x84A5F8, kView = 0x04, kAimMode = 0x8CF, kCamera = 0x3E4, kAiming = 0x2B0, kVehicle = 0x135;
+    if (!mem::Base()[0x7819D5]) return false;
+    const uint32_t player = R32(kPlayers);
+    if (!player || !mem::IsCommitted(player + kCamera + 3) || !mem::IsCommitted(player + kVehicle)) return false;
+    const uint32_t view = R32(player + kView), cam = R32(player + kCamera);
+    if (!view || !cam || !mem::IsCommitted(view + kAimMode) || !mem::IsCommitted(cam + kAiming + 3)) return false;
+    return mem::Base()[view + kAimMode] && R32(cam + kAiming) == 2 && !mem::Base()[player + kVehicle];
+}), true);
+// a match's buttons by the first player's profile scheme (Emily, Victoria, Samantha, Elspeth): which pad buttons jump, reload and
+// zoom, and whether the sticks are swapped. keyboard's Button numbers become the touch controller's (a pad bit below 8, else
+// 8 plus the analog index)
+[[maybe_unused]] const bool g_touch_controls_query = (touch::SetMatchControlsQuery([](touch::MatchControls& c) {
+    const int scheme = keyboard::Scheme(0);
+    auto id = [](int b) {
+        if (b == keyboard::kButtonLS) return 6;
+        if (b == keyboard::kButtonRS) return 7;
+        return b >= 0 && b <= keyboard::kButtonRT ? 8 + b : -1;
+    };
+    if (const int b = id(keyboard::Drives(scheme, keyboard::kJump)); b >= 0) c.jump = b;
+    if (const int b = id(keyboard::Drives(scheme, keyboard::kReload)); b >= 0) c.reload = b;
+    if (const int b = id(keyboard::Drives(scheme, keyboard::kAim)); b >= 0) c.zoom = b;
+    c.southpaw = keyboard::Southpaw(scheme);
 }), true);
 [[maybe_unused]] const bool g_touch_aim_query = (touch::SetAimQuery([] { return bat_combo::Aiming(); }), true);
 // the modes a context-sensitive pad starts, which B leaves (bat_combo::Aiming)

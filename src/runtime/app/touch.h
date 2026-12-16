@@ -59,6 +59,17 @@ void SetNoCombatQuery(bool (*query)());
 // is gone. Any thread
 void SetSwimQuery(int (*query)());
 void SetAirQuery(bool (*query)());
+// the game's: true while the first player's match camera is zoomed in (a sniper's scope), where the camera thumb drags the camera
+// (a match's thumb is otherwise a right stick). Any thread
+void SetScopeQuery(bool (*query)());
+// a match's controls follow the player's profile scheme: the pad buttons that jump, reload and zoom (a pad bit below 8, the
+// stick clicks LS 6 and RS 7, else 8 plus the analog index: A 8, B 9, X 10, Y 11), and whether the sticks are swapped
+// (the southpaw schemes: move on the right stick)
+struct MatchControls {
+    int jump = 8, reload = 10, zoom = 7;
+    bool southpaw = false;
+};
+void SetMatchControlsQuery(void (*query)(MatchControls&));
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);

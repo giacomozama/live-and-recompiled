@@ -49,9 +49,10 @@ enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack, kLs, kRs,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch,  // kSwipe: a finger on a frontend screen, which drags or taps
+    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger,  // kSwipe: a finger on a frontend screen, which drags or taps
     // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
     // kCrouch: a finger that landed on the crouch corner: RT (single player's duck) until it leaves, then it is the left stick
+    // kTrigger: a finger that landed on a match's Fire wedge: nothing until it is dragged down to Jump, then it is the camera stick, holding RT
 };
 
 struct Button {
@@ -79,7 +80,7 @@ struct Finger {
     uint64_t down_ms = 0;
     bool fire = false;       // an aim thumb that landed on the heels of a tap: it holds RT too
     float lx = 0, ly = 0;    // the camera thumb: where it was at its last step
-    bool latched = false;    // the left thumb began on the crouch corner: it ducks until it lifts
+    bool latched = false;    // the left thumb began on the crouch corner: it ducks until it lifts; a camera thumb began on the Fire wedge
 };
 
 std::mutex g_lock;
@@ -105,6 +106,8 @@ bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat i
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
 bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
+bool (*g_scope_query)() = nullptr;         // a match's camera is zoomed in (a scope): the camera thumb drags
+void (*g_controls_query)(MatchControls&) = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
 // asks input, so a lock in Pointer would be taken in the other order)
@@ -151,6 +154,19 @@ int Swim() { return g_swim_query ? g_swim_query() : 0; }
 // in the air on land: the game's own test for standing on the ground gives no Duck and no Combat (not in the water, which has its
 // own buttons, nor in a tank or the alien fight, where Combat is aim and parry)
 bool Air() { return g_air_query && Swim() == 0 && !InTank() && !InAlien() && g_air_query(); }
+
+// a match's controls, as the player's profile scheme has them
+MatchControls Controls() {
+    MatchControls c;
+    if (g_controls_query) g_controls_query(c);
+    return c;
+}
+
+bool InMatch() { return g_match_query && g_match_query(); }
+
+// the camera thumb is a right stick, centred where it landed: a match's always (but for a scope, where it drags the camera, the game's
+// zoomed aim turning slowly by a stick), single player's by its setting
+bool AnalogLook() { return InMatch() ? !(g_scope_query && g_scope_query()) : g_analog_look; }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
@@ -279,14 +295,26 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
     if (CoverKind() == 4) return {};  // the intro cutscenes ignore Pause: nothing to press
     if (Cutscene()) return {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};  // a cutscene keeps Pause alone
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
-    float cx = w - 2.3f * u, cy = h - 2.3f * u;  // the face buttons' diamond
-    const bool match = g_match_query && g_match_query();
+    const bool match = InMatch();
     std::vector<Button> buttons = {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};
     if (match) {
-        buttons.push_back({kA, "A", cx, cy + 1.0f * u, 0.62f * u});
-        buttons.push_back({kB, "B", cx + 1.0f * u, cy, 0.62f * u});
-        buttons.push_back({kX, "X", cx - 1.0f * u, cy, 0.62f * u});
-        buttons.push_back({kY, "Y", cx, cy - 1.0f * u, 0.62f * u});
+        // a match: Jump under the thumb as in single player, the Fire wedge above it (drag it down onto Jump to aim while firing),
+        // Reload beside it and Zoom below; Crouch (a toggle: B) is a small circle on the movement side; the weapon cycle (Y), the
+        // ability (X) and the vote (black) are small ones. The scheme says which buttons jump, reload and zoom
+        const MatchControls mc = Controls();
+        const float jx = w - 2.0f * u, jy = h - 1.9f * u, gap = 0.2f * u, in = 0.95f * u + gap, out = in + 0.9f * u;
+        buttons.push_back({mc.jump, "Jump", jx, jy, 0.95f * u});
+        buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));
+        if (g_gun_query && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
+        buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
+        buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
+        // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
+        // rounded squares
+        for (const int i : {0, 1, 2}) {
+            Button b = {i == 0 ? kX : i == 1 ? kLt : kY, i == 0 ? "X" : i == 1 ? "LT" : "Y", w / 2 + (i - 1) * 1.55f * u, h - 0.95f * u, 0.6f * u};
+            b.hw = b.r, b.rho = 0.2f * u;
+            buttons.push_back(b);
+        }
     } else if (under < 0 ? Swim() == 2 : under == 1) {
         // under water Jump and Combat give way to the two halves of one upright pill, with a gap between: B swims up (the top),
         // A dives (the bottom), as the game reads them there
@@ -316,10 +344,6 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         buttons.push_back(Segment(kCrouch, "Duck", 2.6f * u, h - 2.6f * u, 1.33f * u + 0.2f * u, 2.45f * u, 52.5f, 127.5f, 0, 0, u));
         Button& duck = buttons.back();
         duck.x = 2.6f * u, duck.y = h - 0.65f * u, duck.r = 1.3f * u / 1.15f;
-    }
-    if (g_match_query && g_match_query()) {  // Black and White are a match's
-        buttons.push_back({kWhite, "W", cx - 1.6f * u, cy - 2.0f * u, 0.45f * u});
-        buttons.push_back({kBlack, "Bk", cx + 0.2f * u, cy - 2.4f * u, 0.45f * u});
     }
     return buttons;
 }
@@ -374,6 +398,8 @@ Finger* Find(SDL_FingerID id) {
 
 // how far the left thumb goes from where it landed for the full throw
 float Range(float u) { return u * 1.33f; }
+// the camera stick's: a shorter throw, as a look wants little finger movement
+float LookRange(float u) { return u * 0.8f; }
 
 // the device's vibrator: a one-shot of ms at amplitude 1..255 (-1 the default strength), or cancel when ms is 0.
 // Any thread (SDL attaches it to the VM)
@@ -422,6 +448,11 @@ float DuckTravel(float u) { return 0.99f * u; }
 // how far it has moved: straight up the way the stick is, never below where it began
 float DuckRise(const Finger& f) { return std::min(f.y - f.y0, 0.0f); }
 
+// a match's Fire wedge as a finger drags it down toward Jump: how far it has moved, never above where it began; and how far
+// it must go for the finger to be the camera stick, still firing
+float FireDrop(const Finger& f) { return std::max(f.y - f.y0, 0.0f); }
+float FireTravel(float u) { return 0.99f * u; }
+
 // the camera thumb is a mouse: its drag is relative motion, in the counts a mouse sends (the game's mouse look turns
 // the camera by them). A unit of drag (a tenth of the short side) is this many counts, 0.04 degrees each at the
 // mouse's sensitivity setting: a swipe across the short side turns about a half turn
@@ -435,7 +466,7 @@ uint64_t g_pool_us = 0;            // when Merge last let some out
 
 // a stick's deflection, -1 to 1 each way, y up
 void Deflection(const Finger& f, float& x, float& y) {
-    float range = Range(Unit(g_w, g_h));
+    float range = f.control == kRightStick ? LookRange(Unit(g_w, g_h)) : Range(Unit(g_w, g_h));
     x = (f.x - f.x0) / range;
     y = (f.y0 - f.y) / range;
     float len = std::sqrt(x * x + y * y);
@@ -470,6 +501,8 @@ void SetBarrelQuery(bool (*query)()) { g_barrel_query = query; }
 void SetNoCombatQuery(bool (*query)()) { g_nocombat_query = query; }
 void SetSwimQuery(int (*query)()) { g_swim_query = query; }
 void SetAirQuery(bool (*query)()) { g_air_query = query; }
+void SetScopeQuery(bool (*query)()) { g_scope_query = query; }
+void SetMatchControlsQuery(void (*query)(MatchControls&)) { g_controls_query = query; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -615,10 +648,19 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             Tick();
         }
     }
+    // the Fire wedge dragged down onto Jump: the finger is the camera stick from there, centred where it is, and holds RT until
+    // it lifts
+    if (f->control == kTrigger && e.type == SDL_EVENT_FINGER_MOTION && FireDrop(*f) >= FireTravel(Unit(g_w, g_h))) {
+        f->control = kRightStick, f->latched = true, f->fire = true;
+        f->x0 = x, f->y0 = y, f->lx = x, f->ly = y;
+        Tick();
+    }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
-    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !g_analog_look && !Cutscene()) {
-        const float k = kCountsPerUnit / Unit(g_w, g_h);
-        g_pool_x += (x - f->lx) * k, g_pool_y += (y - f->ly) * k;
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
+        if (!AnalogLook()) {
+            const float k = kCountsPerUnit / Unit(g_w, g_h);
+            g_pool_x += (x - f->lx) * k, g_pool_y += (y - f->ly) * k;
+        }
         f->lx = x, f->ly = y;
     }
     // a pinch in play: spreading holds LT (zoom in) and must start with the fingers close together, closing lets it go
@@ -717,6 +759,11 @@ void Merge(int port, input::Pad& pad) {
             if (f.control != -1 && f.control != kStart) pad.analog[kY - kA] = 0xFF;  // any other finger skips it: Y, which does nothing (A buffers into a jump)
         return;
     }
+    // a match's scope: the camera thumb drags, and starts its stick afresh where it is when the scope lets go
+    const bool analog_look = AnalogLook();
+    if (!analog_look)
+        for (Finger& f : g_fingers)
+            if (f.control == kRightStick) f.x0 = f.x, f.y0 = f.y;
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
         if (Ducking(f)) pad.analog[kRt - kA] = 0xFF;
@@ -733,7 +780,7 @@ void Merge(int port, input::Pad& pad) {
             pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kRightStick) {  // the camera thumb moves no stick: Handle sends its drag as mouse motion
             if (f.fire) pad.analog[kRt - kA] = 0xFF;
-            if (g_analog_look) {  // the touch_analog_look setting: it is the right stick, centred where the thumb landed
+            if (analog_look) {  // the touch_analog_look setting, and a match's: it is the right stick, centred where the thumb landed
                 float x, y;
                 Deflection(f, x, y);
                 pad.rx = Axis(x);
@@ -746,6 +793,11 @@ void Merge(int port, input::Pad& pad) {
             pad.lx = Axis(x);
             pad.ly = Axis(y);
         }
+    }
+    // the southpaw schemes move on the right stick and look on the left
+    if (InMatch() && Controls().southpaw) {
+        std::swap(pad.lx, pad.rx);
+        std::swap(pad.ly, pad.ry);
     }
 }
 
@@ -792,6 +844,8 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else if (name == "Up") icon = kIconArrowUp;
     else if (name == "Down") icon = kIconArrowDown;
     else if (name == "Zoom") icon = kIconZoom;
+    else if (name == "Crouch") icon = kIconCrouch;
+    else if (name == "Fire") icon = kIconCrosshair;
     else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : !InTank() && g_toggle_query && g_toggle_query() ? kIconLightbulbOff : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
@@ -839,9 +893,13 @@ void Draw() {
     const bool fire_held = std::any_of(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == kRightStick && f.fire; });
     float duck_dy = 0, ring = Range(u);  // ring: the resting stick's outer ring
     bool duck_latched = false;
+    float fire_dy = 0;  // a match's Fire wedge dragged down onto Jump; fire_latched: it got there, and the finger is the camera stick
+    bool fire_latched = false;
     for (const Finger& f : g_fingers) {
         if (DuckDragged(f)) duck_dy = DuckRise(f);
         if (f.control == kLeftStick && f.latched) duck_latched = true;
+        if (f.control == kTrigger) fire_dy = FireDrop(f);
+        if (f.control == kRightStick && f.latched) fire_latched = true;
     }
     // Jump and its ring give way to the underwater pair and back: the old buttons shrink away, then the new ones grow in
     static bool shown_under = false;
@@ -862,6 +920,13 @@ void Draw() {
     static float combat_grown = 1;
     combat_grown = Swim() != 3 && !Air() && !InRace() && !NoCombat() ? std::min(1.0f, combat_grown + dt_cluster) : std::max(0.0f, combat_grown - dt_cluster);
     const float combat_scale = combat_grown * combat_grown * (3 - 2 * combat_grown);
+    // a match's Jump grows to hold the Fire wedge as it bends over it, as the stick's ring does for Duck's, and eases back when the
+    // finger has become the camera stick
+    static float jump_t = 0;
+    {
+        const float tr = FireTravel(u), target = fire_latched ? 0.0f : std::clamp(fire_dy / tr, 0.0f, 1.0f);
+        jump_t += (target - jump_t) * (1.0f - std::exp(-std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.03f));
+    }
     for (Button b : Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0)) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
         if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch) b = Shrunk(b, cluster);
@@ -879,11 +944,26 @@ void Draw() {
             b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
             if (duck_scale < 1) b = ShrunkAbout(b, b.x, b.y, duck_scale);
         }
+        if (std::string_view(b.label) == "Jump" && InMatch()) {
+            const float thick = 0.9f * u, rho_end = 1.6f * u - FireTravel(u);
+            b.r += (rho_end + thick / 2 + 0.1f * u - b.r) * jump_t;
+        }
+        if (b.control == kTrigger) {
+            if (fire_latched) continue;  // aiming and firing: the wedge is gone until the finger lifts
+            // the same bend as Duck's, mirrored: the wedge keeps its size and rides the finger down, curving about Jump's centre
+            // (which stays put), so it ends as a thick arc over Jump
+            const float tr = FireTravel(u), t = std::clamp(fire_dy / tr, 0.0f, 1.0f);
+            const float thick = b.r1 - b.r0, rm0 = (b.r0 + b.r1) / 2, rho = rm0 - t * tr, mid = (b.a0 + b.a1) / 2;
+            const float half = (b.a1 - b.a0) / 2 * rm0 / rho;
+            b.y += t * tr;
+            b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
+        }
         ImVec2 c(b.x, b.y);
         const ImU32 fill = held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
-            dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, b.r);
-            dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, b.r, ImDrawFlags_RoundCornersAll, 2.0f);
+            const float round = b.rho > 0 ? b.rho : b.r;  // a rounded square's corners, a pill's ends
+            dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, round);
+            dl->AddRect(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), kLine, round, ImDrawFlags_RoundCornersAll, 2.0f);
         } else if (b.shape == 3 || b.shape == 4) {
             const auto path = b.shape == 3 ? SegmentPath : HalfPillPath;
             path(dl, b);
@@ -923,11 +1003,16 @@ void Draw() {
     if (Cutscene() || MenuScreen()) svalid = false;
     if (Cutscene()) return;  // a cutscene shows nothing, not even a stick a thumb still holds
     const Finger* lf = nullptr;
+    // the camera stick's ring opens as the Fire wedge hands over to it
+    static float rs_open = 0;
+    rs_open = fire_latched ? std::min(1.0f, rs_open + dt / 0.12f) : 0.0f;
+    const float rs_scale = 0.7f + 0.3f * rs_open * rs_open * (3 - 2 * rs_open);
+    const bool analog_look = AnalogLook();
     for (const Finger& f : g_fingers) {
-        if (f.control == kRightStick && g_analog_look) {  // a stick: its ring where the thumb landed, the knob under the thumb
+        if (f.control == kRightStick && analog_look) {  // a stick: its ring where the thumb landed, the knob under the thumb
             float x, y;
             Deflection(f, x, y);
-            const float r = Range(u);
+            const float r = LookRange(u) * (f.latched ? rs_scale : 1.0f);
             dl->AddCircleFilled(ImVec2(f.x0, f.y0), r, IM_COL32(255, 255, 255, 40));
             dl->AddCircle(ImVec2(f.x0, f.y0), r, kLine, 0, 2);
             dl->AddCircleFilled(ImVec2(f.x0 + x * r, f.y0 - y * r), u * 0.55f, IM_COL32(255, 255, 255, 110));
@@ -990,6 +1075,8 @@ void SetBarrelQuery(bool (*)()) {}
 void SetNoCombatQuery(bool (*)()) {}
 void SetSwimQuery(int (*)()) {}
 void SetAirQuery(bool (*)()) {}
+void SetScopeQuery(bool (*)()) {}
+void SetMatchControlsQuery(void (*)(MatchControls&)) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}
