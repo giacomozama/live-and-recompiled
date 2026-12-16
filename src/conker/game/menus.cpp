@@ -1702,6 +1702,8 @@ bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
     if (!player || !mem::IsCommitted(player + kHeight + 3)) return false;
     return kernel::G<float>(player + kHeight) > kernel::G<float>(kStanding);
 }), true);
+[[maybe_unused]] const bool g_touch_aim_query = (touch::SetAimQuery([] { return bat_combo::Aiming(); }), true);
+[[maybe_unused]] const bool g_touch_toggle_query = (touch::SetToggleQuery([] { return bat_combo::Aiming(true); }), true);
 [[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit

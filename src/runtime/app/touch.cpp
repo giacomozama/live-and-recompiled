@@ -94,6 +94,8 @@ bool (*g_melee_query)() = nullptr;        // a melee weapon is in hand: Combat's
 bool (*g_melee_combat_query)() = nullptr;  // combat mode with one: a tap swings, RT is not Duck
 bool (*g_gun_query)() = nullptr;
 bool (*g_ranged_query)() = nullptr;
+bool (*g_toggle_query)() = nullptr;        // in a context-sensitive mode B leaves: Combat is the lightbulb crossed out
+bool (*g_aim_query)() = nullptr;           // aiming a single-shot weapon: a tap fires
 bool (*g_pad_query)() = nullptr;           // standing on a context-sensitive (B button) pad: Combat is a lightbulb
 bool (*g_tank_query)() = nullptr;
 bool (*g_nocombat_query)() = nullptr;      // the game takes no combat press here (the alien before the suit): Combat is not drawn
@@ -459,6 +461,8 @@ void SetMeleeCombatQuery(bool (*query)()) { g_melee_combat_query = query; }
 void SetGunQuery(bool (*query)()) { g_gun_query = query; }
 void SetRangedQuery(bool (*query)()) { g_ranged_query = query; }
 void SetPadQuery(bool (*query)()) { g_pad_query = query; }
+void SetAimQuery(bool (*query)()) { g_aim_query = query; }
+void SetToggleQuery(bool (*query)()) { g_toggle_query = query; }
 void SetTankQuery(bool (*query)()) { g_tank_query = query; }
 void SetAlienQuery(bool (*query)()) { g_alien_query = query; }
 void SetRaceQuery(bool (*query)()) { g_race_query = query; }
@@ -657,7 +661,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         if (SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
             g_tap_up_ms = SDL_GetTicks();
             // with a melee weapon in hand, in the alien fight, or in a tank (a shot is a click, not a hold), the tap itself is the swing, on the lift: a look drag starts as a touch too
-            if ((g_melee_combat_query && g_melee_combat_query()) || InTank() || InAlien()) g_fire_ms = g_tap_up_ms;
+            if ((g_melee_combat_query && g_melee_combat_query()) || InTank() || InAlien() || (g_aim_query && g_aim_query())) g_fire_ms = g_tap_up_ms;
         }
     }
     // a held shot lifting leaves the same short window: the next touch resumes it, so an odd tap count still fires
@@ -747,8 +751,8 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconCount };
-constexpr int kAtlasCols = 4, kAtlasRows = 4;
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconCount };
+constexpr int kAtlasCols = 4, kAtlasRows = 5;
 ImTextureData* g_atlas = nullptr;
 
 bool AtlasReady() {
@@ -788,7 +792,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else if (name == "Up") icon = kIconArrowUp;
     else if (name == "Down") icon = kIconArrowDown;
     else if (name == "Zoom") icon = kIconZoom;
-    else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
+    else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : !InTank() && g_toggle_query && g_toggle_query() ? kIconLightbulbOff : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
     struct Swap { int cur = -1, prev = -1; float t = 1; };
@@ -977,6 +981,8 @@ void SetMeleeCombatQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
 void SetRangedQuery(bool (*)()) {}
 void SetPadQuery(bool (*)()) {}
+void SetAimQuery(bool (*)()) {}
+void SetToggleQuery(bool (*)()) {}
 void SetTankQuery(bool (*)()) {}
 void SetAlienQuery(bool (*)()) {}
 void SetRaceQuery(bool (*)()) {}

@@ -43,6 +43,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 
 #include "common/bat_combo.h"
@@ -50,6 +51,7 @@
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
+#include "kernel/memory.h"
 
 uint32_t bat_combo::g_mode;
 bool bat_combo::g_sneeker;
@@ -273,6 +275,31 @@ bool bat_combo::Reloadable() { return Now() - g_reload_at.load() < 0.3; }
 static bool IsMelee(uint32_t code) { return code == 0x75 || code == 0x76; }
 
 bool bat_combo::Ranged() { return Now() - g_combat_at.load() < 0.3 && !IsMelee(g_combat_code.load()); }
+
+// The special single-player weapons that fire on one press. The table at 0x74A0B0 (12 bytes a state: code, a weapon
+// index, the camera file's path) names each state's code: 2 and 0x13 "cataplult" (the slingshot, 0x32B260), 0xA "knives"
+// (0x32BEC0), 0xC "Bazooka" (the stationary one) and 0x16 "walkingBazooka" (the Lift Tunnel's, which walks); 9 is the uzi.
+// While one is in play the player's control mode W+0xA0 holds its code (the weapon's own functions compare it with the
+// state's code at +0x30, 0x301410).
+bool bat_combo::Aiming() { return Aiming(false); }
+
+// context_only: the context-sensitive modes B leaves (the icon's), not the ones a tap fires: the walking bazooka (0x16)
+// is left out, and the hypnotist's watch (0x10, the DinoArena pad: dispatcher case 0x10, clips conkhypno/hypnoputback) is in
+bool bat_combo::Aiming(bool context_only) {
+    constexpr uint32_t kPlayers = 0x84A5F8;
+    if (G<uint8_t>(kMatchFlag)) return false;
+    const uint32_t player = kernel::R32(kPlayers);
+    if (!player || !mem::IsCommitted(player + 0x568 + 3)) return false;
+    const uint32_t w = kernel::R32(player + kWeapon);
+    if (!w || !mem::IsCommitted(w + kMode + 3)) return false;
+    const uint32_t mode = kernel::R32(w + kMode);
+    const bool aiming = mode == 2 || mode == 0x13 || mode == 0xA || mode == 0xC || (context_only ? mode == 0x10 : mode == 0x16);
+    if (static const bool trace = std::getenv("XBE_AIM_TRACE") != nullptr; trace) {
+        static uint32_t last = ~0u;
+        if (last != mode) last = mode, LOGR("aim: mode %#x -> %d", mode, int(aiming));
+    }
+    return aiming;
+}
 
 bool bat_combo::MeleeCombat() { return Now() - g_combat_at.load() < 0.3 && IsMelee(g_combat_code.load()); }
 

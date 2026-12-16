@@ -38,6 +38,10 @@ void SetMeleeCombatQuery(bool (*query)());
 void SetGunQuery(bool (*query)());
 // the game's: true in combat mode with a ranged weapon, where RT fires and the Duck corner is not drawn. Any thread
 void SetRangedQuery(bool (*query)());
+// the game's: true while the first player aims a weapon that fires on a single tap (the slingshot, the knives, the bazooka): the camera thumb's tap is the shot, on the lift. Any thread
+void SetAimQuery(bool (*query)());
+// the game's: true in a context-sensitive mode B leaves (the slingshot, the knives, the stationary bazooka, the hypnotist's watch), where Combat is a lightbulb with a bar through it. Any thread
+void SetToggleQuery(bool (*query)());
 // the game's: true while the first player stands on a context-sensitive B button pad, where Combat (B) is drawn as a lightbulb. Any thread
 void SetPadQuery(bool (*query)());
 // the game's: true while the first player drives a tank, where Combat is the aim button (RS click, a crosshair) and a pinch does nothing. Any thread

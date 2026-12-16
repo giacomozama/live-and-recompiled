@@ -35,6 +35,14 @@ bool Ranged();
 // RT is not Duck. Melee() above is only that one is in hand
 bool MeleeCombat();
 
+// any thread: true while the first player has the slingshot, the bazooka or the throwing knives out (control mode 2, 0x13, 0xA, 0xC, 0x16): one tap on the camera thumb is a shot. XBE_AIM_TRACE=1 logs mode changes
+// that is not melee, drawn or on a context-sensitive pad (the slingshot, the throwing knives, the bazooka). XBE_AIM_TRACE=1
+// logs the values it reads when they change
+bool Aiming();
+
+// the same without the walking bazooka (0x16): the context-sensitive modes the pads start, which B leaves: the slingshot, the knives, the stationary bazooka and DinoArena's hypnotist watch
+bool Aiming(bool context_only);
+
 // from ui::Draw, render thread: the timing ring at the centre of the screen (kIndicator, g_sneeker)
 void Draw();
 
