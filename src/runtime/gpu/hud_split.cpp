@@ -117,8 +117,12 @@ bool HudSplit::Place(const State& s, const Assembled& a, uint32_t start, uint32_
         HudBox b;
         if (g_hud_slots.load(std::memory_order_relaxed) && HudMeasure(s, a, start, count, indices, pos_w, gw, b)) {
             const float cx = b.Mid(), cy = (b.y0 + b.y1) * 0.5f, bw = b.x1 - b.x0;
-            for (int i = 0; i < kHudSlots; i++) {
-                const float* src = g_hud_slot_src[i];
+            const bool steed = g_hud_slot_steed.load(std::memory_order_relaxed);
+            for (int n = 0; n <= kHudSlots; n++) {
+                // the steed's picture stands in for slot 1's; the panel's own slot 1 is then hidden with the rest
+                if (n == kHudSlots ? !steed : (steed && n == 1)) continue;
+                const int i = n == kHudSlots ? 1 : n;
+                const float* src = n == kHudSlots ? g_hud_slot_steed_src : g_hud_slot_src[i];
                 // the picture is about as big as its box and about its middle: a button glyph drawn in a corner of it is not
                 const float sw = src[2] - src[0], sh = src[3] - src[1], margin = 0.2f * sw;
                 if (!(sw > 0 && sh > 0) || std::fabs(cx - (src[0] + src[2]) * 0.5f) > margin ||

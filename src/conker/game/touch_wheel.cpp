@@ -117,8 +117,45 @@ int Count(int kind, int& selected) {
 // (built by 0x332000 from the weapon's record, 0x800580 + 4 * id) holds the weapon's id at +0 (the names at 0x74A950: 4 Sturm21,
 // the grunt's uzi, 5 Dagger, 10 Sabre) and its mode count at +0x10. The record has the modes 0xE4 apart, each with its mode id (the names at
 // 0x74A698) at +0xC, and the definition's mode i is the record's mode i (0x332000 leaves one out in place).
+// The vehicle the first player sits in (the first record of the table at [0x84A5F8], 0x6D0 each). Its byte at +0x135 is 0 on foot,
+// else the vehicle's record index + 1; that record (kind 0x35 at +0x64) has a type word at +0x68, which the HUD (0x1C7C60, at
+// 0x1C97F0) sorts by 0x38B640: 0xDF and 0xE9 are class 7, the one with three weapons (rockets, miniguns and missiles, the pictures
+// 0x207..0x209 by the dword at +0xF1C of the record's object at +0x570, drawn by the crosshair): the steed. The steed's weapons are
+// its own, not the player's weapon list's.
+int Vehicle() {
+    constexpr uint32_t kPlayers = 0x84A5F8, kRecord = 0x6D0, kKind = 0x64, kType = 0x68;
+    if (!mem::Base()[kMatch]) return 0;
+    const uint32_t table = R32(kPlayers);
+    if (!Readable(table, 0x140)) return 0;
+    const uint32_t seat = mem::Base()[table + 0x135];
+    if (seat == 0) return 0;
+    const uint32_t vehicle = table + (seat - 1) * kRecord;
+    if (!Readable(vehicle + kKind, 0x10) || R32(vehicle + kKind) != 0x35) return 2;
+    const uint32_t type = R32(vehicle + kType);
+    return type == 0xDF || type == 0xE9 ? 1 : 2;
+}
+
+namespace {
+// the steed's object (the vehicle record's +0x570), 0 when the first player is not in the steed
+uint32_t SteedObject() {
+    if (Vehicle() != 1) return 0;
+    const uint32_t table = R32(0x84A5F8);
+    const uint32_t object = R32(table + (mem::Base()[table + 0x135] - 1) * 0x6D0 + 0x570);
+    return Readable(object, 0x1300) ? object : 0;
+}
+}  // namespace
+
+int SteedWeapon() {
+    const uint32_t object = SteedObject();
+    if (!object) return 0;
+    const uint32_t mode = R32(object + 0xF1C);
+    return mode < 3 ? int(mode) : 0;
+}
+
 bool SingleTap() {
     if (!mem::Base()[kMatch]) return false;
+    // the steed's: only its rockets are fired by a press; the miniguns and the missiles' lock are held (the double tap's hold)
+    if (Vehicle() == 1) return SteedWeapon() == 0;
     const uint32_t hud = g_hud.load(std::memory_order_relaxed);
     const uint32_t inventory = hud ? Inventory(hud) : 0;
     if (!inventory || !FirstPlayer(inventory)) return false;
@@ -134,6 +171,7 @@ bool SingleTap() {
     if (!Readable(record, 0x10) || mode >= mem::Base()[record + 1] || !Readable(record + mode * 0xE4, 0x10)) return false;
     // knife (Dagger) and katana (Sabre): every mode
     if (weapon == 5 || weapon == 10) return true;
+
     switch (R32(record + mode * 0xE4 + 0xC)) {
         case 2:   // DUM-DUM
         case 3:   // 768MM

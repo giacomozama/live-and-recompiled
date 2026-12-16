@@ -108,6 +108,7 @@ bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat i
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
 bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
+int (*g_vehicle_query)() = nullptr;        // a match: 0 on foot, 1 in the steed (the Thopter), 2 in another vehicle
 int (*g_wheel_count)(int, int&) = nullptr;     // a match's wheel: its items and the chosen one
 void (*g_wheel_select)(int, int) = nullptr;
 // the wheel (0 items, 1 modes, 2 weapons) whose column of buttons is up, -1 none; and when each button last made a short press
@@ -330,7 +331,10 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
         // (the game's pictures of them, its weapon panel's, are carried into the squares: gpu::kHudSlot)
+        // in a vehicle the three give way: the steed's weapon mode alone stays (the middle one), another vehicle's none
+        const int vehicle = g_vehicle_query ? g_vehicle_query() : 0;
         for (const int i : {0, 1, 2}) {
+            if (vehicle == 2 || (vehicle == 1 && i != 1)) continue;
             Button b = {i == 0 ? kX : i == 1 ? kLt : kY, "", w / 2 + (i - 1) * 1.55f * u, h - 0.95f * u, 0.6f * u};
             b.hw = b.r, b.rho = 0.2f * u;
             buttons.push_back(b);
@@ -542,6 +546,7 @@ void SetNoCombatQuery(bool (*query)()) { g_nocombat_query = query; }
 void SetSwimQuery(int (*query)()) { g_swim_query = query; }
 void SetAirQuery(bool (*query)()) { g_air_query = query; }
 void SetScopeQuery(bool (*query)()) { g_scope_query = query; }
+void SetVehicleQuery(int (*query)()) { g_vehicle_query = query; }
 void SetWheelQuery(int (*count)(int, int&)) { g_wheel_count = count; }
 void SetWheelSelect(void (*select)(int, int)) { g_wheel_select = select; }
 void SetMatchControlsQuery(void (*query)(MatchControls&)) { g_controls_query = query; }
@@ -835,7 +840,8 @@ void Merge(int port, input::Pad& pad) {
         if (f.control == -1) continue;
         if (const int wk = WheelKind(f.control); wk >= 0) {
             // held: never the button (the game's wheel would open); past a moment, the column of its items
-            if (g_column < 0 && SDL_GetTicks() - f.down_ms >= kWheelMs) {
+            // (not in a vehicle: the steed's mode button only cycles, its wheel is not the player's)
+            if (g_column < 0 && SDL_GetTicks() - f.down_ms >= kWheelMs && !(g_vehicle_query && g_vehicle_query())) {
                 int selected = -1;
                 if (g_wheel_count && g_wheel_count(wk, selected) >= 2) g_column = wk;
             }
@@ -960,6 +966,7 @@ void Draw() {
     g_shown = Shown();
     if (!g_shown) {
         gpu::g_hud_slots.store(false);
+        gpu::g_hud_slot_steed.store(false);
         return;
     }
     const ImVec2 size = ImGui::GetIO().DisplaySize;
@@ -1006,7 +1013,8 @@ void Draw() {
         const float tr = FireTravel(u), target = fire_latched ? 0.0f : std::clamp(fire_dy / tr, 0.0f, 1.0f);
         jump_t += (target - jump_t) * (1.0f - std::exp(-std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.03f));
     }
-    bool slots_on = false;  // the squares' places, for the pictures the game draws into them (gpu::g_hud_slots)
+    bool placed[gpu::kHudSlots] = {};  // the squares that have a place this frame
+    bool slots_on = InMatch();  // the squares' places (in a match, always: the game's panel pieces are left out where no square is), for the pictures the game draws into them (gpu::g_hud_slots)
     for (Button b : Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0)) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
         if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch) b = Shrunk(b, cluster);
@@ -1035,6 +1043,7 @@ void Draw() {
             gpu::g_hud_slot_dest[slot][2].store((b.x + b.hw - inset - ox) / fw);
             gpu::g_hud_slot_dest[slot][3].store((b.y + b.r - inset - oy) / fh);
             slots_on = true;
+            placed[slot] = true;
         }
         if (std::string_view(b.label) == "Jump" && InMatch()) {
             const float thick = 0.9f * u, rho_end = 1.6f * u - FireTravel(u);
@@ -1087,6 +1096,11 @@ void Draw() {
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
     }
+    // a square that is not drawn has no place, so the game's picture for it is left out
+    for (int slot = 0; slot < gpu::kHudSlots; slot++)
+        if (!placed[slot])
+            for (int k = 0; k < 4; k++) gpu::g_hud_slot_dest[slot][k].store(0);
+    gpu::g_hud_slot_steed.store(slots_on && placed[1] && InMatch() && g_vehicle_query && g_vehicle_query() == 1);
     gpu::g_hud_slots.store(slots_on);
     // a wheel's column of buttons: the game draws the wheel it is asked for, and its items' pictures go into the buttons
     {
@@ -1196,6 +1210,7 @@ void SetNoCombatQuery(bool (*)()) {}
 void SetSwimQuery(int (*)()) {}
 void SetAirQuery(bool (*)()) {}
 void SetScopeQuery(bool (*)()) {}
+void SetVehicleQuery(int (*)()) {}
 void SetWheelQuery(int (*)(int, int&)) {}
 void SetWheelSelect(void (*)(int, int)) {}
 void SetMatchControlsQuery(void (*)(MatchControls&)) {}

@@ -67,6 +67,9 @@ void SetScopeQuery(bool (*query)());
 // the game's: a match's wheel of this kind (0 the items, X; 1 the weapon's modes, LT; 2 the weapons, Y): how many items it lists
 // and which one is chosen (an index, -1 none). A button held for a moment shows its items as a column of buttons above it. Any thread
 void SetWheelQuery(int (*count)(int kind, int& selected));
+// the game's: what the first player of a match sits in: 0 nothing (on foot), 1 the steed (the Thopter), where only the middle one of
+// the three bottom buttons (the weapon mode, LT) is drawn, with the steed's weapon picture, 2 any other vehicle, where none is. Any thread
+void SetVehicleQuery(int (*query)());
 // the game's: choose a wheel's index'th item. Any thread
 void SetWheelSelect(void (*select)(int kind, int index));
 // a match's controls follow the player's profile scheme: the pad buttons that jump, reload and zoom (a pad bit below 8, the

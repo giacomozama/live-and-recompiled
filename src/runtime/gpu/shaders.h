@@ -338,6 +338,10 @@ inline float g_hud_slot_src[kHudSlots][4] = {};
 inline float g_hud_slot_hide[4] = {};
 inline std::atomic<float> g_hud_slot_dest[kHudSlots][4] = {};
 inline std::atomic<bool> g_hud_slots{false};
+// the steed (the Thopter): its weapon's picture is drawn by the crosshair, not in the panel; while g_hud_slot_steed is set, a draw in
+// g_hud_slot_steed_src's box goes into slot 1's place, and slot 1's own box (the panel's mode picture) is left out
+inline float g_hud_slot_steed_src[4] = {};
+inline std::atomic<bool> g_hud_slot_steed{false};
 // kHudColumn: a game's pictures on a wheel (items arranged on an arc about the frame's middle, 64 by 64 each) carried into places
 // in a column, one for each item, in the wheel's order: the draws about an item's place on the arc go into that item's; every
 // other draw of the scope is left out. kind: which wheel the controller has up (the game's own number for it, -1 none); count:

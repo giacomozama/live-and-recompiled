@@ -943,6 +943,9 @@ void HudCall(X86Context& ctx, uint8_t* base) {
     std::memcpy(gpu::g_hud_slot_src, src, sizeof(src));
     const float hide[4] = {330, 330, 640, 480};
     std::memcpy(gpu::g_hud_slot_hide, hide, sizeof(hide));
+    // the steed's weapon picture, a shadow and a picture 64x64 by the crosshair (captured 2026-12-17: 384 216 424 256)
+    const float steed[4] = {384, 216, 424, 256};
+    std::memcpy(gpu::g_hud_slot_steed_src, steed, sizeof(steed));
     return true;
 }();
 

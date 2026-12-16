@@ -1781,6 +1781,8 @@ bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
 }), true);
 // a match's wheels (touch_wheel.cpp): the touch controller's columns ask how many items one lists and choose among them
 [[maybe_unused]] const bool g_touch_wheel_query = (touch::SetWheelQuery(touch_wheel::Count), touch::SetWheelSelect(touch_wheel::Select), true);
+// in a vehicle the three buttons under the wheels give way: the steed keeps its weapon mode, the others lose all
+[[maybe_unused]] const bool g_touch_vehicle_query = (touch::SetVehicleQuery(touch_wheel::Vehicle), true);
 // off the ground: 0x2D5340 takes the character as standing on it when the height above it, [player+0xDC] (0x2ED170 writes it
 // each tick: the height less the ground under, and zero once within 0.1 of it), is at most the float at 0x648CE4 (10.0)
 [[maybe_unused]] const bool g_touch_air_query = (touch::SetAirQuery([] {
