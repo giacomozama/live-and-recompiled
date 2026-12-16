@@ -399,6 +399,8 @@ bool Handle(const SDL_Event& e) {
             input::Key(e.key.which, VkOf(e.key.scancode), false);
             break;
         case SDL_EVENT_KEY_DOWN: {
+            // Android's back button is the overlay's top left button (Escape while the overlay is hidden)
+            if (e.key.scancode == SDL_SCANCODE_AC_BACK && (e.key.repeat || touch::BackPressed())) break;
             int vk = VkOf(e.key.scancode);
             input::Key(e.key.which, vk, true);
             if (!vk || Send(kMsgKeyDown, uintptr_t(vk), e.key.repeat ? 1 << 30 : 0)) break;

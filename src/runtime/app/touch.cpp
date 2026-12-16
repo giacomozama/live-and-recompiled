@@ -423,6 +423,24 @@ bool Pointer(float& x, float& y, bool& down) {
     return true;
 }
 
+// Android's back button does what the top left button does now: Back (or the door) on a frontend screen, Pause in play
+// and in a cutscene, nothing where it is not drawn. False while the controller is hidden, for the caller's own key
+bool BackPressed() {
+    int w = 0, h = 0;
+    SDL_GetWindowSize(static_cast<SDL_Window*>(app::Window()), &w, &h);
+    std::lock_guard lock(g_lock);
+    g_w = float(w);
+    g_h = float(h);
+    if (!Shown()) return false;
+    for (const Button& b : Layout(g_w, g_h)) {
+        if (b.control == kStart) g_start_ms = SDL_GetTicks();
+        else if (b.control == kB && !*b.label) g_back_ms = SDL_GetTicks(), g_back_set = true;
+        else continue;
+        break;
+    }
+    return true;
+}
+
 bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     wheel = 0;
     horizontal = false;
@@ -810,6 +828,7 @@ void Init() {}
 bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horizontal = false; }
 void SetMenuQuery(bool (*)()) {}
 bool Pointer(float&, float&, bool&) { return false; }
+bool BackPressed() { return false; }
 void SetBackQuery(bool (*)()) {}
 void SetCoverQuery(int (*)()) {}
 void SetMatchQuery(bool (*)()) {}

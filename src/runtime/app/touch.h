@@ -41,6 +41,9 @@ void SetTankQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
+// window thread: Android's back button: does what the top left button does now (Back or the door on a frontend screen,
+// Pause in play). False while the controller is hidden, when the key goes on as Escape
+bool BackPressed();
 // any thread: a connected controller's real input; hides the controls a touch brought back
 void ControllerUsed();
 // window thread: a real keyboard or mouse was used; hides the controls until a finger lands
