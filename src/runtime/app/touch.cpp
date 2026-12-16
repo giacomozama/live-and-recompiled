@@ -93,6 +93,7 @@ bool (*g_ranged_query)() = nullptr;
 bool (*g_pad_query)() = nullptr;           // standing on a context-sensitive (B button) pad: Combat is a lightbulb
 bool (*g_tank_query)() = nullptr;
 bool (*g_nocombat_query)() = nullptr;      // the game takes no combat press here (the alien before the suit): Combat is not drawn
+bool (*g_barrel_query)() = nullptr;        // the controllable barrel (Haunted Barrel Roll): Duck and Combat are gone
 bool (*g_race_query)() = nullptr;          // the lava race (Ugga's volcano): Duck and Combat are gone
 bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat is the parry (LT), and a pinch does nothing
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
@@ -134,8 +135,8 @@ bool InTank() { return g_tank_query && g_tank_query(); }
 // the alien fight: Combat is a shield that holds LT (Conker's parry), so the pinch's LT is off
 bool InAlien() { return g_alien_query && g_alien_query(); }
 
-// the lava race, a level of its own: no Duck and no Combat
-bool InRace() { return g_race_query && g_race_query(); }
+// the lava race, a level of its own, and the barrel roll: no Duck and no Combat
+bool InRace() { return (g_race_query && g_race_query()) || (g_barrel_query && g_barrel_query()); }
 bool NoCombat() { return g_nocombat_query && g_nocombat_query(); }
 
 // swimming: 1 on the surface, where Combat (B) dives, 2 under it, where B swims up and A down, 3 on a surface he cannot dive from
@@ -457,6 +458,7 @@ void SetPadQuery(bool (*query)()) { g_pad_query = query; }
 void SetTankQuery(bool (*query)()) { g_tank_query = query; }
 void SetAlienQuery(bool (*query)()) { g_alien_query = query; }
 void SetRaceQuery(bool (*query)()) { g_race_query = query; }
+void SetBarrelQuery(bool (*query)()) { g_barrel_query = query; }
 void SetNoCombatQuery(bool (*query)()) { g_nocombat_query = query; }
 void SetSwimQuery(int (*query)()) { g_swim_query = query; }
 void SetAirQuery(bool (*query)()) { g_air_query = query; }
@@ -961,6 +963,7 @@ void SetPadQuery(bool (*)()) {}
 void SetTankQuery(bool (*)()) {}
 void SetAlienQuery(bool (*)()) {}
 void SetRaceQuery(bool (*)()) {}
+void SetBarrelQuery(bool (*)()) {}
 void SetNoCombatQuery(bool (*)()) {}
 void SetSwimQuery(int (*)()) {}
 void SetAirQuery(bool (*)()) {}

@@ -42,6 +42,8 @@ void SetTankQuery(bool (*query)());
 void SetAlienQuery(bool (*query)());
 // the game's: true in the lava race (level 50, "VolcanoRace", which holds only the race), where Duck and Combat are not drawn. Any thread
 void SetRaceQuery(bool (*query)());
+// the game's: true while the first player rolls the controllable barrel (Haunted Barrel Roll), where Duck and Combat are not drawn. Any thread
+void SetBarrelQuery(bool (*query)());
 // the game's: true where it takes no combat press (the fight with the alien before the suit is on), so Combat is not drawn. Any thread
 void SetNoCombatQuery(bool (*query)());
 // the game's: 0 while the first player is not swimming, 1 on the water's surface where he can dive, where Combat (B) is a down arrow,

@@ -1592,6 +1592,25 @@ X86_FUNC(sub_002CAE00) {
     return NowUs() - g_pad_us.load(std::memory_order_relaxed) < 200000;
 }), true);
 
+// The controllable barrel (Haunted Barrel Roll): 0x2F1620 starts a clip (edx its id) on an object ([esp+4]); the first
+// player's barrel clips (770, 771, 2015) set the flag, any other clip it starts clears it, and a level change does too.
+namespace {
+std::atomic<bool> g_barrel{false};
+std::atomic<int> g_barrel_level{-1};
+}
+X86_EXTERN_FUNC(__imp__sub_002F1620);
+X86_FUNC(sub_002F1620) {
+    if (R32(ctx.esp + 4) && R32(ctx.esp + 4) == R32(0x84A5F8)) {
+        const uint32_t clip = ctx.edx;
+        g_barrel.store(clip == 770 || clip == 771 || clip == 2015, std::memory_order_relaxed);
+        g_barrel_level.store(warp::CurrentLevel(), std::memory_order_relaxed);
+    }
+    __imp__sub_002F1620(ctx, base);
+}
+[[maybe_unused]] const bool g_touch_barrel_query = (touch::SetBarrelQuery([] {
+    return g_barrel.load(std::memory_order_relaxed) && g_barrel_level.load(std::memory_order_relaxed) == warp::CurrentLevel();
+}), true);
+
 // X is Reload: drawn while the equipped weapon has a magazine
 [[maybe_unused]] const bool g_touch_gun_query = (touch::SetGunQuery([] { return bat_combo::Reloadable(); }), true);
 [[maybe_unused]] const bool g_touch_tank_query = (touch::SetTankQuery([] { return mouse::InTank(0); }), true);
