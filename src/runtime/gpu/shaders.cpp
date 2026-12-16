@@ -1485,6 +1485,7 @@ Factors factors(InputPatch<VOut, 3> p) {
     float3 x = float3(p[0].pos.x, p[1].pos.x, p[2].pos.x), y = float3(p[0].pos.y, p[1].pos.y, p[2].pos.y);
     float3 w = float3(p[0].pos.w, p[1].pos.w, p[2].pos.w) * 1.25;
     bool off = all(w > 0) && (all(x > w) || all(x < -w) || all(y > w) || all(y < -w));
+    off = off || all(w <= 0);  // wholly behind the eye: nothing of it is seen (a corner at w <= 0 is not culled alone, it crosses the near plane)
     off = off || all(p[0].pos == p[1].pos) || all(p[1].pos == p[2].pos) || all(p[2].pos == p[0].pos);
     f.edge[0] = off ? 0 : EdgeFactor(p[1].pos, p[2].pos);
     f.edge[1] = off ? 0 : EdgeFactor(p[2].pos, p[0].pos);
