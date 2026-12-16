@@ -29,6 +29,7 @@
 //
 // On the headless harness there is no window and no mouse, so everything but the option globals compiles out.
 #include "common/mouse.h"
+#include "common/touch_wheel.h"
 #include "app/touch.h"
 #include "common/photo.h"
 #include "core/diag.h"
@@ -1192,9 +1193,11 @@ X86_FUNC(sub_001C7C60) {
     uint32_t hud;
     std::memcpy(&hud, base + ctx.esp + 4, 4);
     mouse::Wheel(hud);
+    touch_wheel::Before(ctx, hud);
     menus::HudPlayer(hud);
     __imp__sub_001C7C60(ctx, base);
     menus::HudPlayer(0);
+    touch_wheel::After(hud);
 }
 
 // 0x2F99A0 (actions in eax, the camera's turn in ecx, the frame's time on the stack): turns a camera by the right

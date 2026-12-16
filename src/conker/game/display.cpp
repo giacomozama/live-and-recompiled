@@ -718,7 +718,8 @@ bool HudTrace() {
 bool g_pause_scoped = false;  // the match's pause menu's scope is open: none opens inside it
 
 bool HudScopes() {
-    return !g_pause_scoped && (gpu::g_hud_split.load(std::memory_order_relaxed) || gpu::g_hud_slots.load(std::memory_order_relaxed));
+    return !g_pause_scoped && (gpu::g_hud_split.load(std::memory_order_relaxed) || gpu::g_hud_slots.load(std::memory_order_relaxed) ||
+                               gpu::g_hud_column.kind.load(std::memory_order_relaxed) >= 0);
 }
 
 float HudF(uint32_t va) {
@@ -919,7 +920,10 @@ void HudCall(X86Context& ctx, uint8_t* base) {
         if (HudTrace()) HudNoteF("hud call %06X", site);
         // the weapon panel's pictures go into the touch controller's buttons while it shows them (gpu::kHudSlot)
         const bool slots = Element == kHudWeapon && gpu::g_hud_slots.load(std::memory_order_relaxed);
-        d3d::HudScope(Element ? Element : site, slots ? uint8_t(gpu::kHudSlot) : Mode);
+        // and the weapon wheel's (0x1CA190, the only one in a scope of its own: the touch controller's column of items has it up)
+        // go into the column's buttons (gpu::kHudColumn)
+        const bool column = Mode == gpu::kHudInPlaceEach && Element == 0 && gpu::g_hud_column.kind.load(std::memory_order_relaxed) >= 0;
+        d3d::HudScope(Element ? Element : site, slots ? uint8_t(gpu::kHudSlot) : column ? uint8_t(gpu::kHudColumn) : Mode);
         g_hud_call = site;
     }
     Imp(ctx, base);

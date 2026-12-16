@@ -327,7 +327,7 @@ inline std::atomic<uint32_t> g_grab_texture{0};
 // kHudSlot: kHudEdge, but the draws that lie in one of g_hud_slot_src's boxes are carried into that slot's place (g_hud_slot_dest)
 // and the others in g_hud_slot_hide's box are left out
 enum HudMode : uint8_t {
-    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge, kHudSlot
+    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge, kHudSlot, kHudColumn
 };
 // HUD parts carried into places of the window (a touch controller's buttons show the game's item pictures): a slot is the box
 // its draws lie in on the guest frame (set once by the game) and where they go, as fractions of the frame (x0 y0 x1 y1, set
@@ -338,6 +338,17 @@ inline float g_hud_slot_src[kHudSlots][4] = {};
 inline float g_hud_slot_hide[4] = {};
 inline std::atomic<float> g_hud_slot_dest[kHudSlots][4] = {};
 inline std::atomic<bool> g_hud_slots{false};
+// kHudColumn: a game's pictures on a wheel (items arranged on an arc about the frame's middle, 64 by 64 each) carried into places
+// in a column, one for each item, in the wheel's order: the draws about an item's place on the arc go into that item's; every
+// other draw of the scope is left out. kind: which wheel the controller has up (the game's own number for it, -1 none); count:
+// its items; dest: each one's place, as fractions of the frame (x0 y0 x1 y1)
+constexpr int kHudColumnMax = 8;
+struct HudColumn {
+    std::atomic<int> kind{-1};
+    std::atomic<int> count{0};
+    std::atomic<float> dest[kHudColumnMax][4] = {};
+};
+inline HudColumn g_hud_column;
 
 uint64_t Hash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
 // for memory compared within a run only (a texture's signature): faster over big blocks, other values than Hash's

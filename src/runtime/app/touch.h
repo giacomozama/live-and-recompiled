@@ -62,6 +62,11 @@ void SetAirQuery(bool (*query)());
 // the game's: true while the first player's match camera is zoomed in (a sniper's scope), where the camera thumb drags the camera
 // (a match's thumb is otherwise a right stick). Any thread
 void SetScopeQuery(bool (*query)());
+// the game's: a match's wheel of this kind (0 the items, X; 1 the weapon's modes, LT; 2 the weapons, Y): how many items it lists
+// and which one is chosen (an index, -1 none). A button held for a moment shows its items as a column of buttons above it. Any thread
+void SetWheelQuery(int (*count)(int kind, int& selected));
+// the game's: choose a wheel's index'th item. Any thread
+void SetWheelSelect(void (*select)(int kind, int index));
 // a match's controls follow the player's profile scheme: the pad buttons that jump, reload and zoom (a pad bit below 8, the
 // stick clicks LS 6 and RS 7, else 8 plus the analog index: A 8, B 9, X 10, Y 11), and whether the sticks are swapped
 // (the southpaw schemes: move on the right stick)

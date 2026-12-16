@@ -107,6 +107,12 @@ bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat i
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
 bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
+int (*g_wheel_count)(int, int&) = nullptr;     // a match's wheel: its items and the chosen one
+void (*g_wheel_select)(int, int) = nullptr;
+// the wheel (0 items, 1 modes, 2 weapons) whose column of buttons is up, -1 none; and when each button last made a short press
+int g_column = -1;
+uint64_t g_pulse_ms[3] = {};
+constexpr uint64_t kWheelMs = 250;  // a hold this long on X, LT or Y puts its column up; a shorter touch presses the button for a tap
 bool (*g_scope_query)() = nullptr;         // a match's camera is zoomed in (a scope): the camera thumb drags
 void (*g_controls_query)(MatchControls&) = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
@@ -164,6 +170,14 @@ MatchControls Controls() {
 }
 
 bool InMatch() { return g_match_query && g_match_query(); }
+
+// a match's X, LT and Y squares are wheel buttons: held, they put a column up instead of pressing the button (the game's own
+// wheel, which a held button opens, is left shut); a short touch is a tap on it
+int WheelKind(int control) {
+    if (!InMatch()) return -1;
+    return control == kX ? 0 : control == kLt ? 1 : control == kY ? 2 : -1;
+}
+constexpr int kWheelControl[3] = {kX, kLt, kY};
 
 // the camera thumb is a right stick, centred where it landed: a match's always (but for a scope, where it drags the camera, the game's
 // zoomed aim turning slowly by a stick), single player's by its setting
@@ -350,6 +364,25 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
     return buttons;
 }
 
+// the column of buttons a wheel button puts up: n squares of the button's size above it, the first just over it, in the wheel's
+// order, in more columns side by side (to the left) where they do not fit the screen's height. out: each one's centre; half: the
+// side's half. False when there is no such button on the screen
+bool ColumnCells(int kind, int n, float w, float h, std::vector<ImVec2>& out, float& half) {
+    out.clear();
+    if (kind < 0 || kind > 2 || n <= 0) return false;
+    const float u = Unit(w, h);
+    for (const Button& b : Layout(w, h)) {
+        if (b.control != kWheelControl[kind] || b.hw <= 0) continue;
+        half = b.r;
+        const float pitch = 2 * b.r + 0.3f * u;
+        const int fit = std::max(1, int((b.y - b.r - 0.3f * u - 0.3f * u) / pitch));
+        for (int i = 0; i < n; i++)
+            out.push_back(ImVec2(b.x - float(i / fit) * pitch, b.y - float(i % fit + 1) * pitch));
+        return true;
+    }
+    return false;
+}
+
 // the stick that appears under a thumb landing at x, y: the left one in the lower left, the right one elsewhere
 int StickAt(float x, float y, float w, float h) { return x < w * 0.4f && y > h * 0.5f ? kLeftStick : kRightStick; }
 
@@ -504,6 +537,8 @@ void SetNoCombatQuery(bool (*query)()) { g_nocombat_query = query; }
 void SetSwimQuery(int (*query)()) { g_swim_query = query; }
 void SetAirQuery(bool (*query)()) { g_air_query = query; }
 void SetScopeQuery(bool (*query)()) { g_scope_query = query; }
+void SetWheelQuery(int (*count)(int, int&)) { g_wheel_count = count; }
+void SetWheelSelect(void (*select)(int, int)) { g_wheel_select = select; }
 void SetMatchControlsQuery(void (*query)(MatchControls&)) { g_controls_query = query; }
 
 bool Active(int port) {
@@ -577,6 +612,22 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     if (!MenuScreen())  // a swipe cut short by the screen changing
         for (Finger& f : g_fingers)
             if (f.control == kSwipe) f.control = -1;
+    if (e.type == SDL_EVENT_FINGER_DOWN && g_column >= 0) {
+        // a wheel's column is up: a touch on one of its buttons chooses it, a touch anywhere else puts the column away; either way the
+        // touch is that and nothing more
+        int selected = -1;
+        const int n = g_wheel_count ? g_wheel_count(g_column, selected) : 0;
+        std::vector<ImVec2> cells;
+        float half = 0;
+        if (ColumnCells(g_column, n, g_w, g_h, cells, half))
+            for (int i = 0; i < n; i++)
+                if (std::fabs(x - cells[size_t(i)].x) <= half * 1.15f && std::fabs(y - cells[size_t(i)].y) <= half * 1.15f && g_wheel_select) {
+                    g_wheel_select(g_column, i);
+                    break;
+                }
+        g_column = -1;
+        return false;
+    }
     if (e.type == SDL_EVENT_FINGER_DOWN) {
         Finger* f = std::find_if(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == -1; });
         if (f == std::end(g_fingers)) return false;
@@ -712,6 +763,10 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     // (not after half a second of steady fire: that was a burst, and the next touch is a new one)
     if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && f->fire && SDL_GetTicks() - f->down_ms < kBurstMs)
         g_tap_up_ms = SDL_GetTicks();
+    // a wheel button touched briefly is a tap on its button (the game cycles on a short press): it is pressed for a tap's moment
+    if (e.type == SDL_EVENT_FINGER_UP)
+        if (const int wk = WheelKind(f->control); wk >= 0 && g_column < 0 && SDL_GetTicks() - f->down_ms < kWheelMs)
+            g_pulse_ms[wk] = SDL_GetTicks();
     const bool was_pair = f->control == kSwipe && g_pinch_d0 > 0;
     if (e.type != SDL_EVENT_FINGER_MOTION) f->control = -1;
     // a finger left alone after a pinch starts its drag from where it is
@@ -743,6 +798,7 @@ void Merge(int port, input::Pad& pad) {
         }
     }
     if (!g_shown && !Shown()) return;
+    if (g_column >= 0 && (!InMatch() || MenuScreen() || Cutscene())) g_column = -1;
     DropZoom();
     pad.connected = true;
     if (g_zoom) pad.analog[kLt - kA] = 0xFF;
@@ -766,8 +822,18 @@ void Merge(int port, input::Pad& pad) {
     if (!analog_look)
         for (Finger& f : g_fingers)
             if (f.control == kRightStick) f.x0 = f.x, f.y0 = f.y;
+    for (int k = 0; k < 3; k++)
+        if (g_pulse_ms[k] && SDL_GetTicks() - g_pulse_ms[k] < kClickMs && InMatch()) pad.analog[kWheelControl[k] - kA] = 0xFF;
     for (const Finger& f : g_fingers) {
         if (f.control == -1) continue;
+        if (const int wk = WheelKind(f.control); wk >= 0) {
+            // held: never the button (the game's wheel would open); past a moment, the column of its items
+            if (g_column < 0 && SDL_GetTicks() - f.down_ms >= kWheelMs) {
+                int selected = -1;
+                if (g_wheel_count && g_wheel_count(wk, selected) >= 2) g_column = wk;
+            }
+            continue;
+        }
         if (Ducking(f)) pad.analog[kRt - kA] = 0xFF;
         if (f.control == kCrouch) continue;
         if (f.control == kStart) {
@@ -978,7 +1044,8 @@ void Draw() {
         }
         ImVec2 c(b.x, b.y);
         const bool picture = b.hw > 0 && b.shape == 0 && (b.control == kX || b.control == kLt || b.control == kY);  // the game's picture shows through: filled only while pressed
-        const ImU32 fill = picture && !held(b.control) ? IM_COL32(0, 0, 0, 0) : held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
+        const bool pressed = held(b.control) || (picture && g_column >= 0 && WheelKind(b.control) == g_column);
+        const ImU32 fill = picture && !pressed ? IM_COL32(0, 0, 0, 0) : pressed || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             const float round = b.rho > 0 ? b.rho : b.r;  // a rounded square's corners, a pill's ends
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, round);
@@ -1013,6 +1080,30 @@ void Draw() {
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
     }
     gpu::g_hud_slots.store(slots_on);
+    // a wheel's column of buttons: the game draws the wheel it is asked for, and its items' pictures go into the buttons
+    {
+        int selected = -1, n = 0;
+        std::vector<ImVec2> cells;
+        float half = 0;
+        if (g_column >= 0 && g_wheel_count) n = std::min(g_wheel_count(g_column, selected), gpu::kHudColumnMax);
+        if (n >= 2 && ColumnCells(g_column, n, size.x, size.y, cells, half)) {
+            const float aspect = app::FrameAspect(), fw = std::min(size.x, size.y * aspect), fh = fw / aspect;
+            const float ox = (size.x - fw) / 2, oy = (size.y - fh) / 2, inset = 0.2f * half;
+            for (int i = 0; i < n; i++) {
+                const ImVec2 c = cells[size_t(i)];
+                dl->AddRect(ImVec2(c.x - half, c.y - half), ImVec2(c.x + half, c.y + half), kLine, 0.3f * half, 0, i == selected ? 5.0f : 2.0f);
+                gpu::g_hud_column.dest[i][0].store((c.x - half + inset - ox) / fw);
+                gpu::g_hud_column.dest[i][1].store((c.y - half + inset - oy) / fh);
+                gpu::g_hud_column.dest[i][2].store((c.x + half - inset - ox) / fw);
+                gpu::g_hud_column.dest[i][3].store((c.y + half - inset - oy) / fh);
+            }
+            gpu::g_hud_column.count.store(n);
+            gpu::g_hud_column.kind.store(g_column);
+        } else {
+            gpu::g_hud_column.kind.store(-1);
+            if (g_column >= 0 && n < 2) g_column = -1;
+        }
+    }
     // the sticks under their thumbs, and where the left one is when no thumb holds it
     // the left stick is drawn from an eased state, not from where the thumb is: its centre, ring, knob and brightness
     // glide to their targets (the thumb landing off the rest spot, the Duck button merging into it, a lift back to rest),
@@ -1096,6 +1187,8 @@ void SetNoCombatQuery(bool (*)()) {}
 void SetSwimQuery(int (*)()) {}
 void SetAirQuery(bool (*)()) {}
 void SetScopeQuery(bool (*)()) {}
+void SetWheelQuery(int (*)(int, int&)) {}
+void SetWheelSelect(void (*)(int, int)) {}
 void SetMatchControlsQuery(void (*)(MatchControls&)) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}

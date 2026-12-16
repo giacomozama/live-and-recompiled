@@ -1,6 +1,7 @@
 // g_hud_split for the renderers, see hud_split.h
 #include "gpu/hud_split.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "app/app.h"
@@ -75,6 +76,41 @@ bool HudSplit::Place(const State& s, const Assembled& a, uint32_t start, uint32_
     if (mode == kHudNone || !tag.hud[0]) return false;
     if (target_gw != guest_w || target_gh != guest_h) return false;
     const float gw = float(guest_w), gh = float(guest_h);
+    if (mode == kHudColumn) {
+        // a wheel's pictures: item k of n sits at the angle 90 + span / 2 - k span / (n - 1) degrees on an arc of radius 130
+        // about the middle of the 640 by 480 frame (the game's own layout, 0x1CA190), span 180 for two, 240 for more
+        const int n = std::min(g_hud_column.count.load(std::memory_order_relaxed), kHudColumnMax);
+        HudBox b;
+        if (n > 0 && g_hud_column.kind.load(std::memory_order_relaxed) >= 0 &&
+            HudMeasure(s, a, start, count, indices, pos_w, gw, b) && b.x1 - b.x0 >= 50 && b.x1 - b.x0 <= 80) {
+            const float cx = b.Mid(), cy = (b.y0 + b.y1) * 0.5f;
+            int best = -1;
+            float best_d = 40, px = 0, py = 0;
+            for (int k = 0; k < n; k++) {
+                const float span = n == 2 ? 180.0f : 240.0f;
+                const float degrees = n == 1 ? 90.0f : 90.0f + span / 2 - float(k) * span / float(n - 1);
+                const float r = degrees * 3.14159265f / 180.0f;
+                const float x = 320.0f + 130.0f * std::cos(r), y = 240.0f - 130.0f * std::sin(r);
+                const float d = std::hypot(cx - x - 0.75f, cy - y - 0.75f);  // (the picture and its shadow, a pixel and a half apart)
+                if (d < best_d) best = k, best_d = d, px = x, py = y;
+            }
+            float d[4];
+            if (best >= 0)
+                for (int k = 0; k < 4; k++) d[k] = g_hud_column.dest[best][k].load(std::memory_order_relaxed);
+            if (best >= 0 && d[2] > d[0] && d[3] > d[1]) {
+                scale = (d[2] - d[0]) * gw / 64.0f;
+                shift = d[0] * gw - (px - 32.0f) * scale;
+                scale_y = (d[3] - d[1]) * gh / 64.0f;
+                shift_y = d[1] * gh - (py - 32.0f) * scale_y;
+                box = b;
+                took = 'T';
+                return true;
+            }
+        }
+        hide = true;
+        took = 'X';
+        return true;
+    }
     if (mode == kHudSlot) {
         // a draw in a slot's box goes into the slot's place (the box mapped onto it, the frame's place by the viewport and
         // scissor, in both directions); one in the hidden box is left out; the rest of the element is as kHudEdge has it
