@@ -59,6 +59,13 @@ void Draw();
 // has lifted or moved past a small slop); the menu's page follows it (TouchScroll)
 void SetFingerScroll(bool on);
 bool FingerScrolling();
+// two fingers are down on a menu: they scroll the list under them (a nested list, not the page), and press nothing
+void SetTwoFingers(bool on);
+bool TwoFingers();
+// a scrollbar the menu drew this frame (screen pixels): a finger that lands in it presses at once and drags the bar, as
+// the page scroll would otherwise take its vertical drag
+void SetGrabRect(float x0, float y0, float x1, float y1);
+bool InGrabRect(float x, float y);
 // any thread: the controller's report into the first player's, when it is shown
 void Merge(int port, input::Pad& pad);
 

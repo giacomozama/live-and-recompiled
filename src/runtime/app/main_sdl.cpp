@@ -33,6 +33,7 @@
 #include <dlfcn.h>
 #endif
 
+#include <set>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -333,8 +334,38 @@ void FeedUi(const SDL_Event& e) {
         ImGui_ImplSDL3_ProcessEvent(&down);
         held = false;
     };
+    // fingers on the screen: a second one makes the touch a two-finger scroll, which presses nothing
+    static std::set<SDL_FingerID> fingers;
+    static bool two = false, grabbed = false;
+    if (e.type == SDL_EVENT_FINGER_DOWN) fingers.insert(e.tfinger.fingerID);
+    if (e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) fingers.erase(e.tfinger.fingerID);
+    if (fingers.size() >= 2 && !two && !grabbed) {
+        two = true;
+        held = scrolling = false;  // the press held back is dropped, a page scroll in progress stops
+        touch::SetFingerScroll(false);
+        touch::SetTwoFingers(true);
+    } else if (fingers.empty() && two) {
+        two = false;
+        touch::SetTwoFingers(false);
+    }
+    if (two && (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_MOUSE_MOTION) &&
+        (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.which : e.button.which) == SDL_TOUCH_MOUSEID) {
+        // the motion still moves the pointer (the list reads its delta), a press or lift is not passed on
+        if (e.type == SDL_EVENT_MOUSE_MOTION) ImGui_ImplSDL3_ProcessEvent(&e);
+        return;
+    }
     const bool finger_button = (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
                                e.button.which == SDL_TOUCH_MOUSEID && e.button.button == SDL_BUTTON_LEFT;
+    if (finger_button && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && touch::InGrabRect(e.button.x, e.button.y)) {
+        grabbed = true;  // a scrollbar: the press goes through now
+        ImGui_ImplSDL3_ProcessEvent(&e);
+        return;
+    }
+    if (finger_button && e.type == SDL_EVENT_MOUSE_BUTTON_UP && grabbed) {
+        grabbed = false;
+        ImGui_ImplSDL3_ProcessEvent(&e);
+        return;
+    }
     if (finger_button && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         down = e;
         held = true;

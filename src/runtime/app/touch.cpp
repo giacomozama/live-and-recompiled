@@ -9,6 +9,7 @@
 #include "app/touch.h"
 
 #include <atomic>
+#include <chrono>
 
 #ifdef __ANDROID__
 
@@ -854,4 +855,19 @@ namespace touch {
 static std::atomic<bool> g_finger_scroll{false};
 void SetFingerScroll(bool on) { g_finger_scroll = on; }
 bool FingerScrolling() { return g_finger_scroll; }
+static std::atomic<bool> g_two_fingers{false};
+void SetTwoFingers(bool on) { g_two_fingers = on; }
+bool TwoFingers() { return g_two_fingers; }
+static std::atomic<float> g_grab[4];
+static std::atomic<uint64_t> g_grab_ms{0};
+static uint64_t NowMs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void SetGrabRect(float x0, float y0, float x1, float y1) {
+    g_grab[0] = x0, g_grab[1] = y0, g_grab[2] = x1, g_grab[3] = y1;
+    g_grab_ms = NowMs();
+}
+bool InGrabRect(float x, float y) {
+    return NowMs() - g_grab_ms.load() < 250 && x >= g_grab[0] && x <= g_grab[2] && y >= g_grab[1] && y <= g_grab[3];
+}
 }  // namespace touch

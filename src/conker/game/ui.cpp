@@ -120,6 +120,22 @@ float g_tab_gap = 0.0f;  // the space over and under the tab row, each half of i
 bool g_touch_scrolling = false;  // a finger's drag is scrolling the page (TouchScroll), so a header it began on stays as it was
 // a finger's drag scrolls the page under it, as on a phone: a mostly vertical drag past a small slop takes over from
 // the widget it began on (a slider still gets the sideways ones), then the page coasts on after the lift
+// two fingers scroll the list the pointer is over (a nested one: the page itself takes one finger), then it coasts
+static void TouchListScroll() {
+    static float vel = 0.0f;
+    ImGuiIO& io = ImGui::GetIO();
+    if (!ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) return;
+    if (touch::TwoFingers()) {
+        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+        vel = io.MouseDelta.y / std::max(io.DeltaTime, 1e-3f);
+    } else if (std::fabs(vel) > 20.0f) {
+        ImGui::SetScrollY(ImGui::GetScrollY() - vel * io.DeltaTime);
+        vel *= std::exp(-io.DeltaTime * 4.0f);
+        if (ImGui::GetScrollY() <= 0.0f || ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) vel = 0.0f;
+    } else {
+        vel = 0.0f;
+    }
+}
 static void TouchScroll() {
     static bool armed = false, was = false;
     static float vel = 0.0f;
@@ -1620,7 +1636,26 @@ void DrawWarp() {
             for (char& c : b) c = char(std::tolower(uint8_t(c)));
             return a.find(b) != std::string::npos;
         };
+#ifdef __ANDROID__
+        // fat rows and a fat scrollbar a finger can hit
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, ImGui::GetFontSize() * 0.7f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, ImGui::GetFontSize() * 1.4f);
+        const bool list_open = ImGui::BeginListBox("##checkpoints", ImVec2(-FLT_MIN, ImGui::GetFrameHeightWithSpacing() * 7));
+        if (list_open) {
+            const ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+            const float bar = ImGui::GetStyle().ScrollbarSize;
+            if (ImGui::GetScrollMaxY() > 0.0f) touch::SetGrabRect(at.x + size.x - bar * 1.6f, at.y, at.x + size.x + bar * 0.5f, at.y + size.y);
+        }
+        ImGui::PopStyleVar();  // the scrollbar's size; the row spacing stays for the rows
+        if (!list_open) ImGui::PopStyleVar();
+        if (list_open) {
+#else
         if (ImGui::BeginListBox("##checkpoints", ImVec2(-FLT_MIN, ImGui::GetTextLineHeightWithSpacing() * 10))) {
+#endif
+#ifdef __ANDROID__
+            TouchListScroll();
+#endif
+            int shown = 0;
             for (int i = 0; i < int(list.size()); i++) {
                 const warp::Checkpoint& c = list[size_t(i)];
                 const char* ln = warp::LevelName(c.level);
@@ -1628,21 +1663,48 @@ void DrawWarp() {
                 char row[192];
                 std::snprintf(row, sizeof row, "%3d  %-20s spawn %-3d %s", i, ln, c.spawn, c.name.c_str());
                 if (filter[0] && !matches(row)) continue;
+                if (shown++ % 2) {  // every other row a shade lighter
+                    const ImVec2 at = ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        ImVec2(ImGui::GetWindowPos().x, at.y - ImGui::GetStyle().ItemSpacing.y * 0.5f),
+                        ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowWidth(), at.y + ImGui::GetTextLineHeight() + ImGui::GetStyle().ItemSpacing.y * 0.5f),
+                        IM_COL32(255, 255, 255, 12));
+                }
                 if (ImGui::Selectable(row, checkpoint == i, ImGuiSelectableFlags_AllowDoubleClick)) {
                     checkpoint = i;
                     // a second A on the same row soon after the first is a double click
                     static int tapped = -1;
                     static double tapped_at = 0.0;
+                    static ImVec2 tapped_pos;
                     bool again = ImGui::IsMouseDoubleClicked(0);
-                    if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false)) {
-                        const double now = ImGui::GetTime();
-                        again = again || (tapped == i && now - tapped_at < 0.5);
-                        tapped = i, tapped_at = now;
+                    bool tap = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false);
+                    double window = 0.5;
+                    bool close = tapped == i;
+                    int go = i;
+#ifdef __ANDROID__
+                    // a finger's two taps are rarely quick or still: nearby, within a second, whichever row it lands on
+                    // (a Selectable that allows double clicks fires when the press is let go, a frame after IsMouseClicked)
+                    if (ImGui::IsMouseReleased(0)) {
+                        tap = true, window = 1.0;
+                        const ImVec2 m = ImGui::GetIO().MousePos;
+                        close = std::hypot(m.x - tapped_pos.x, m.y - tapped_pos.y) < ImGui::GetFontSize() * 3.0f;
+                        tapped_pos = m;
                     }
-                    if (again && warp::GoCheckpoint(i)) Close();
+#endif
+                    if (tap) {
+                        const double now = ImGui::GetTime();
+                        again = again || (close && now - tapped_at < window);
+                        if (again && tapped >= 0) go = tapped;  // the row the first tap chose
+                        else tapped = i;
+                        tapped_at = now;
+                    }
+                    if (again && warp::GoCheckpoint(go)) Close();
                 }
             }
             ImGui::EndListBox();
+#ifdef __ANDROID__
+            ImGui::PopStyleVar();  // the row spacing
+#endif
         }
         ImGui::BeginDisabled(checkpoint < 0);
         if (ImGui::Button(T("start_at_checkpoint")) && warp::GoCheckpoint(checkpoint)) Close();
