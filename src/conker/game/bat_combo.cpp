@@ -283,8 +283,8 @@ bool bat_combo::Ranged() { return Now() - g_combat_at.load() < 0.3 && !IsMelee(g
 // state's code at +0x30, 0x301410).
 bool bat_combo::Aiming() { return Aiming(false); }
 
-// context_only: the context-sensitive modes B leaves (the icon's), not the ones a tap fires: the walking bazooka (0x16)
-// is left out, and the hypnotist's watch (0x10, the DinoArena pad: dispatcher case 0x10, clips conkhypno/hypnoputback) is in
+// context_only: the pad modes B leaves (the icon's), not the ones a tap fires: the walking bazooka (0x16) is left out,
+// and any state the pad started is in
 bool bat_combo::Aiming(bool context_only) {
     constexpr uint32_t kPlayers = 0x84A5F8;
     if (G<uint8_t>(kMatchFlag)) return false;
@@ -293,11 +293,10 @@ bool bat_combo::Aiming(bool context_only) {
     const uint32_t w = kernel::R32(player + kWeapon);
     if (!w || !mem::IsCommitted(w + kMode + 3)) return false;
     const uint32_t mode = kernel::R32(w + kMode);
-    const bool aiming = mode == 2 || mode == 0x13 || mode == 0xA || mode == 0xC || (context_only ? mode == 0x10 : mode == 0x16);
-    if (static const bool trace = std::getenv("XBE_AIM_TRACE") != nullptr; trace) {
-        static uint32_t last = ~0u;
-        if (last != mode) last = mode, LOGR("aim: mode %#x -> %d", mode, int(aiming));
-    }
+    // a pad's state: the pad sets its mode in W+0x97 (0x2F48A0 hands it to W+0xA0 on B), so the control mode equals it while
+    // the state runs (the hypnotist's watch at DinoArena's centre: 0xF, measured, clips 0xB4 and 0xB6)
+    const bool pad = mode != 0 && mode == (G<uint8_t>(w + 0x97) & 0x7F);
+    const bool aiming = mode == 2 || mode == 0x13 || mode == 0xA || mode == 0xC || (context_only ? pad : mode == 0x16);
     return aiming;
 }
 
