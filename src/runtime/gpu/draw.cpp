@@ -295,6 +295,7 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
     for (uint64_t m = mask; m; m &= m - 1) {
         const ProgramShading& e = g_program_shading[size_t(std::countr_zero(m))];
         if (!e.on || !*e.on) continue;
+        if (e.water_only && !s.water) continue;
         return uint32_t(std::countr_zero(m)) + 1;
     }
     return 0;
@@ -352,6 +353,7 @@ void WatchDraw(const State& s, uint32_t start, uint32_t count, const uint8_t* in
     for (uint64_t bits = it->second.watch; bits; bits &= bits - 1) {
         const ProgramWatch& w = g_program_watch[size_t(std::countr_zero(bits))];
         if (w.on && !*w.on) continue;
+        if (w.water_only && !s.water) continue;
         WatchedDraw d;
         d.vertices = std::min(count, w.vertices);
         for (int r = 0; r < 16; r++) {

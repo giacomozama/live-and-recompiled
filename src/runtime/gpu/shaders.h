@@ -108,6 +108,8 @@ struct ShadingField {
 struct ProgramShading {
     const char* match = "";
     const bool* on = nullptr;
+    // only draws of the title's water objects (State::water), however alike others' programs are
+    bool water_only = false;
     const char* vs = "";
     const char* ps = "";
     int top = -1;
@@ -222,6 +224,7 @@ struct ProgramWatch {
     uint32_t vertices = 16;  // at most
     const char* also = "";
     const bool* on = nullptr;  // when set, the watch looks (seen and frame) only while it holds (render thread)
+    bool water_only = false;   // seen only for draws of the title's water objects (State::water)
 };
 inline std::vector<ProgramWatch> g_program_watch;  // filled before the title boots, unchanged after
 

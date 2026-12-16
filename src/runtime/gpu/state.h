@@ -234,6 +234,9 @@ struct State {
     // A title that inlines it writes NV097_SET_COMBINER_FACTOR0 raw; while chip_tfactor is set that register is the
     // texture factor, over D3DRS_TEXTUREFACTOR (whichever was written last).
     uint32_t chip_tfactor = 0;
+    // The title is drawing one of its water objects (d3d::WaterObject): the draw is a body of water by the title's own
+    // definition, the objects its swim code takes the surface of
+    bool water = false;
 };
 
 // the fixed function's D3DTA_TFACTOR: stage 0's combiner factor 0 when the title wrote it raw last

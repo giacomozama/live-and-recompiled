@@ -77,6 +77,23 @@ CONKER_TAGGED(003F15C0)  // ndPatchPushBuffer
 X86_EXTERN_FUNC(__imp__sub_003F2F90);
 X86_FUNC(sub_003F2F90) { TaggedWorld(ctx, base, __imp__sub_003F2F90); }  // ndBGPushBuffer: a level's
 
+// Water. The title's own idea of it is an object (a 0x150-byte record of the level's array at [0x8471B8], built by
+// 0x6B6C0 from the level's table) whose flag byte at +0x9F has bits 0x20 or 0x40: the swim code (0x65CB0, which sets the
+// surface the player's swim states read at player + 0x228) takes the water's surface from exactly these objects, and
+// the render loop (0x69718) draws those with 0x40 alone in a pass of their own. Lava, goo pots that are not water and
+// the rest of the level lack the bits. 0x69850 (cdecl, the object first) draws one object's model, so the draws it
+// pushes are the object's: while it is a water object they are gpu::State::water, which the water shading goes by
+// (ProgramShading::water_only) in place of what a draw's vertex program looks like.
+X86_EXTERN_FUNC(__imp__sub_00069850);
+X86_FUNC(sub_00069850) {
+    const uint32_t object = kernel::R32(ctx.esp + 4);
+    const uint8_t flags = kernel::G<uint8_t>(object + 0x9F);
+    const bool water = (flags & 0x60) != 0;
+    const bool before = d3d::WaterObject(water);
+    __imp__sub_00069850(ctx, base);
+    d3d::WaterObject(before);
+}
+
 // 0x313C20 (eax the player; the object's shadow state, its place, the object, ... on the stack): draws an object's
 // shadow from the light (program 5BA33134, the frame's first draws), one draw a call. Its callers hand it a state of
 // the object's own (object + 0x110 from 0x69141, character + 0x5A0 from 0x81067). Untagged, the characters' were found

@@ -99,6 +99,11 @@ void SetDrawWatch(DrawWatch watch);
 // title draws see-through, wanted opaque). The commands pushed before are read first. Game thread
 void OpaqueDraws(bool on);
 
+// The draws the title pushes next, until a false, are those of one of its water objects (gpu::State::water): the
+// objects its swim code takes the surface of, which a game's water shading (ProgramShading::water_only) is for. Returns
+// what it was, to be passed back at the end. The commands pushed before are read first. Game thread
+bool WaterObject(bool on);
+
 // The draws the title pushes next, until a false, are left out: read off its commands (their state and textures
 // taken as ever) but not drawn (a game's HUD hidden by a key). The commands pushed before are read first. Game thread
 void HideDraws(bool on);

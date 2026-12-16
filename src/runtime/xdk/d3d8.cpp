@@ -1094,6 +1094,12 @@ void d3d::OpaqueDraws(bool on) {
     g_opaque = on;
 }
 
+bool d3d::WaterObject(bool on) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    return std::exchange(g_state.water, on);
+}
+
 void d3d::HideDraws(bool on) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
@@ -3151,8 +3157,8 @@ void Idle() {
 }
 
 // save states: the bound state field by field (the shaders by number); a field added to gpu::State is to be added
-// here too, which this size check is there to say
-static_assert(sizeof(gpu::State) == 46904, "gpu::State changed: save its new fields in d3d::Save and Load");
+// here too, which this size check is there to say. (water is a draw's scope, off at the swap a state is saved at)
+static_assert(sizeof(gpu::State) == 46912, "gpu::State changed: save its new fields in d3d::Save and Load");
 
 namespace {
 void SaveState(serial::Writer& w, const gpu::State& s) {

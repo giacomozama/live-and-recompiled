@@ -685,6 +685,7 @@ void water::Init() {
                                   "\n#define SWIRL_KEEP " + std::to_string(kSwirlKeep) + "\n" + kField + kPsTail;
     gpu::g_program_shading.push_back({.match = kSludgeMatch,  // before the river's, which it matches too
                                       .on = &g_dynamic,
+                                      .water_only = true,
                                       .vs = sludge_vs.c_str(),
                                       .ps = ps.c_str(),
                                       .fill = Fill,
@@ -692,6 +693,7 @@ void water::Init() {
                                       .field = Field});
     gpu::g_program_shading.push_back({.match = kMatch,
                                       .on = &g_dynamic,
+                                      .water_only = true,
                                       .vs = vs.c_str(),
                                       .ps = ps.c_str(),
                                       .fill = Fill,
@@ -704,6 +706,7 @@ void water::Init() {
                                               std::to_string(kPoolRipple) + "\n" + kField;
     gpu::g_program_shading.push_back({.match = kPoolMatch,
                                       .on = &g_dynamic,
+                                      .water_only = true,
                                       .vs = kPoolVs,
                                       .fill = Fill,
                                       .tess = kPoolDs,
@@ -715,7 +718,12 @@ void water::Init() {
                                       .post = kPoolPost,
                                       .coords = kPoolCoords});
     gpu::g_program_watch.push_back({.match = kRingMatch, .seen = Seen, .frame = Frame, .on = &g_dynamic});
-    gpu::g_program_watch.push_back({.match = kMatch, .seen = SeenWater, .spread = true, .vertices = kSurfaceSamples, .on = &g_dynamic});
+    gpu::g_program_watch.push_back({.match = kMatch,
+                                    .seen = SeenWater,
+                                    .spread = true,
+                                    .vertices = kSurfaceSamples,
+                                    .on = &g_dynamic,
+                                    .water_only = true});
     gpu::g_program_watch.push_back({.match = kSkinMatch, .seen = SeenSkin, .regs = 0xF, .spread = true, .on = &g_dynamic});
     gpu::g_program_watch.push_back({.match = kPoolMatch,
                                     .seen = SeenPool,
@@ -723,5 +731,6 @@ void water::Init() {
                                     .spread = true,
                                     .vertices = kSurfaceSamples,
                                     .also = kPoolScale,
-                                    .on = &g_dynamic});
+                                    .on = &g_dynamic,
+                                    .water_only = true});
 }
