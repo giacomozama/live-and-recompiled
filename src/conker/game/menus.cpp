@@ -1595,6 +1595,13 @@ X86_FUNC(sub_002CAE00) {
 // X is Reload: drawn while the equipped weapon has a magazine
 [[maybe_unused]] const bool g_touch_gun_query = (touch::SetGunQuery([] { return bat_combo::Reloadable(); }), true);
 [[maybe_unused]] const bool g_touch_tank_query = (touch::SetTankQuery([] { return mouse::InTank(0); }), true);
+// the alien fight: the level of the checkpoint "Fight The Alien" (182)
+[[maybe_unused]] const bool g_touch_alien_query = (touch::SetAlienQuery([] {
+    constexpr int kFightTheAlien = 182;
+    const std::vector<warp::Checkpoint>& list = warp::Checkpoints();
+    return kFightTheAlien < int(list.size()) && warp::CurrentLevel() == list[kFightTheAlien].level && !warp::Frontend() &&
+           !warp::Multiplayer();
+}), true);
 [[maybe_unused]] const bool g_touch_ranged_query = (touch::SetRangedQuery([] { return bat_combo::Ranged(); }), true);
 
 // the pub with no picture zoomed into and no list up: its row of pictures, where Back asks to quit

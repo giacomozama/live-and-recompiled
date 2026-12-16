@@ -38,6 +38,8 @@ void SetRangedQuery(bool (*query)());
 void SetPadQuery(bool (*query)());
 // the game's: true while the first player drives a tank, where Combat is the aim button (RS click, a crosshair) and a pinch does nothing. Any thread
 void SetTankQuery(bool (*query)());
+// the game's: true during the fight with the alien, where Combat is a shield that presses LT (the parry) and a pinch does nothing. Any thread
+void SetAlienQuery(bool (*query)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
