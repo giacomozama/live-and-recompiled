@@ -49,6 +49,9 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 extern char** environ;
 #endif
 
@@ -65,6 +68,8 @@ namespace {
 
 #ifdef _WIN32
 constexpr const char* kHost = "windows";
+#elif defined(__APPLE__)
+constexpr const char* kHost = "macos";
 #else
 constexpr const char* kHost = "linux";
 #endif
@@ -129,6 +134,14 @@ fs::path ExePath() {
     std::wstring p(32768, L'\0');
     p.resize(GetModuleFileNameW(nullptr, p.data(), DWORD(p.size())));
     return fs::path(p);
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string p(size, '\0');
+    if (_NSGetExecutablePath(p.data(), &size) != 0) return {};
+    std::error_code ec;
+    fs::path real = fs::canonical(fs::path(p.c_str()), ec);
+    return ec ? fs::path(p.c_str()) : real;
 #else
     return fs::read_symlink("/proc/self/exe");
 #endif
@@ -156,7 +169,19 @@ std::string g_kit_stamp;  // the zip's checksum and size: what .payload holds in
 
 // reads the kit out of the builder's executable; false only when there is one and it is damaged
 bool LoadPayload(std::string& error) {
-    std::ifstream in(ExePath(), std::ios::binary);
+    fs::path from = ExePath();
+#ifdef __APPLE__
+    // a signed executable is left as it was linked: the kit is a file of its own, kit.payload (the zip and its footer,
+    // as the other systems append), in the executable's folder or in the app bundle's Resources
+    for (const fs::path& dir : {ExeDir(), ExeDir() / ".." / "Resources"}) {
+        std::error_code ec;
+        if (fs::is_regular_file(dir / "kit.payload", ec)) {
+            from = dir / "kit.payload";
+            break;
+        }
+    }
+#endif
+    std::ifstream in(from, std::ios::binary);
     in.seekg(0, std::ios::end);
     uint64_t end = uint64_t(std::max<std::streamoff>(in.tellg(), 0));
     char footer[kFooterSize];
@@ -679,7 +704,7 @@ bool Download(const std::string& url, const fs::path& to) {
     return true;
 }
 #else
-// curl, which every Linux desktop and SteamOS have; its progress bar goes to the terminal
+// curl, which every Linux desktop, SteamOS and Mac have; its progress bar goes to the terminal
 bool Download(const std::string& url, const fs::path& to) {
     return Run("Downloading", "/usr/bin/env",
                {"curl", "-fL", "--retry", "3", g_sink ? "-sS" : "-#", "-o", to.string(), url}, {});
@@ -737,7 +762,7 @@ bool Unzip(const fs::path& zip, const fs::path& dest) {
     return ok;
 }
 
-// a .zip (the Windows-hosted builds) with miniz; a .tar.xz (the Linux-hosted ones) with the system tar
+// a .zip (the Windows-hosted builds) with miniz; a .tar.xz (the Linux- and macOS-hosted ones) with the system tar
 bool Unpack(const fs::path& archive, const std::string& url, const fs::path& dest, [[maybe_unused]] const fs::path& log) {
     if (url.size() > 4 && url.compare(url.size() - 4, 4, ".zip") == 0) return Unzip(archive, dest);
 #ifdef _WIN32
@@ -813,6 +838,8 @@ bool WriteLibc(const fs::path& file, const Kit& k) {
 fs::path SettingsDir(const fs::path& fallback) {
 #ifdef _WIN32
     if (const wchar_t* a = _wgetenv(L"APPDATA"); a && *a) return fs::path(a) / "LiveAndRecompiled";
+#elif defined(__APPLE__)
+    if (const char* h = std::getenv("HOME"); h && *h) return fs::path(h) / "Library" / "Application Support" / "LiveAndRecompiled";
 #else
     if (const char* x = std::getenv("XDG_CONFIG_HOME"); x && *x == '/') return fs::path(x) / "LiveAndRecompiled";
     if (const char* h = std::getenv("HOME"); h && *h) return fs::path(h) / ".config" / "LiveAndRecompiled";

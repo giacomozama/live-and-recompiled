@@ -17,7 +17,9 @@
 # Android SDK with platform 36 ($ANDROID_HOME, default ~/Android/Sdk) and a JDK 17 to 21 for Gradle ($JAVA_HOME).
 #
 # Output: out/release/LiveAndRecompiled-android/, out/release/LiveAndRecompiled-<version>-android-builder-windows.zip
-# and, packaged on Linux, out/release/LiveAndRecompiled-<version>-android-builder-linux.tar.gz
+# and, packaged on Linux, out/release/LiveAndRecompiled-<version>-android-builder-linux.tar.gz and, with a macOS SDK
+# ($SDKROOT, as tools/package.cmake has it), out/release/LiveAndRecompiled-<version>-android-builder-macos-arm64.zip: an
+# app bundle with the kit beside its executable
 cmake_minimum_required(VERSION 3.25)
 include(${CMAKE_CURRENT_LIST_DIR}/configure.cmake)
 
@@ -62,6 +64,15 @@ if(NOT CMAKE_HOST_WIN32)
 endif()
 xbe_configure(zig-windows)
 build(zig-windows xbe_recomp apkbuilder)
+# macOS (Apple Silicon): built here too, with a macOS SDK ($SDKROOT: cmake/zig-macos.cmake); without one, no Mac builder
+set(MACOS OFF)
+if(NOT CMAKE_HOST_WIN32 AND (DEFINED ENV{SDKROOT} OR XBE_MACOS_SDK))
+    set(MACOS ON)
+    xbe_configure(zig-macos)
+    build(zig-macos xbe_recomp apkbuilder)
+else()
+    message(STATUS "      no macOS SDK (SDKROOT): the release has no macOS APK builder")
+endif()
 xbe_configure(zig-android)
 build(zig-android Game_android_kit)
 
@@ -106,7 +117,11 @@ endif()
 file(RENAME ${DEST}/kit/bin/apk-builder-windows.exe ${DEST}/apk-builder-windows.exe)
 # no compiler in the release: the builder downloads the Zig of the same release for its host
 set(toml "\n# the compiler (Zig ${ZIG_VERSION}) for the host the builder runs on, downloaded into work/toolchain/android-<host> once\n")
-foreach(host linux windows)
+set(hosts linux windows)
+if(MACOS)
+    list(APPEND hosts macos)
+endif()
+foreach(host ${hosts})
     string(APPEND toml "[toolchain.${host}]\nurl = \"${ZIG_URL}/${ZIG_${host}_ARCHIVE}\"\nsha256 = \"${ZIG_${host}_SHA256}\"\n")
 endforeach()
 file(APPEND ${DEST}/kit/android.toml "${toml}")
@@ -121,13 +136,17 @@ function(embed_kit builder recomp)
         file(COPY ${DEST}/kit/${f} DESTINATION ${stage})
     endforeach()
     set(dirs config xdk include lib sysroot apk)
-    if(builder STREQUAL "apk-builder-linux")
+    if(builder STREQUAL "apk-builder-linux" OR builder MATCHES "\\.app$")
         list(APPEND dirs trebuc)
     endif()
     foreach(d ${dirs})
         file(COPY ${DEST}/kit/${d} DESTINATION ${stage})
     endforeach()
-    file(COPY ${DEST}/kit/bin/${recomp} DESTINATION ${stage}/bin)
+    if(IS_ABSOLUTE ${recomp})
+        file(COPY ${recomp} DESTINATION ${stage}/bin)
+    else()
+        file(COPY ${DEST}/kit/bin/${recomp} DESTINATION ${stage}/bin)
+    endif()
     set(zip ${OUT}/.apk-kit.zip)
     file(REMOVE ${zip})
     execute_process(COMMAND ${CMAKE_COMMAND} -E tar cf ${zip} --format=zip kit.toml android.toml ${dirs} bin
@@ -137,6 +156,14 @@ function(embed_kit builder recomp)
     math(EXPR pad "16 - ${digits}")
     string(REPEAT "0" ${pad} zeros)
     file(WRITE ${OUT}/.apk-kit-footer "XBEAPK01${zeros}${size}")
+    if(builder MATCHES "\\.app$")
+        # a signed Mach-O is left as it is: the kit is a file of its own in the bundle (the builder looks for kit.payload)
+        execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${zip} ${OUT}/.apk-kit-footer
+            OUTPUT_FILE "${DEST}/${builder}/Contents/Resources/kit.payload" COMMAND_ERROR_IS_FATAL ANY)
+        file(REMOVE_RECURSE ${stage})
+        file(REMOVE ${zip} ${OUT}/.apk-kit-footer)
+        return()
+    endif()
     execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${DEST}/${builder} ${zip} ${OUT}/.apk-kit-footer
         OUTPUT_FILE ${DEST}/.${builder} COMMAND_ERROR_IS_FATAL ANY)
     file(RENAME ${DEST}/.${builder} ${DEST}/${builder})
@@ -150,6 +177,32 @@ endfunction()
 embed_kit(apk-builder-windows.exe xbe_recomp.exe)
 if(EXISTS ${DEST}/apk-builder-linux)
     embed_kit(apk-builder-linux xbe_recomp)
+endif()
+if(MACOS)
+    set(APP "Live & Recompiled APK Builder.app")
+    file(REMOVE_RECURSE "${DEST}/${APP}")
+    file(MAKE_DIRECTORY "${DEST}/${APP}/Contents/MacOS" "${DEST}/${APP}/Contents/Resources")
+    file(COPY ${XBE_BUILDS}/zig-macos/apk-builder-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
+        FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+    file(WRITE "${DEST}/${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+    <key>CFBundleName</key><string>Live &amp; Recompiled APK Builder</string>
+    <key>CFBundleDisplayName</key><string>Live &amp; Recompiled APK Builder</string>
+    <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled.apkbuilder</string>
+    <key>CFBundleExecutable</key><string>apk-builder-macos</string>
+    <key>CFBundleIconFile</key><string>Setup</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+")
+    execute_process(COMMAND python3 -I ${XBE_ROOT}/tools/make_icns.py ${XBE_ROOT}/src/runtime/app/icon/icon.ico
+        "${DEST}/${APP}/Contents/Resources/Setup.icns" COMMAND_ERROR_IS_FATAL ANY)
+    embed_kit("${APP}" ${XBE_BUILDS}/zig-macos/xbe_recomp)
 endif()
 file(REMOVE_RECURSE ${DEST}/kit)
 
@@ -215,6 +268,9 @@ function(archive os builder ext flags format)
     message(STATUS "      ${file} (${mb} MB)")
 endfunction()
 archive(windows apk-builder-windows.exe zip cf zip)
+if(MACOS)
+    archive(macos-arm64 "Live & Recompiled APK Builder.app" zip cf zip)
+endif()
 if(EXISTS ${DEST}/apk-builder-linux)
     archive(linux apk-builder-linux tar.gz czf gnutar)
 endif()

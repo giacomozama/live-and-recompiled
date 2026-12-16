@@ -294,6 +294,8 @@ add_executable(apkbuilder ${XBE_ROOT_DIR}/src/apkbuilder/main.cpp ${XBE_ROOT_DIR
     ${uecc_SOURCE_DIR}/uECC.c)
 if(WIN32)
     set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-windows)
+elseif(APPLE)
+    set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-macos)
 else()
     set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-linux)
 endif()
@@ -302,6 +304,10 @@ target_compile_definitions(apkbuilder PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(apkbuilder PRIVATE tomlplusplus::tomlplusplus miniz
     $<$<PLATFORM_ID:Windows>:winhttp> $<$<PLATFORM_ID:Windows>:bcrypt>)
 if(WIN32)
+    target_link_libraries(apkbuilder PRIVATE fltk)
+elseif(APPLE)
+    # FLTK on Cocoa, linked in; the kit is a file beside the executable (kit.payload), as Setup's is
+    target_include_directories(apkbuilder PRIVATE ${fltk_SOURCE_DIR} ${fltk_BINARY_DIR})
     target_link_libraries(apkbuilder PRIVATE fltk)
 else()
     # linked with FLTK for Wayland and X11 both (it picks at run time; Cairo and Pango draw on Wayland), not Setup's
@@ -314,7 +320,7 @@ else()
     target_link_libraries(apkbuilder PRIVATE ${CMAKE_BINARY_DIR}/fltk-apkbuilder/lib/libfltk.a
         ${APKBUILDER_GUI_LINK_LIBRARIES} ${CMAKE_DL_LIBS} m pthread)
 endif()
-if(XBE_ZIG_TARGET AND NOT WIN32)
+if(XBE_ZIG_TARGET AND NOT WIN32 AND NOT APPLE)
     target_compile_options(apkbuilder PRIVATE -idirafter /usr/include)
     target_link_options(apkbuilder PRIVATE -Wl,--allow-shlib-undefined)
 endif()

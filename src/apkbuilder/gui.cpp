@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 namespace apkbuilder {
 
 bool WindowAvailable() {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     return true;
 #else
     const char* x11 = std::getenv("DISPLAY");

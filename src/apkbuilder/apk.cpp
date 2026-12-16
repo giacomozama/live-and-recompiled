@@ -30,6 +30,8 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#elif defined(__APPLE__)
+#include <stdlib.h>
 #else
 #include <sys/random.h>
 #endif
@@ -140,6 +142,9 @@ bool Unhex(const std::string& s, Bytes& out) {
 int Random(uint8_t* dest, unsigned size) {
 #ifdef _WIN32
     return BCryptGenRandom(nullptr, dest, ULONG(size), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#elif defined(__APPLE__)
+    arc4random_buf(dest, size);
+    return 1;
 #else
     while (size) {
         ssize_t n = getrandom(dest, size, 0);
