@@ -101,6 +101,11 @@ protected:
         if (rt) self.CpuWrite(*rt);
         hud = rt && self.hud_.Place(s, a, start, count, indices, self.PosW(s), rt->guest.w, rt->guest.h,
                                     self.guest_frame_.w, self.guest_frame_.h, self.replaying_);
+        // a HUD draw left out (kHudSlot's hidden box)
+        if (hud && self.hud_.hide) {
+            self.hud_.Reset();
+            return false;
+        }
         return true;
     }
     static bool ShellsAbove(const State& s, const ProgramShading& shading) {
@@ -222,6 +227,12 @@ protected:
             const float vx = split.shift * (float(target.w) / float(std::max<uint32_t>(target.guest.w, 1)));
             rect.left = Edge(std::clamp(std::floor(float(rect.left) * split.scale + vx), 0.0f, float(target.w)));
             rect.right = Edge(std::clamp(std::ceil(float(rect.right) * split.scale + vx), 0.0f, float(target.w)));
+        }
+        if (hud && (split.scale_y != 1 || split.shift_y != 0)) {  // a slot's place (kHudSlot) is down the frame too
+            using Edge = decltype(rect.left);
+            const float vy = split.shift_y * (float(target.h) / float(std::max<uint32_t>(target.guest.h, 1)));
+            rect.top = Edge(std::clamp(std::floor(float(rect.top) * split.scale_y + vy), 0.0f, float(target.h)));
+            rect.bottom = Edge(std::clamp(std::ceil(float(rect.bottom) * split.scale_y + vy), 0.0f, float(target.h)));
         }
         rect.right = std::max(rect.right, rect.left);
         rect.bottom = std::max(rect.bottom, rect.top);

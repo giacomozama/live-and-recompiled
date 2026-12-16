@@ -5488,6 +5488,8 @@ public:
         if (hud) {
             vp.x = hud_.shift * hud_sc;
             vp.w = float(target.w) * hud_.scale;
+            vp.y = hud_.shift_y * float(target.h) / float(std::max<uint32_t>(target.guest.h, 1));  // a slot's place (kHudSlot)
+            vp.h = float(target.h) * hud_.scale_y;
         }
         if (jittered) {
             const auto jitter = MfxJitter();

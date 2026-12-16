@@ -717,7 +717,9 @@ bool HudTrace() {
 
 bool g_pause_scoped = false;  // the match's pause menu's scope is open: none opens inside it
 
-bool HudScopes() { return !g_pause_scoped && gpu::g_hud_split.load(std::memory_order_relaxed); }
+bool HudScopes() {
+    return !g_pause_scoped && (gpu::g_hud_split.load(std::memory_order_relaxed) || gpu::g_hud_slots.load(std::memory_order_relaxed));
+}
 
 float HudF(uint32_t va) {
     const uint32_t v = kernel::R32(va);
@@ -915,7 +917,9 @@ void HudCall(X86Context& ctx, uint8_t* base) {
     const bool open = g_hud_object && !g_hud_call && HudScopes();
     if (open) {
         if (HudTrace()) HudNoteF("hud call %06X", site);
-        d3d::HudScope(Element ? Element : site, Mode);
+        // the weapon panel's pictures go into the touch controller's buttons while it shows them (gpu::kHudSlot)
+        const bool slots = Element == kHudWeapon && gpu::g_hud_slots.load(std::memory_order_relaxed);
+        d3d::HudScope(Element ? Element : site, slots ? uint8_t(gpu::kHudSlot) : Mode);
         g_hud_call = site;
     }
     Imp(ctx, base);
@@ -925,6 +929,18 @@ void HudCall(X86Context& ctx, uint8_t* base) {
     }
 }
 }  // namespace
+
+// A match's weapon panel (bottom right: 0x1CC030's neighbours, captured 2026-12-16): the pictures of the ability (Q, X), the weapon
+// mode (Z, LT) and the weapon cycle (Tab, Y), each a shadow and a picture 64x64 as the scene's nodes draw them (the boxes below,
+// on the 640x480 frame); the rest of the corner (panels, key glyphs, the bracket) is left out when they are carried into
+// the touch controller's buttons (gpu::g_hud_slots)
+[[maybe_unused]] const bool g_weapon_slots = [] {
+    const float src[gpu::kHudSlots][4] = {{432, 394, 476, 438}, {505, 410, 538.5f, 443.5f}, {526, 369, 588, 430}};
+    std::memcpy(gpu::g_hud_slot_src, src, sizeof(src));
+    const float hide[4] = {330, 330, 640, 480};
+    std::memcpy(gpu::g_hud_slot_hide, hide, sizeof(hide));
+    return true;
+}();
 
 // the weapon panel's pieces are one element: its button icon (406..414) alone lies in the middle third
 #define CONKER_HUD_CALL(addr, mode, element)                                    \

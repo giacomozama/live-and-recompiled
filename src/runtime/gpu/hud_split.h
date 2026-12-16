@@ -50,6 +50,9 @@ struct HudSplit {
     // the draw's x on the guest frame drawn at x * scale + shift; bars: and black down the sides it no longer covers
     // (kHudInPlaceBars)
     float scale = 1, shift = 0;
+    // a slot's place (kHudSlot) is the same down the frame (the guest's y), and a draw hide is left out
+    float scale_y = 1, shift_y = 0;
+    bool hide = false;
     bool bars = false;
     HudBox box;       // the last placed draw's box, and the place it took (for captures)
     char took = 'S';
@@ -59,6 +62,8 @@ struct HudSplit {
     // each draw starts as the frame has it
     void Reset() {
         scale = 1, shift = 0;
+        scale_y = 1, shift_y = 0;
+        hide = false;
         bars = false;
     }
     // whether the draw is one of the HUD's (in a HUD scope, onto the frame: target_gw by target_gh the guest size of

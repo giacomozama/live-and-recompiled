@@ -324,9 +324,20 @@ inline std::atomic<uint32_t> g_grab_texture{0};
 // unstretched where it is (about the element's box, or each draw's own), or as the frame has them. kHudInPlaceBars is
 // kHudInPlace with black down the sides of a draw that covers the frame (a sniper's scope, no longer to the edges);
 // kHudLeftEdge is kHudEdge kept to the left edge whatever its box (what is drawn over the radar)
+// kHudSlot: kHudEdge, but the draws that lie in one of g_hud_slot_src's boxes are carried into that slot's place (g_hud_slot_dest)
+// and the others in g_hud_slot_hide's box are left out
 enum HudMode : uint8_t {
-    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge
+    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge, kHudSlot
 };
+// HUD parts carried into places of the window (a touch controller's buttons show the game's item pictures): a slot is the box
+// its draws lie in on the guest frame (set once by the game) and where they go, as fractions of the frame (x0 y0 x1 y1, set
+// each frame by whatever draws the places; g_hud_slots says they are there). A draw of a kHudSlot scope in a slot's box, about
+// as big as it, is drawn into the slot's place; one in g_hud_slot_hide's box is left out
+constexpr int kHudSlots = 3;
+inline float g_hud_slot_src[kHudSlots][4] = {};
+inline float g_hud_slot_hide[4] = {};
+inline std::atomic<float> g_hud_slot_dest[kHudSlots][4] = {};
+inline std::atomic<bool> g_hud_slots{false};
 
 uint64_t Hash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
 // for memory compared within a run only (a texture's signature): faster over big blocks, other values than Hash's

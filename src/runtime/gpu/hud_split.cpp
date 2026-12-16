@@ -71,11 +71,44 @@ bool HudMeasure(const State& s, const Assembled& a, uint32_t start, uint32_t cou
 bool HudSplit::Place(const State& s, const Assembled& a, uint32_t start, uint32_t count, const uint8_t* indices,
                      int pos_w, uint32_t target_gw, uint32_t target_gh, uint32_t guest_w, uint32_t guest_h, bool replay) {
     const interp::Tag& tag = interp::g_run_tag;
-    const uint8_t mode = tag.hud_mode;
-    if (mode != kHudCentred && !g_hud_split.load(std::memory_order_relaxed)) return false;
+    uint8_t mode = tag.hud_mode;
     if (mode == kHudNone || !tag.hud[0]) return false;
     if (target_gw != guest_w || target_gh != guest_h) return false;
     const float gw = float(guest_w), gh = float(guest_h);
+    if (mode == kHudSlot) {
+        // a draw in a slot's box goes into the slot's place (the box mapped onto it, the frame's place by the viewport and
+        // scissor, in both directions); one in the hidden box is left out; the rest of the element is as kHudEdge has it
+        HudBox b;
+        if (g_hud_slots.load(std::memory_order_relaxed) && HudMeasure(s, a, start, count, indices, pos_w, gw, b)) {
+            const float cx = b.Mid(), cy = (b.y0 + b.y1) * 0.5f, bw = b.x1 - b.x0;
+            for (int i = 0; i < kHudSlots; i++) {
+                const float* src = g_hud_slot_src[i];
+                // the picture is about as big as its box and about its middle: a button glyph drawn in a corner of it is not
+                const float sw = src[2] - src[0], sh = src[3] - src[1], margin = 0.2f * sw;
+                if (!(sw > 0 && sh > 0) || std::fabs(cx - (src[0] + src[2]) * 0.5f) > margin ||
+                    std::fabs(cy - (src[1] + src[3]) * 0.5f) > 0.2f * sh || bw < 0.75f * sw || bw > 1.5f * sw)
+                    continue;
+                float d[4];
+                for (int k = 0; k < 4; k++) d[k] = g_hud_slot_dest[i][k].load(std::memory_order_relaxed);
+                if (!(d[2] > d[0] && d[3] > d[1])) break;
+                scale = (d[2] - d[0]) * gw / sw;
+                shift = d[0] * gw - src[0] * scale;
+                scale_y = (d[3] - d[1]) * gh / sh;
+                shift_y = d[1] * gh - src[1] * scale_y;
+                box = b;
+                took = 'T';
+                return true;
+            }
+            const float* zone = g_hud_slot_hide;
+            if (cx >= zone[0] && cx <= zone[2] && cy >= zone[1] && cy <= zone[3]) {
+                hide = true;
+                took = 'X';
+                return true;
+            }
+        }
+        mode = kHudEdge;
+    }
+    if (mode != kHudCentred && !g_hud_split.load(std::memory_order_relaxed)) return false;
     const float wider = app::FrameAspect() * gh / gw;  // the frame's width as the window shows it, over its own
     if (wider < 1.01f) return false;
     took = 'S';

@@ -36,6 +36,7 @@ bool g_analog_look = false;
 
 #include "app/app.h"
 #include "core/input.h"
+#include "gpu/shaders.h"
 #include "kernel/kernel.h"
 
 namespace touch {
@@ -310,8 +311,9 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
+        // (the game's pictures of them, its weapon panel's, are carried into the squares: gpu::kHudSlot)
         for (const int i : {0, 1, 2}) {
-            Button b = {i == 0 ? kX : i == 1 ? kLt : kY, i == 0 ? "X" : i == 1 ? "LT" : "Y", w / 2 + (i - 1) * 1.55f * u, h - 0.95f * u, 0.6f * u};
+            Button b = {i == 0 ? kX : i == 1 ? kLt : kY, "", w / 2 + (i - 1) * 1.55f * u, h - 0.95f * u, 0.6f * u};
             b.hw = b.r, b.rho = 0.2f * u;
             buttons.push_back(b);
         }
@@ -803,7 +805,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 5;
 ImTextureData* g_atlas = nullptr;
 
@@ -844,7 +846,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else if (name == "Up") icon = kIconArrowUp;
     else if (name == "Down") icon = kIconArrowDown;
     else if (name == "Zoom") icon = kIconZoom;
-    else if (name == "Crouch") icon = kIconCrouch;
+    else if (name == "Crouch") icon = kIconStance;
     else if (name == "Fire") icon = kIconCrosshair;
     else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : !InTank() && g_toggle_query && g_toggle_query() ? kIconLightbulbOff : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
@@ -882,7 +884,10 @@ Button ShrunkAbout(Button b, float px, float py, float s) {
 void Draw() {
     std::lock_guard lock(g_lock);
     g_shown = Shown();
-    if (!g_shown) return;
+    if (!g_shown) {
+        gpu::g_hud_slots.store(false);
+        return;
+    }
     const ImVec2 size = ImGui::GetIO().DisplaySize;
     if (size.x <= 0 || size.y <= 0) return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -927,6 +932,7 @@ void Draw() {
         const float tr = FireTravel(u), target = fire_latched ? 0.0f : std::clamp(fire_dy / tr, 0.0f, 1.0f);
         jump_t += (target - jump_t) * (1.0f - std::exp(-std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.03f));
     }
+    bool slots_on = false;  // the squares' places, for the pictures the game draws into them (gpu::g_hud_slots)
     for (Button b : Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0)) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
         if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch) b = Shrunk(b, cluster);
@@ -944,6 +950,18 @@ void Draw() {
             b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
             if (duck_scale < 1) b = ShrunkAbout(b, b.x, b.y, duck_scale);
         }
+        if (b.hw > 0 && b.shape == 0 && (b.control == kX || b.control == kLt || b.control == kY)) {
+            const int slot = b.control == kX ? 0 : b.control == kLt ? 1 : 2;
+            // as fractions of the picture, which the window shows at the frame's shape, as large as fits, centred
+            const float inset = 0.2f * b.r;  // the picture a little inside its square
+            const float aspect = app::FrameAspect(), fw = std::min(size.x, size.y * aspect), fh = fw / aspect;
+            const float ox = (size.x - fw) / 2, oy = (size.y - fh) / 2;
+            gpu::g_hud_slot_dest[slot][0].store((b.x - b.hw + inset - ox) / fw);
+            gpu::g_hud_slot_dest[slot][1].store((b.y - b.r + inset - oy) / fh);
+            gpu::g_hud_slot_dest[slot][2].store((b.x + b.hw - inset - ox) / fw);
+            gpu::g_hud_slot_dest[slot][3].store((b.y + b.r - inset - oy) / fh);
+            slots_on = true;
+        }
         if (std::string_view(b.label) == "Jump" && InMatch()) {
             const float thick = 0.9f * u, rho_end = 1.6f * u - FireTravel(u);
             b.r += (rho_end + thick / 2 + 0.1f * u - b.r) * jump_t;
@@ -959,7 +977,8 @@ void Draw() {
             b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
         }
         ImVec2 c(b.x, b.y);
-        const ImU32 fill = held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
+        const bool picture = b.hw > 0 && b.shape == 0 && (b.control == kX || b.control == kLt || b.control == kY);  // the game's picture shows through: filled only while pressed
+        const ImU32 fill = picture && !held(b.control) ? IM_COL32(0, 0, 0, 0) : held(b.control) || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             const float round = b.rho > 0 ? b.rho : b.r;  // a rounded square's corners, a pill's ends
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, round);
@@ -993,6 +1012,7 @@ void Draw() {
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
         dl->AddText(ImGui::GetFont(), fs, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), kText, b.label);
     }
+    gpu::g_hud_slots.store(slots_on);
     // the sticks under their thumbs, and where the left one is when no thumb holds it
     // the left stick is drawn from an eased state, not from where the thumb is: its centre, ring, knob and brightness
     // glide to their targets (the thumb landing off the rest spot, the Duck button merging into it, a lift back to rest),

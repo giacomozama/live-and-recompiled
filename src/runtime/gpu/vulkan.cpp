@@ -6870,12 +6870,18 @@ void VulkanBackend::ViewportScissorFor(const State& s, GuestExtent size, VkViewp
         x0 = int32_t(std::floor(float(x0) * hud_.scale + vx));
         x1 = int32_t(std::ceil(float(x1) * hud_.scale + vx));
     }
+    // and down the frame, for a slot's place (kHudSlot)
+    const float vy = hud_.shift_y * scy, vh = H * hud_.scale_y;
+    if (hud_.scale_y != 1 || hud_.shift_y != 0) {
+        y0 = int32_t(std::floor(float(y0) * hud_.scale_y + vy));
+        y1 = int32_t(std::ceil(float(y1) * hud_.scale_y + vy));
+    }
     x0 = std::clamp<int32_t>(x0, 0, int32_t(W));
     y0 = std::clamp<int32_t>(y0, 0, int32_t(H));
     x1 = std::clamp<int32_t>(x1, 0, int32_t(W));
     y1 = std::clamp<int32_t>(y1, 0, int32_t(H));
-    // as SetViewport and SetScissor make them, moved by the draw's jitter
-    vp = {vx + jitter_[0], H + jitter_[1], vw, -H, 0, AlwaysSlice(s) ? kAlwaysDepthSlice : 1.0f};
+    // as SetViewport and SetScissor make them, moved by the draw's jitter (the viewport is flipped: its y is the place's bottom)
+    vp = {vx + jitter_[0], vy + vh + jitter_[1], vw, -vh, 0, AlwaysSlice(s) ? kAlwaysDepthSlice : 1.0f};
     r = {{x0, y0}, {uint32_t(std::max(x1 - x0, 0)), uint32_t(std::max(y1 - y0, 0))}};
 }
 
@@ -10958,6 +10964,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // a 2D draw g_hud_split places isn't kept: a draw in the same state may lie in another group
     const bool hud = bound_rt_ && hud_.Place(s, a, start, count, indices, PosW(s), bound_rt_->gw, bound_rt_->gh,
                                              guest_w_, guest_h_, replay_ || hud_replay_);
+    if (hud && hud_.hide) {  // a HUD draw left out (kHudSlot's hidden box)
+        hud_.Reset();
+        return CountedSkip(s, "hud hidden");
+    }
     jitter_ = DrawJitter(flat);
     g_perf.d_setup += PerfLap(lap);
 
@@ -11457,7 +11467,7 @@ bool VulkanBackend::FastDraw(const State& s, uint32_t prim, uint32_t start, uint
     fast_why_ = ProgramPerf::kGated;
     const bool hud = bound_rt_ && hud_.Place(s, a, start, count, indices, PosW(s), bound_rt_->gw, bound_rt_->gh,
                                              guest_w_, guest_h_, replay_ || hud_replay_);
-    if (hud != kept_.hud || hud_.bars) {
+    if (hud != kept_.hud || hud_.bars || hud_.hide) {
         hud_.Reset();
         return false;
     }
