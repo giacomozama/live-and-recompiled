@@ -44,6 +44,9 @@ void Wheel(int turn, int swipe = 0);
 bool Typing();
 void Message(uint32_t msg, uintptr_t wp, intptr_t lp);
 
+// the alien fight with the mech suit on (EndArena's checkpoint 182 running). Any thread
+bool InMechSuit();
+
 // from single player's pause screen's input, each frame it runs: a click on one of its prompts presses the prompt's
 // button
 void Paused();

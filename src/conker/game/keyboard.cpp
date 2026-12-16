@@ -17,6 +17,7 @@
 //   reload          X                 A           left click  A            right click
 //   aim             B (take out)      right click right click left click   left click   (a match's Zoom)
 //   camera zoom     right click       -           -           -            -
+//   (single player in the alien fight's mech suit, B attacks too, so aim is LT, the parry, instead)
 //   crouch          RT (duck)         B (posture) B           B            B
 //   use             B                 -           -           -            -
 //   attack / fire RT, first person / weapon mode LT, ability X, cycle equipped Y, vote black: in all
@@ -570,7 +571,11 @@ void Pad(int port, input::Pad& pad) {
     auto down = [&](Action a) { return Down(port, a); };
     bool held[kButtons] = {};
     for (int a = 0; a < kActions; a++)
-        if (const int b = Drives(scheme, a); b >= 0 && down(Action(a))) held[b] = true;
+        if (int b = Drives(scheme, a); b >= 0 && down(Action(a))) {
+            // in the mech suit B is an attack as well: the aim key (right click) parries instead, on LT as Z does
+            if (a == kAim && b == kButtonB && menus::InMechSuit()) b = kButtonLT;
+            held[b] = true;
+        }
     if (int16_t x, y; MoveStick(port, x, y)) {
         // a held modifier shortens the tilt, the direction as the keys gave it
         const double tilt = down(kCreep) ? g_creep_percent[port] / 100.0 : down(kWalk) ? g_walk_percent[port] / 100.0 : 1.0;
