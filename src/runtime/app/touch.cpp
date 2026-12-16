@@ -641,7 +641,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 3;
 ImTextureData* g_atlas = nullptr;
 
@@ -679,7 +679,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     if (name == "Jump") icon = kIconJump;
     else if (name == "Duck") icon = kIconCrouch;
     else if (name == "Reload") icon = kIconReload;
-    else if (name == "Combat") icon = g_pad_query && g_pad_query() ? kIconLightbulb : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
+    else if (name == "Combat") icon = g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
     struct Swap { int cur = -1, prev = -1; float t = 1; };
