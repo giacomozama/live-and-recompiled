@@ -512,8 +512,90 @@ void ConkerPanelQuad(X86Context& ctx, uint8_t* base) {
 // at about a fifth over the menu behind; the menu's title, the other call (0x20E526), passes 0x40 and reads.
 // [[hook]] before 0x216D4D: the hints' alpha the title's, with menus::g_bright_hints
 bool menus::g_bright_hints;
+// Where each hint panel falls on the back buffer, for a tap on one (the topmost is "X Configure"). The same call's
+// arguments (at esp: the offset's address, the radius, the height, the arc, the strips across and down, ... the matrix
+// at +0x20) give the bent strip's corners, as 0x217970 builds them, and the camera's view and projection (0x84B868, as
+// the list's panel has them) put them on the screen. Calls a frame apart are told by a gap in time.
+namespace {
+struct HintBox {
+    float x0, y0, x1, y1;
+    bool upper;  // in the screen's top half: Configure is over the list, the page's Back under it
+};
+std::mutex g_hint_lock;
+HintBox g_hints_building[4], g_hints_shown[4];
+int g_hint_building = 0, g_hint_shown = 0;
+int64_t g_hint_us = 0;
+
+void KeepHintPanel(X86Context& ctx) {
+    constexpr uint32_t kCamera = 0x84B868, kCameraView = 0x10, kCameraProjection = 0x90;
+    constexpr uint32_t kOne = 0x648D14, kBendScale = 0x648D10, kLow = 0x648D34, kAngle = 0x648D88;
+    const uint32_t camera = R32(kCamera);
+    float bw = 640, bh = 480;
+    if (!camera || !BackBuffer(bw, bh)) return;
+    const uint32_t at = R32(ctx.esp);
+    const float radius = F32(ctx.esp + 4), height = F32(ctx.esp + 8), arc = F32(ctx.esp + 0xC);
+    const int cols = int(R32(ctx.esp + 0x10)), rows = int(R32(ctx.esp + 0x14));
+    const uint32_t matrix = R32(ctx.esp + 0x20);
+    if (!at || cols <= 0 || cols > 64 || rows <= 0) return;
+    const float one = F32(kOne), low = F32(kLow), scale = F32(kAngle);
+    const float shift = (one - arc) * F32(kBendScale) + arc;
+    float view[16], proj[16], cam[16];
+    for (int i = 0; i < 16; i++) view[i] = F32(camera + kCameraView + uint32_t(i) * 4), proj[i] = F32(camera + kCameraProjection + uint32_t(i) * 4);
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            float sum = 0;
+            for (int k = 0; k < 4; k++) sum += view[r * 4 + k] * proj[k * 4 + c];
+            cam[r * 4 + c] = sum;
+        }
+    HintBox box{1e9f, 1e9f, -1e9f, -1e9f, false};
+    for (int row = 0; row < 2; row++) {
+        const float yf = std::clamp(one - float(row ? rows : 0) / float(rows), 0.0f, one);
+        for (int i = 0; i <= cols; i++) {
+            const float a = std::clamp(float(i) / float(cols) * arc - shift, low, one) * scale;
+            Vertex v{std::cos(a) * radius, yf * height, -std::sin(a) * radius, 0, 0};
+            if (matrix) {
+                auto m = [&](int k) { return F32(matrix + uint32_t(k) * 4); };
+                const Vertex t{v.x * m(0) + v.y * m(4) + v.z * m(8) + m(12), v.x * m(1) + v.y * m(5) + v.z * m(9) + m(13),
+                               v.x * m(2) + v.y * m(6) + v.z * m(10) + m(14), 0, 0};
+                v = t;
+            }
+            v.x += F32(at), v.y += F32(at + 4), v.z += F32(at + 8);
+            float sx, sy;
+            if (!Screen(cam, v, bw, bh, sx, sy)) return;
+            box = {std::min(box.x0, sx), std::min(box.y0, sy), std::max(box.x1, sx), std::max(box.y1, sy), false};
+        }
+    }
+    box.upper = (box.y0 + box.y1) * 0.5f < bh * 0.5f;
+    const int64_t now = NowUs();
+    std::lock_guard lock(g_hint_lock);
+    if (now - g_hint_us > 4000) {  // a new frame's first panel: the last frame's are the ones shown
+        std::memcpy(g_hints_shown, g_hints_building, sizeof(g_hints_building));
+        g_hint_shown = g_hint_building;
+        g_hint_building = 0;
+    }
+    g_hint_us = now;
+    if (g_hint_building < 4) g_hints_building[g_hint_building++] = box;
+    if (TraceMouse())
+        LOGR("menu mouse: hint panel %d at %.1f,%.1f to %.1f,%.1f of %.0fx%.0f", g_hint_building - 1, box.x0, box.y0, box.x1, box.y1, bw, bh);
+}
+
+// the topmost hint panel drawn lately, the point (the back buffer's pixels) in it
+bool InConfigureHint(float x, float y, int64_t now) {
+    std::lock_guard lock(g_hint_lock);
+    if (now - g_hint_us > kShownUs) return false;
+    const bool last = g_hint_shown > 0;  // the frame before's, whole; else the one being drawn
+    const HintBox* from = last ? g_hints_shown : g_hints_building;
+    const int count = last ? g_hint_shown : g_hint_building;
+    const HintBox* best = nullptr;
+    for (int i = 0; i < count; i++)
+        if (from[i].upper && (!best || from[i].y0 < best->y0)) best = &from[i];
+    return best && x >= best->x0 - kSlack && x <= best->x1 + kSlack && y >= best->y0 - kSlack && y <= best->y1 + kSlack;
+}
+}  // namespace
+
 void ConkerPageHintAlpha(X86Context& ctx, uint8_t* base) {
     (void)base;
+    KeepHintPanel(ctx);
     if (!menus::g_bright_hints) return;
     constexpr uint32_t kArgAlpha = 16 * 4, kTitleAlpha = 0x40;
     W32(ctx.esp + kArgAlpha, kTitleAlpha);
@@ -2091,6 +2173,15 @@ void menus::Pad(int port, input::Pad& pad) {
              "on item %d (cursor %d)",
              wx, wy, x, y, bw, bh, quad, tx, ty, hit, l.cursor);
 
+    // a tap on the "X Configure" hint over the list is X
+    if (clicked && hit < 0 && InConfigureHint(x, y, now)) {
+        if (TraceMouse()) LOGR("menu mouse: click at %.1f,%.1f on the configure hint, X", x, y);
+        p.face = 2;
+        p.target = -1, p.pick = false;
+        p.press_us = now;
+        pad.analog[2] = 0xFF;
+        return;
+    }
     // a double tap of a finger off every item (or on a greyed one) is A, as a double tap off a button is on a phone
     if (clicked) {
         float tx0, ty0;
@@ -2426,3 +2517,85 @@ uint32_t menus::GameText(const char* en, const char* de, const char* fr, const c
     if (!va) va = GuestText(s);
     return va;
 }
+
+#if __has_include(<imgui.h>) && !defined(XBE_HEADLESS)
+#include <imgui.h>
+// With XBE_SHOW_CLICKABLE set: the list's items, the hint, the pause prompts and the words outlined on the screen. An item's box is found by walking the panel's screen area on a
+// grid and noting where each item is hit (the panel is bent, so its texture does not map to the screen by a rectangle)
+void menus::DrawClickable() {
+    static const bool on = diag::Env("XBE_SHOW_CLICKABLE") != nullptr;
+    if (!on) return;
+    const int64_t now = NowUs();
+    List l;
+    {
+        std::lock_guard lock(g_list_lock);
+        l = g_shown;
+    }
+    float bw = 640, bh = 480;
+    if (!BackBuffer(bw, bh) || bw <= 0 || bh <= 0) return;
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float aspect = app::FrameAspect();
+    const float vw = std::min(display.x, display.y * aspect), vh = vw / aspect;
+    const float ox = (display.x - vw) / 2, oy = (display.y - vh) / 2;
+    // a match's pause menu is drawn 4:3 in the middle: the hit areas are in the frame the title drew (CursorInFrame
+    // widens the cursor into it), so they come back out the same way
+    const float wider = aspect * 0.75f;
+    const bool centred = wider >= 1.01f && display::MatchPauseCentred();
+    auto window = [&](float x, float y) {
+        if (centred) x = (x - bw / 2) / wider + bw / 2;
+        return ImVec2(ox + x / bw * vw, oy + y / bh * vh);
+    };
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    constexpr ImU32 kItem = IM_COL32(60, 255, 90, 230), kHint = IM_COL32(255, 200, 40, 230);
+    if (now - l.shown_us <= kShownUs && l.count > 0 && l.quad_count > 0) {
+        float x0[kMaxItems], y0[kMaxItems], x1[kMaxItems], y1[kMaxItems];
+        for (int i = 0; i < l.count; i++) x0[i] = y0[i] = 1e9f, x1[i] = y1[i] = -1e9f;
+        constexpr float kStep = 6.0f;
+        for (float y = 0; y < bh; y += kStep)
+            for (float x = 0; x < bw; x += kStep) {
+                float tx, ty;
+                int quad;
+                if (!InTexture(l, x, y, bw, bh, tx, ty, quad)) continue;
+                const int hit = Hit(l, tx, ty);
+                if (hit < 0 || l.items[hit].greyed) continue;
+                x0[hit] = std::min(x0[hit], x), y0[hit] = std::min(y0[hit], y);
+                x1[hit] = std::max(x1[hit], x), y1[hit] = std::max(y1[hit], y);
+            }
+        for (int i = 0; i < l.count; i++)
+            if (x0[i] <= x1[i]) dl->AddRect(window(x0[i] - kStep / 2, y0[i] - kStep / 2), window(x1[i] + kStep / 2, y1[i] + kStep / 2), kItem, 0, 0, 2.0f);
+    }
+    {
+        std::lock_guard lock(g_hint_lock);
+        const bool last = g_hint_shown > 0;
+        const HintBox* from = last ? g_hints_shown : g_hints_building;
+        const int count = last ? g_hint_shown : g_hint_building;
+        const HintBox* best = nullptr;
+        for (int i = 0; i < count; i++)
+            if (from[i].upper && (!best || from[i].y0 < best->y0)) best = &from[i];
+        if (now - g_hint_us <= kShownUs && best)
+            dl->AddRect(window(best->x0 - kSlack, best->y0 - kSlack), window(best->x1 + kSlack, best->y1 + kSlack), kHint, 0, 0, 2.0f);
+    }
+    // the pause screens' buttons (A B X Y: from the icon to the next icon, as PromptAt reads them), the quit prompt's
+    // Yes and No, and a game's page's two words
+    constexpr ImU32 kPrompt = IM_COL32(80, 170, 255, 230);
+    std::lock_guard lock(g_prompt_lock);
+    for (int b = 0; b < 4; b++) {
+        const Prompt& pr = g_prompts[b];
+        if (now - pr.seen_us > kShownUs) continue;
+        float right = pr.x1 + (pr.x1 - pr.x0) * 2.5f;
+        for (int o = 0; o < 4; o++)
+            if (o != b && now - g_prompts[o].seen_us <= kShownUs && g_prompts[o].x0 > pr.x0)
+                right = std::min(right, g_prompts[o].x0 - kSlack);
+        const float pad = (pr.y1 - pr.y0) * 0.25f;
+        dl->AddRect(window(pr.x0 - kSlack, pr.y0 - pad), window(right, pr.y1 + pad), kPrompt, 0, 0, 2.0f);
+    }
+    auto word = [&](const Prompt& pr) {
+        if (now - pr.seen_us <= kShownUs)
+            dl->AddRect(window(pr.x0 - kSlack, pr.y0 - kSlack), window(pr.x1 + kSlack, pr.y1 + kSlack), kPrompt, 0, 0, 2.0f);
+    };
+    for (const Prompt& pr : g_words) word(pr);
+    for (const Prompt& pr : g_slot_boxes) word(pr);
+}
+#else
+void menus::DrawClickable() {}
+#endif

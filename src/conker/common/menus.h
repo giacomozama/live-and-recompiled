@@ -98,4 +98,9 @@ bool GlyphScreen(float sx[4], float sy[4]);
 // memory, written once per text and language; 0 in Japanese, where the game's own text is to stay. Game thread
 uint32_t GameText(const char* en, const char* de, const char* fr, const char* es, const char* it);
 
+// with XBE_SHOW_CLICKABLE set, a rectangle round each place a tap or click does something: the lists' items, the
+// Configure hint, the pause screens' buttons and the Yes / No and Play / Erase words. Drawn by the settings menu's
+// frame (ui.cpp), on the render thread
+void DrawClickable();
+
 }  // namespace menus
