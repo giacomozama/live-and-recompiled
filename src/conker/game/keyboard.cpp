@@ -642,6 +642,9 @@ void Pad(int port, input::Pad& pad) {
     gamepad::Pad(port, pad);  // A on the frontend's Options opens the settings menu, the mouse's too
     mouse::Pad(port, pad);  // the mouse, while it looks, takes the right stick
     if (!input::t_presence) TerminalHold(port, pad);  // what shut a match's terminal menu stays off until let go
+    // the alien before the suit: the game's combat button only stops a running Conker in place, so B is not passed on (not
+    // on the pause screens, where it is Back)
+    if (port == 0 && !input::t_presence && !pause_keys && menus::AlienNoSuit()) pad.analog[kButtonB] = 0;
     if (port != 0) return;
     if (const int64_t until = g_soak_until.load(); until && !input::t_presence) {
         if (NowMs() < until) pad.analog[kButtonBlack] = pad.analog[kButtonLT] = pad.analog[kButtonRT] = 0xFF;

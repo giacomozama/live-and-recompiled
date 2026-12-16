@@ -46,6 +46,8 @@ void Message(uint32_t msg, uintptr_t wp, intptr_t lp);
 
 // the alien fight with the mech suit on (EndArena's checkpoint 182 running). Any thread
 bool InMechSuit();
+// the alien fight before the suit is on (checkpoint 181), where the combat button is broken in the original. Any thread
+bool AlienNoSuit();
 
 // from single player's pause screen's input, each frame it runs: a click on one of its prompts presses the prompt's
 // button

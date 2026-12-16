@@ -1595,28 +1595,34 @@ X86_FUNC(sub_002CAE00) {
 // X is Reload: drawn while the equipped weapon has a magazine
 [[maybe_unused]] const bool g_touch_gun_query = (touch::SetGunQuery([] { return bat_combo::Reloadable(); }), true);
 [[maybe_unused]] const bool g_touch_tank_query = (touch::SetTankQuery([] { return mouse::InTank(0); }), true);
-// the alien fight in the mech suit, from the game's own checkpoints. EndArena (level 64) runs "End Arena" (180) until Conker
-// pulls the lever, "Fight The Alien" without the suit (181, task FightTheAlienNoSuit) through the door's cutscene and the
-// walk to the suits, and "Fight The Alien" (182, task FightTheAlien) from the cutscene that puts him in the suit on. The
-// task table 0x74D008 names each checkpoint's task by its number (pairs of pointers: 182 is FightTheAlien, 181 NoSuit). A
-// task's record exists only while its checkpoint runs (0x35D010 makes it when a script or the level start asks for it, 0x35D1D0
-// lists it by checkpoint), so the suit is on while the record of 182 is in the task list [0x801904] (count the word
-// [0x801900], next at +0x34, the checkpoint in the low 10 bits of +0, its level at +4) and no progress bit ([0x84B290]) says
-// the fight is over.
-bool menus::InMechSuit() {
-    constexpr int kEndArena = 64, kFightTheAlien = 182;
+// the alien fight, from the game's own checkpoints. EndArena (level 64) runs "End Arena" (180) until Conker pulls the lever,
+// "Fight The Alien" without the suit (181, task FightTheAlienNoSuit) through the door's cutscene and the walk to the suits, and
+// "Fight The Alien" (182, task FightTheAlien) from the cutscene that puts him in the suit on. The task table 0x74D008 names
+// each checkpoint's task by its number (pairs of pointers: 182 is FightTheAlien, 181 NoSuit). A task's record exists only
+// while its checkpoint runs (0x35D010 makes it when a script or the level start asks for it, 0x35D1D0 lists it by
+// checkpoint), so a checkpoint runs while its record is in the task list [0x801904] (count the word [0x801900], next at +0x34,
+// the checkpoint in the low 10 bits of +0, its level at +4) and no progress bit ([0x84B290]) says it is over.
+namespace {
+bool CheckpointRunning(int checkpoint, int level) {
     constexpr uint32_t kTaskCount = 0x801900, kTaskList = 0x801904, kNext = 0x34, kCheckpointBits = 0x84B290;
-    if (mem::Base()[0x7819D5] || warp::Frontend() || warp::CurrentLevel() != kEndArena) return false;
+    if (mem::Base()[0x7819D5] || warp::Frontend() || warp::CurrentLevel() != level) return false;
     const uint32_t bits = R32(kCheckpointBits);
-    if (bits && mem::IsCommitted(bits + (kFightTheAlien >> 3)) && (mem::Base()[bits + (kFightTheAlien >> 3)] >> (kFightTheAlien & 7) & 1))
-        return false;
+    if (bits && mem::IsCommitted(bits + (checkpoint >> 3)) && (mem::Base()[bits + (checkpoint >> 3)] >> (checkpoint & 7) & 1)) return false;
     const int n = int(R32(kTaskCount) & 0xFFFF);
     uint32_t rec = R32(kTaskList);
     for (int i = 0; i < n && i < 512 && rec && mem::IsCommitted(rec) && mem::IsCommitted(rec + kNext + 3); i++, rec = R32(rec + kNext))
-        if ((R32(rec) & 0x3FF) == kFightTheAlien && R32(rec + 4) == kEndArena) return true;
+        if ((R32(rec) & 0x3FF) == uint32_t(checkpoint) && R32(rec + 4) == uint32_t(level)) return true;
     return false;
 }
+constexpr int kEndArena = 64;
+}  // namespace
+// the mech suit is on while checkpoint 182 runs
+bool menus::InMechSuit() { return CheckpointRunning(182, kEndArena); }
+// the alien is there and the suit not yet on: checkpoint 181. The original's combat button does nothing there but stop a
+// running Conker in place, so the pad's B is dropped (keyboard::Pad) and Combat is not drawn
+bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
 [[maybe_unused]] const bool g_touch_alien_query = (touch::SetAlienQuery([] { return menus::InMechSuit(); }), true);
+[[maybe_unused]] const bool g_touch_nocombat_query = (touch::SetNoCombatQuery([] { return menus::AlienNoSuit(); }), true);
 // the lava race, from the race task's own script (the task asset of "Ugga Lava Race", checkpoint 131 of VolcanoRace, level 50,
 // run by the task VM 0x35E210). The level begins on foot; the task's per-frame stage tests (script lines 0xE5..0xC3) whether
 // the player stands on the board ([player+0x568]+0x66, the script's query 0x30 on the player) or the race has begun already,
