@@ -1,4 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64" viewBox="0 0 64 64">
-<g fill="#ffffff" stroke="#ffffff" fill-opacity="0.400" stroke-opacity="0.400"><path d="M22,11 L11.4,11 A10.4,10.4 0 0 0 1,21.4 L1,42.6 A10.4,10.4 0 0 0 11.4,53 L22,53" fill="none" stroke-width="2"/><path d="M42,11 L52.6,11 A10.4,10.4 0 0 1 63,21.4 L63,42.6 A10.4,10.4 0 0 1 52.6,53 L42,53" fill="none" stroke-width="2"/><rect x="0" y="21" width="12" height="1" stroke="none"/><rect x="52" y="21" width="12" height="1" stroke="none"/><rect x="0" y="42" width="12" height="1" stroke="none"/><rect x="52" y="42" width="12" height="1" stroke="none"/><rect x="0" y="31" width="22" height="2" stroke="none"/><rect x="42" y="31" width="22" height="2" stroke="none"/></g>
-<g fill="#ffffff" stroke="#ffffff" fill-opacity="1.000" stroke-opacity="1.000"><rect x="31" y="31" width="2" height="2" stroke="none"/></g>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg width="64" height="64" version="1.1" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+ <g fill="#fff">
+  <path d="m11.40039 10c-6.150195 0-11.18079 4.900315-11.39258 11h-0.0078125v22h0.0078125c0.2117904 6.099685 5.242384 11 11.39258 11h10.59961v-2h-10.59961c-5.069171 0-9.183809-3.983443-9.392578-9h9.992188v-1h-10v-9h20v-2h-20v-9h10v-1h-9.992188c0.2087698-5.016557 4.323407-9 9.392578-9h10.59961v-2z" fill-opacity=".4" stop-color="#000000"/>
+  <path d="m42 10v2h10.59961c5.069172 0 9.183809 3.983443 9.392579 9h-9.992188v1h10v9h-20v2h20v9h-10v1h9.992188c-0.20877 5.016557-4.323407 9-9.392579 9h-10.59961v2h10.59961c6.150195 0 11.18079-4.900315 11.39258-11h0.007812v-22h-0.0078c-0.211803-6.099685-5.242396-11-11.39259-11z" fill-opacity=".4" stop-color="#000000"/>
+  <rect x="31" y="31" width="2" height="2"/>
+ </g>
 </svg>
