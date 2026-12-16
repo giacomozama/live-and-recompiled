@@ -143,7 +143,7 @@ static void TouchScroll() {
     const bool scrolling = touch::FingerScrolling();  // the press is held back from ImGui, so nothing under the finger took it
     if (scrolling && !was) {
         // no scrollbar to leave alone (the pages and the welcome screen draw none): the whole width scrolls
-        armed = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        armed = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem | ImGuiHoveredFlags_ChildWindows);
         vel = 0.0f;
     }
     was = scrolling;
