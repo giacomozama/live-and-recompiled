@@ -322,6 +322,9 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
         buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
+        // the interact action (open a panel or board, leave a vehicle) is A on the pad in every scheme; where A is not Jump it
+        // gets a small circle of its own, below Reload's segment (Reload may be gone, and it is A in some schemes only)
+        if (mc.jump != kA) buttons.push_back({kA, "Use", jx - 0.815f * u, jy + 1.41f * u, 0.4f * u});
         buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
