@@ -278,7 +278,11 @@ X86_FUNC(sub_0032E6F0) {
             const uint32_t which = kernel::R32(slot + 0x7C);
             const uint32_t record = which == 0 ? table + 0x29C : which == 1 ? slot + 0x30 : 0;
             const bool reloading = G<float>(slot + 0x98) != G<float>(0x648CF8);
-            const bool ok = record && !reloading && kernel::R32(record + 0xC) > 1 && kernel::R32(record + 8) != kernel::R32(record + 0xC);
+            // not while the Sneeker flies its drone (the short at +0x3AE with the state at +0xA4 one of its three): the gun's clip is not the one in hand
+            const uint32_t state = mem::IsCommitted(player + 0xA4 + 3) ? kernel::R32(player + 0xA4) : 0;
+            const bool piloting = mem::IsCommitted(player + 0x3AE + 1) && (G<uint8_t>(player + 0x3AE) | G<uint8_t>(player + 0x3AF)) &&
+                                  (state == 0x50F || state == 0x510 || state == 0x752);
+            const bool ok = record && !piloting && !reloading && kernel::R32(record + 0xC) > 1 && kernel::R32(record + 8) != kernel::R32(record + 0xC);
             if (ok) g_reload_at = Now();
             if (Tracing()) {
                 static double last = 0;
