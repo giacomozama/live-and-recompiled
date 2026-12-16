@@ -118,7 +118,7 @@ constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 25
 // over a movie or a load: nothing drawn, taps only
 int CoverKind() { return g_cover_query ? g_cover_query() : 0; }
 bool Covered() { return CoverKind() == 1 || CoverKind() == 2; }
-// a cutscene: only Pause drawn, and any other finger held is a button held, which skips it
+// a cutscene: only Pause drawn, and any other finger held is a button held, which skips it (Y, as A would buffer into a jump)
 bool Cutscene() { return CoverKind() == 3 || CoverKind() == 4; }  // 4: the frontend's, where the game ignores Pause
 
 // in a tank the Combat button is the aim button (the right stick's click, held), shown as a crosshair, and a pinch does nothing
@@ -638,7 +638,7 @@ void Merge(int port, input::Pad& pad) {
     if (g_start_ms && SDL_GetTicks() - g_start_ms < kClickMs) pad.buttons |= 1 << kStart;
     if (Cutscene()) {
         for (const Finger& f : g_fingers)
-            if (f.control != -1 && f.control != kStart) pad.analog[0] = 0xFF;  // any other finger skips it
+            if (f.control != -1 && f.control != kStart) pad.analog[kY - kA] = 0xFF;  // any other finger skips it: Y, which does nothing (A buffers into a jump)
         return;
     }
     for (const Finger& f : g_fingers) {
