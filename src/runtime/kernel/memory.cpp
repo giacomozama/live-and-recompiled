@@ -4,6 +4,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "core/loadtrace.h"
@@ -301,6 +302,14 @@ private:
 };
 
 static Ranges g_contig, g_system, g_stacks, g_host;
+// the host's range in two: AllocHost's below, the named blocks above (AllocHostKeyed)
+constexpr uint32_t kKeyedBase = kHostBase + kHostSize / 2, kKeyedSize = kHostSize / 2;
+struct Keyed {
+    std::string key;
+    uint32_t size;
+};
+static std::map<uint32_t, Keyed> g_keyed;  // by address
+static std::map<std::string, uint32_t, std::less<>> g_keyed_at;
 static std::map<uint32_t, uint32_t> g_stack_tops;
 static bool g_ranges_ready = false;
 
@@ -318,7 +327,7 @@ static void EnsureRanges() {
     g_contig.Init(kContiguousBase + kKernelDataSize, kPhysicalSize - kKernelDataSize);
     g_system.Init(kSystemBase, kSystemSize);
     g_stacks.Init(kStackBase, kStackSize);
-    g_host.Init(kHostBase, kHostSize);
+    g_host.Init(kHostBase, kHostSize / 2);
     g_user.Init(kUserLow, kUserHigh - kUserLow);
     Commit(kKernelDataBase, kKernelDataSize);
 }
@@ -461,7 +470,7 @@ static bool InHost(uint32_t va) { return va >= kHostBase && va - kHostBase < kHo
 static uint32_t AllocHost(uint32_t size, uint32_t align) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     EnsureRanges();
-    uint32_t a = g_host.Alloc(size, align, kHostBase, kHostBase + kHostSize - 1, false);
+    uint32_t a = g_host.Alloc(size, align, kHostBase, kKeyedBase - 1, false);
     if (!a) {
         LOGE("memory: host block of %X bytes failed, %llu KB in use", size, (unsigned long long)(g_host.Used() >> 10));
         return 0;
@@ -479,6 +488,46 @@ uint32_t AllocHostContiguous(uint32_t size) {
 uint32_t AllocHostSystem(uint32_t size, uint32_t align) {
     size = (size + 15) & ~15u;
     return AllocHost(size ? size : 16, std::max<uint32_t>(align, 16));
+}
+
+// no other named block reaches into va..va+size
+static bool KeyedFree(uint32_t va, uint32_t size) {
+    auto it = g_keyed.lower_bound(va + size);
+    if (it == g_keyed.begin()) return true;
+    --it;
+    return it->first + it->second.size <= va;
+}
+
+static void PutKeyed(uint32_t va, std::string_view key, uint32_t size) {
+    Commit(va, size);
+    g_keyed[va] = {std::string(key), size};
+    g_keyed_at.emplace(key, va);
+}
+
+uint32_t AllocHostKeyed(std::string_view key, uint32_t size, bool page_aligned) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    EnsureRanges();
+    const uint32_t align = page_aligned ? kPage : 64;
+    size = (std::max<uint32_t>(size, 1) + align - 1) & ~(align - 1);
+    if (const auto it = g_keyed_at.find(key); it != g_keyed_at.end()) {
+        if (g_keyed[it->second].size >= size) return it->second;
+        LOGE("memory: host block %.*s asked for again, larger (%X)", int(key.size()), key.data(), size);
+        return 0;
+    }
+    // the place by the name alone (FNV-1a), stepped on past another's: runs that made different blocks before this one
+    // still agree
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (char ch : key) hash = (hash ^ uint8_t(ch)) * 0x100000001B3ull;
+    const uint32_t slots = kKeyedSize / align;
+    for (uint32_t i = 0, slot = uint32_t(hash % slots); i < slots; i++, slot = (slot + 1) % slots) {
+        const uint32_t va = kKeyedBase + slot * align;
+        if (va - kKeyedBase + size > kKeyedSize || !KeyedFree(va, size)) continue;
+        PutKeyed(va, key, size);
+        std::memset(g_base + va, 0, size);
+        return va;
+    }
+    LOGE("memory: no room for host block %.*s (%X)", int(key.size()), key.data(), size);
+    return 0;
 }
 
 void FreeContiguous(uint32_t va) {
@@ -541,6 +590,7 @@ uint32_t AllocationSize(uint32_t va) {
     if (uint32_t s = g_contig.SizeOf(va)) return s;
     if (uint32_t s = g_system.SizeOf(va)) return s;
     if (uint32_t s = g_host.SizeOf(va)) return s;
+    if (const auto it = g_keyed.find(va); it != g_keyed.end()) return it->second.size;
     uint32_t start;
     if (Reservation* r = FindReservation(va, &start)) return r->size - (va - start);
     return 0;
@@ -600,6 +650,13 @@ void Save(serial::Writer& w, size_t* bytes) {
         w.Pod(r.protect);
         w.Vec(r.commit);
     }
+    w.Pod(uint32_t(g_keyed.size()));
+    for (auto& [va, k] : g_keyed) {
+        w.Str(k.key);
+        w.Pod(va);
+        w.Pod(k.size);
+        w.Raw(g_base + va, k.size);
+    }
 }
 
 bool Load(serial::Reader& r, const std::vector<KeepRange>& keep) {
@@ -626,6 +683,24 @@ bool Load(serial::Reader& r, const std::vector<KeepRange>& keep) {
         r.Pod(res.size);
         r.Pod(res.protect);
         r.Vec(res.commit);
+    }
+    struct SavedKeyed {
+        std::string key;
+        uint32_t va, size;
+        const uint8_t* bytes;
+    };
+    std::vector<SavedKeyed> keyed;
+    for (uint32_t n = r.Pod<uint32_t>(), i = 0; i < n && r.ok(); i++) {
+        SavedKeyed k;
+        k.key = r.Str();
+        r.Pod(k.va);
+        r.Pod(k.size);
+        if (k.va < kKeyedBase || k.size > kKeyedSize || k.va - kKeyedBase > kKeyedSize - k.size) {
+            r.Fail("host block out of range");
+            break;
+        }
+        k.bytes = r.Take(k.size);
+        keyed.push_back(std::move(k));
     }
     if (!r.ok() || committed.size() != g_committed.size() || !data) {
         r.Fail(r.ok() ? "memory part malformed" : r.error());
@@ -695,6 +770,17 @@ bool Load(serial::Reader& r, const std::vector<KeepRange>& keep) {
         uint32_t first = k.va & ~(kPage - 1);
         Commit(first, k.va + k.size - first);
         std::memcpy(g_base + k.va, kept[i].data(), k.size);
+    }
+    // the named host blocks where the state has them, made here if this run has not yet
+    for (const SavedKeyed& k : keyed) {
+        const auto it = g_keyed_at.find(k.key);
+        if (it != g_keyed_at.end() ? it->second != k.va || g_keyed[k.va].size < k.size : !KeyedFree(k.va, k.size)) {
+            // only two names on one place, taken in another order than in the saving run
+            LOGE("memory: save state: host block %s at %08X does not fit this run's", k.key.c_str(), k.va);
+            continue;
+        }
+        if (it == g_keyed_at.end()) PutKeyed(k.va, k.key, k.size);
+        std::memcpy(g_base + k.va, k.bytes, k.size);
     }
     return true;
 }

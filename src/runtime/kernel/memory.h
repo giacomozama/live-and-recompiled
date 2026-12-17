@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <vector>
+#include <string_view>
 
 namespace serial {
 class Writer;
@@ -57,11 +58,18 @@ uint32_t AllocSystem(uint32_t size, uint32_t align = 16);
 void FreeSystem(uint32_t va);
 
 // Blocks the host makes for itself (stand-in textures, vertex copies, rings, cached headers), not the title's, in a
-// range of their own (kHostBase) that save states neither copy nor put back, so a block made after a save never
-// sits where the state has the title's. Not physical memory: their addresses go into headers as they are
+// range of their own (kHostBase), so a block made after a save never sits where a state has the title's. Those of
+// AllocHostSystem and AllocHostContiguous are the run's alone: save states neither copy nor put them back, so their
+// addresses must not be left anywhere a state keeps (guest memory, the D3D state) past the frame; AllocHostKeyed is
+// for those. Not physical memory: their addresses go into headers as they are
 // (PhysicalFromVirtual and VirtualFromPhysical pass them through). Freed with FreeSystem or FreeContiguous
 uint32_t AllocHostSystem(uint32_t size, uint32_t align = 16);
 uint32_t AllocHostContiguous(uint32_t size);
+// A host block known by name: its address comes from the name, so it is the same in every run, and save states keep
+// its bytes. The first call makes it, zeroed; a later one (or one after a state from another run put it there) gives
+// the same block as it is. The name says which block and, where the contents differ, which contents. page_aligned
+// for texture and vertex data. Never freed
+uint32_t AllocHostKeyed(std::string_view key, uint32_t size, bool page_aligned = false);
 
 uint32_t AllocStack(uint32_t size);  // returns the top, guard below the bottom
 void FreeStack(uint32_t top);

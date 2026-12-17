@@ -30,6 +30,7 @@
 #include <mutex>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -223,8 +224,10 @@ uint32_t StandIn(int s) {
     if (made[s] || g_full_index[s] < 0) return made[s];
     constexpr uint32_t kTextureCommon = 0x00040001, kA8R8G8B8 = 0x06, kSide = 4, kLog2 = 2;
     const uint32_t bytes = kSide * kSide * 4;
-    const uint32_t data = mem::AllocHostContiguous(bytes);
-    const uint32_t header = data ? mem::AllocHostSystem(20) : 0;
+    // named: the state may be left on its header (AllocHostKeyed)
+    const std::string name = "hud_art.standin." + std::to_string(s);
+    const uint32_t data = mem::AllocHostKeyed(name + ".data", bytes, true);
+    const uint32_t header = data ? mem::AllocHostKeyed(name + ".header", 20) : 0;
     if (!header) return 0;
     std::memset(mem::Base() + data, 0, bytes);
     // D3DPixelContainer: Common, Data (physical), Lock, Format (DMA channel A, two dimensions, the format, one level,

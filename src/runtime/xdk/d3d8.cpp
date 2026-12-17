@@ -1597,7 +1597,7 @@ HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
     // texture methods from 0x1B00, 0x40 per stage
     uint32_t stage = (((a[0] & 0x1FFC) - 0x1B00) >> 6) & 3, cur = g_state.textures[stage];
     uint32_t& h = headers[stage];
-    if (!h) h = mem::AllocHostSystem(20);
+    if (!h) h = mem::AllocHostKeyed("d3d.switch." + std::to_string(stage), 20);
     if (cur && cur != h) std::memcpy(HostPtr(h), HostPtr(cur), 20);
     W32(h + 4, a[1]);
     W32(h + 12, a[2]);
@@ -2145,8 +2145,9 @@ uint32_t g_up_ring = 0, g_up_pos = 0, g_up_header = 0, g_up_fence[2] = {};
 
 uint32_t UpVertices(const void* src, uint32_t bytes) {
     if (!g_up_ring) {
-        g_up_ring = mem::AllocHostContiguous(kUpRing);
-        g_up_header = mem::AllocHostSystem(20);
+        // named, as the state's stream 0 may be left on them (AllocHostKeyed)
+        g_up_ring = mem::AllocHostKeyed("d3d.up.ring", kUpRing, true);
+        g_up_header = mem::AllocHostKeyed("d3d.up.header", 20);
         std::memset(HostPtr(g_up_header), 0, 20);
         W32(g_up_header, 1);  // a vertex buffer, one reference
     }
@@ -2365,7 +2366,7 @@ uint32_t InlineTexture(uint32_t offset, uint32_t format) {
     static std::unordered_map<uint64_t, uint32_t> headers;
     uint32_t& h = headers[uint64_t(offset) << 32 | format];
     if (h) return h;
-    h = mem::AllocHostSystem(20);
+    h = mem::AllocHostKeyed("d3d.inline." + std::to_string(uint64_t(offset) << 32 | format), 20);
     W32(h + 0, 0x01040001);            // D3DPixelContainer
     W32(h + 4, offset | 0x80000000u);  // Describe() maps the physical view back to the virtual address
     W32(h + 8, 0);
@@ -2903,7 +2904,7 @@ void Walk(uint32_t end) {
                 // NV097_SET_VERTEX_DATA_ARRAY_OFFSET: the title binds vertex buffers inline, 16 slots 0x40 apart.
                 // bits 30:0 are the data address (xemu: offset = parameter & 0x7fffffff, bit 31 selects DMA ctx).
                 uint32_t slot = (m - 0x1720) / 4, &h = g_vb_header[slot];
-                if (!h) h = mem::AllocHostSystem(16, 16);
+                if (!h) h = mem::AllocHostKeyed("d3d.vb." + std::to_string(slot), 16);
                 W32(h + 4, v & 0x7FFFFFFF);
                 g_state.streams[slot].vb = h;
                 continue;

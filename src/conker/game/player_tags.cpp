@@ -43,6 +43,7 @@
 #include <cstring>
 #include <cstdarg>
 #include <cstdio>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -93,7 +94,7 @@ float g_free_x = 0, g_free_y = 0, g_free_h = 0;
 
 uint32_t MarkerText() {
     if (!g_marker_text) {
-        const uint32_t va = mem::AllocHostSystem(4);
+        const uint32_t va = mem::AllocHostKeyed("player_tags.marker", 4);
         if (!va) return 0;
         const char16_t text[2] = {u'I', 0};
         std::memcpy(mem::Base() + va, text, sizeof text);
@@ -445,8 +446,10 @@ uint32_t RecolouredIcon(uint32_t tex, int team) {
     for (uint32_t l = 0; l < levels; l++)
         bytes += std::max(1u, (1u << lw >> l) / 4) * std::max(1u, (1u << lh >> l) / 4) * block;
     const uint32_t src = mem::VirtualFromPhysical(data & (mem::kPhysicalSize - 1));
-    const uint32_t copy = mem::AllocHostContiguous(bytes);
-    const uint32_t header = copy ? mem::AllocHostSystem(20) : 0;
+    const std::string name = "player_tags.icon." + std::to_string(data) + "." + std::to_string(format) + "." +
+                             std::to_string(team);
+    const uint32_t copy = mem::AllocHostKeyed(name + ".data", bytes, true);
+    const uint32_t header = copy ? mem::AllocHostKeyed(name + ".header", 20) : 0;
     if (!src || !header) return 0;
     uint8_t* out = mem::Base() + copy;
     std::memcpy(out, mem::Base() + src, bytes);

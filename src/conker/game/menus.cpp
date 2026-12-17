@@ -62,7 +62,7 @@ uint32_t GuestText(const char* s) {
         else if (c >= 0xC0 && p[0]) c = char16_t((c & 0x1F) << 6 | (p[0] & 0x3F)), p += 1;
         text += c;
     }
-    const uint32_t va = mem::AllocHostSystem(uint32_t(text.size() + 1) * 2);
+    const uint32_t va = mem::AllocHostKeyed(std::string("menus.text.") + s, uint32_t(text.size() + 1) * 2);
     for (size_t i = 0; i <= text.size(); i++) kernel::G<uint16_t>(va + uint32_t(i) * 2) = text.c_str()[i];
     return va;
 }
@@ -154,7 +154,7 @@ void ConkerOnlineItems(X86Context& ctx, uint8_t* base) {
     if (!g_online_items) {
         uint32_t n = 0;
         while (R32(kOnlineItems + n * 12)) n++;
-        const uint32_t list = mem::AllocHostSystem((n + 2) * 12);
+        const uint32_t list = mem::AllocHostKeyed("menus.online_items", (n + 2) * 12);
         for (uint32_t k = 0; k < n * 12; k += 4) W32(list + k, R32(kOnlineItems + k));
         const uint32_t options = list + n * 12;
         W32(options, kOnlineOptionsSlot);
