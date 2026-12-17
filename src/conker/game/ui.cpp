@@ -3803,8 +3803,8 @@ void Draw(double fps) {
                         WarningCard("hint_restart_the_game_to_use");
                 }
                 if (Section("texture_pack")) {
-                    // the folder is read once, as the renderer starts (gpu/texture_pack.h): the Vulkan renderer alone
-                    if (D3d11()) {
+                    // the folder is read once, as the renderer starts (gpu/texture_pack.h): the Vulkan and OpenGL renderers
+                    if (gpu::g_d3d11.load(std::memory_order_relaxed) || gpu::g_metal.load(std::memory_order_relaxed)) {
                         WarningCard(NoVulkan());
                     } else if (const size_t pack_files = gpu::pack::Files()) {
                         static char count[128];

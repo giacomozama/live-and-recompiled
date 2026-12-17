@@ -13,7 +13,7 @@
 // index.tsv as tools/dump_textures.py writes it with the dump, by the path the index gives the texture
 // (<name>.png, an animated one's frames <name>.<frame>.png), so an upscaled copy of the dump works as it is.
 // Each picture is made ready off the render thread (its levels, BC1 or BC3 where it has alpha) and kept in
-// CacheDir/texture_pack until the PNG changes. Vulkan only.
+// CacheDir/texture_pack until the PNG changes. Vulkan and OpenGL.
 namespace gpu::pack {
 
 // a pack's picture, ready to upload
