@@ -142,7 +142,7 @@ bool g_back_set = false;
 // LT toggled by a pinch in play (spread: on, closed: off), and the fingers' distance when the second landed
 bool g_zoom = false, g_zoom_done = true;
 float g_zoom_d0 = 0;
-constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700;
+constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700, kClickGapMs = 40;
 
 constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 255, 255, 110),
                 kLine = IM_COL32(255, 255, 255, 90), kText = IM_COL32(255, 255, 255, 170);
@@ -589,10 +589,10 @@ void OtherUsed() { g_other = true; }
 
 bool Pointer(float& x, float& y, bool& down) {
     if (!g_tap_set.load()) return false;
-    const uint64_t age = SDL_GetTicks() - g_tap_ms.load();
-    if (age > kHoldMs) return g_tap_set.store(false), false;
+    const int64_t age = int64_t(SDL_GetTicks()) - int64_t(g_tap_ms.load());  // negative: a second tap's click not yet due
+    if (age > int64_t(kHoldMs)) return g_tap_set.store(false), false;
     x = g_tap_x.load(), y = g_tap_y.load();
-    down = age < kClickMs;
+    down = age >= 0 && age < int64_t(kClickMs);
     return true;
 }
 
@@ -769,7 +769,11 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
                 d -= s * step;
             }
         } else if (e.type == SDL_EVENT_FINGER_UP && !f->moved && SDL_GetTicks() - f->down_ms < kTapMs) {
-            g_tap_x = x, g_tap_y = y, g_tap_ms = SDL_GetTicks(), g_tap_set = true;  // the flag last
+            // a tap landing while the last one's click is still showing would leave the button down throughout, with no
+            // new press to see (a short first tap makes that easy): its click starts after the last one's, with a gap
+            uint64_t at = SDL_GetTicks();
+            if (g_tap_set.load()) at = std::max(at, g_tap_ms.load() + kClickMs + kClickGapMs);
+            g_tap_x = x, g_tap_y = y, g_tap_ms = at, g_tap_set = true;  // the flag last
         }
     }
     if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && !f->fire) {  // a short, still touch is a tap
@@ -829,7 +833,7 @@ void Merge(int port, input::Pad& pad) {
         else pad.analog[kB - kA] = 0xFF;
     };
     // a tap over a movie is A, which skips it
-    if (g_tap_set && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
+    if (g_tap_set && SDL_GetTicks() >= g_tap_ms.load() && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
     if (g_fire_ms && SDL_GetTicks() - g_fire_ms < kClickMs) pad.analog[kRt - kA] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
     if (g_start_ms && SDL_GetTicks() - g_start_ms < kClickMs) pad.buttons |= 1 << kStart;

@@ -2025,7 +2025,14 @@ void menus::Pad(int port, input::Pad& pad) {
             }
             p.swipe_us = now;
         }
+        // the character choice's screens: across steps the characters (the game's left and right), up or down the
+        // equipment (its up and down), whichever of its pages is shown; no fling after a step
+        const bool across = swiped && wheel_only && g_swipe.load() == 2;
+        const bool along = swiped && wheel_only && !across;
+        if (swiped && wheel_only) g_wheel.store(0);
         p.press = chapter_step > 0 ? uint16_t(chapter_step)
+                  : across ? (turn > 0 ? kPadLeft : kPadRight)
+                  : along ? (turn > 0 ? kPadUp : kPadDown)
                   : pub || carousel ? (turn > 0 ? kPadLeft : kPadRight)
                                    : turn > 0 ? kPadUp : kPadDown;
         p.from = -1;  // a step past the end is no reason to stop anything
