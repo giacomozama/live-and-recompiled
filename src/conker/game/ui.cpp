@@ -4208,7 +4208,7 @@ bool Welcome() {
         gap(0.4f);
 #else
         heading("display_calibration");
-        ImGui::BeginDisabled(D3d11());
+        ImGui::BeginDisabled(gpu::g_d3d11.load(std::memory_order_relaxed));
         if (ImGui::Button(T("calibrate_display"), ImVec2(-FLT_MIN, 0.0f)) && start_at < 0.0) g_calib_step.store(0);
         ImGui::EndDisabled();
         gap(1.2f);

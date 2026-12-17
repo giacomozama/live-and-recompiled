@@ -2031,8 +2031,10 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     void Blit(const Image& source, const Rect& from, const Image& destination, const Rect& to, GLbitfield mask,
               GLenum filter) {
         Neutral();
-        SetReadFbo(FramebufferOf(source));
-        SetDrawFbo(FramebufferOf(destination));
+        // both made before either is bound: making one binds it as the read and the draw framebuffer
+        const GLuint read = FramebufferOf(source), draw = FramebufferOf(destination);
+        SetReadFbo(read);
+        SetDrawFbo(draw);
         gl::BlitFramebuffer(from.left, from.top, from.right, from.bottom, to.left, to.top, to.right, to.bottom, mask,
                             filter);
     }
@@ -3102,6 +3104,49 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         }
         if (count) CountPicture();
     }
+    // PausePicture: the picture kept, and a keep asked for this frame
+    Image pause_pic_;
+    bool pause_keep_ = false;
+    // the frame target's picture as the 2D comes to draw over it, once, into pause_pic_
+    void KeepPause(Image& t) {
+        if (!pause_keep_ || !t.tex) return;
+        pause_keep_ = false;
+        if (!Resolve(t)) return;
+        if (!pause_pic_.tex || pause_pic_.w != t.w || pause_pic_.h != t.h) {
+            pause_pic_ = Image{};
+            pause_pic_.w = t.w;
+            pause_pic_.h = t.h;
+            pause_pic_.guest = t.guest;
+            if (!CreateTargetImage(pause_pic_)) {
+                pause_pic_ = Image{};
+                return;
+            }
+        }
+        Blit(t, WholeImage(t), pause_pic_, WholeImage(pause_pic_), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+    // keep: KeepPause at this frame's 2D; else the kept picture written over target, the back buffer now, whole, as a
+    // surface copy would. shown: it is the frame's finished 3D as it shows, the effects in it: none run over it again
+    void PausePicture(bool keep, const Surface& target, bool shown) override {
+        if (!context_) return;
+        if (keep) {
+            pause_keep_ = true;
+            pause_pic_ = Image{};  // never the picture of an earlier pause
+            return;
+        }
+        Begin();
+        Image* t = pause_pic_.tex ? Target(target, false) : nullptr;
+        if (!t || !t->tex || t->w != pause_pic_.w || t->h != pause_pic_.h) {
+            LOGR("opengl: pause picture not written back (%s)", !pause_pic_.tex ? "none kept" : "its target changed");
+            return;
+        }
+        Blit(pause_pic_, WholeImage(pause_pic_), *t, WholeImage(*t), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        MarkWritten(*t);
+        // the picture has the 3D's effects in it (kept after them): none run over it again, nor over what the camera loop
+        // drew under it (its depth and view are not the picture's)
+        post_done_ = occlusion_done_ = true;
+        (void)shown;
+    }
+    bool PausePictures() const override { return true; }
     void FinishPicture(Image& image) {
         FinishPost(image);
         Resolve(image);
@@ -3711,6 +3756,7 @@ public:
         Begin();
         Image* image = FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image);
+        pause_keep_ = false;  // no 3D on the frame: nothing kept, the pause writes nothing back
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
             if (last_picture_ >= 0) {

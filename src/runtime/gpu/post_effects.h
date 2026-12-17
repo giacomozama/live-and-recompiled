@@ -56,9 +56,18 @@ protected:
     }
     // SMAA, unless a temporal upscaler anti-aliases the picture itself (Backend::UpscalerOwnsAa, where there is one)
     bool SmaaOn() { return app::Get().smaa && !BackendOwnsAa(Backend()); }
+    // a backend that keeps the pause screen's picture (PausePicture) has the 3D's effects run before the first 2D
+    bool PauseKeeping() {
+        if constexpr (requires { Backend().pause_keep_; }) return Backend().pause_keep_;
+        else return false;
+    }
+    void KeepPauseAfterPost(Image& target) {
+        Self& self = Backend();
+        if constexpr (requires { self.KeepPause(target); }) self.KeepPause(target);
+    }
     bool PostWanted() {
         const auto& set = app::Get();
-        return SmaaOn() || set.film_grain || set.chromatic_aberration ||
+        return PauseKeeping() || SmaaOn() || set.film_grain || set.chromatic_aberration ||
                (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
                (set.motion_blur && g_view_constants.camera >= 0) || g_outlines.load(std::memory_order_relaxed);
     }
@@ -259,6 +268,7 @@ protected:
     void FinishPost(Image& image) {
         if (post_done_ || post_target_ != ResourceKey(image.data, false)) return;
         if (PostWanted()) ApplyPost(image);
+        KeepPauseAfterPost(image);
         Backend().KeepHdrWorld(image);
     }
     // the next picture's view and effects start over
@@ -301,6 +311,7 @@ protected:
             self.targets_.count(ResourceKey(texture.data, Format(texture.format).depth)))
             return;
         ApplyPost(*target);
+        KeepPauseAfterPost(*target);
         self.KeepHdrWorld(*target);
     }
     // FSR 1: the picture upscaled to the output (EASU) where it is smaller, then sharpened onto the screen (RCAS).
