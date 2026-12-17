@@ -19,16 +19,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// assets beside the exe or in any folder above it (the build output)
+// assets beside the exe, empty when there is no such folder
 fs::path FindAssets() {
-    auto dir = ExeDir();
+    const auto dir = ExeDir() / "assets";
     std::error_code ec;
-    for (int i = 0; i < 6; i++) {
-        if (fs::is_directory(dir / "assets", ec)) return dir / "assets";
-        if (!dir.has_parent_path() || dir.parent_path() == dir) break;
-        dir = dir.parent_path();
-    }
-    return {};
+    return fs::is_directory(dir, ec) ? dir : fs::path();
 }
 
 std::string Sha1(const std::vector<uint8_t>& data) {

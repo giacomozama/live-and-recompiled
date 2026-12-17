@@ -86,7 +86,7 @@ endif()
 if(NOT DEFINED ENV{ANDROID_HOME} AND NOT DEFINED ENV{ANDROID_SDK_ROOT} AND EXISTS "$ENV{HOME}/Android/Sdk")
     set(ENV{ANDROID_HOME} "$ENV{HOME}/Android/Sdk")
 endif()
-set(sdl_java ${XBE_BUILDS}/zig-android/_deps/sdl3-src/android-project/app/src/main/java)
+set(sdl_java ${XBE_BUILDS}/zig-android/obj/_deps/sdl3-src/android-project/app/src/main/java)
 execute_process(COMMAND ${gradlew} --no-daemon -q assembleRelease -PsdlJava=${sdl_java} -PversionName=${version}
         -PversionCode=${version_code}
     WORKING_DIRECTORY ${XBE_ROOT}/src/android COMMAND_ERROR_IS_FATAL ANY)
@@ -98,7 +98,7 @@ endif()
 set(DEST ${OUT}/${NAME}-android)
 message(STATUS "[4/6] staging ${DEST}")
 file(REMOVE_RECURSE ${DEST})
-file(COPY ${XBE_BUILDS}/zig-android/package/Game-android/ DESTINATION ${DEST})
+file(COPY ${XBE_BUILDS}/zig-android/obj/package/Game-android/ DESTINATION ${DEST})
 file(COPY ${XBE_ROOT}/LICENSE DESTINATION ${DEST})
 file(MAKE_DIRECTORY ${DEST}/kit/apk)
 file(COPY_FILE ${base_apk} ${DEST}/kit/apk/base.apk)
@@ -108,11 +108,11 @@ file(COPY_FILE ${base_apk} ${DEST}/kit/apk/base.apk)
 include(${XBE_ROOT}/tools/trebuc.cmake)
 file(COPY ${TREBUC_EXE} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${DEST}/kit/trebuc)
 file(MAKE_DIRECTORY ${DEST}/kit/bin)
-file(COPY ${XBE_BUILDS}/zig-windows/xbe_recomp.exe ${XBE_BUILDS}/zig-windows/apk-builder-windows.exe
+file(COPY ${XBE_BUILDS}/zig-windows/obj/xbe_recomp.exe ${XBE_BUILDS}/zig-windows/bin/apk-builder-windows.exe
     DESTINATION ${DEST}/kit/bin)
 if(NOT CMAKE_HOST_WIN32)
-    file(COPY ${XBE_BUILDS}/zig-glibc/xbe_recomp DESTINATION ${DEST}/kit/bin)
-    file(COPY ${XBE_BUILDS}/zig-glibc/apk-builder-linux DESTINATION ${DEST})
+    file(COPY ${XBE_BUILDS}/zig-glibc/obj/xbe_recomp DESTINATION ${DEST}/kit/bin)
+    file(COPY ${XBE_BUILDS}/zig-glibc/bin/apk-builder-linux DESTINATION ${DEST})
 endif()
 file(RENAME ${DEST}/kit/bin/apk-builder-windows.exe ${DEST}/apk-builder-windows.exe)
 # no compiler in the release: the builder downloads the Zig of the same release for its host
@@ -182,7 +182,7 @@ if(MACOS)
     set(APP "Live & Recompiled APK Builder.app")
     file(REMOVE_RECURSE "${DEST}/${APP}")
     file(MAKE_DIRECTORY "${DEST}/${APP}/Contents/MacOS" "${DEST}/${APP}/Contents/Resources")
-    file(COPY ${XBE_BUILDS}/zig-macos/apk-builder-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
+    file(COPY ${XBE_BUILDS}/zig-macos/bin/apk-builder-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
         FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
     file(WRITE "${DEST}/${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
@@ -204,7 +204,7 @@ if(MACOS)
     # without -I, which would hide a Pillow installed for the user
     execute_process(COMMAND python3 ${XBE_ROOT}/tools/art/apple/apple_icon.py
         ${XBE_ROOT}/tools/art/apple/LiveAndRecompiled.icon "${DEST}/${APP}/Contents/Resources" COMMAND_ERROR_IS_FATAL ANY)
-    embed_kit("${APP}" ${XBE_BUILDS}/zig-macos/xbe_recomp)
+    embed_kit("${APP}" ${XBE_BUILDS}/zig-macos/obj/xbe_recomp)
 endif()
 file(REMOVE_RECURSE ${DEST}/kit)
 

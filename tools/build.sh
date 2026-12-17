@@ -6,14 +6,14 @@
 #
 # Only the platforms named are built:
 #
-#   tools/build.sh --windows       out/build/zig-windows/Game.exe (on Linux)
-#   tools/build.sh --linux         the native Linux port, out/build/zig-glibc/Game (SDL3, Vulkan)
-#   tools/build.sh --android       the Android port, out/build/zig-android/libmain.so, and the app with it in,
-#                                  out/build/android/app/outputs/apk/debug/app-debug.apk (Gradle's debug key, with the
+#   tools/build.sh --windows       out/build/zig-windows/bin/Game.exe (on Linux)
+#   tools/build.sh --linux         the native Linux port, out/build/zig-glibc/bin/Game (SDL3, Vulkan)
+#   tools/build.sh --android       the Android port, out/build/zig-android/bin/: libmain.so, and the app with it in,
+#                                  app-debug.apk (Gradle's debug key, with the
 #                                  debug features: XBE_* variables, F3-F8, the Debug tab;
 #                                  needs the NDK, the SDK and a JDK 21 or newer: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
 #   tools/build.sh --macos         the native macOS port and its .app. On Linux, cross-compiled for Apple Silicon into
-#                                  out/build/zig-macos/ against the SDK in SDKROOT
+#                                  out/build/zig-macos/bin/ against the SDK in SDKROOT
 #   tools/build.sh --all           every platform this system builds: Windows, Linux, Android and, with SDKROOT set,
 #                                  macOS; on macOS, macOS
 #
@@ -25,14 +25,15 @@
 #
 # Linux:
 #   tools/build.sh --harness       the Linux headless harness, out/harness/conker (alone, or beside the platforms)
-#   tools/build.sh --pdb           with --windows: also write Game.pdb (off again: cmake -DXBE_PDB=OFF out/build/zig-windows)
+#   tools/build.sh --pdb           with --windows: also write Game.pdb (off again: cmake -DXBE_PDB=OFF out/build/zig-windows/obj)
 #
 # On macOS, with --macos:
 #   tools/build.sh --check         no game needed: build the tools and compile the host (runtime and hooks) alone
 #   tools/build.sh --debug         with the debug features (XBE_* variables, F3-F8, the Debug tab)
 #
+# On Linux each out/build/zig-*/ has bin/ (what is run or shipped) and obj/ (the CMake build folder).
 # The first build recompiles the XBE and compiles the result, which takes a while; later ones are incremental.
-# Game.exe finds assets/ by walking up from its own folder: run it from where it is with Proton or Wine.
+# The game reads assets/ beside itself, where the build links the checkout's: run it from where it is.
 # env overrides: XBE_TOOLCHAIN_ROOT (the toolchain, default toolchain/), JOBS, EXTRACT_XISO (extract-xiso path)
 #
 # macOS needs Xcode's command line tools (a clang with #embed: Xcode 26, or Homebrew's llvm) and, from Homebrew:
@@ -46,6 +47,7 @@ MACOS=0
 if [ "$MACOS" = 1 ]; then
     ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     BUILD="$ROOT/out/build/macos"
+    OUT="$BUILD"  # where bundle_mac finds Game and puts the app
     JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
 else
     source "$(dirname "${BASH_SOURCE[0]}")/configure.sh"
@@ -114,12 +116,12 @@ ready_assets() {
     fi
 }
 
-# bundle_mac: an app bundle beside $BUILD/Game, with $PYTHON making its icon
+# bundle_mac: an app bundle beside $OUT/Game, with $PYTHON making its icon
 bundle_mac() {
-APP="$BUILD/Live & Recompiled.app"
+APP="$OUT/Live & Recompiled.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BUILD/Game" "$APP/Contents/MacOS/Game"
+cp "$OUT/Game" "$APP/Contents/MacOS/Game"
 # MoltenVK beside the game, for the Vulkan renderer (app/main_sdl.cpp loads it from there)
 MOLTEN=""
 if [ "$MACOS" = 1 ]; then
@@ -136,7 +138,7 @@ else
 fi
 if [ -n "$MOLTEN" ]; then
     # Homebrew's copy is read only, and so is the one a build before made: replaced, not written over
-    for to in "$BUILD/libMoltenVK.dylib" "$APP/Contents/MacOS/libMoltenVK.dylib"; do
+    for to in "$OUT/libMoltenVK.dylib" "$APP/Contents/MacOS/libMoltenVK.dylib"; do
         rm -f "$to"
         cp -L "$MOLTEN" "$to"
         chmod u+w "$to"
@@ -146,8 +148,12 @@ else
     echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): Metal and OpenGL alone"
 fi
 # the game's files: assets/ beside the executable, as the game looks for it (app/game_files.cpp). A bundle built on
-# Linux goes to another machine, where it finds the assets/ it is put beside
-if [ "$MACOS" = 1 ]; then ln -s "$ASSETS" "$APP/Contents/MacOS/assets"; fi
+# Linux goes to another machine, where its link leads to the assets/ put beside the .app
+if [ "$MACOS" = 1 ]; then
+    ln -s "$ASSETS" "$APP/Contents/MacOS/assets"
+else
+    ln -s ../../../assets "$APP/Contents/MacOS/assets"
+fi
 # the icon, before the signing below
 "$PYTHON" "$ROOT/tools/art/apple/apple_icon.py" "$ROOT/tools/art/apple/LiveAndRecompiled.icon" "$APP/Contents/Resources"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -172,7 +178,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 # (on Linux the linker's ad hoc signature of the executable is all it has)
 if [ "$MACOS" = 1 ]; then codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true; fi
-echo "      $BUILD/Game"
+echo "      $OUT/Game"
 echo "      $APP"
 }
 
@@ -268,7 +274,7 @@ elif [ -n "$STORE" ]; then
             configure_linux
             cmake --build "$LIN" --target setup -j "$JOBS" >/dev/null
             echo "      unpacking $(basename "$STORE") -> assets/"
-            "$LIN/setup-linux" --unpack "$STORE" "$ASSETS"
+            "$LIN_BIN/setup-linux" --unpack "$STORE" "$ASSETS"
         fi
     fi
 elif [ -n "$FROM" ]; then
@@ -332,19 +338,20 @@ if [ "$WINDOWS" = 1 ]; then
     configure_windows
     [ "$PDB" = 1 ] && cmake -DXBE_PDB=ON "$BUILD" >/dev/null
     cmake --build "$BUILD" --target Game -j "$JOBS"
-    echo "      $BUILD/Game.exe"
+    echo "      $BUILD_BIN/Game.exe"
 fi
 
 if [ "$LINUX" = 1 ]; then
     echo "[+] native Linux port"
     cmake --build "$LIN" --target Game -j "$JOBS"
-    echo "      $LIN/Game"
+    echo "      $LIN_BIN/Game"
 fi
 
 if [ "$MAC" = 1 ]; then
     echo "[+] macOS port (Apple Silicon)"
     cmake -DWHAT=zig-macos -P "$ROOT/tools/configure.cmake"
-    BUILD="$ROOT/out/build/zig-macos"
+    BUILD="$ROOT/out/build/zig-macos/obj"
+    OUT="$ROOT/out/build/zig-macos/bin"
     cmake --build "$BUILD" --target Game -j "$JOBS"
     PYTHON=python3
     bundle_mac
@@ -352,16 +359,18 @@ fi
 
 if [ "$ANDROID" = 1 ]; then
     echo "[+] Android port"
+    AND="$ROOT/out/build/zig-android/obj"
+    AND_BIN="$ROOT/out/build/zig-android/bin"
     cmake -DWHAT=zig-android -P "$ROOT/tools/configure.cmake"
     # with the debug features (XBE_* variables, F3-F8, the Debug tab); set in the cache so a configured folder takes it too
-    cmake -DXBE_DEBUG_FEATURES=ON "$ROOT/out/build/zig-android" >/dev/null
-    cmake --build "$ROOT/out/build/zig-android" --target Game -j "$JOBS"
-    mkdir -p "$ROOT/out/build/zig-android/apk/arm64-v8a"
-    cp "$ROOT/out/build/zig-android/libmain.so" "$ROOT/out/build/zig-android/apk/arm64-v8a/"
+    cmake -DXBE_DEBUG_FEATURES=ON "$AND" >/dev/null
+    cmake --build "$AND" --target Game -j "$JOBS"
+    mkdir -p "$AND/apk/arm64-v8a"
+    cp "$AND_BIN/libmain.so" "$AND/apk/arm64-v8a/"
     [ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ] || [ ! -d "$HOME/Android/Sdk" ] || export ANDROID_HOME="$HOME/Android/Sdk"
     # the text font, out of Microsoft's installer (downloaded once) as the release's builder does, with its licence; without
     # cabextract the game's own font is shown
-    FONTS="$ROOT/out/build/zig-android/font-assets"
+    FONTS="$AND/font-assets"
     if [ ! -e "$FONTS/fonts/Trebucbd.ttf" ]; then
         rm -rf "$FONTS"
         if ! command -v cabextract >/dev/null; then
@@ -374,9 +383,10 @@ if [ "$ANDROID" = 1 ]; then
             echo "      Trebuchet MS not in the app"
         fi
     fi
-    (cd "$ROOT/src/android" && ./gradlew -q assembleDebug -PnativeLibs="$ROOT/out/build/zig-android/apk" \
+    (cd "$ROOT/src/android" && ./gradlew -q assembleDebug -PnativeLibs="$AND/apk" \
         ${FONTS:+-PfontAssets="$FONTS"})
-    echo "      $ROOT/out/build/android/app/outputs/apk/debug/app-debug.apk (adb install -r it)"
+    cp "$ROOT/out/build/android/app/outputs/apk/debug/app-debug.apk" "$AND_BIN/"
+    echo "      $AND_BIN/app-debug.apk (adb install -r it)"
 fi
 
 if [ "$HARNESS" = 1 ]; then

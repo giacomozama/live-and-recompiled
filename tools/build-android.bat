@@ -38,26 +38,26 @@ if not defined JAVA_HOME (echo No JDK: set JAVA_HOME to a JDK 21 or newer, or in
 
 echo [1/3] The recompiler (zig-windows)
 cmake -DWHAT=zig-windows -P "%ROOT%\tools\configure.cmake" || goto :fail
-cmake --build "%ROOT%\out\build\zig-windows" --target xbe_recomp %JOBS% || goto :fail
+cmake --build "%ROOT%\out\build\zig-windows\obj" --target xbe_recomp %JOBS% || goto :fail
 
 echo [2/3] libmain.so for Android
 rem a configure that stopped before writing build.ninja is configured again from scratch
-if exist "%ROOT%\out\build\zig-android" if not exist "%ROOT%\out\build\zig-android\build.ninja" rmdir /s /q "%ROOT%\out\build\zig-android"
+if exist "%ROOT%\out\build\zig-android\obj" if not exist "%ROOT%\out\build\zig-android\obj\build.ninja" rmdir /s /q "%ROOT%\out\build\zig-android\obj"
 cmake -DWHAT=zig-android -P "%ROOT%\tools\configure.cmake" || goto :fail
-cmake --build "%ROOT%\out\build\zig-android" --target Game %JOBS% || goto :fail
-if not exist "%ROOT%\out\build\zig-android\apk\arm64-v8a" mkdir "%ROOT%\out\build\zig-android\apk\arm64-v8a"
-copy /y "%ROOT%\out\build\zig-android\libmain.so" "%ROOT%\out\build\zig-android\apk\arm64-v8a\" >nul || goto :fail
+cmake --build "%ROOT%\out\build\zig-android\obj" --target Game %JOBS% || goto :fail
+if not exist "%ROOT%\out\build\zig-android\obj\apk\arm64-v8a" mkdir "%ROOT%\out\build\zig-android\obj\apk\arm64-v8a"
+copy /y "%ROOT%\out\build\zig-android\bin\libmain.so" "%ROOT%\out\build\zig-android\obj\apk\arm64-v8a\" >nul || goto :fail
 
 echo [3/3] The app
 rem the text font is Windows' own Trebuchet MS Bold
 set "FONTARG="
 if exist "%WINDIR%\Fonts\trebucbd.ttf" (
-    if not exist "%ROOT%\out\build\zig-android\font-assets\fonts" mkdir "%ROOT%\out\build\zig-android\font-assets\fonts"
-    copy /y "%WINDIR%\Fonts\trebucbd.ttf" "%ROOT%\out\build\zig-android\font-assets\fonts\" >nul
-    set "FONTARG=-PfontAssets=%ROOT%\out\build\zig-android\font-assets"
+    if not exist "%ROOT%\out\build\zig-android\obj\font-assets\fonts" mkdir "%ROOT%\out\build\zig-android\obj\font-assets\fonts"
+    copy /y "%WINDIR%\Fonts\trebucbd.ttf" "%ROOT%\out\build\zig-android\obj\font-assets\fonts\" >nul
+    set "FONTARG=-PfontAssets=%ROOT%\out\build\zig-android\obj\font-assets"
 )
 pushd "%ROOT%\src\android"
-call gradlew.bat -q assembleDebug "-PnativeLibs=%ROOT%\out\build\zig-android\apk" %FONTARG%
+call gradlew.bat -q assembleDebug "-PnativeLibs=%ROOT%\out\build\zig-android\obj\apk" %FONTARG%
 set "ERR=%errorlevel%"
 popd
 if not "%ERR%"=="0" goto :fail

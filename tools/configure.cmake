@@ -14,14 +14,16 @@
 # Every build is the pinned Zig (fetched first if missing), so what is measured in one holds for the others: no system
 # compiler, whose C and C++ libraries differ from the ones players get.
 #
+# out/build/<folder>/obj is the CMake build folder (ninja -C it); out/build/<folder>/bin holds what is run or shipped.
+#
 # Included, it defines xbe_configure(<folder>); run as cmake -DWHAT=<folder> -P tools/configure.cmake, it configures
-# out/build/<folder>. A folder is configured once: delete it to configure it again.
+# out/build/<folder>. A folder is configured once: delete its obj to configure it again.
 include(${CMAKE_CURRENT_LIST_DIR}/toolchains.cmake)
 get_filename_component(XBE_ROOT ${CMAKE_CURRENT_LIST_DIR}/.. ABSOLUTE)
 set(XBE_BUILDS ${XBE_ROOT}/out/build)
 
 function(xbe_configure what)
-    set(dir ${XBE_BUILDS}/${what})
+    set(dir ${XBE_BUILDS}/${what}/obj)
     # the toolchain, also when configured already: the build needs it
     toolchain_fetch(ZIG ${TOOLCHAIN_HOST})
     if(EXISTS ${dir}/build.ninja)
@@ -29,7 +31,7 @@ function(xbe_configure what)
     endif()
     # on Linux zig-glibc's own recompiler does the codegen of the others
     set(glibc -DCMAKE_TOOLCHAIN_FILE=${XBE_ROOT}/cmake/zig-glibc.cmake)
-    set(codegen -DXBE_CODEGEN_TOOL=${XBE_BUILDS}/zig-glibc/xbe_recomp)
+    set(codegen -DXBE_CODEGEN_TOOL=${XBE_BUILDS}/zig-glibc/obj/xbe_recomp)
     if(what STREQUAL "zig-glibc")
         set(args ${glibc})
     elseif(what STREQUAL "profile")
@@ -46,12 +48,13 @@ function(xbe_configure what)
         set(args -DCMAKE_TOOLCHAIN_FILE=${XBE_ROOT}/cmake/zig-android.cmake ${codegen})
         if(CMAKE_HOST_WIN32)
             set(args -DCMAKE_TOOLCHAIN_FILE=${XBE_ROOT}/cmake/zig-android.cmake
-                -DXBE_CODEGEN_TOOL=${XBE_BUILDS}/zig-windows/xbe_recomp.exe)
+                -DXBE_CODEGEN_TOOL=${XBE_BUILDS}/zig-windows/obj/xbe_recomp.exe)
         endif()
     else()
         message(FATAL_ERROR "xbe_configure: zig-glibc, zig-windows, zig-macos, zig-android or profile, not '${what}'")
     endif()
-    execute_process(COMMAND ${CMAKE_COMMAND} -S ${XBE_ROOT} -B ${dir} -G Ninja -DCMAKE_BUILD_TYPE=Release ${args}
+    execute_process(COMMAND ${CMAKE_COMMAND} -S ${XBE_ROOT} -B ${dir} -G Ninja -DCMAKE_BUILD_TYPE=Release
+        -DXBE_OUTPUT_DIR=${XBE_BUILDS}/${what}/bin ${args}
         COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
 

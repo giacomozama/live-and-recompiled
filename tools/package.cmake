@@ -62,22 +62,22 @@ endif()
 set(DEST ${OUT}/${NAME})
 message(STATUS "[3/5] staging ${DEST}")
 file(REMOVE_RECURSE ${DEST})
-file(COPY ${XBE_BUILDS}/zig-windows/package/Game/ DESTINATION ${DEST})
+file(COPY ${XBE_BUILDS}/zig-windows/obj/package/Game/ DESTINATION ${DEST})
 file(COPY ${XBE_ROOT}/LICENSE DESTINATION ${DEST})
 # Windows opens a file by its extension, so that archive carries the licence as LICENSE.txt
 file(COPY_FILE ${XBE_ROOT}/LICENSE ${DEST}/LICENSE.txt ONLY_IF_DIFFERENT)
 if(NOT CMAKE_HOST_WIN32)
     # the Linux half beside it: kit.toml and the rest are the same in both
-    file(COPY ${XBE_BUILDS}/zig-glibc/package/Game/kit/linux.toml DESTINATION ${DEST}/kit)
-    file(COPY ${XBE_BUILDS}/zig-glibc/package/Game/kit/lib/linux DESTINATION ${DEST}/kit/lib)
-    if(EXISTS ${XBE_BUILDS}/zig-glibc/package/Game/kit/files/linux)
-        file(COPY ${XBE_BUILDS}/zig-glibc/package/Game/kit/files/linux DESTINATION ${DEST}/kit/files)
+    file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/linux.toml DESTINATION ${DEST}/kit)
+    file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/lib/linux DESTINATION ${DEST}/kit/lib)
+    if(EXISTS ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/files/linux)
+        file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/files/linux DESTINATION ${DEST}/kit/files)
     endif()
-    file(COPY ${XBE_BUILDS}/zig-glibc/package/Game/kit/bin/xbe_recomp DESTINATION ${DEST}/kit/bin)
+    file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/bin/xbe_recomp DESTINATION ${DEST}/kit/bin)
 endif()
 if(NOT CMAKE_HOST_WIN32)
     # dynamic against glibc 2.31 like the game: its window needs X11, which a static musl program cannot load
-    file(COPY ${XBE_BUILDS}/zig-glibc/setup-linux DESTINATION ${DEST})
+    file(COPY ${XBE_BUILDS}/zig-glibc/bin/setup-linux DESTINATION ${DEST})
 endif()
 # the compiler goes inside each Setup with the kit: the pinned Zig's own archive for the host Setup runs on, which Setup
 # unpacks into its working folder on the player's machine (for Game.exe on Windows, the native Game on Linux)
@@ -109,9 +109,9 @@ if(MACOS)
     # the Mac's half apart from the other two: the same folder names (bin/xbe_recomp, lib/<os>) with other contents
     set(KIT_FROM_macos ${OUT}/.kit-macos-src)
     file(REMOVE_RECURSE ${KIT_FROM_macos})
-    file(COPY ${XBE_BUILDS}/zig-macos/package/Game/kit/ DESTINATION ${KIT_FROM_macos}
+    file(COPY ${XBE_BUILDS}/zig-macos/obj/package/Game/kit/ DESTINATION ${KIT_FROM_macos}
         PATTERN linux.toml EXCLUDE)
-    file(COPY ${XBE_BUILDS}/zig-macos/xbe_recomp DESTINATION ${KIT_FROM_macos}/bin)
+    file(COPY ${XBE_BUILDS}/zig-macos/obj/xbe_recomp DESTINATION ${KIT_FROM_macos}/bin)
     kit_toolchain(macos macos)
     message(STATUS "      Setup for macOS carries Zig ${ZIG_VERSION} for the native Game")
     # MoltenVK, beside the game (Setup puts a kit's files there), for the Vulkan renderer: the game loads libMoltenVK.dylib
@@ -195,7 +195,7 @@ if(MACOS)
     set(APP "Live & Recompiled Setup.app")
     file(REMOVE_RECURSE "${DEST}/${APP}")
     file(MAKE_DIRECTORY "${DEST}/${APP}/Contents/MacOS" "${DEST}/${APP}/Contents/Resources")
-    file(COPY ${XBE_BUILDS}/zig-macos/setup-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
+    file(COPY ${XBE_BUILDS}/zig-macos/bin/setup-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
         FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
     file(WRITE "${DEST}/${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">

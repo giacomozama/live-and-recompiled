@@ -7,9 +7,9 @@
             "displayName": "zig-windows (the pinned Zig; on Windows)",
             "description": "What tools\\build.bat configures. Fetch the compiler first: cmake -P tools/fetch-toolchain.cmake",
             "generator": "Ninja",
-            "binaryDir": "${sourceDir}/out/build/zig-windows",
+            "binaryDir": "${sourceDir}/out/build/zig-windows/obj",
             "toolchainFile": "${sourceDir}/cmake/zig-windows.cmake",
-            "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"},
+            "cacheVariables": {"CMAKE_BUILD_TYPE": "Release", "XBE_OUTPUT_DIR": "${sourceDir}/out/build/zig-windows/bin"},
             "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"}
         }
     ],

@@ -3,7 +3,7 @@
 // translated, compiled and linked, then drawn where a wrong orientation, point corner or stencil read shows. Build from
 // the repository root once the zig-glibc build has fetched its dependencies (SPIRV-Cross in _deps), with the pinned Zig:
 //
-//   D=out/build/zig-glibc/_deps; X=$D/spirv_cross-src
+//   D=out/build/zig-glibc/obj/_deps; X=$D/spirv_cross-src
 //   toolchain/zig-*-linux/zig c++ -target x86_64-linux-gnu.2.31 -std=gnu++20 -O1 -DENABLE_HLSL \
 //     -Isrc/runtime -I$D/glslang-src -I$D/glslang-build/include -I$X -I$D/sdl3-src/include \
 //     tools/opengl-shader-smoke.cpp src/runtime/gpu/opengl_glsl.cpp src/runtime/gpu/shaders.cpp \

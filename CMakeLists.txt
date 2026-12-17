@@ -64,6 +64,20 @@ set(XBE_KIT_SHA1 68a37f0d03d73dabc86a848df5ec1820dd551254)
 # target name = GAME_EXE in tools/build.bat, xbe = GAME_XBE
 add_xbe_image(Game default.xbe game.toml ${GAME_PARTITIONS} game)
 
+# the game looks for assets/ beside itself: a build from a checkout links the checkout's there (a junction on Windows,
+# which needs no privilege)
+set(assets_link ${XBE_BIN_DIR}/assets)
+if(NOT ANDROID AND NOT EXISTS ${assets_link})
+    file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/assets ${XBE_BIN_DIR})
+    if(CMAKE_HOST_WIN32)
+        file(TO_NATIVE_PATH ${assets_link} link)
+        file(TO_NATIVE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/assets target)
+        execute_process(COMMAND cmd /c mklink /J ${link} ${target} OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
+    else()
+        file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/assets ${assets_link} SYMBOLIC)
+    endif()
+endif()
+
 # the version the settings menu shows (generated/version.h, version_header in cmake/XbeRecomp.cmake)
 foreach(host Game_host Game_host_debug Game_host_check)
     if(TARGET ${host})

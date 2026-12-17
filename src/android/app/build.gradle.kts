@@ -12,7 +12,7 @@ plugins {
 
 val repo = rootDir.resolve("../..").canonicalFile
 val sdlJava = (findProperty("sdlJava") as String?)?.let(::file)
-    ?: repo.resolve("out/build/zig-android/_deps/sdl3-src/android-project/app/src/main/java")
+    ?: repo.resolve("out/build/zig-android/obj/_deps/sdl3-src/android-project/app/src/main/java")
 val nativeLibs = (findProperty("nativeLibs") as String?)?.let(::file)
 val fontAssets = (findProperty("fontAssets") as String?)?.let(::file)
 

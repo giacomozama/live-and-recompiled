@@ -51,8 +51,8 @@ target_include_directories(xbe_dlss SYSTEM PRIVATE ${XBE_DLSS_DIR}/include)
 target_compile_definitions(xbe_dlss PRIVATE VK_NO_PROTOTYPES)
 # no C++ library (the module's C++ runtime is NGX's, see ngx.cpp): no exceptions or RTTI, linked by the C driver
 target_compile_options(xbe_dlss PRIVATE -fno-exceptions -fno-rtti -Wno-nullability-completeness)
-set_target_properties(xbe_dlss PROPERTIES LINKER_LANGUAGE C CXX_VISIBILITY_PRESET hidden
-    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR} RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+set_target_properties(xbe_dlss PROPERTIES LINKER_LANGUAGE C CXX_VISIBILITY_PRESET hidden)
+xbe_output(xbe_dlss)
 target_link_options(xbe_dlss PRIVATE -s)  # NGX's objects come with their debug info
 
 if(WIN32)
@@ -101,12 +101,13 @@ else()
     add_library(xbe_nvml_shim SHARED ${XBE_ROOT_DIR}/src/dlss/nvml_shim.c)
     file(WRITE ${CMAKE_BINARY_DIR}/xbe_nvml_shim.map
         "{ global: nvmlInit; nvmlInit_v2; nvmlInitWithFlags; nvmlInternalGetExportTable; nvmlShutdown; nvmlDeviceGetCount; nvmlDeviceGetCount_v2; nvmlDeviceGetHandleByIndex; nvmlDeviceGetHandleByIndex_v2; nvmlDeviceGetUUID; nvmlSystemGetDriverVersion; nvmlDeviceGetName; nvmlDeviceGetPciInfo_v3; nvmlDeviceGetCudaComputeCapability; nvmlErrorString; nvmlDeviceGetArchitecture; local: *; };\n")
-    set_target_properties(xbe_nvml_shim PROPERTIES PREFIX "" NO_SONAME ON LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_target_properties(xbe_nvml_shim PROPERTIES PREFIX "" NO_SONAME ON)
+    xbe_output(xbe_nvml_shim)
     target_link_libraries(xbe_nvml_shim PRIVATE ${CMAKE_DL_LIBS})
     target_link_options(xbe_nvml_shim PRIVATE -Wl,-soname,libnvidia-ml.so.1
         -Wl,--version-script=${CMAKE_BINARY_DIR}/xbe_nvml_shim.map)
     add_dependencies(xbe_dlss xbe_nvml_shim)
-    list(APPEND XBE_DLSS_RUNTIME ${CMAKE_BINARY_DIR}/xbe_nvml_shim.so)
+    list(APPEND XBE_DLSS_RUNTIME ${XBE_BIN_DIR}/xbe_nvml_shim.so)
 endif()
 
 # NVIDIA's DLSS libraries beside the module, as the game finds them

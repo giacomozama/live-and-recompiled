@@ -42,9 +42,9 @@ tools/build.sh --windows --iso path/to/disc.iso    # first build, from a disc im
 tools/build.sh --windows --store path/to/package   # or from the digital release's DefaultPackage (or its folder): unpacks into assets/
 tools/build.sh --windows --game path/to/files      # or from files you already extracted: copies them into assets/
 tools/build.sh --windows                           # after a change: incremental
-umu-run out/build/zig-windows/Game.exe
+umu-run out/build/zig-windows/bin/Game.exe
 tools/build.sh --linux                             # the native Linux port
-out/build/zig-glibc/Game
+out/build/zig-glibc/bin/Game
 ```
 
 `--iso`, `--store` and `--game` put the game in `assets/`. You only need them once; to switch to another copy, empty
@@ -52,30 +52,30 @@ out/build/zig-glibc/Game
 its SHA-256, then recompiles the whole XBE and compiles the result, so it takes a while. Later builds redo only what
 changed.
 
-`Game.exe` finds `assets/` by walking up from its own folder. It keeps `settings.toml`, its logs, shader records
-and saves beside itself, and so does the native `Game`. The native port is the same game in an SDL3 window, drawn
-with Vulkan and played through SDL3's audio; it has everything `Game.exe` has but the window
-kept up across a relaunch. Every build, the native one and the harness
-included, uses the pinned Zig against glibc 2.31 with Zig's libc++, as a release's native `Game` does (see
-[Building a release](#building-a-release)), so what is measured in one holds for what players run. `tools/build.sh --harness` also
-builds `out/harness/conker`, a headless Linux build with no window or GPU, for testing.
+The game reads `assets/` from its own folder; the build puts a link to the checkout's there. It keeps `settings.toml`,
+its logs, shader records and saves beside itself, and so does the native `Game`. The native port is the same game in an
+SDL3 window, drawn with Vulkan and played through SDL3's audio; it has everything `Game.exe` has but the window kept up
+across a relaunch. Every build, the native one and the harness included, uses the pinned Zig against glibc 2.31 with
+Zig's libc++, as a release's native `Game` does (see [Building a release](#building-a-release)), so what is measured in
+one holds for what players run. `tools/build.sh --harness` also builds `out/harness/conker`, a headless Linux build with
+no window or GPU, for testing.
 
 ### On Windows
 
 1. Put the extracted game in `assets\`: `default.xbe` with `dvddata\` and `media\` beside it. (`tools\build.bat`
    reads the files, not a disc image. `extract-xiso` has Windows builds.) From the digital release's package,
    `setup-windows.exe` does the unpacking. Without the game the build configures only the tools, so build it with
-   `cmake -DWHAT=zig-windows -P tools\configure.cmake` and `cmake --build out\build\zig-windows --target setup`,
-   then run `out\build\zig-windows\setup-windows.exe --unpack path\to\DefaultPackage assets`.
+   `cmake -DWHAT=zig-windows -P tools\configure.cmake` and `cmake --build out\build\zig-windows\obj --target setup`,
+   then run `out\build\zig-windows\bin\setup-windows.exe --unpack path\to\DefaultPackage assets`.
 2. Run `tools\build.bat`. It checks for CMake, Ninja and Git, downloads Zig into `toolchain\` on the first
    run, recompiles the XBE and builds the port. Later runs rebuild only what changed.
-3. Run `out\build\zig-windows\Game.exe`.
+3. Run `out\build\zig-windows\bin\Game.exe`.
 
 It's the same build as on Linux and in releases, with the same compiler and flags. `tools\build.bat --pdb` also writes
 `Game.pdb`, for debugging in Visual Studio or WinDbg; it makes builds slower, and
-`cmake -DXBE_PDB=OFF out\build\zig-windows` turns it off again. (`tools/build.sh --windows --pdb` does the same on Linux.)
+`cmake -DXBE_PDB=OFF out\build\zig-windows\obj` turns it off again. (`tools/build.sh --windows --pdb` does the same on Linux.)
 The debug features (the `XBE_*` environment variables, the F3 to F8 keys and the settings menu's Debug tab) are left
-out unless `cmake -DXBE_DEBUG_FEATURES=ON out\build\zig-windows` turns them on; `run-linux.sh` and `run-proton.sh` do,
+out unless `cmake -DXBE_DEBUG_FEATURES=ON out\build\zig-windows\obj` turns them on; `run-linux.sh` and `run-proton.sh` do,
 and take `--no-debug-features`. A release's Setup has an "Include debug features" box (`--debug-features`).
 IDEs that read `CMakePresets.json` get the same build as the `zig-windows` preset, once `tools\build.bat` has fetched
 the compiler.
@@ -91,8 +91,8 @@ You need the [Android NDK](https://developer.android.com/ndk) (found at `$ANDROI
 `~/Android/Sdk`) and a JDK 21 or newer for Gradle (`$JAVA_HOME`).
 
 ```bash
-tools/build.sh --android     # out/build/zig-android/libmain.so, and the app with it in, signed with Gradle's debug key:
-adb install -r out/build/android/app/outputs/apk/debug/app-debug.apk
+tools/build.sh --android     # out/build/zig-android/bin/libmain.so, and the app with it in, signed with Gradle's debug key:
+adb install -r out/build/zig-android/bin/app-debug.apk
 ```
 
 The renderer needs Vulkan 1.3 with push descriptors. Phones' GPUs without geometry shaders draw no point lists, and

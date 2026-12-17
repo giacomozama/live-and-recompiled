@@ -3,7 +3,7 @@ rem build.bat - build Game.exe on Windows with the pinned Zig, the compiler rele
 rem
 rem   tools\build.bat          configure (first run: downloads Zig into toolchain\), recompile, build
 rem   tools\build.bat --pdb    also write Game.pdb, for Visual Studio or WinDbg (turn it off again with
-rem                            cmake -DXBE_PDB=OFF out\build\zig-windows)
+rem                            cmake -DXBE_PDB=OFF out\build\zig-windows\obj)
 rem
 rem Needs CMake 3.25 or newer, Ninja and Git; it offers to install them with winget. No Visual Studio.
 setlocal
@@ -18,7 +18,8 @@ echo   %GAME_TITLE% - build
 echo   ================================================
 echo.
 
-set "OUT=%CD%\out\build\zig-windows"
+set "OUT=%CD%\out\build\zig-windows\obj"
+set "BIN=%CD%\out\build\zig-windows\bin"
 set "PDB="
 if /i "%~1"=="--pdb" set "PDB=1"
 
@@ -50,11 +51,11 @@ cmake --build "%OUT%" --target %GAME_EXE% || goto :fail
 
 echo.
 echo   %GAME_TITLE% built.
-echo   %OUT%\%GAME_EXE%.exe
+echo   %BIN%\%GAME_EXE%.exe
 echo.
 if defined CI exit /b 0
 choice /c YN /n /m "  Play now? [Y/N] "
-if not errorlevel 2 (start "" /d "%OUT%" "%OUT%\%GAME_EXE%.exe") else (pause)
+if not errorlevel 2 (start "" /d "%BIN%" "%BIN%\%GAME_EXE%.exe") else (pause)
 exit /b 0
 
 rem helpers
