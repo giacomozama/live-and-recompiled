@@ -182,6 +182,10 @@ struct Stage {
     GLuint shader = 0;
     std::vector<Bind> binds;
     std::string source;  // the HLSL, a vertex stage's alone (for a failed link's log)
+    // a stage the warm-up left uncompiled (its programs came from binaries): its GLSL, compiled by the render thread
+    // only if a link needs it, so a draw doesn't compile what no link reads
+    std::string glsl;
+    char profile = 0;
 };
 struct Program {
     GLuint id = 0;
@@ -406,6 +410,10 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     bool persistent_ = false;  // the rings persistently mapped (Ring::mapped)
     Ring vertices_{GL_ARRAY_BUFFER, 0, 0, 0, 8u << 20}, indices_{GL_ELEMENT_ARRAY_BUFFER, 0, 0, 0, 2u << 20},
         uniforms_{GL_UNIFORM_BUFFER, 0, 0, 0, 4u << 20};
+    // texture levels staged for the driver to copy on its own time: a TexImage from client memory has to be done with
+    // its copy when it returns, which in a busy frame waited behind the GPU's queued work (4 ms for a 20 KB texture);
+    // from this buffer the copy is queued and the call returns
+    Ring pixels_{GL_PIXEL_UNPACK_BUFFER, 0, 0, 0, 8u << 20};
     double driver_timing_[9]{};
     // XBE_PERF: the GPU's time by what it drew, from timestamps where the kind of draw changes (kind 0 the plain draws,
     // a shading's entry in g_program_shading from 1, then the passes of Present); a frame's read once its last is done
@@ -849,7 +857,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 LOGR("opengl: the render thread's %s stage %s took %.0f ms (warm-up %s)", profile, warm ? "from the warm-up" : "compiled", ms,
                      warm_running_ ? "running" : "done");
         }
-        return it->second.shader ? &it->second : nullptr;
+        return it->second.shader || !it->second.glsl.empty() ? &it->second : nullptr;
     }
     Program* Link(std::initializer_list<const Stage*> stages) {
         uint64_t key = 0x51ED27;
@@ -891,8 +899,15 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             }
         }
         const auto link_start = std::chrono::steady_clock::now();
-        for (const Stage* s : stages)
-            if (s && !s->shader) return false;  // the warm-up leaves stages uncompiled when a binary stands in
+        for (const Stage* s : stages) {
+            if (!s || s->shader) continue;
+            if (!main || s->glsl.empty()) return false;  // the warm-up leaves stages uncompiled when a binary stands in
+            Stage& lazy = *const_cast<Stage*>(s);
+            lazy.shader = MakeShader(lazy.glsl, "main", lazy.profile == 'v' ? "vs_5_0" : "ps_5_0");
+            if (!lazy.shader) return false;
+            lazy.glsl.clear();
+            lazy.glsl.shrink_to_fit();
+        }
         const GLuint id = gl::CreateProgram();
         for (const Stage* s : stages)
             if (s) gl::AttachShader(id, s->shader);
@@ -1110,7 +1125,54 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         LOGR("opengl: the game waits at present %u (%llu draws) for the shaders", present_index_, (unsigned long long)draws);
         warm_go_ = true;
         while (warm_running_ && SinceMs(start) < 20000) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!warm_running_) TouchTextures();
         LOGR("opengl: the game goes on after %.0f ms", SinceMs(start));
+    }
+    // one small texture of each kind the game makes (2D, cube and volume, each format), made on the render thread as
+    // Texture() makes them: the first of a kind costs the driver milliseconds, which is a frame dropped in the middle
+    // of the game otherwise. Each is logged with its time (the first 2D one costs about 12 ms). XBE_GL_TOUCH=0 leaves it out
+    void TouchTextures() {
+        const char* off = diag::Env("XBE_GL_TOUCH");
+        if (off && off[0] == '0') return;
+        struct Kind {
+            const char* name;
+            Host host;
+            GLenum target;
+        };
+        const Kind kinds[] = {{"2D BGRA8", Host::BGRA8, GL_TEXTURE_2D},   {"2D BC1", Host::BC1, GL_TEXTURE_2D},
+                              {"2D BC2", Host::BC2, GL_TEXTURE_2D},       {"2D BC3", Host::BC3, GL_TEXTURE_2D},
+                              {"2D R32F", Host::R32F, GL_TEXTURE_2D},     {"2D R16", Host::R16Unorm, GL_TEXTURE_2D},
+                              {"cube BGRA8", Host::BGRA8, GL_TEXTURE_CUBE_MAP}, {"cube BC1", Host::BC1, GL_TEXTURE_CUBE_MAP},
+                              {"cube BC3", Host::BC3, GL_TEXTURE_CUBE_MAP}, {"3D BGRA8", Host::BGRA8, GL_TEXTURE_3D}};
+        std::vector<uint8_t> zeros(64 * 64 * 16);
+        for (const Kind& k : kinds) {
+            const HostFormat fmt = GlFormat(k.host);
+            if (!fmt.internal || (fmt.compressed && (!s3tc_ || k.target == GL_TEXTURE_3D))) continue;
+            const auto start = std::chrono::steady_clock::now();
+            const GLuint id = NewTexture(k.target);
+            const uint32_t levels = 4;
+            for (uint32_t face = 0; face < (k.target == GL_TEXTURE_CUBE_MAP ? 6u : 1u); face++)
+                for (uint32_t level = 0; level < levels; level++) {
+                    const uint32_t w = 32u >> level, h = 32u >> level, slices = k.target == GL_TEXTURE_3D ? w : 1u;
+                    const GLenum face_target = k.target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : k.target;
+                    if (fmt.compressed) {
+                        const uint32_t size = std::max((w + 3) / 4, 1u) * std::max((h + 3) / 4, 1u) * (k.host == Host::BC1 ? 8u : 16u);
+                        gl::CompressedTexImage2D(face_target, GLint(level), fmt.internal, GLsizei(w), GLsizei(h), 0,
+                                                 GLsizei(size), zeros.data());
+                    } else if (k.target == GL_TEXTURE_3D) {
+                        gl::TexImage3D(k.target, GLint(level), GLint(fmt.internal), GLsizei(w), GLsizei(h), GLsizei(slices), 0,
+                                       fmt.format, fmt.type, zeros.data());
+                    } else {
+                        gl::TexImage2D(face_target, GLint(level), GLint(fmt.internal), GLsizei(w), GLsizei(h), 0, fmt.format,
+                                       fmt.type, zeros.data());
+                    }
+                }
+            Complete(k.target, levels);
+            gl::Finish();
+            LOGR("opengl: first %s texture took %.2f ms", k.name, SinceMs(start));
+            gl::DeleteTextures(1, &id);
+        }
+        Invalidate();
     }
     // what a context made in its slice, handed to the draws once every slice is done: the warm-up's contexts take the
     // driver's lock one call at a time, so they touch no shared state (warm_.lock included) while they work
@@ -1311,6 +1373,20 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             bunch.stages.push_back(st);
             return true;
         };
+        const auto publish_uncompiled = [&] {
+            std::lock_guard lock(warm_.lock);
+            for (auto& [id, st] : made.stages) {
+                if (st.shader) continue;
+                const auto g = made.glsl.find(id);
+                if (g == made.glsl.end() || warm_.stages.count(st.hash)) continue;
+                Stage lazy;
+                lazy.hash = st.hash;
+                lazy.binds = st.binds;
+                lazy.glsl = g->second.text;
+                lazy.profile = g->second.profile;
+                warm_.stages.emplace(lazy.hash, std::move(lazy));
+            }
+        };
         WarmParallel(jobs.size(), [&](size_t i, Bunch& bunch) {
             struct Tick {
                 ~Tick() { shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed); }
@@ -1336,6 +1412,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             link_us += uint64_t(SinceMs(start) * 1000);
             bunch.programs.emplace_back(jobs[i].key, std::move(program));
         });
+        publish_uncompiled();
         const size_t stage_count = stage_made, program_count = program_made;
         LOGR("shaders: opengl warm-up: %zu stages translated in %.0f ms, compiled by %.0f ms; %zu links by %.0f ms "
              "(%.1f ms each, %zu contexts, %zu from the binary cache)",
@@ -1517,6 +1594,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         auto it = framebuffers_.find(key);
         if (it != framebuffers_.end()) return it->second;
         GLuint fbo = 0;
+        g_perf.targets++;
         gl::GenFramebuffers(1, &fbo);
         gl::BindFramebuffer(GL_FRAMEBUFFER, fbo);
         bound_.draw_fbo = bound_.read_fbo = fbo;
@@ -1678,6 +1756,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     // ---- textures
     GLuint NewTexture(GLenum target) {
         GLuint id = 0;
+        g_perf.newtex++;
         gl::GenTextures(1, &id);
         gl::ActiveTexture(kEditUnit);
         gl::BindTexture(target, id);
@@ -2066,6 +2145,16 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         }
         const auto* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         std::vector<uint8_t> bytes, slice, all;
+        static const bool staging = [] {
+            const char* e = diag::Env("XBE_GL_UNPACK");  // 0: uploads from client memory, to compare
+            return !(e && e[0] == '0');
+        }();
+        struct Unbind {
+            bool on = false;
+            ~Unbind() {
+                if (on) gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            }
+        } unbind;
         for (uint32_t face = 0; face < (d.cube ? 6u : 1u); face++)
             for (uint32_t level = 0; level < levels; level++) {
                 uint32_t pitch = 0;
@@ -2089,6 +2178,18 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                     for (size_t i = 0; i < bytes.size(); i++) bytes[i] ^= mask[i & 3];
                 }
                 const GLenum face_target = d.cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : gl_target;
+                // the level's bytes as the GL call takes them: in the pixel buffer when it can be, else client memory
+                auto stage = [&]() -> const void* {
+                    uint32_t at = 0;
+                    if (staging && persistent_ && !bytes.empty() && Put(pixels_, bytes.data(), uint32_t(bytes.size()), 16, at)) {
+                        gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, pixels_.buffer);
+                        unbind.on = true;
+                        return reinterpret_cast<const void*>(uintptr_t(at));
+                    }
+                    if (unbind.on) gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                    unbind.on = false;
+                    return bytes.data();
+                };
                 if (fmt.compressed) {
                     // the block rows tight: GL takes no pitch for compressed data
                     const uint32_t row = std::max((w + 3) / 4, 1u) * (fi.host == Host::BC1 ? 8u : 16u);
@@ -2098,18 +2199,20 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                             std::memmove(bytes.data() + size_t(y) * row, bytes.data() + size_t(y) * pitch, row);
                     }
                     bytes.resize(std::min(bytes.size(), size_t(row) * rows));
+                    const void* data = stage();
                     gl::CompressedTexImage2D(face_target, GLint(level), fmt.internal, GLsizei(w), GLsizei(h), 0,
-                                             GLsizei(bytes.size()), bytes.data());
+                                             GLsizei(bytes.size()), data);
                 } else {
+                    const void* data = stage();
                     gl::PixelStorei(GL_UNPACK_ROW_LENGTH, GLint(pitch / fmt.bytes));
                     if (gl_target == GL_TEXTURE_3D) {
                         gl::PixelStorei(GL_UNPACK_IMAGE_HEIGHT, GLint(bytes.size() / slices / pitch));
                         gl::TexImage3D(gl_target, GLint(level), GLint(fmt.internal), GLsizei(w), GLsizei(h),
-                                       GLsizei(slices), 0, fmt.format, fmt.type, bytes.data());
+                                       GLsizei(slices), 0, fmt.format, fmt.type, data);
                         gl::PixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
                     } else {
                         gl::TexImage2D(face_target, GLint(level), GLint(fmt.internal), GLsizei(w), GLsizei(h), 0,
-                                       fmt.format, fmt.type, bytes.data());
+                                       fmt.format, fmt.type, data);
                     }
                     gl::PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
                 }
