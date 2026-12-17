@@ -150,8 +150,8 @@ protected:
     // Backend::Redisplay: what is on screen again, with this moment's overlay
     void ShowAgain() {
         next_picture_ = generated_count_;
-        if (last_picture_ < 0) Backend().DisplayAlone(nullptr, false);
-        else Backend().DisplayKept(last_picture_, false);
+        if (last_picture_ < 0) Backend().DisplayAlone(nullptr, true);
+        else Backend().DisplayKept(last_picture_, true);
     }
     // a picture shown, in the frame rate
     void CountPicture() {

@@ -3097,6 +3097,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             vsync_ = vsync;
         }
         PerfScope timing{g_perf.swap};
+        PollSwaps();
         const auto swap_from = std::chrono::steady_clock::now();
         const auto call_from = swap_from;
         if (!SDL_GL_SwapWindow(window_)) {
@@ -3104,23 +3105,39 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             return;
         }
         TraceSwap(call_from);
-        if (anchor_) {
-            if (swap_fence_) gl::DeleteSync(swap_fence_);
-            swap_fence_ = gl::FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        // fenced behind the swap: counted in the frame rate once the GPU is done with it, not as the swap call returns
+        // (at once, whatever the GPU is doing: the counter showed the rate pictures were submitted at)
+        swaps_.push_back({gl::FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0), count});
+        if (swaps_.size() > 8) {  // the GPU far behind: the oldest counted as it goes
+            gl::DeleteSync(swaps_.front().fence);
+            if (swaps_.front().count) CountPicture();
+            swaps_.pop_front();
         }
-        if (count) CountPicture();
     }
-    // The GPU done with the last picture swapped (ShowDue holds the frame's next one until it is): fenced behind each
-    // swap, tested without waiting. XBE_GL_ANCHOR=0 times the pictures from the CPU alone, as before
-    GLsync swap_fence_ = nullptr;
+    struct Swap {
+        GLsync fence;
+        bool count;
+    };
+    std::deque<Swap> swaps_;
+    // the swaps the GPU is done with counted, in order, tested without waiting
+    void PollSwaps() {
+        while (!swaps_.empty()) {
+            const GLenum w = gl::ClientWaitSync(swaps_.front().fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (w == GL_TIMEOUT_EXPIRED) return;
+            gl::DeleteSync(swaps_.front().fence);
+            if (swaps_.front().count) CountPicture();
+            swaps_.pop_front();
+        }
+    }
+    // The GPU done with the last picture swapped (ShowDue holds the frame's next one until it is).
+    // XBE_GL_ANCHOR=0 times the pictures from the CPU alone, as before
     bool anchor_ = [] {
         const char* e = diag::Env("XBE_GL_ANCHOR");
         return !e || *e != '0';
     }();
     bool SwapDone() {
-        if (!swap_fence_) return true;
-        const GLenum w = gl::ClientWaitSync(swap_fence_, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
-        return w != GL_TIMEOUT_EXPIRED;
+        PollSwaps();
+        return !anchor_ || swaps_.empty();
     }
     // XBE_PRESENT_TRACE=1: a line a second of how long the swap call blocked and how far apart the swaps returned
     // (min, mean, max in ms), the pictures swapped, with the monitor's rate and vsync, for a look at VRR pacing
