@@ -122,6 +122,15 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
             binds.push_back({uint8_t(unit), uint8_t(t), uint8_t(s), 0, target});
         }
         glsl = c.compile();
+        // a pixel shader that discards every pixel (its alpha test folded to false) ends its value function in
+        // discard alone; NVIDIA's compiler wants a return there
+        if (stage == EShLangFragment) {
+            const size_t at = glsl.find("\nvec4 _main(");
+            const size_t end = at == std::string::npos ? at : glsl.find("\n}\n", at);
+            const std::string tail = "\n    discard;";
+            if (end != std::string::npos && end >= tail.size() && glsl.compare(end - tail.size() + 0, tail.size(), tail) == 0)
+                glsl.insert(end, "\n    return vec4(0.0);");
+        }
         if (flip && stage == EShLangGeometry) {
             const std::string emit = "EmitVertex();";
             const std::string fixup = "gl_Position.z = 2.0 * gl_Position.z - gl_Position.w; "
