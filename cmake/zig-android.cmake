@@ -65,7 +65,8 @@ sys_include_dir=@XBE_ANDROID_SYSROOT@/usr/include/aarch64-linux-android
 crt_dir=@libc_dir@
 msvc_lib_dir=
 kernel32_lib_dir=
-gcc_dir=
+cc_dir=@libc_dir@
+darwin_sdk_dir=
 ")
 foreach(lang C CXX)
     set(CMAKE_${lang}_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env ZIG_LIBC=${XBE_ANDROID_LIBC})
