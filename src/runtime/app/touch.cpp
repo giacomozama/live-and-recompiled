@@ -45,16 +45,14 @@ namespace touch {
 namespace {
 
 #include "app/touch_icons.inc"
-#include "app/touch_strafe.inc"
 
 // the controls: the pad's digital buttons by their bit, the analog ones (A B X Y black white LT RT) after them
 enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack, kLs, kRs,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger, kInert, kStrafe,  // kSwipe: a finger on a frontend screen, which drags or taps
+    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger, kInert,  // kSwipe: a finger on a frontend screen, which drags or taps
     // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
-    // kStrafe: a finger that landed on a match's strafe wedge (the same wedge as the crouch corner's): dragged up to the stick it is the left stick, in strafe mode until it lifts
     // kCrouch: a finger that landed on the crouch corner: RT (single player's duck) until it leaves, then it is the left stick
     // kInert: a button that does nothing (a match's Jump in a tank, jeep, quadbike or turret)
     // kTrigger: a finger that landed on a match's Fire wedge: RT while it is held (a weapon a tap fires gets the tap's moment of RT)
@@ -85,7 +83,6 @@ struct Finger {
     uint64_t down_ms = 0;
     bool fire = false;       // an aim thumb that landed on the heels of a tap: it holds RT too
     float lx = 0, ly = 0;    // the camera thumb: where it was at its last step
-    bool strafe = false;     // the left thumb began on the strafe wedge: a match's strafe mode, until it lifts
     // the camera thumb's fling-and-hold (SpinTrack): a wide, fast sideways stroke that stops with the finger still down turns the
     // camera on its own that way until the finger lifts
     float vx = 0, run = 0;         // sideways speed (units a second, smoothed) and the stroke's travel (units, signed)
@@ -105,8 +102,6 @@ bool (*g_host_menu_query)() = nullptr;
 bool (*g_back_query)() = nullptr;
 bool (*g_match_query)() = nullptr;
 void (*g_look_sink)(int, int) = nullptr;
-float (*g_strafe_spin)() = nullptr;
-bool (*g_pilot_query)() = nullptr;         // a match's player pilots the Sneeker's drone
 bool (*g_melee_query)() = nullptr;        // a melee weapon is in hand: Combat's picture
 bool (*g_melee_combat_query)() = nullptr;  // combat mode with one: a tap swings, RT is not Duck
 bool (*g_gun_query)() = nullptr;
@@ -360,14 +355,7 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         // Use's, which is 2 asin(0.482 / 1.514) = 37.1 degrees further round, 157.1 from Jump's right)
         if (eject) buttons.push_back({kB, "Eject", jx - 1.395f * u, jy + 0.588f * u, 0.4f * u});
         // (posture means nothing in a vehicle, nor for the classes that cannot change it: only the grunt, demolisher and long ranger can)
-        // the strafe wedge, where single player's duck corner is (narrower, clear of Crouch's circle): dragged up into the stick it holds
-        // the camera on its target until the thumb lifts
-        if (!vehicle && !(g_pilot_query && g_pilot_query())) {
-            buttons.push_back(Segment(kStrafe, "Strafe", 2.6f * u, h - 2.6f * u, 1.33f * u + 0.2f * u, 2.45f * u, 57.0f, 117.0f, 0, 0, u));
-            Button& wedge = buttons.back();
-            wedge.x = 2.5f * u, wedge.y = h - 0.65f * u, wedge.r = 1.3f * u / 1.15f;
-        }
-        if (!vehicle && (!g_posture_query || g_posture_query())) buttons.push_back({kB, "Crouch", 4.05f * u, h - 4.05f * u, 0.5f * u});  // above and right of the resting left stick
+        if (!vehicle && (!g_posture_query || g_posture_query())) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
         // (the game's pictures of them, its weapon panel's, are carried into the squares: gpu::kHudSlot)
@@ -572,7 +560,7 @@ void Vibrate(long ms, int amplitude) {
 void Tick() { Vibrate(18, -1); }
 
 // the Duck button as a finger drags it from where it landed: the corner's wedge, moved with the finger
-bool DuckDragged(const Finger& f) { return f.control == kCrouch || f.control == kStrafe; }
+bool DuckDragged(const Finger& f) { return f.control == kCrouch; }
 // how far a finger drags the button for it to have bent into the stick's ring (then it is crouch mode)
 float DuckTravel(float u) { return 0.99f * u; }
 // how far it has moved: straight up the way the stick is, never below where it began
@@ -623,8 +611,6 @@ void SetHostMenuQuery(bool (*query)()) { g_host_menu_query = query; }
 void SetBackQuery(bool (*query)()) { g_back_query = query; }
 void SetMatchQuery(bool (*query)()) { g_match_query = query; }
 void SetLookSink(void (*sink)(int, int)) { g_look_sink = sink; }
-void SetStrafeSpin(float (*spin)()) { g_strafe_spin = spin; }
-void SetPilotQuery(bool (*query)()) { g_pilot_query = query; }
 void SetMeleeQuery(bool (*query)()) { g_melee_query = query; }
 void SetMeleeCombatQuery(bool (*query)()) { g_melee_combat_query = query; }
 void SetGunQuery(bool (*query)()) { g_gun_query = query; }
@@ -653,16 +639,6 @@ bool Active(int port) {
     if (port != 0) return false;
     std::lock_guard lock(g_lock);
     return g_shown || Shown();
-}
-
-// the movement thumb is in strafe mode: a double tap that stayed down, in a match
-bool Strafing(int port) {
-    if (port != 0) return false;
-    std::lock_guard lock(g_lock);
-    if (!InMatch() || (g_vehicle_query && g_vehicle_query()) || (g_pilot_query && g_pilot_query())) return false;
-    for (const Finger& f : g_fingers)
-        if (f.control == kLeftStick && f.strafe) return true;
-    return false;
 }
 
 // the game's rumble on the phone while the on-screen controller drives the port: the stronger motor sets the strength,
@@ -845,10 +821,10 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     // dragged from the corner into the stick's area: the finger is the left stick from there (no movement before), and
     // keeps ducking until it lifts
     // the button rides the finger (Draw): once its centre is at the stick's centre it is crouch mode, and the button is gone
-    if ((f->control == kCrouch || f->control == kStrafe) && e.type == SDL_EVENT_FINGER_MOTION) {
+    if (f->control == kCrouch && e.type == SDL_EVENT_FINGER_MOTION) {
         const float u = Unit(g_w, g_h);
         if (-DuckRise(*f) >= DuckTravel(u)) {
-            f->strafe = f->control == kStrafe, f->latched = !f->strafe, f->control = kLeftStick;
+            f->control = kLeftStick, f->latched = true;
             f->x0 = x, f->y0 = y;
             Tick();
         }
@@ -1012,7 +988,7 @@ void Merge(int port, input::Pad& pad) {
             continue;
         }
         if (Ducking(f)) pad.analog[kRt - kA] = 0xFF;
-        if (f.control == kCrouch || f.control == kStrafe) continue;
+        if (f.control == kCrouch) continue;
         if (f.control == kStart) {
             // Pause: pressed on release (Handle)
         } else if (f.control < 8) {
@@ -1041,17 +1017,6 @@ void Merge(int port, input::Pad& pad) {
             pad.ly = Axis(y);
         }
     }
-    // strafe mode: the camera swings round its point, and the movement stick is turned back by that, so the thumb's direction stays
-    // the one it had when strafe began (strafing runs along a line, not round the point)
-    if (g_strafe_spin && InMatch() && !(g_vehicle_query && g_vehicle_query()) && !(g_pilot_query && g_pilot_query()))
-        for (const Finger& f : g_fingers)
-            if (f.control == kLeftStick && f.strafe) {
-                const float phi = -g_strafe_spin() * 3.14159265f / 180, c = std::cos(phi), n = std::sin(phi);
-                const float x = float(pad.lx), y = float(pad.ly);
-                pad.lx = int16_t(std::clamp(x * c + y * n, -32768.0f, 32767.0f));
-                pad.ly = int16_t(std::clamp(-x * n + y * c, -32768.0f, 32767.0f));
-                break;
-            }
     // the southpaw schemes move on the right stick and look on the left
     if (InMatch() && Controls().southpaw) {
         std::swap(pad.lx, pad.rx);
@@ -1163,7 +1128,7 @@ void Draw() {
     bool duck_latched = false;
     for (const Finger& f : g_fingers) {
         if (DuckDragged(f)) duck_dy = DuckRise(f);
-        if (f.control == kLeftStick && (f.latched || f.strafe)) duck_latched = true;
+        if (f.control == kLeftStick && f.latched) duck_latched = true;
     }
     // Jump and its ring give way to the underwater pair and back: the old buttons shrink away, then the new ones grow in
     static bool shown_under = false;
@@ -1201,8 +1166,8 @@ void Draw() {
     };
     for (Button b : layout) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
-        if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch && b.control != kStrafe) b = Shrunk(b, cluster);
-        if (b.control == kCrouch || b.control == kStrafe) {
+        if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch ) b = Shrunk(b, cluster);
+        if (b.control == kCrouch) {
             if (duck_latched) continue;  // crouch mode: the button is gone until the finger lifts
             // the wedge keeps its size (its middle line's length, its thickness) and rides the finger up, bending as it goes: the
             // centre it curves about comes down to the stick's centre, so it ends as a piece of the stick's ring, which has
@@ -1232,7 +1197,7 @@ void Draw() {
         ImVec2 c(b.x, b.y);
         const bool picture = b.hw > 0 && b.shape == 0 && (b.control == kX || b.control == kLt || b.control == kY);  // the game's picture shows through: filled only while pressed
         const bool pressed = touched(b) || (picture && g_column >= 0 && WheelKind(b.control) == g_column);
-        const ImU32 fill = picture && !pressed ? IM_COL32(0, 0, 0, 0) : pressed || ((b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kStrafe && held(kStrafe))) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
+        const ImU32 fill = picture && !pressed ? IM_COL32(0, 0, 0, 0) : pressed || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             const float round = b.rho > 0 ? b.rho : b.r;  // a rounded square's corners, a pill's ends
             dl->AddRectFilled(ImVec2(c.x - b.hw, c.y - b.r), ImVec2(c.x + b.hw, c.y + b.r), fill, round);
@@ -1261,13 +1226,6 @@ void Draw() {
             continue;
         }
         if (!*b.label) continue;
-        if (b.control == kStrafe) {
-            // the pack's arrows (touch_strafe.inc), bent and sized ahead of time for the wedge: (angle from its middle, radius in u)
-            const float mid = (b.a0 + b.a1) / 2;
-            for (const auto& q : kStrafeArrow) dl->PathLineTo(ImVec2(b.sx + std::cos(mid + q[0]) * q[1] * u, b.sy + std::sin(mid + q[0]) * q[1] * u));
-            dl->PathFillConcave(kText);
-            continue;
-        }
         if (DrawIcon(dl, b, c)) continue;
         float fs = b.r * (b.hw > 0 ? 1.0f : std::strlen(b.label) > 2 ? 0.55f : 0.8f);  // a pill's word is as big as Options
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0, b.label);
@@ -1369,8 +1327,6 @@ void SetBackQuery(bool (*)()) {}
 void SetCoverQuery(int (*)()) {}
 void SetMatchQuery(bool (*)()) {}
 void SetLookSink(void (*)(int, int)) {}
-void SetStrafeSpin(float (*)()) {}
-void SetPilotQuery(bool (*)()) {}
 void SetMeleeQuery(bool (*)()) {}
 void SetMeleeCombatQuery(bool (*)()) {}
 void SetGunQuery(bool (*)()) {}
@@ -1395,7 +1351,6 @@ void SetWheelQuery(int (*)(int, int&)) {}
 void SetWheelSelect(void (*)(int, int)) {}
 void SetMatchControlsQuery(void (*)(MatchControls&)) {}
 bool Active(int) { return false; }
-bool Strafing(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}
 void OtherUsed() {}

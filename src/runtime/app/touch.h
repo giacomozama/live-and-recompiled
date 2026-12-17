@@ -32,10 +32,6 @@ void SetMatchQuery(bool (*query)());
 // the game's: where the camera thumb's drag goes, as the counts of a mouse's motion (x right, y down), whole counts
 // each call. Called on the window thread, with the controller's lock held: the sink must take no lock that calls back
 void SetLookSink(void (*sink)(int, int));
-// the game's: how far strafe mode has turned the camera, in degrees of heading (clockwise positive); the movement stick is turned back by it. Any thread
-void SetStrafeSpin(float (*spin)());
-// the game's: true while the first player pilots the Sneeker's drone (no strafe wedge then). Any thread
-void SetPilotQuery(bool (*query)());
 // the game's: true while a melee weapon (bat, sword) is in hand, where a single tap on the right half is a swing. Any thread
 void SetMeleeQuery(bool (*query)());
 // the game's: true in combat mode with a melee weapon: a tap on the right half swings it and RT is not Duck. Any thread
@@ -106,8 +102,6 @@ void ControllerUsed();
 void OtherUsed();
 // any thread: true while the on-screen controller drives the port
 bool Active(int port);
-// the movement thumb is in strafe mode (a double tap on it that stayed down, in a match): the camera keeps looking at its target. Any thread
-bool Strafing(int port);
 // game thread: the game's rumble (motor speeds, 0..65535) on the phone's vibrator while the controller drives the port
 void Rumble(int port, uint16_t left, uint16_t right);
 // render thread, inside the overlay's ImGui frame
