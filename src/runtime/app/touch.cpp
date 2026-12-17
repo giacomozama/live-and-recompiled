@@ -496,7 +496,9 @@ float DuckRise(const Finger& f) { return std::min(f.y - f.y0, 0.0f); }
 
 // a match's Fire wedge as a finger drags it down toward Jump: how far it has moved, never above where it began; and how far
 // it must go for the finger to be the camera stick, still firing
-float FireDrop(const Finger& f) { return std::max(f.y - f.y0, 0.0f); }
+// how far the Fire wedge's finger has dragged down towards Jump; none where a tap fires (g_aim_query), where the wedge is the shot and
+// does not move
+float FireDrop(const Finger& f) { return InMatch() && g_aim_query && g_aim_query() ? 0.0f : std::max(f.y - f.y0, 0.0f); }
 float FireTravel(float u) { return 0.99f * u; }
 
 // the camera thumb is a mouse: its drag is relative motion, in the counts a mouse sends (the game's mouse look turns
