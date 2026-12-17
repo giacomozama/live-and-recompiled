@@ -14,7 +14,7 @@
 # tools/package-android.sh and tools/package-android.bat run it with the same options as flags.
 #
 # Needs, besides what tools/package.cmake does: an Android NDK (for its sysroot, cmake/zig-android.cmake finds it), the
-# Android SDK with platform 36 ($ANDROID_HOME, default ~/Android/Sdk) and a JDK 17 to 21 for Gradle ($JAVA_HOME).
+# Android SDK with platform 37 ($ANDROID_HOME, default ~/Android/Sdk) and a JDK 21 or newer for Gradle ($JAVA_HOME).
 #
 # Output: out/release/LiveAndRecompiled-android/, out/release/LiveAndRecompiled-<version>-android-builder-windows.zip
 # and, packaged on Linux, out/release/LiveAndRecompiled-<version>-android-builder-linux.tar.gz and, with a macOS SDK

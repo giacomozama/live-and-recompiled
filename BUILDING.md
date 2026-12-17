@@ -87,8 +87,8 @@ the Android NDK's sysroot (only its headers and link stubs, never its compiler: 
 around it is `src/android/`, a Gradle project in Kotlin whose game activity is SDL's.
 
 You need the [Android NDK](https://developer.android.com/ndk) (found at `$ANDROID_NDK_HOME`, or the newest in
-`$ANDROID_HOME/ndk` or `~/Android/Sdk/ndk`), the Android SDK with platform 36 (`$ANDROID_HOME`, default
-`~/Android/Sdk`) and a JDK 17 to 21 for Gradle (`$JAVA_HOME`).
+`$ANDROID_HOME/ndk` or `~/Android/Sdk/ndk`), the Android SDK with platform 37 (`$ANDROID_HOME`, default
+`~/Android/Sdk`) and a JDK 21 or newer for Gradle (`$JAVA_HOME`).
 
 ```bash
 tools/build.sh --android     # also out/build/zig-android/libmain.so, and the app with it in, signed with Gradle's debug key:

@@ -8,7 +8,7 @@
 #   tools/package-android.sh -j N             parallel jobs (default: every core)
 #
 # Output: out/release/LiveAndRecompiled-android/, out/release/LiveAndRecompiled-<version>-android-builder-windows.zip and
-# -linux.tar.gz. Needs the Android NDK and SDK (ANDROID_NDK_HOME, ANDROID_HOME) and a JDK 17 to 21 (JAVA_HOME)
+# -linux.tar.gz. Needs the Android NDK and SDK (ANDROID_NDK_HOME, ANDROID_HOME) and a JDK 21 or newer (JAVA_HOME)
 # env overrides: XBE_TOOLCHAIN_ROOT (the toolchain, default toolchain/)
 set -euo pipefail
 

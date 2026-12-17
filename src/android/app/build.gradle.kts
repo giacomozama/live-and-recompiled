@@ -20,12 +20,12 @@ layout.buildDirectory.set(repo.resolve("out/build/android/app"))
 
 android {
     namespace = "org.liveandrecompiled.app"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "org.liveandrecompiled.conker"
         minSdk = 28
-        targetSdk = 36
+        targetSdk = 37
         versionCode = (findProperty("versionCode") as String?)?.toInt() ?: 1
         versionName = (findProperty("versionName") as String?) ?: "dev"
         ndk { abiFilters += "arm64-v8a" }
@@ -47,8 +47,8 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
 
     lint {

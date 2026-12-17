@@ -5,9 +5,9 @@ rem
 rem   tools\build-android.bat          build out\build\android\app\outputs\apk\debug\app-debug.apk
 rem   tools\build-android.bat -j N     parallel jobs (default: every core)
 rem
-rem Needs the game in assets\ (as for tools\build.bat), CMake, Ninja and Git, the Android SDK with platform 36 and an
+rem Needs the game in assets\ (as for tools\build.bat), CMake, Ninja and Git, the Android SDK with platform 37 and an
 rem NDK (ANDROID_HOME, default %LOCALAPPDATA%\Android\Sdk; the newest NDK under it is used unless ANDROID_NDK_HOME is
-rem set) and a JDK 17 to 21 (JAVA_HOME, default Android Studio's own). The codegen is zig-windows' xbe_recomp.exe,
+rem set) and a JDK 21 or newer (JAVA_HOME, default Android Studio's own). The codegen is zig-windows' xbe_recomp.exe,
 rem built here first if tools\build.bat hasn't yet.
 setlocal
 cd /d "%~dp0.."
@@ -34,7 +34,7 @@ if not defined ANDROID_NDK_HOME (echo No Android NDK in %ANDROID_HOME%\ndk: in A
 echo       SDK %ANDROID_HOME%
 echo       NDK %ANDROID_NDK_HOME%
 if not defined JAVA_HOME if exist "%ProgramFiles%\Android\Android Studio\jbr" set "JAVA_HOME=%ProgramFiles%\Android\Android Studio\jbr"
-if not defined JAVA_HOME (echo No JDK: set JAVA_HOME to a JDK 17 to 21, or install Android Studio& exit /b 1)
+if not defined JAVA_HOME (echo No JDK: set JAVA_HOME to a JDK 21 or newer, or install Android Studio& exit /b 1)
 
 echo [1/3] The recompiler (zig-windows)
 cmake -DWHAT=zig-windows -P "%ROOT%\tools\configure.cmake" || goto :fail

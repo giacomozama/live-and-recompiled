@@ -9,7 +9,7 @@
 #   tools/build.sh --android       also build the Android port, out/build/zig-android/libmain.so, and the app with it in,
 #                                  out/build/android/app/outputs/apk/debug/app-debug.apk (Gradle's debug key, with the
 #                                  debug features: XBE_* variables, F3-F8, the Debug tab;
-#                                  needs the NDK, the SDK and a JDK 17 to 21: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
+#                                  needs the NDK, the SDK and a JDK 21 or newer: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
 #   tools/build.sh --harness       also build the Linux headless harness, out/harness/conker
 #   tools/build.sh --pdb           also write Game.pdb (off again: cmake -DXBE_PDB=OFF out/build/zig-windows)
 #   tools/build.sh -j N            parallel jobs (default: nproc)

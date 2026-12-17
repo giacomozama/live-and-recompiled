@@ -12,7 +12,7 @@ set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
 # Zydis's Zycore looks for Doxygen regardless of that; we build no documentation, and a broken doxygen only warns
 set(CMAKE_DISABLE_FIND_PACKAGE_Doxygen ON CACHE BOOL "" FORCE)
 FetchContent_Declare(zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git GIT_TAG v4.1.1 GIT_SHALLOW TRUE)
-FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
+FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.5.1 GIT_SHALLOW TRUE)
 FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.93.0 GIT_SHALLOW TRUE)
 # Roboto Regular for the overlay, from the static fonts' last release (ImGui ships only Medium)
 FetchContent_Declare(roboto URL https://github.com/googlefonts/roboto-2/releases/download/v2.138/roboto-unhinted.zip
@@ -29,7 +29,7 @@ if(ANDROID)
     set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
     set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
 endif()
-FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.18 GIT_SHALLOW TRUE)
+FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.22 GIT_SHALLOW TRUE)
 # FLTK for Setup's window. Windows: static, on the Win32 API; macOS the same, on Cocoa. Linux: built twice below (setup_gui_module), for X11 alone
 # and for Wayland alone, each into a window module Setup carries and loads at run time (src/setup/gui_linux.cpp), so
 # Setup links no desktop library. Its bundled image libraries and libdecor (cairo title bars), no GL, D-Bus, tools or
@@ -54,23 +54,23 @@ endif()
 # miniz for Setup, which unpacks the compiler it downloads
 FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git GIT_TAG 3.1.2 GIT_SHALLOW TRUE)
 # micro-ecc for the APK builder, which signs the APK with ECDSA P-256 (its one C file, compiled into the builder)
-FetchContent_Declare(uecc GIT_REPOSITORY https://github.com/kmackay/micro-ecc.git GIT_TAG v1.1 GIT_SHALLOW TRUE
+FetchContent_Declare(uecc GIT_REPOSITORY https://github.com/kmackay/micro-ecc.git GIT_TAG v2.1 GIT_SHALLOW TRUE
     SOURCE_SUBDIR none)
 # The Vulkan renderer: the API's headers, volk (loads the Vulkan loader at run time, nothing to link), VMA for memory,
 # all three headers only and fetched without their builds (a SOURCE_SUBDIR that isn't there); glslang compiles the HLSL
 # the shaders are written in to SPIR-V
-FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.3.296
+FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.370
     GIT_SHALLOW TRUE SOURCE_SUBDIR none)
-FetchContent_Declare(volk GIT_REPOSITORY https://github.com/zeux/volk.git GIT_TAG vulkan-sdk-1.3.296.0 GIT_SHALLOW TRUE
+FetchContent_Declare(volk GIT_REPOSITORY https://github.com/zeux/volk.git GIT_TAG vulkan-sdk-1.4.370.0 GIT_SHALLOW TRUE
     SOURCE_SUBDIR none)
 FetchContent_Declare(vma GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
-    GIT_TAG v3.1.0 GIT_SHALLOW TRUE SOURCE_SUBDIR none)
+    GIT_TAG v3.5.0 GIT_SHALLOW TRUE SOURCE_SUBDIR none)
 foreach(option ENABLE_OPT ENABLE_GLSLANG_BINARIES ENABLE_SPVREMAPPER ENABLE_PCH GLSLANG_TESTS GLSLANG_ENABLE_INSTALL
         BUILD_EXTERNAL)
     set(${option} OFF CACHE BOOL "" FORCE)
 endforeach()
 set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
-FetchContent_Declare(glslang GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git GIT_TAG 15.0.0 GIT_SHALLOW TRUE)
+FetchContent_Declare(glslang GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git GIT_TAG vulkan-sdk-1.4.370.0 GIT_SHALLOW TRUE)
 # The OpenGL renderer: SPIRV-Cross turns glslang's SPIR-V of the same HLSL into GLSL, its core and GLSL parts alone
 foreach(option SPIRV_CROSS_CLI SPIRV_CROSS_ENABLE_TESTS SPIRV_CROSS_ENABLE_HLSL SPIRV_CROSS_ENABLE_MSL
         SPIRV_CROSS_ENABLE_CPP SPIRV_CROSS_ENABLE_REFLECT SPIRV_CROSS_ENABLE_C_API SPIRV_CROSS_ENABLE_UTIL
@@ -85,7 +85,7 @@ if(APPLE)
     set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "" FORCE)
 endif()
 FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
-    GIT_TAG vulkan-sdk-1.3.296.0 GIT_SHALLOW TRUE)
+    GIT_TAG vulkan-sdk-1.4.370.0 GIT_SHALLOW TRUE)
 # stb_dxt for texture packs (src/runtime/gpu/texture_pack.cpp): BC1/BC3 compression, a header built into the host
 FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_TAG 003501f6d7a8668ce8b6d875e34dd97ad0d5d5b5
     SOURCE_SUBDIR none)

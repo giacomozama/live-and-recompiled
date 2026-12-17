@@ -9,7 +9,7 @@ rem   tools\package-android.bat -j N             parallel jobs (default: every c
 rem
 rem Needs CMake 3.25 or newer, Ninja and Git on PATH (winget install --id Kitware.CMake / Ninja-build.Ninja /
 rem Git.Git, or tools\build.bat offers to). The compiler, Zig, is downloaded into toolchain\. No Visual Studio.
-rem Also the Android NDK and SDK (ANDROID_NDK_HOME, ANDROID_HOME) and a JDK 17 to 21 (JAVA_HOME). A release made here
+rem Also the Android NDK and SDK (ANDROID_NDK_HOME, ANDROID_HOME) and a JDK 21 or newer (JAVA_HOME). A release made here
 rem has apk-builder-windows.exe alone.
 setlocal
 rem before any shift: shift moves %0 too, and %~dp0 with it
