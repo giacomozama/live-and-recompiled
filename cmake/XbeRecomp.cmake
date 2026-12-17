@@ -9,6 +9,8 @@ include(FetchContent)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+# Zydis's Zycore looks for Doxygen regardless of that; we build no documentation, and a broken doxygen only warns
+set(CMAKE_DISABLE_FIND_PACKAGE_Doxygen ON CACHE BOOL "" FORCE)
 FetchContent_Declare(zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git GIT_TAG v4.1.1 GIT_SHALLOW TRUE)
 FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
 FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.93.0 GIT_SHALLOW TRUE)
@@ -89,11 +91,15 @@ FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git GIT_
     SOURCE_SUBDIR none)
 # Android builds only the game (a shared library, cmake/zig-android.cmake): the tools run on the PC, so their
 # libraries are left out
+# The fetched libraries' old cmake_minimum_required lines (miniz, SPIRV-Cross) warn on every configure; this reads
+# them as 3.10, which they build the same under
+set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
 if(ANDROID)
     FetchContent_MakeAvailable(tomlplusplus imgui roboto SDL3 vulkan_headers volk vma glslang spirv_cross stb)
 else()
     FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz uecc vulkan_headers volk vma glslang spirv_cross fltk stb)
 endif()
+unset(CMAKE_POLICY_VERSION_MINIMUM)
 if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
     # cross built: Apple's CoreFoundation headers (FLTK's C++ includes them through ApplicationServices) declare enums
     # as Apple's clang reads them in plain C++ and Zig's does not, so FLTK is compiled as Objective-C++, in which both
@@ -216,6 +222,10 @@ else()
     # --allow-shlib-undefined lets go; the player's system has theirs. Zig's own libc headers come first, the desktop's
     # after them (-idirafter, as for SDL: cmake/zig-glibc.cmake)
     include(ExternalProject)
+    # FLTK is never installed (INSTALL_COMMAND is empty), so where its prefix points does not matter
+    if(POLICY CMP0225)
+        cmake_policy(SET CMP0225 NEW)
+    endif()
     find_package(PkgConfig REQUIRED)
     set(gui_flags "${XBE_ZIG_EXTRA_FLAGS} -idirafter /usr/include")
     # xbe_fltk(<name> <FLTK options>...): FLTK built static and PIC into fltk-<name>/lib/libfltk.a (ExternalProject
