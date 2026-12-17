@@ -1357,7 +1357,6 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         for (const Kind& k : kinds) {
             const HostFormat fmt = GlFormat(k.host);
             if (!fmt.internal || (fmt.compressed && (!s3tc_ || k.target == GL_TEXTURE_3D))) continue;
-            const auto start = std::chrono::steady_clock::now();
             const GLuint id = NewTexture(k.target);
             const uint32_t levels = 4;
             for (uint32_t face = 0; face < (k.target == GL_TEXTURE_CUBE_MAP ? 6u : 1u); face++)
@@ -1378,7 +1377,6 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 }
             Complete(k.target, levels);
             gl::Finish();
-            LOGR("opengl: first %s texture took %.2f ms", k.name, SinceMs(start));
             gl::DeleteTextures(1, &id);
         }
         Invalidate();
