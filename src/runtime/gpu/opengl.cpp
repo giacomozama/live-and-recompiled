@@ -67,7 +67,7 @@ namespace {
     X(DrawElementsBaseVertex) X(PatchParameteri) X(GenQueries) X(DeleteQueries) X(BeginQuery) X(EndQuery)             \
     X(GetQueryObjectuiv) X(QueryCounter) X(GetQueryObjectui64v) X(Flush) X(FenceSync) X(ClientWaitSync) X(DeleteSync) X(ClipControl) X(DebugMessageCallback) \
     X(BufferStorage) X(GetActiveUniform) X(GetUniformLocation) X(Uniform1i) X(GetActiveUniformBlockName)            \
-    X(UniformBlockBinding) X(Finish)
+    X(UniformBlockBinding) X(Finish) X(GetProgramBinary) X(ProgramBinary)
 namespace gl {
 #define XBE_GL_DECLARE(name) decltype(&::gl##name) name = nullptr;
 XBE_GL_FUNCTIONS(XBE_GL_DECLARE)
@@ -82,7 +82,8 @@ bool Load() {
     bool ok = true;
 #define XBE_GL_CHECK(name)                                                                                             \
     if (!name && std::strcmp(#name, "ClipControl") && std::strcmp(#name, "ViewportIndexedf") &&                       \
-        std::strcmp(#name, "DebugMessageCallback") && std::strcmp(#name, "BufferStorage")) {                                                                  \
+        std::strcmp(#name, "DebugMessageCallback") && std::strcmp(#name, "BufferStorage") &&                               \
+        std::strcmp(#name, "GetProgramBinary") && std::strcmp(#name, "ProgramBinary")) {                                                                  \
         LOGE("opengl: gl%s missing", #name);                                                                           \
         ok = false;                                                                                                    \
     }
@@ -91,6 +92,7 @@ bool Load() {
     return ok;
 }
 }  // namespace gl
+
 
 void APIENTRY DebugMessage(GLenum, GLenum type, GLuint, GLenum severity, GLsizei, const GLchar* message, const void*) {
     if (severity == GL_DEBUG_SEVERITY_NOTIFICATION) return;
@@ -332,6 +334,7 @@ struct CacheRecord {
 };
 static_assert(sizeof(CacheRecord) == 24);
 constexpr uint64_t kPairsMagic = 0x3153525041474C4Full;  // opengl-pairs.bin: pairs of record ids
+constexpr uint64_t kProgramCacheMagic = 0x3150474C43415250ull;  // opengl-programs.bin: the driver's binary of each program
 constexpr uint64_t kShaderCacheMagic = 0x3145484341434C47ull;  // GLCACHE1: a stage's binds then its GLSL
 // a stage's or program's key apart when it does glClipControl's work
 constexpr uint64_t kFlipKey = 0x9E3779B97F4A7C15ull;
@@ -656,6 +659,105 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         shader_cache_valid_ = ok;
     }
 
+    // ---- the program cache: each linked program's binary as the driver made it (glGetProgramBinary), by the key of
+    // its stages. A link is the warm-up's cost (4 ms or more each, serialized by the driver); a binary loads in a
+    // fraction of that. The file holds a tag of the driver and translator; another tag starts it over.
+    struct ProgramBin {
+        uint64_t offset, checksum;
+        uint32_t bytes, format;
+    };
+    std::unordered_map<uint64_t, ProgramBin> program_index_;
+    std::filesystem::path program_cache_path_;
+    std::mutex program_lock_;  // the index and the file
+    FILE* program_read_ = nullptr;
+    bool program_cache_on_ = false, program_cache_valid_ = false;
+    uint64_t program_tag_ = 0;
+    std::atomic<size_t> program_hits_{0};
+    // where the warm-up's time went: loading binaries and linking ; us and counts
+    std::atomic<uint64_t> bin_us_{0}, bin_max_us_{0}, link_fresh_us_{0}, link_fresh_n_{0};
+    void LoadProgramCache() {
+        if (!program_cache_on_) return;
+        program_cache_path_ = app::CacheDir() / "opengl-programs.bin";
+        FILE* f = OpenFile(program_cache_path_, "rb");
+        if (!f) return;
+        uint64_t head[2] = {};
+        std::fseek(f, 0, SEEK_END);
+        const uint64_t length = uint64_t(std::ftell(f));
+        std::rewind(f);
+        if (std::fread(head, 8, 2, f) != 2 || head[0] != kProgramCacheMagic || head[1] != program_tag_) {
+            std::fclose(f);
+            return;
+        }
+        uint64_t at = 16;
+        while (at + 24 <= length) {
+            uint64_t rec[2];
+            uint32_t sizes[2];
+            if (std::fread(rec, 8, 2, f) != 2 || std::fread(sizes, 4, 2, f) != 2 || at + 24 + sizes[0] > length) break;
+            program_index_[rec[0]] = {at + 24, rec[1], sizes[0], sizes[1]};
+            at += 24 + sizes[0];
+            if (std::fseek(f, long(at), SEEK_SET)) break;
+        }
+        program_cache_valid_ = at == length;  // a torn tail: start over at the next save
+        if (!program_cache_valid_) program_index_.clear();
+        program_read_ = f;
+        LOGR("opengl: %zu cached program binaries", program_index_.size());
+    }
+    // the program id made from its cached binary, 0 when there is none or the driver refuses it
+    GLuint LoadProgramBinary(uint64_t key) {
+        std::vector<uint8_t> data;
+        ProgramBin b;
+        {
+            std::lock_guard lock(program_lock_);
+            auto it = program_index_.find(key);
+            if (it == program_index_.end() || !program_read_) return 0;
+            b = it->second;
+            data.resize(b.bytes);
+            if (std::fseek(program_read_, long(b.offset), SEEK_SET) ||
+                std::fread(data.data(), 1, data.size(), program_read_) != data.size() ||
+                Hash(data.data(), data.size()) != b.checksum)
+                return 0;
+        }
+        const GLuint id = gl::CreateProgram();
+        gl::ProgramBinary(id, b.format, data.data(), GLsizei(data.size()));
+        GLint ok = 0;
+        gl::GetProgramiv(id, GL_LINK_STATUS, &ok);
+        if (ok) return id;
+        gl::DeleteProgram(id);
+        return 0;
+    }
+    void SaveProgramBinary(uint64_t key, GLuint id) {
+        if (!program_cache_on_) return;
+        GLint length = 0;
+        gl::GetProgramiv(id, GL_PROGRAM_BINARY_LENGTH, &length);
+        if (length <= 0) return;
+        std::vector<uint8_t> data(static_cast<size_t>(length));
+        GLenum format = 0;
+        GLsizei got = 0;
+        gl::GetProgramBinary(id, length, &got, &format, data.data());
+        if (got <= 0) return;
+        data.resize(size_t(got));
+        std::lock_guard lock(program_lock_);
+        if (program_index_.count(key)) return;
+        FILE* f = OpenFile(program_cache_path_, program_cache_valid_ ? "ab" : "wb");
+        if (!f) return;
+        if (!program_cache_valid_) {
+            program_index_.clear();
+            const uint64_t head[2] = {kProgramCacheMagic, program_tag_};
+            std::fwrite(head, 8, 2, f);
+        }
+        std::fseek(f, 0, SEEK_END);
+        const uint64_t at = uint64_t(std::ftell(f));
+        const uint64_t checksum = Hash(data.data(), data.size());
+        const uint32_t sizes[2] = {uint32_t(data.size()), uint32_t(format)};
+        bool ok = std::fwrite(&key, 8, 1, f) == 1 && std::fwrite(&checksum, 8, 1, f) == 1 &&
+                  std::fwrite(sizes, 4, 2, f) == 2 && std::fwrite(data.data(), 1, data.size(), f) == data.size();
+        ok = std::fclose(f) == 0 && ok;
+        program_cache_valid_ = ok;
+        if (ok) program_index_[key] = {at + 24, checksum, sizes[0], sizes[1]};
+        else program_index_.clear();
+        if (!program_read_) program_read_ = OpenFile(program_cache_path_, "rb");
+    }
+
     // ---- stages and programs
     uint64_t CacheKey(uint64_t hash) const {
         return hash ^ (uint64_t(glsl_version_) << 48) ^ (kGlslRevision << 40) ^ (pack420_ ? 0 : uint64_t(1) << 39);
@@ -739,7 +841,14 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         const bool flip = !clip_control_ && last && (profile[0] == 'v' || profile[0] == 'd' || profile[0] == 'g');
         const uint64_t key = SourceHash(source, entry, profile) ^ (flip ? kFlipKey : 0);
         auto [it, added] = stages_.try_emplace(key);
-        if (added && !TakeWarm(warm_.stages, key, it->second)) it->second = Compile(source, entry, profile, flip);
+        if (added) {
+            const auto start = std::chrono::steady_clock::now();
+            const bool warm = TakeWarm(warm_.stages, key, it->second);
+            if (!warm) it->second = Compile(source, entry, profile, flip);
+            if (const double ms = SinceMs(start); ms >= 20)
+                LOGR("opengl: the render thread's %s stage %s took %.0f ms (warm-up %s)", profile, warm ? "from the warm-up" : "compiled", ms,
+                     warm_running_ ? "running" : "done");
+        }
         return it->second.shader ? &it->second : nullptr;
     }
     Program* Link(std::initializer_list<const Stage*> stages) {
@@ -753,21 +862,45 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         if (TakeWarm(warm_.programs, key, p)) return &p;
         PerfScope timing{g_perf.compile};
         g_perf.psos++;
-        return LinkStages(stages, p, true) ? &p : nullptr;
+        const auto start = std::chrono::steady_clock::now();
+        const bool ok = LinkStages(stages, p, true, key);
+        if (const double ms = SinceMs(start); ms >= 20)
+            LOGR("opengl: the render thread's link took %.0f ms (warm-up %s)", ms, warm_running_ ? "running" : "done");
+        return ok ? &p : nullptr;
     }
     // the stages linked into p; main: the render thread's (its bindings are noted), else the warm-up's context
-    bool LinkStages(std::initializer_list<const Stage*> stages, Program& p, bool main) {
-        const GLuint id = gl::CreateProgram();
+    // key: the program's, for the binary cache (0: none)
+    bool LinkStages(std::initializer_list<const Stage*> stages, Program& p, bool main, uint64_t key = 0) {
         for (const Stage* s : stages) {
             if (!s) continue;
-            gl::AttachShader(id, s->shader);
             for (const Bind& b : s->binds)
                 if (std::none_of(p.binds.begin(), p.binds.end(), [&](const Bind& o) { return o.unit == b.unit; }))
                     p.binds.push_back(b);
         }
+        if (key && program_cache_on_) {
+            const auto bin_start = std::chrono::steady_clock::now();
+            const GLuint cached = LoadProgramBinary(key);
+            if (cached) {
+                const uint64_t us = uint64_t(SinceMs(bin_start) * 1000);
+                bin_us_ += us;
+                for (uint64_t m = bin_max_us_; us > m && !bin_max_us_.compare_exchange_weak(m, us););
+                if (!pack420_) BindByName(cached, main);
+                p.id = cached;
+                program_hits_++;
+                return true;
+            }
+        }
+        const auto link_start = std::chrono::steady_clock::now();
+        for (const Stage* s : stages)
+            if (s && !s->shader) return false;  // the warm-up leaves stages uncompiled when a binary stands in
+        const GLuint id = gl::CreateProgram();
+        for (const Stage* s : stages)
+            if (s) gl::AttachShader(id, s->shader);
         gl::LinkProgram(id);
         GLint ok = 0;
         gl::GetProgramiv(id, GL_LINK_STATUS, &ok);
+        link_fresh_us_ += uint64_t(SinceMs(link_start) * 1000);
+        link_fresh_n_++;
         if (!ok) {
             char log[2048]{};
             gl::GetProgramInfoLog(id, sizeof(log), nullptr, log);
@@ -779,6 +912,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             return false;
         }
         if (!pack420_) BindByName(id, main);
+        if (key) SaveProgramBinary(key, id);
         p.id = id;
         return true;
     }
@@ -862,6 +996,11 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         warm_stamp_ = shader_gen::Stamp(shader_gen::Context{});
         warm_.stop = false;
         warm_running_ = true;
+        // the first warm-up waits for the logo: the render thread starts it, and parks itself, after the first
+        // present with real draws (HoldForWarmUp); XBE_GL_WARM_HOLD=0 starts it at once, beside the frames
+        const char* hold = diag::Env("XBE_GL_WARM_HOLD");
+        hold_pending_ = !again && !(hold && *hold == '0');
+        warm_go_ = !hold_pending_;
         warm_.thread = std::thread([this, again] {
             if (!SDL_GL_MakeCurrent(warm_windows_[0], warm_contexts_[0])) {
                 LOGR("opengl: the warm-up's context is not current: %s", SDL_GetError());
@@ -907,7 +1046,10 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     void MakeWarmContexts() {
         const char* off = diag::Env("XBE_GL_WARMUP");  // 0: none, to compare with
         if (!app::Get().shader_warmup || (off && *off == '0')) return;
-        const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+        // one by default: the driver serializes their compiles, and several held the render thread's first frames
+        // for as long as the warm-up ran; XBE_GL_WARM_CONTEXTS=N to compare
+        unsigned n = 1;
+        if (const char* e = diag::Env("XBE_GL_WARM_CONTEXTS")) n = std::clamp(unsigned(std::atoi(e)), 1u, 4u);
         for (unsigned i = 0; i < n; i++) {
             SDL_Window* w = SDL_CreateWindow("", 1, 1, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
             SDL_GLContext c = nullptr;
@@ -927,26 +1069,97 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         }
     }
     // fn(i) for each i below n, on the warm-up's contexts at once (its own thread among them), until stopped
+    // ---- the hold: the logo's frame is shown, then the render thread parks until the warm-up is done (it has the
+    // driver's lock to itself, the warm-up's 3000 loads take 2.6 s instead of stalling every call)
+    std::atomic<bool> warm_go_{true};  // the warm-up's GL work may start
+    bool hold_pending_ = false;        // the render thread's: no present has started the warm-up yet
+    static constexpr unsigned kHoldMinDraws = 4;    // draws a present needs to be the logo's
+    unsigned present_index_ = 0;
+    uint64_t frame_draws_ = 0;
+    void WaitWarmGo() {  // the warm-up's threads, before their first GL call; a render thread that never presents lets go
+        for (int i = 0; i < 7500 && !warm_go_ && !warm_.stop; i++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    bool hold_text_ = false;  // the "Loading..." over the picture while the game waits
+    // centred, a quarter of the window's height above its bottom
+    void DrawLoadingText() {
+        const ImVec2 size = ImGui::GetIO().DisplaySize;
+        const char* text = "Loading...";
+        const float height = std::max(16.0f, size.y * 0.045f);
+        ImFont* font = ImGui::GetFont();
+        const ImVec2 extent = font->CalcTextSizeA(height, FLT_MAX, 0.0f, text);
+        const ImVec2 at(std::floor((size.x - extent.x) * 0.5f), std::floor(size.y * 0.75f - extent.y * 0.5f));
+        ImDrawList* list = ImGui::GetForegroundDrawList();
+        list->AddText(font, height, ImVec2(at.x + height * 0.05f, at.y + height * 0.05f), IM_COL32(0, 0, 0, 200), text);
+        list->AddText(font, height, at, IM_COL32(255, 255, 255, 235), text);
+    }
+    // at the start of a present: is this the one to hold at? Its own picture then draws the text, in its own swap
+    // (a second draw of the picture afterwards showed black: the picture is not what shown_ names any more)
+    void HoldCandidate() {
+        if (!hold_pending_ || !warm_running_) return;
+        const unsigned index = present_index_ + 1;
+        hold_text_ = frame_draws_ >= kHoldMinDraws || index >= 30;
+    }
+    // after a present, on the render thread
+    void HoldForWarmUp() {
+        const uint64_t draws = std::exchange(frame_draws_, 0);
+        present_index_++;
+        if (!hold_text_) return;  // decided when the present began (HoldCandidate): its picture carries the text
+        hold_text_ = false;
+        hold_pending_ = false;
+        const auto start = std::chrono::steady_clock::now();
+        LOGR("opengl: the game waits at present %u (%llu draws) for the shaders", present_index_, (unsigned long long)draws);
+        warm_go_ = true;
+        while (warm_running_ && SinceMs(start) < 20000) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        LOGR("opengl: the game goes on after %.0f ms", SinceMs(start));
+    }
+    // what a context made in its slice, handed to the draws once every slice is done: the warm-up's contexts take the
+    // driver's lock one call at a time, so they touch no shared state (warm_.lock included) while they work
+    struct Bunch {
+        std::vector<std::pair<uint64_t, Program>> programs;
+        std::vector<Stage> stages;  // compiled for links that needed them (keyed by their hash)
+    };
+    // fn(i, bunch) for each i below n: the range split in as many slices as there are contexts, each context (the
+    // warm-up's own thread among them) taking one, until stopped
     template <typename Fn>
     void WarmParallel(size_t n, Fn fn) {
-        std::atomic<size_t> next{0};
+        const size_t contexts = warm_contexts_.size();
+        std::vector<Bunch> bunches(contexts);  // handed over once every context is done
         auto run = [&](size_t c) {
             if (c) {
                 LowerThreadPriority();
                 if (!SDL_GL_MakeCurrent(warm_windows_[c], warm_contexts_[c])) return;
             }
-            for (size_t i; !warm_.stop && (i = next++) < n;) fn(i);
-            gl::Finish();
+            WaitWarmGo();
+            Bunch& bunch = bunches[c];
+            for (size_t i = n * c / contexts, end = n * (c + 1) / contexts; !warm_.stop && i < end; i++) {
+                fn(i, bunch);
+            }
+            gl::Finish();  // once per slice: what it made is complete for the other contexts
             if (c) SDL_GL_MakeCurrent(warm_windows_[c], nullptr);
         };
         std::vector<std::thread> pool;
-        for (size_t c = 1; c < warm_contexts_.size(); c++) pool.emplace_back(run, c);
+        for (size_t c = 1; c < contexts; c++) pool.emplace_back(run, c);
         run(0);
         for (auto& t : pool) t.join();
+        std::lock_guard lock(warm_.lock);
+        for (Bunch& bunch : bunches) {
+            for (auto& [key, program] : bunch.programs) warm_.programs.emplace(key, std::move(program));
+            for (Stage& st : bunch.stages) {
+                const uint64_t hash = st.hash;
+                warm_.stages.emplace(hash, std::move(st));
+            }
+        }
     }
     struct WarmMade {
         std::unordered_map<uint64_t, Stage> stages;  // by record id
         std::unordered_set<uint64_t> pairs;          // the programs' keys
+        // each stage's GLSL by record id, for compiling it when a program is linked from it (a program made from its
+        // cached binary needs no GL shader of its stages: shader stays 0)
+        struct Glsl {
+            std::string text;
+            char profile;
+        };
+        std::unordered_map<uint64_t, Glsl> glsl;
     };
     void WarmUp(bool again) {
         struct Done {
@@ -1041,29 +1254,23 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         });
         const double translated_ms = SinceMs(t);
         // each made on a context of its own thread, finished (visible to the others) and handed to the draws at once
-        std::atomic<size_t> stage_made{0}, program_made{0};
+        std::atomic<size_t> stage_made{0}, program_made{0};  // stage_made: compiled, by a link that needed it
         std::atomic<uint64_t> link_us{0};
         std::mutex made_lock;
-        WarmParallel(list.size(), [&](size_t i) {
-            Translated& m = list[i];
-            if (!m.id) return;
-            const GLuint shader = MakeShader(m.glsl, "main", m.profile == 'v' ? "vs_5_0" : "ps_5_0");
-            if (!shader) return;
+        for (Translated& m : list) {  // no GL here: the stages are compiled by the links that need them
+            if (!m.id) continue;
             Stage st;
             st.hash = m.hash;
-            st.shader = shader;
             st.binds = std::move(m.binds);
-            gl::Finish();
-            stage_made++;
-            std::scoped_lock lock(made_lock, warm_.lock);
-            made.stages[m.id] = st;
-            warm_.stages.emplace(m.hash, std::move(st));
-        });
+            made.stages[m.id] = std::move(st);
+            made.glsl[m.id] = {std::move(m.glsl), m.profile};
+        }
         const double compiled_ms = SinceMs(t);
         // one program for each pair of stages the pipelines name
         struct Job {
             uint64_t key;
-            const Stage *vs, *ps;
+            Stage *vs, *ps;
+            uint64_t vs_id, ps_id;
         };
         std::vector<Job> jobs;
         for (const shader_record::Entry* e : pipelines) {
@@ -1077,7 +1284,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             uint64_t key = 0x51ED27;  // Link's
             key = Hash(&vs->second.hash, sizeof(uint64_t), key);
             key = Hash(&ps->second.hash, sizeof(uint64_t), key);
-            if (made.pairs.insert(key).second) jobs.push_back({key, &vs->second, &ps->second});
+            if (made.pairs.insert(key).second) jobs.push_back({key, &vs->second, &ps->second, pe.vs_id, pe.ps_id});
         }
         for (const auto& [a, b] : warm_pairs_) {  // the pairs this renderer's draws met
             auto vs = made.stages.find(a);
@@ -1086,28 +1293,59 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             uint64_t key = 0x51ED27;
             key = Hash(&vs->second.hash, sizeof(uint64_t), key);
             key = Hash(&ps->second.hash, sizeof(uint64_t), key);
-            if (made.pairs.insert(key).second) jobs.push_back({key, &vs->second, &ps->second});
+            if (made.pairs.insert(key).second) jobs.push_back({key, &vs->second, &ps->second, a, b});
         }
         shader_record::g_work_done.fetch_add(uint32_t(units - std::min(units, jobs.size())), std::memory_order_relaxed);
-        WarmParallel(jobs.size(), [&](size_t i) {
+        std::mutex ensure_lock;
+        auto ensure_stage = [&](uint64_t id, Bunch& bunch) {
+            std::lock_guard lock(ensure_lock);
+            Stage& st = made.stages.find(id)->second;
+            if (st.shader) return true;
+            const auto g = made.glsl.find(id);
+            if (g == made.glsl.end()) return false;
+            const GLuint shader = MakeShader(g->second.text, "main", g->second.profile == 'v' ? "vs_5_0" : "ps_5_0");
+            if (!shader) return false;
+            st.shader = shader;
+            stage_made++;
+            gl::Flush();  // the other contexts link with it
+            bunch.stages.push_back(st);
+            return true;
+        };
+        WarmParallel(jobs.size(), [&](size_t i, Bunch& bunch) {
             struct Tick {
                 ~Tick() { shader_record::g_work_done.fetch_add(1, std::memory_order_relaxed); }
             } tick;
             const auto start = std::chrono::steady_clock::now();
             Program program;
-            if (!LinkStages({jobs[i].vs, jobs[i].ps}, program, false)) return;
-            gl::Finish();
+            // the binary, if there is one, needs no compiled stage; else the stages are compiled now (once each)
+            bool cached;
+            {
+                std::lock_guard lock(program_lock_);
+                cached = program_index_.count(jobs[i].key) != 0;
+            }
+            if (!cached && !(ensure_stage(jobs[i].vs_id, bunch) && ensure_stage(jobs[i].ps_id, bunch))) return;
+            if (!LinkStages({jobs[i].vs, jobs[i].ps}, program, false, jobs[i].key)) {
+                // the driver refused the binary: link from the stages
+                program.binds.clear();
+                if (!cached || !(ensure_stage(jobs[i].vs_id, bunch) && ensure_stage(jobs[i].ps_id, bunch))) return;
+                if (!LinkStages({jobs[i].vs, jobs[i].ps}, program, false, jobs[i].key)) return;
+            }
+            gl::Flush();  // the link status read in LinkStages waited already
             if (SinceMs(start) >= 4) shader_record::g_work_real.store(true, std::memory_order_relaxed);
             program_made++;
             link_us += uint64_t(SinceMs(start) * 1000);
-            std::lock_guard lock(warm_.lock);
-            warm_.programs.emplace(jobs[i].key, std::move(program));
+            bunch.programs.emplace_back(jobs[i].key, std::move(program));
         });
         const size_t stage_count = stage_made, program_count = program_made;
         LOGR("shaders: opengl warm-up: %zu stages translated in %.0f ms, compiled by %.0f ms; %zu links by %.0f ms "
-             "(%.1f ms each, %zu contexts)",
+             "(%.1f ms each, %zu contexts, %zu from the binary cache)",
              shaders.size(), translated_ms, compiled_ms, jobs.size(), SinceMs(t), double(link_us) / 1000.0 / std::max<size_t>(program_count, 1),
-             warm_contexts_.size());
+             warm_contexts_.size(), program_hits_.load());
+        LOGR("shaders: warm-up time: %zu binaries loaded in %.0f ms (%.2f ms each, slowest %.1f ms), %zu linked in %.0f ms "
+             "(%.2f ms each)",
+             program_hits_.load(), bin_us_ / 1000.0, bin_us_ / 1000.0 / std::max<size_t>(program_hits_, 1),
+             bin_max_us_ / 1000.0, size_t(link_fresh_n_), link_fresh_us_ / 1000.0,
+             link_fresh_us_ / 1000.0 / std::max<uint64_t>(link_fresh_n_, 1));
         LOGR("shaders: made %zu of %zu %s shaders and %zu programs from %zu pipelines ahead in %.0f ms%s", stage_count,
              shaders.size(), what, program_count, pipelines.size(), SinceMs(t), warm_.stop ? ", stopped" : "");
     }
@@ -2113,6 +2351,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             ImGui::NewFrame();
             if (app::Welcoming()) app::DrawWelcome();
             else if (app::kGame.ui) app::kGame.ui(fps_);
+            if (hold_text_) DrawLoadingText();
             ImGui::Render();
             if (clip_control_) gl::ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);  // ImGui draws the window's way up
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -2265,6 +2504,18 @@ public:
         s3tc_ = has("GL_EXT_texture_compression_s3tc");
         anisotropic_ = has("GL_EXT_texture_filter_anisotropic") || has("GL_ARB_texture_filter_anisotropic");
         glsl_version_ = since(2) ? 420 : since(1) ? 410 : 400;
+        {
+            GLint formats = 0;
+            if (gl::GetProgramBinary && gl::ProgramBinary && (since(1) || has("GL_ARB_get_program_binary")))
+                gl::GetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+            const char* off = diag::Env("XBE_GL_PROGRAM_CACHE");
+            program_cache_on_ = formats > 0 && !(off && *off == '0');
+            // the driver and translator these binaries belong to
+            uint64_t tag = Hash(renderer ? renderer : "", renderer ? std::strlen(renderer) : 0);
+            tag = Hash(version ? version : "", version ? std::strlen(version) : 0, tag);
+            const uint64_t more[4] = {glsl_version_, kGlslRevision, pack420_, clip_control_};
+            program_tag_ = Hash(more, sizeof(more), tag);
+        }
         LOGR("opengl: GLSL %u%s, clip control %s, stencil textures %s, S3TC %s", glsl_version_,
              pack420_ ? "" : " (bindings by name)", clip_control_ ? "yes" : "no", stencil_texturing_ ? "yes" : "no", s3tc_ ? "yes" : "no");
         {
@@ -2301,6 +2552,7 @@ public:
         Invalidate();
         GlslInit();
         LoadShaderCache();
+        LoadProgramCache();
         blit_sampler_ = FixedSampler(GL_LINEAR);
         copy_sampler_ = FixedSampler(GL_NEAREST);
         blit_vs_ = CachedStage(kBlit, "vs", "vs_5_0");
@@ -2401,6 +2653,7 @@ public:
     void Draw(const State& original, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         PerfScope timing{g_perf.draw};
         g_perf.draws++;
+        frame_draws_++;
         g_perf.verts += count;
         if (!context_) return;
         Begin();
@@ -2693,6 +2946,11 @@ public:
         CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
+        HoldCandidate();
+        struct Hold {
+            OpenGLBackend* self;
+            ~Hold() { self->HoldForWarmUp(); }
+        } hold{this};
         RollWorldFog();
         if (!context_) return;
         // F3 (and DumpThreads) set it for the backend to save a frame; none here, and while it stays set Pictures asks
