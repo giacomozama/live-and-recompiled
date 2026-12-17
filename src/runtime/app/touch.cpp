@@ -195,9 +195,9 @@ int WheelKind(int control) {
 }
 constexpr int kWheelControl[3] = {kX, kLt, kY};
 
-// the camera thumb is a right stick, centred where it landed: a match's always (but for a scope, where it drags the camera, the game's
-// zoomed aim turning slowly by a stick), single player's by its setting
-bool AnalogLook() { return InMatch() ? !(g_scope_query && g_scope_query()) : g_analog_look; }
+// the camera thumb is a right stick, centred where it landed, by the touch_analog_look setting (single player and a match alike;
+// it drags the camera by default); a match's scope always drags it, the game's zoomed aim turning slowly by a stick
+bool AnalogLook() { return g_analog_look && !(InMatch() && g_scope_query && g_scope_query()); }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
 bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
