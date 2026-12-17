@@ -11,6 +11,9 @@
 #   cmake -DTEST=OFF -P tools/package-android.cmake         skip the test
 #   cmake -DTEST_DOWNLOAD=ON -P tools/package-android.cmake test with the compiler the builder downloads
 #   cmake -DJOBS=N -P tools/package-android.cmake           parallel jobs (default: every core)
+#   cmake "-DBUILDERS=linux;windows;macos" -P tools/package-android.cmake
+#       only the named hosts' builders, with the kit inside, into out/build/zig-*/bin/: no test, no archives, out/release
+#       left alone (tools/build.sh --apk-builder)
 # tools/package-android.sh and tools/package-android.bat run it with the same options as flags.
 #
 # Needs, besides what tools/package.cmake does: an Android NDK (for its sysroot, cmake/zig-android.cmake finds it), the
@@ -25,6 +28,24 @@ include(${CMAKE_CURRENT_LIST_DIR}/configure.cmake)
 
 set(OUT ${XBE_ROOT}/out/release)
 set(NAME LiveAndRecompiled)
+if(BUILDERS)
+    set(OUT ${XBE_ROOT}/out/build/apk-builder)  # staging
+    set(TEST OFF)
+    if(CMAKE_HOST_WIN32)
+        message(FATAL_ERROR "-DBUILDERS is for Linux")
+    endif()
+else()
+    set(BUILDERS windows)
+    if(NOT CMAKE_HOST_WIN32)
+        list(APPEND BUILDERS linux)
+        if(DEFINED ENV{SDKROOT} OR XBE_MACOS_SDK)
+            list(APPEND BUILDERS macos)
+        else()
+            message(STATUS "      no macOS SDK (SDKROOT): the release has no macOS APK builder")
+        endif()
+    endif()
+    set(ARCHIVE ON)
+endif()
 if(NOT DEFINED TEST)
     set(TEST ON)
 endif()
@@ -33,7 +54,7 @@ if(NOT JOBS)
 endif()
 
 function(build dir)
-    execute_process(COMMAND ${CMAKE_COMMAND} --build ${XBE_BUILDS}/${dir} --target ${ARGN} -j ${JOBS}
+    execute_process(COMMAND ${CMAKE_COMMAND} --build ${XBE_BUILDS}/${dir}/obj --target ${ARGN} -j ${JOBS}
         COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
 
@@ -56,22 +77,25 @@ if(NOT EXISTS ${XBE_ROOT}/assets/default.xbe)
 endif()
 
 message(STATUS "[2/6] the builders and the kit")
-# the recompilers and the builders for both hosts; the codegen tool first (zig-glibc's on Linux, zig-windows' on
+# the recompilers and the builders for the hosts; the codegen tool first (zig-glibc's on Linux, zig-windows' on
 # Windows), then the Android build that uses it
 if(NOT CMAKE_HOST_WIN32)
     xbe_configure(zig-glibc)
-    build(zig-glibc xbe_recomp apkbuilder)
+    build(zig-glibc xbe_recomp)
+    if("linux" IN_LIST BUILDERS)
+        build(zig-glibc apkbuilder)
+    endif()
 endif()
-xbe_configure(zig-windows)
-build(zig-windows xbe_recomp apkbuilder)
-# macOS (Apple Silicon): built here too, with a macOS SDK ($SDKROOT: cmake/zig-macos.cmake); without one, no Mac builder
+if("windows" IN_LIST BUILDERS)
+    xbe_configure(zig-windows)
+    build(zig-windows xbe_recomp apkbuilder)
+endif()
+# macOS (Apple Silicon): built here too, with a macOS SDK ($SDKROOT: cmake/zig-macos.cmake)
 set(MACOS OFF)
-if(NOT CMAKE_HOST_WIN32 AND (DEFINED ENV{SDKROOT} OR XBE_MACOS_SDK))
+if("macos" IN_LIST BUILDERS)
     set(MACOS ON)
     xbe_configure(zig-macos)
     build(zig-macos xbe_recomp apkbuilder)
-else()
-    message(STATUS "      no macOS SDK (SDKROOT): the release has no macOS APK builder")
 endif()
 xbe_configure(zig-android)
 build(zig-android Game_android_kit)
@@ -108,13 +132,14 @@ file(COPY_FILE ${base_apk} ${DEST}/kit/apk/base.apk)
 include(${XBE_ROOT}/tools/trebuc.cmake)
 file(COPY ${TREBUC_EXE} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${DEST}/kit/trebuc)
 file(MAKE_DIRECTORY ${DEST}/kit/bin)
-file(COPY ${XBE_BUILDS}/zig-windows/obj/xbe_recomp.exe ${XBE_BUILDS}/zig-windows/bin/apk-builder-windows.exe
-    DESTINATION ${DEST}/kit/bin)
-if(NOT CMAKE_HOST_WIN32)
-    file(COPY ${XBE_BUILDS}/zig-glibc/obj/xbe_recomp DESTINATION ${DEST}/kit/bin)
-    file(COPY ${XBE_BUILDS}/zig-glibc/bin/apk-builder-linux DESTINATION ${DEST})
+if("windows" IN_LIST BUILDERS)
+    file(COPY ${XBE_BUILDS}/zig-windows/obj/xbe_recomp.exe DESTINATION ${DEST}/kit/bin)
+    file(COPY ${XBE_BUILDS}/zig-windows/obj/apk-builder-windows.exe DESTINATION ${DEST})
 endif()
-file(RENAME ${DEST}/kit/bin/apk-builder-windows.exe ${DEST}/apk-builder-windows.exe)
+if("linux" IN_LIST BUILDERS)
+    file(COPY ${XBE_BUILDS}/zig-glibc/obj/xbe_recomp DESTINATION ${DEST}/kit/bin)
+    file(COPY ${XBE_BUILDS}/zig-glibc/obj/apk-builder-linux DESTINATION ${DEST})
+endif()
 # no compiler in the release: the builder downloads the Zig of the same release for its host
 set(toml "\n# the compiler (Zig ${ZIG_VERSION}) for the host the builder runs on, downloaded into work/toolchain/android-<host> once\n")
 set(hosts linux windows)
@@ -182,7 +207,7 @@ if(MACOS)
     set(APP "Live & Recompiled APK Builder.app")
     file(REMOVE_RECURSE "${DEST}/${APP}")
     file(MAKE_DIRECTORY "${DEST}/${APP}/Contents/MacOS" "${DEST}/${APP}/Contents/Resources")
-    file(COPY ${XBE_BUILDS}/zig-macos/bin/apk-builder-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
+    file(COPY ${XBE_BUILDS}/zig-macos/obj/apk-builder-macos DESTINATION "${DEST}/${APP}/Contents/MacOS"
         FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
     file(WRITE "${DEST}/${APP}/Contents/Info.plist" "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
@@ -254,6 +279,26 @@ else()
     message(STATUS "      skipped")
 endif()
 
+if(NOT ARCHIVE)
+    message(STATUS "[6/6] the builders")
+    function(install_builder folder builder)
+        set(bin ${XBE_BUILDS}/${folder}/bin)
+        file(REMOVE_RECURSE "${bin}/${builder}")
+        file(COPY "${DEST}/${builder}" DESTINATION ${bin})
+        message(STATUS "      ${bin}/${builder}")
+    endfunction()
+    if("windows" IN_LIST BUILDERS)
+        install_builder(zig-windows apk-builder-windows.exe)
+    endif()
+    if("linux" IN_LIST BUILDERS)
+        install_builder(zig-glibc apk-builder-linux)
+    endif()
+    if(MACOS)
+        install_builder(zig-macos "Live & Recompiled APK Builder.app")
+    endif()
+    file(REMOVE_RECURSE ${OUT})
+    return()
+endif()
 message(STATUS "[6/6] archives")
 # one archive per platform, each a LiveAndRecompiled/ folder with that platform's builder
 function(archive os builder ext flags format)

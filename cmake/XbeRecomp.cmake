@@ -109,8 +109,9 @@ if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
 endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_glslang.cmake ${glslang_SOURCE_DIR})
-# where what is run or shipped goes: the game, Setup, the APK builder and what the game loads beside it. tools/configure.cmake
-# gives out/build/<folder>/bin, the build folder being out/build/<folder>/obj; unset, it is the build folder
+# where what is run or shipped goes: the game, Setup and what the game loads beside it (the APK builder only gets there with
+# its kit inside, tools/package-android.cmake). tools/configure.cmake gives out/build/<folder>/bin, the build folder
+# being out/build/<folder>/obj; unset, it is the build folder
 set(XBE_OUTPUT_DIR "" CACHE PATH "Folder for the built programs (default: the build folder)")
 set(XBE_BIN_DIR ${CMAKE_BINARY_DIR})
 if(XBE_OUTPUT_DIR)
@@ -323,7 +324,6 @@ elseif(APPLE)
 else()
     set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-linux)
 endif()
-xbe_output(apkbuilder)
 target_include_directories(apkbuilder PRIVATE ${XBE_ROOT_DIR}/src/runtime ${XBE_ROOT_DIR}/src ${uecc_SOURCE_DIR})
 target_compile_definitions(apkbuilder PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(apkbuilder PRIVATE tomlplusplus::tomlplusplus miniz

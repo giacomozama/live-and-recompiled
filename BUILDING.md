@@ -74,9 +74,9 @@ no window or GPU, for testing.
 It's the same build as on Linux and in releases, with the same compiler and flags. `tools\build.bat --pdb` also writes
 `Game.pdb`, for debugging in Visual Studio or WinDbg; it makes builds slower, and
 `cmake -DXBE_PDB=OFF out\build\zig-windows\obj` turns it off again. (`tools/build.sh --windows --pdb` does the same on Linux.)
-The debug features (the `XBE_*` environment variables, the F3 to F8 keys and the settings menu's Debug tab) are left
-out unless `cmake -DXBE_DEBUG_FEATURES=ON out\build\zig-windows\obj` turns them on; `run-linux.sh` and `run-proton.sh` do,
-and take `--no-debug-features`. A release's Setup has an "Include debug features" box (`--debug-features`).
+The debug features (the `XBE_*` environment variables, the F3 to F8 keys and the settings menu's Debug tab) are in
+every build of `tools/build.sh`, `run-linux.sh` and `run-proton.sh`, which take `--no-debug-features`. `tools\build.bat`
+leaves them out unless `cmake -DXBE_DEBUG_FEATURES=ON out\build\zig-windows\obj` turns them on. A release's Setup has an "Include debug features" box (`--debug-features`).
 IDEs that read `CMakePresets.json` get the same build as the `zig-windows` preset, once `tools\build.bat` has fetched
 the compiler.
 
@@ -91,6 +91,7 @@ You need the [Android NDK](https://developer.android.com/ndk) (found at `$ANDROI
 `~/Android/Sdk`) and a JDK 21 or newer for Gradle (`$JAVA_HOME`).
 
 ```bash
+tools/build.sh --linux --apk-builder   # the APK builder for players, its kit inside: out/build/zig-glibc/bin/
 tools/build.sh --android     # out/build/zig-android/bin/libmain.so, and the app with it in, signed with Gradle's debug key:
 adb install -r out/build/zig-android/bin/app-debug.apk
 ```

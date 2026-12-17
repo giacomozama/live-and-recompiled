@@ -30,7 +30,7 @@ if(NOT JOBS)
 endif()
 
 function(build dir)
-    execute_process(COMMAND ${CMAKE_COMMAND} --build ${XBE_BUILDS}/${dir} --target ${ARGN} -j ${JOBS}
+    execute_process(COMMAND ${CMAKE_COMMAND} --build ${XBE_BUILDS}/${dir}/obj --target ${ARGN} -j ${JOBS}
         COMMAND_ERROR_IS_FATAL ANY)
 endfunction()
 
