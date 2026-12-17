@@ -2519,6 +2519,9 @@ public:
     void Present(const Surface& front) override {
         RollWorldFog();
         if (!context_) return;
+        // F3 (and DumpThreads) set it for the backend to save a frame; none here, and while it stays set Pictures asks
+        // for one picture a frame
+        if (g_capture.exchange(false)) LOGR("opengl: the frame capture (F3) is Vulkan's alone");
         Begin();
         Image* image = FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image);
