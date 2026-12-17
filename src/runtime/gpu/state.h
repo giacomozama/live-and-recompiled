@@ -138,6 +138,7 @@ struct VertexShader {
     // ProgramCopiesTexcoords of program, -1 until UnitTexcoords first asks: a program's walk at every draw was a
     // tenth of a microsecond of the bloodbath's thousands of small draws
     int8_t copies_texcoords = -1;
+    int16_t constant_span = -1;  // ProgramConstantSpan of program, -1 until a backend first asks
     // stream layout parsed from the declaration: register -> stream, offset, type
     struct Input {
         int stream = -1;

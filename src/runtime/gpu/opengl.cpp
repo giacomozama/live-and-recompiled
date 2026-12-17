@@ -403,7 +403,11 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     bool persistent_ = false;  // the rings persistently mapped (Ring::mapped)
     Ring vertices_{GL_ARRAY_BUFFER, 0, 0, 0, 8u << 20}, indices_{GL_ELEMENT_ARRAY_BUFFER, 0, 0, 0, 2u << 20},
         uniforms_{GL_UNIFORM_BUFFER, 0, 0, 0, 4u << 20};
-    double driver_timing_[9]{};
+    double driver_timing_[11]{};  // 9: FillDrawConstants alone, 10: the blocks' compare and upload (both inside 6)
+    uint64_t vsc_puts_ = 0, dc_puts_ = 0, vsc_skips_ = 0;  // XBE_PERF: blocks written, fixed-function draws that kept the last one
+    uint32_t last_vsc_span_ = 0;  // registers of last_vsc_ the bound block holds (a program's draw writes the ones it reads)
+    bool last_dc_whole_ = true;  // the bound draw block holds xc and xs too
+    bool vsc_bound_ = false;  // binding 0 has held a block
     uint32_t driver_frames_ = 0;
     PerfClock::time_point driver_start_ = PerfClock::now();
     std::unordered_map<uint64_t, Image> textures_;
@@ -1248,7 +1252,9 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         r.mapped = static_cast<uint8_t*>(gl::MapBufferRange(r.target, 0, capacity, kFlags));
         if (!r.mapped) LOG_FIRST(4, "opengl: persistent map failed (0x%X)", unsigned(gl::GetError()));
     }
-    bool Put(Ring& r, const void* data, uint32_t bytes, uint32_t align, uint32_t& offset) {
+    // copy: the bytes of them written, the rest left as the store had it (a block its shader reads only the start of)
+    bool Put(Ring& r, const void* data, uint32_t bytes, uint32_t align, uint32_t& offset, uint32_t copy = ~0u) {
+        const uint32_t written = std::min(bytes, copy);
         if (bytes > r.capacity / 4 || !r.capacity) {
             const uint32_t wanted = std::max(r.least, std::bit_ceil(bytes * 4));
             if (wanted > r.capacity) NewStore(r, wanted);
@@ -1262,7 +1268,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             // the index list's binding is the vertex array's: set as before; the others are bound by range or
             // attribute
             if (r.target == GL_ELEMENT_ARRAY_BUFFER) gl::BindBuffer(r.target, r.buffer);
-            std::memcpy(r.mapped + at, data, bytes);
+            std::memcpy(r.mapped + at, data, written);
         } else {
             gl::BindBuffer(r.target, r.buffer);
             void* p = gl::MapBufferRange(r.target, at, bytes,
@@ -1271,7 +1277,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 LOG_FIRST(8, "opengl: buffer map failed (0x%X)", unsigned(gl::GetError()));
                 return false;
             }
-            std::memcpy(p, data, bytes);
+            std::memcpy(p, data, written);
             gl::UnmapBuffer(r.target);
         }
         offset = at;
@@ -1281,25 +1287,30 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         return true;
     }
     // a uniform block's constants at binding, from the ring (at least min bytes bound, zeros past size)
-    bool Constants(GLuint binding, const void* data, uint32_t size, uint32_t* where = nullptr) {
+    bool Constants(GLuint binding, const void* data, uint32_t size, uint32_t* where = nullptr, uint32_t copy = ~0u) {
         // the draws' registers (b0) and draw constants (b1) bound again by the next draw: a pass took the binding
         (binding ? last_dc_valid_ : last_vsc_valid_) = false;
+        if (!binding) vsc_bound_ = true;
         uint32_t offset = 0;
         const uint64_t generation = uniforms_.generation;
-        if (!Put(uniforms_, data, size, uint32_t(ubo_align_), offset)) return false;
+        if (!Put(uniforms_, data, size, uint32_t(ubo_align_), offset, copy)) return false;
         gl::BindBufferRange(GL_UNIFORM_BUFFER, binding, uniforms_.buffer, offset, size);
         if (where) *where = offset;
         // a new store: the draws' other block, kept bound from draw to draw while unchanged (or under a fur draw's
         // shells), written to it again; its range in the old store now reads unwritten bytes (flickering draws)
         if (uniforms_.generation != generation) {
             if (binding != 0 && last_vsc_valid_) {
-                if (Put(uniforms_, last_vsc_.data(), sizeof(last_vsc_), uint32_t(ubo_align_), offset))
+                if (Put(uniforms_, last_vsc_.data(), sizeof(last_vsc_), uint32_t(ubo_align_), offset)) {
                     gl::BindBufferRange(GL_UNIFORM_BUFFER, 0, uniforms_.buffer, offset, sizeof(last_vsc_));
+                    last_vsc_span_ = 192;  // all of it written
+                }
                 else last_vsc_valid_ = false;
             }
             if (binding != 1 && last_dc_valid_) {
-                if (Put(uniforms_, &last_dc_, sizeof(last_dc_), uint32_t(ubo_align_), offset))
+                if (Put(uniforms_, &last_dc_, sizeof(last_dc_), uint32_t(ubo_align_), offset)) {
                     gl::BindBufferRange(GL_UNIFORM_BUFFER, 1, uniforms_.buffer, offset, sizeof(last_dc_));
+                    last_dc_whole_ = true;
+                }
                 else last_dc_valid_ = false;
             }
         }
@@ -1889,12 +1900,22 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             if (k.source_bytes[i] != a.buffers[i].bytes) return nullptr;
         return &k;
     }
+    // the registers of the vertex block the draw's shaders read: a program's (counted once), else all of them
+    static uint32_t VertexSpan(const State& s, const ShaderChoice& sh) {
+        if (!sh.prog || sh.shading || !s.vs) return 192;
+        if (s.vs->constant_span < 0) s.vs->constant_span = int16_t(ProgramConstantSpan(s.vs->program));
+        return uint32_t(s.vs->constant_span);
+    }
+    // vertices the draw's streams start in: a stream put at a multiple of its stride leaves the attribute pointers as
+    // the draw before had them and takes the start in the draw call (Draw's rebased)
+    uint32_t vertex_shift_ = 0;
     void IssueGeometry(const Assembled& a) {
         if (a.index_count)
             gl::DrawElementsBaseVertex(mode_, GLsizei(a.index_count), index_type_,
-                                       reinterpret_cast<const void*>(uintptr_t(index_offset_)), a.base_vertex);
+                                       reinterpret_cast<const void*>(uintptr_t(index_offset_)),
+                                       a.base_vertex + GLint(vertex_shift_));
         else
-            gl::DrawArrays(mode_, 0, GLsizei(a.draw_count));
+            gl::DrawArrays(mode_, GLint(vertex_shift_), GLsizei(a.draw_count));
     }
     // the reports whose queries are done, written in the order made: the GPU ends them in that order, so the first
     // not done ends the look (each look is a driver call per query, once asked every draw for every report)
@@ -2393,11 +2414,14 @@ public:
             g_perf.redrawn++;
         } else {
             uint32_t streams = 0;  // the draw's streams, each aligned: in one store (Reserve)
-            for (uint32_t i = 0; i < a.buffer_count; i++) streams += (a.buffers[i].bytes + 15) & ~15u;
+            // a stream starts at a multiple of its stride (a whole number of vertices in), else at 16
+            auto align = [&](uint32_t i) { return a.buffers[i].stride && !(a.buffers[i].stride & 3) ? a.buffers[i].stride : 16u; };
+            for (uint32_t i = 0; i < a.buffer_count; i++)
+                streams += ((a.buffers[i].bytes + 15) & ~15u) + (align(i) > 16 ? align(i) : 0);
             Reserve(vertices_, streams + 16);
             for (uint32_t i = 0; i < a.buffer_count; i++) {
                 if (!a.buffers[i].bytes) continue;
-                if (!Put(vertices_, a.buffers[i].src, a.buffers[i].bytes, 16, base[i])) return;
+                if (!Put(vertices_, a.buffers[i].src, a.buffers[i].bytes, align(i), base[i])) return;
             }
             if (index_bytes) {
                 if (!Put(indices_, a.index_src, index_bytes, 16, index_offset_)) return;
@@ -2423,35 +2447,63 @@ public:
         }
         gl::BindVertexArray(vao_);
         Attributes(a.regs);
+        // rebased: every stream the draw reads starts a whole number of vertices (the same one) into the store, so the
+        // pointers stay where the draw before left them and the draw call starts that far in
+        bool rebased = true;
+        uint32_t shift = 0;
+        bool placed = false;
+        for (int r = 0; r < 16 && rebased; r++)
+            if ((a.regs >> r) & 1) {
+                const uint32_t b = a.elements[r].buffer;
+                if (b >= a.buffer_count) return;
+                const uint32_t stride = kept ? kept->stride[b] : a.buffers[b].stride;
+                if (!stride || base[b] % stride || (placed && base[b] / stride != shift)) rebased = false;
+                else shift = base[b] / stride, placed = true;
+            }
+        vertex_shift_ = rebased ? shift : 0;
         for (int r = 0; r < 16; r++)
             if ((a.regs >> r) & 1) {
                 VertexElement e = a.elements[r];
-                if (e.buffer >= a.buffer_count) return;
                 uint32_t stride = a.buffers[e.buffer].stride;
                 if (kept) {
                     e.offset = kept->offset[r];
                     stride = kept->stride[e.buffer];
                 }
-                if (!Attribute(r, e, stride, base[e.buffer])) return;
+                if (!Attribute(r, e, stride, rebased ? 0 : base[e.buffer])) return;
             }
         step(5);
         DrawConstants c{};
         const GuestExtent extent = target.guest;
+        auto fill_start = PerfClock::now();
         FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
+        driver_timing_[9] += PerfMs(fill_start);
         auto constants_start = PerfClock::now();
         const uint64_t store = uniforms_.generation;
         Reserve(uniforms_, 2 * uint32_t(sizeof(s.vsc.v) + sizeof(c) + ubo_align_));
         if (uniforms_.generation != store) last_vsc_valid_ = last_dc_valid_ = false;  // both written to the new store
-        if (!last_vsc_valid_ || std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc.v))) {
-            if (!Constants(0, s.vsc.data(), sizeof(s.vsc.v), &vc_offset_)) return;
+        // the fixed function's shaders read no vertex register (the draw's matrices and lights are in b1): its draws
+        // leave the block as it is, once one has been bound (a program draw or a shading reads it)
+        if (!sh.prog && !sh.shading && vsc_bound_) {
+            vsc_skips_++;
+        } else if (uint32_t span = VertexSpan(s, sh);
+                   !last_vsc_valid_ || span > last_vsc_span_ ||
+                   std::memcmp(last_vsc_.data(), s.vsc.data(), span * sizeof(float) * 4)) {
+            if (!Constants(0, s.vsc.data(), sizeof(s.vsc.v), &vc_offset_, span * uint32_t(sizeof(float)) * 4)) return;
             last_vsc_ = s.vsc.v;  // set after Constants, which marks the binding taken
+            last_vsc_span_ = span;
             last_vsc_valid_ = true;
+            vsc_puts_++;
         }
-        if (!last_dc_valid_ || std::memcmp(&last_dc_, &c, sizeof(c))) {
-            if (!Constants(1, &c, sizeof(c), &dc_offset_)) return;
+        // a shading's own values (xc, xs) end the block, declared only in its shaders: the others leave them out
+        const bool whole_dc = sh.shading != 0;
+        if (!last_dc_valid_ || (whole_dc && !last_dc_whole_) || std::memcmp(&last_dc_, &c, sizeof(c))) {
+            if (!Constants(1, &c, sizeof(c), &dc_offset_, whole_dc ? sizeof(c) : offsetof(DrawConstants, xc))) return;
             last_dc_ = c;
+            last_dc_whole_ = whole_dc;
             last_dc_valid_ = true;
+            dc_puts_++;
         }
+        driver_timing_[10] += PerfMs(constants_start);
         g_perf.d_consts += PerfMs(constants_start);
         step(6);
         SetDrawFbo(Framebuffer(color_target ? color_target->tex.get() : 0,
@@ -2550,10 +2602,13 @@ public:
             if (PerfMs(driver_start_) >= 1000) {
                 const double n = driver_frames_;
                 LOGR("opengl timing ms/frame: prepare %.2f targets %.2f vs %.2f textures/samplers %.2f ps/program %.2f "
-                     "stream %.2f constants %.2f bind %.2f submit/queries %.2f",
+                     "stream %.2f constants %.2f (fill %.2f, compare/upload %.2f) bind %.2f submit/queries %.2f | per frame "
+                     "vertex blocks %.0f (%.0f fixed-function draws kept the last) draw blocks %.0f",
                      driver_timing_[0] / n, driver_timing_[1] / n, driver_timing_[2] / n, driver_timing_[3] / n,
-                     driver_timing_[4] / n, driver_timing_[5] / n, driver_timing_[6] / n, driver_timing_[7] / n,
-                     driver_timing_[8] / n);
+                     driver_timing_[4] / n, driver_timing_[5] / n, driver_timing_[6] / n, driver_timing_[9] / n,
+                     driver_timing_[10] / n, driver_timing_[7] / n, driver_timing_[8] / n, vsc_puts_ / n,
+                     vsc_skips_ / n, dc_puts_ / n);
+                vsc_puts_ = dc_puts_ = vsc_skips_ = 0;
                 std::fill(std::begin(driver_timing_), std::end(driver_timing_), 0.0);
                 driver_frames_ = 0;
                 driver_start_ = PerfClock::now();

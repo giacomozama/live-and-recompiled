@@ -1063,6 +1063,19 @@ bool ProgramCopiesTexcoords(const std::vector<uint32_t>& prog) {
     return true;
 }
 
+uint32_t ProgramConstantSpan(const std::vector<uint32_t>& prog) {
+    uint32_t span = 0;
+    for (size_t i = 0; i + 4 <= prog.size(); i += 4) {
+        Tok k{&prog[i]};
+        if (k.f(2, 26, 2) == 3 || k.f(2, 11, 2) == 3 || k.f(3, 28, 2) == 3) {
+            if (k.f(3, 1, 1)) return 192;
+            span = std::max(span, k.f(1, 13, 8) + 1);
+        }
+        if (k.f(3, 0, 1)) break;  // the last instruction
+    }
+    return std::min<uint32_t>(span, 192);
+}
+
 uint32_t ProgramRelativeBase(const std::vector<uint32_t>& prog) {
     uint32_t base = 192;
     for (size_t i = 0; i + 4 <= prog.size(); i += 4) {
