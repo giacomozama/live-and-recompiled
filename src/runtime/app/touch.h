@@ -12,6 +12,8 @@ namespace touch {
 // settings.toml touch_analog_look: the camera thumb is a right stick (centred where it landed) instead of a drag that
 // turns the camera by the distance it moves
 extern bool g_analog_look;
+// settings.toml touch_southpaw: the layout mirrored, the movement stick on the right and the buttons on the left
+extern bool g_southpaw;
 
 void Init();  // window thread, after input::Init
 // window thread, each SDL event: the fingers. True when the menu button was tapped, for the caller to open the menu

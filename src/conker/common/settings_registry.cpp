@@ -787,6 +787,12 @@ std::span<const app::Setting> Registry() {
             .storage = &touch::g_analog_look,
             .def = false,
         },
+        // the touch controller mirrored for left-handed play (touch.cpp)
+        {
+            .key = "touch_southpaw",
+            .storage = &touch::g_southpaw,
+            .def = false,
+        },
         // LT skips any cutscene (hooks.cpp)
         {
             .key = "skippable_cutscenes",

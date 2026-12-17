@@ -13,6 +13,7 @@
 
 namespace touch {
 bool g_analog_look = false;
+bool g_southpaw = false;
 }
 
 #ifdef __ANDROID__
@@ -319,7 +320,7 @@ void HalfPillPath(ImDrawList* dl, const Button& b) {
 // the buttons where they sit on a w by h screen; under: 1 lays out the underwater pair, 0 the usual buttons, -1 as the game
 // has it now
 // duck, combat: 1 has the Duck corner (the Combat segment), 0 not, -1 as the game has it now
-std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int combat = -1) {
+std::vector<Button> LayoutRight(float w, float h, int under, int duck, int combat) {
     float u = Unit(w, h);
     // a frontend screen keeps Back (B) and Menu
     // the Options circle (a gear) in the top right corner, the Back arrow's size; a frontend screen keeps it and a Back arrow in the top left corner
@@ -399,6 +400,27 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
     return buttons;
 }
 
+// the touch_southpaw setting: the layout mirrored left to right, the buttons under the left thumb and the movement stick (the
+// left one) swapped sides. Pause, Options and the middle row of squares stay where they are
+bool Southpaw() { return g_southpaw; }
+std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int combat = -1) {
+    std::vector<Button> buttons = LayoutRight(w, h, under, duck, combat);
+    if (!Southpaw() || MenuScreen() || Cutscene()) return buttons;
+    for (Button& b : buttons) {
+        if (b.control == kStart || b.control == kMenu || b.hw > 0) continue;
+        b.x = w - b.x;
+        if (b.shape == 0) continue;
+        b.sx = w - b.sx;
+        if (b.shape == 3) {  // a ring segment: its angles reflected, the first and last edge swap
+            constexpr float kPi = 3.14159265f;
+            const float a0 = kPi - b.a1, a1 = kPi - b.a0;
+            b.a0 = a0, b.a1 = a1;
+            std::swap(b.o0, b.o1);
+        }
+    }
+    return buttons;
+}
+
 // the column of buttons a wheel button puts up: n squares of the button's size above it, the first just over it, in the wheel's
 // order, in more columns side by side (to the left) where they do not fit the screen's height. out: each one's centre; half: the
 // side's half. False when there is no such button on the screen
@@ -419,7 +441,10 @@ bool ColumnCells(int kind, int n, float w, float h, std::vector<ImVec2>& out, fl
 }
 
 // the stick that appears under a thumb landing at x, y: the left one in the lower left, the right one elsewhere
-int StickAt(float x, float y, float w, float h) { return x < w * 0.4f && y > h * 0.5f ? kLeftStick : kRightStick; }
+int StickAt(float x, float y, float w, float h) {
+    const bool near_side = Southpaw() ? x > w * 0.6f : x < w * 0.4f;
+    return near_side && y > h * 0.5f ? kLeftStick : kRightStick;
+}
 
 // shown while no controller drives the first player (or a finger landed since it was last used) and the menu is shut
 std::atomic<bool> g_touched{false};  // a finger landed since a connected controller was last used
@@ -1288,7 +1313,7 @@ void Draw() {
             lf = &f;
         }
     }
-    float tx = 2.6f * u, ty = size.y - 2.6f * u, tring = ring, tdx = 0, tdy = 0, tpress = 0;
+    float tx = Southpaw() ? size.x - 2.6f * u : 2.6f * u, ty = size.y - 2.6f * u, tring = ring, tdx = 0, tdy = 0, tpress = 0;
     if (lf) {
         float x, y;
         Deflection(*lf, x, y);
