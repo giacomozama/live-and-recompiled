@@ -3676,11 +3676,6 @@ void Draw(double fps) {
                 const int p = g_player_now;
                 ImGui::PushID(p);
                 DrawDevices(p);
-                DrawController(p);
-                DrawMouse(p);
-                DrawKeys(p);
-                keys_shown = true;
-                ImGui::PopID();
 #ifdef __ANDROID__
                 // (the same for both players: the one on-screen controller drives the first)
                 if (Section("touch_controls")) {
@@ -3690,6 +3685,11 @@ void Draw(double fps) {
                     Hint("hint_left_handed_layout", true);
                 }
 #endif
+                DrawController(p);
+                DrawMouse(p);
+                DrawKeys(p);
+                keys_shown = true;
+                ImGui::PopID();
 
                 end_tab();
             }
