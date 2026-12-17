@@ -137,7 +137,10 @@ uint64_t g_back_ms = 0;
 uint64_t g_start_ms = 0;  // when Pause was last released: Start stays down for a tap's moment
 uint64_t g_tap_up_ms = 0;  // when an aim thumb last lifted from a tap, for a double tap to catch
 constexpr uint64_t kDoubleMs = 300, kBurstMs = 500;
-uint64_t g_fire_ms = 0;  // when a fire finger last landed: RT stays down for a tap's moment
+// the RT pulses of taps: when each starts, RT down for a tap's moment. A tap that comes while one is showing waits its turn (after a
+// gap, so the game sees a fresh press) instead of merging into it; one tap is held back at most, a faster one is dropped
+uint64_t g_fire_q[2] = {};
+int g_fire_n = 0;
 bool g_back_set = false;
 // LT toggled by a pinch in play (spread: on, closed: off), and the fingers' distance when the second landed
 bool g_zoom = false, g_zoom_done = true;
@@ -431,6 +434,12 @@ bool Pair(const Finger*& a, const Finger*& b) {
 
 float Apart(const Finger& a, const Finger& b) { return std::hypot(a.x - b.x, a.y - b.y); }
 
+void QueueFire() {
+    uint64_t at = SDL_GetTicks();
+    if (g_fire_n) at = std::max(at, g_fire_q[g_fire_n - 1] + kClickMs + kClickGapMs);
+    if (g_fire_n < int(std::size(g_fire_q))) g_fire_q[g_fire_n++] = at;
+}
+
 bool PlayFinger(const Finger& f) { return f.control == kLeftStick || f.control == kRightStick || f.control == kFire; }
 
 // the two fingers in play, null when there are not two
@@ -697,10 +706,10 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             g_pinch_d0 = Apart(*a, *b), g_pinch_done = false;
         }
         // a match's Fire wedge with a weapon mode a tap fires once (g_aim_query, as the camera side's tap): the touch is the shot, no drag
-        if (f->control == kTrigger && InMatch() && g_aim_query && g_aim_query()) g_fire_ms = SDL_GetTicks();
+        if (f->control == kTrigger && InMatch() && g_aim_query && g_aim_query()) QueueFire();
         if (f->control == kRightStick) {  // the aim thumb is down already: this finger fires
             for (const Finger& g : g_fingers)
-                if (&g != f && g.control == kRightStick) f->control = kFire, g_fire_ms = SDL_GetTicks();
+                if (&g != f && g.control == kRightStick) f->control = kFire, QueueFire();
             // tap, then touch again and stay: this thumb aims and holds RT, for a bat swing or an uzi
             if (f->control == kRightStick && !InTank() && !(InMatch() && g_aim_query && g_aim_query()) && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
             g_tap_up_ms = 0;
@@ -747,6 +756,11 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         }
         f->lx = x, f->ly = y;
     }
+    // a camera thumb that strayed past a thumb-roll's reach at any point (even if it came back) was turning the view, not tapping
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && !f->moved) {
+        const float r = 0.22f * Unit(g_w, g_h);
+        if ((x - f->x0) * (x - f->x0) + (y - f->y0) * (y - f->y0) > r * r) f->moved = true;
+    }
     // a pinch in play: spreading holds LT (zoom in) and must start with the fingers close together, closing lets it go
     if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && !InMatch() && !InTank() && !InAlien() && PlayFinger(*f) && PlayPair(a, b)) {
         const float u = Unit(g_w, g_h), d = Apart(*a, *b);
@@ -791,7 +805,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         if (SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
             g_tap_up_ms = SDL_GetTicks();
             // with a melee weapon in hand, in the alien fight, or in a tank (a shot is a click, not a hold), the tap itself is the swing, on the lift: a look drag starts as a touch too
-            if ((g_melee_combat_query && g_melee_combat_query()) || InTank() || InAlien() || (g_aim_query && g_aim_query())) g_fire_ms = g_tap_up_ms;
+            // (a single-shot weapon fires on a tap that stayed put: a brief turn of the camera is not a shot)
+            if ((g_melee_combat_query && g_melee_combat_query()) || InTank() || InAlien() || (g_aim_query && g_aim_query() && !f->moved)) QueueFire();
         }
     }
     // a held shot lifting leaves the same short window: the next touch resumes it, so an odd tap count still fires
@@ -844,7 +859,9 @@ void Merge(int port, input::Pad& pad) {
     };
     // a tap over a movie is A, which skips it
     if (g_tap_set && SDL_GetTicks() >= g_tap_ms.load() && SDL_GetTicks() - g_tap_ms.load() < kClickMs && CoverKind() == 1) pad.analog[0] = 0xFF;
-    if (g_fire_ms && SDL_GetTicks() - g_fire_ms < kClickMs) pad.analog[kRt - kA] = 0xFF;
+    while (g_fire_n && SDL_GetTicks() - g_fire_q[0] >= kClickMs && SDL_GetTicks() >= g_fire_q[0])  // a pulse that has run its course
+        std::copy(g_fire_q + 1, g_fire_q + g_fire_n, g_fire_q), g_fire_n--;
+    if (g_fire_n && SDL_GetTicks() >= g_fire_q[0]) pad.analog[kRt - kA] = 0xFF;
     if (g_back_set && SDL_GetTicks() - g_back_ms < kClickMs) back();
     if (g_start_ms && SDL_GetTicks() - g_start_ms < kClickMs) pad.buttons |= 1 << kStart;
     if (Cutscene()) {
