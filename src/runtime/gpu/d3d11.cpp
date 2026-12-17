@@ -1642,6 +1642,7 @@ public:
     void Replaying(bool on) override { SetReplaying(on); }
     bool Due(std::chrono::steady_clock::time_point& at) override { return PictureDue(at); }
     void Show() override { ShowDue(); }
+    bool SwapDone() { return true; }  // no GPU wait between a frame's pictures here
     void Sync(uint32_t data,uint32_t) override {
         PerfScope timing{g_perf.sync};
         if(!ctx_)return;

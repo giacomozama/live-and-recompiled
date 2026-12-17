@@ -26,8 +26,13 @@ protected:
     uint32_t taken_ = 0, generated_count_ = 0, next_picture_ = 0;
     int last_picture_ = -1;
     bool replaying_ = false, keeping_pictures_ = false;
+    bool frame_shown_ = false;  // a picture of the frame being shown has gone up (ShowDue)
     std::chrono::steady_clock::time_point schedule_{};
     std::chrono::steady_clock::duration picture_interval_{};
+    // the frame's pictures paced: the frame time smoothed (period_) and the time a frame's first picture is planned for
+    // on a steady beat (anchor_), PacePictures
+    std::chrono::steady_clock::duration period_{};
+    std::chrono::steady_clock::time_point anchor_{}, first_at_{};
     uint64_t shown_ = 0;  // the target last presented
     std::chrono::steady_clock::time_point last_{};
     std::chrono::steady_clock::time_point fps_since_{};
@@ -73,10 +78,19 @@ protected:
     void ShowDue() {
         const auto now = std::chrono::steady_clock::now();
         while (next_picture_ < generated_count_ && schedule_ <= now) {
+            // a picture after the frame's first goes up once the GPU is done with the one before it (SwapDone), and
+            // those after it keep their spacing from then: timed from the CPU alone, a GPU behind (the frame's
+            // redraws queued ahead of the first) had the pictures come out together, a short gap and a long one.
+            // Polled every half a millisecond until then, as Vulkan's TimeHeld does
+            if (frame_shown_ && !Backend().SwapDone()) {
+                schedule_ = now + std::chrono::microseconds(500);
+                return;
+            }
             const uint32_t slot = next_picture_++;
             schedule_ += picture_interval_;
             if ((taken_ & (1u << slot)) && (schedule_ > now || next_picture_ == generated_count_)) {
                 Backend().DisplayKept(int(slot), true);
+                frame_shown_ = true;
                 break;
             }
         }
@@ -98,25 +112,38 @@ protected:
         keeping_pictures_ = false;
         return image;
     }
-    // the time between this frame's pictures, from the time the last frame took
+    // the time between this frame's pictures, and when the first goes up. A frame's pictures were timed from the moment
+    // the renderer reached its Present, which moves with what the frame cost to draw, and spaced by the last frame's
+    // own time over their number, a slow frame's hitch in the next one's spacing too: pictures unevenly apart.
+    // Now the frame time is smoothed, and the first picture is planned on a steady beat of it: one that comes early is
+    // held to the beat (by up to half the spacing of its pictures), one that comes late goes up at once and the beat stays, to catch up
     void PacePictures() {
         using Duration = std::chrono::steady_clock::duration;
         const auto now = std::chrono::steady_clock::now();
         const auto pictures = last_picture_ < 0 ? 1 : std::popcount(taken_);
         const auto elapsed = last_ == decltype(last_){} ? Duration(std::chrono::milliseconds(16)) : now - last_;
-        picture_interval_ =
-            std::clamp(elapsed, Duration(std::chrono::milliseconds(4)), Duration(std::chrono::milliseconds(50))) /
-            pictures;
+        const Duration measured = std::clamp(elapsed, Duration(std::chrono::milliseconds(4)), Duration(std::chrono::milliseconds(50)));
+        // a change of rate (a cap changed, a hold, a loading screen) is taken at once, the rest averaged
+        if (period_ == Duration{} || measured > period_ + period_ / 4 || measured < period_ - period_ / 4) period_ = measured;
+        else period_ += (measured - period_) / 8;
+        picture_interval_ = period_ / pictures;
+        if (anchor_ == decltype(anchor_){}) anchor_ = now;
+        else anchor_ += period_;
+        // held by no more than half the spacing of the pictures: the last of them is that far from the next frame's
+        // Present, which takes up whatever of the frame is still unshown (held longer, the last picture was lost)
+        if (anchor_ + period_ / 2 < now || anchor_ > now + picture_interval_ / 2) anchor_ = now;
+        first_at_ = std::max(anchor_, now);
         last_ = now;
     }
-    // the frame by itself, or the first of its pictures now and the others on the schedule
+    // the frame by itself, or the first of its pictures at its time and the others on the schedule
     void ShowFrame(Image* image) {
         if (last_picture_ < 0) {
             next_picture_ = generated_count_;
             Backend().DisplayAlone(image, true);
         } else {
             next_picture_ = 0;
-            schedule_ = last_;  // PacePictures' now
+            frame_shown_ = false;
+            schedule_ = first_at_;
             ShowDue();
         }
     }

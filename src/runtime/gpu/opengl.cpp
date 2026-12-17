@@ -3097,11 +3097,61 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             vsync_ = vsync;
         }
         PerfScope timing{g_perf.swap};
+        const auto swap_from = std::chrono::steady_clock::now();
+        const auto call_from = swap_from;
         if (!SDL_GL_SwapWindow(window_)) {
             LOG_FIRST(4, "opengl: swap failed: %s", SDL_GetError());
             return;
         }
+        TraceSwap(call_from);
+        if (anchor_) {
+            if (swap_fence_) gl::DeleteSync(swap_fence_);
+            swap_fence_ = gl::FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        }
         if (count) CountPicture();
+    }
+    // The GPU done with the last picture swapped (ShowDue holds the frame's next one until it is): fenced behind each
+    // swap, tested without waiting. XBE_GL_ANCHOR=0 times the pictures from the CPU alone, as before
+    GLsync swap_fence_ = nullptr;
+    bool anchor_ = [] {
+        const char* e = diag::Env("XBE_GL_ANCHOR");
+        return !e || *e != '0';
+    }();
+    bool SwapDone() {
+        if (!swap_fence_) return true;
+        const GLenum w = gl::ClientWaitSync(swap_fence_, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        return w != GL_TIMEOUT_EXPIRED;
+    }
+    // XBE_PRESENT_TRACE=1: a line a second of how long the swap call blocked and how far apart the swaps returned
+    // (min, mean, max in ms), the pictures swapped, with the monitor's rate and vsync, for a look at VRR pacing
+    struct SwapTrace {
+        std::chrono::steady_clock::time_point since{}, last{};
+        uint32_t n = 0;
+        double block_sum = 0, block_max = 0, gap_sum = 0, gap_min = 1e9, gap_max = 0;
+    } swap_trace_;
+    void TraceSwap(std::chrono::steady_clock::time_point from) {
+        static const bool on = diag::Env("XBE_PRESENT_TRACE") != nullptr;
+        if (!on) return;
+        auto& t = swap_trace_;
+        const auto now = std::chrono::steady_clock::now();
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        if (t.last != decltype(t.last){}) {
+            const double gap = ms(now - t.last);
+            t.gap_sum += gap, t.gap_min = std::min(t.gap_min, gap), t.gap_max = std::max(t.gap_max, gap);
+        }
+        const double block = ms(now - from);
+        t.block_sum += block, t.block_max = std::max(t.block_max, block);
+        t.n++;
+        t.last = now;
+        if (t.since == decltype(t.since){}) t.since = now;
+        if (now - t.since < std::chrono::seconds(1)) return;
+        LOGR("present trace: %u swaps, swap call %.2f ms (max %.2f), between swaps %.2f ms (%.2f to %.2f), monitor %.3f Hz, "
+             "vsync %s, interval %d",
+             t.n, t.block_sum / t.n, t.block_max, t.n > 1 ? t.gap_sum / (t.n - 1) : 0.0, t.n > 1 ? t.gap_min : 0.0,
+             t.gap_max, app::MonitorHz(), vsync_ ? "on" : "off", vsync_);
+        t = SwapTrace{};
+        t.last = now;
+        t.since = now;
     }
     // PausePicture: the picture kept, and a keep asked for this frame
     Image pause_pic_;
