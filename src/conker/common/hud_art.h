@@ -6,7 +6,7 @@
 struct X86Context;
 
 // HUD art redrawn as vectors (src/conker/common/hud_art.cpp): each picture, rasterized from its SVG by
-// tools/hud_art.py, drawn by the renderer in place of the game's texture of the same name (gpu::Replacement). Vulkan
+// tools/graphics/hud_art.py, drawn by the renderer in place of the game's texture of the same name (gpu::Replacement). Vulkan
 // only.
 namespace hud_art {
 

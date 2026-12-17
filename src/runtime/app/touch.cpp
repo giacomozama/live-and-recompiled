@@ -1049,7 +1049,7 @@ void Merge(int port, input::Pad& pad) {
     }
 }
 
-// the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
+// the icons' atlas (touch_icons/*.svg, tools/graphics/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
 enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconThrust, kIconParachute, kIconEject, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 6;

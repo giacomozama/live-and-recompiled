@@ -5,7 +5,7 @@ iso/
 *.iso
 
 toolchain/
-tools/__pycache__
+__pycache__/
 
 # build
 /out/
@@ -28,10 +28,8 @@ settings.toml
 /hdd/
 /CrashDumps/
 
-# Windows/Proton test prefix, run folders and local link shims
-/prefix/
-/winrun/
-/linrun/
+# run folders and the Windows/Proton test prefix
+/run/
 
 # editors
 .vs/
@@ -54,6 +52,6 @@ run-linux.sh
 /windows_store_pack/
 
 mods/
-# redrawn HUD art: rasters are built from the SVGs (tools/hud_art.py)
+# redrawn HUD art: rasters are built from the SVGs (tools/graphics/hud_art.py)
 /src/conker/common/hud_art/art.inc
 /src/conker/common/hud_art/**/*.png

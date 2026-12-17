@@ -1,5 +1,5 @@
 // Conker's colours (settings conker_colors and conker_<part>, Tweaks): the renderer draws his textures recoloured
-// (gpu::SetRedraw, found by their pack keys as tools/dump_textures.py lists them), whatever program draws them, so the
+// (gpu::SetRedraw, found by their pack keys as tools/extract/dump_textures.py lists them), whatever program draws them, so the
 // fur's shells and super fur take the fur's colour from the atlas as they take the game's.
 //
 // The textures: his two body atlases (shared_character\New_Conker_Main1 and F_Conker_Main.1, 256x256 DXT1, one

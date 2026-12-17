@@ -110,7 +110,7 @@ endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_glslang.cmake ${glslang_SOURCE_DIR})
 # where what is run or shipped goes: the game, Setup and what the game loads beside it (the APK builder only gets there with
-# its kit inside, tools/package-android.cmake). tools/configure.cmake gives out/build/<folder>/bin, the build folder
+# its kit inside, tools/package.cmake). tools/configure.cmake gives out/build/<folder>/bin, the build folder
 # being out/build/<folder>/obj; unset, it is the build folder
 set(XBE_OUTPUT_DIR "" CACHE PATH "Folder for the built programs (default: the build folder)")
 set(XBE_BIN_DIR ${CMAKE_BINARY_DIR})
@@ -370,7 +370,7 @@ extern const size_t kUiFontSize = sizeof(kUiFont);
 }
 ")
 list(APPEND XBE_IMGUI_SOURCES ${XBE_UI_FONT})
-# ... and the Japanese characters of the overlay's text, merged into it (tools/ui_font_ja.sh makes the file)
+# ... and the Japanese characters of the overlay's text, merged into it (tools/graphics/ui_font_ja.sh makes the file)
 set(XBE_UI_FONT_JA ${CMAKE_BINARY_DIR}/xbe_ui_font_ja.cpp)
 file(READ ${XBE_ROOT_DIR}/src/runtime/app/ui_font_ja.otf XBE_UI_FONT_JA_HEX HEX)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${XBE_ROOT_DIR}/src/runtime/app/ui_font_ja.otf)
@@ -874,7 +874,7 @@ endfunction()
 
 # The Android kit for an image (cmake/zig-android.cmake), the APK builder's (src/apkbuilder): everything a player's PC
 # needs to build libmain.so from their own copy, and none of the title's code. Staged in <build>/package/<target>-android;
-# tools/package-android.cmake adds the host's recompiler (bin/) and the base APK (apk/base.apk), and puts it inside each
+# tools/package.cmake adds the host's recompiler (bin/) and the base APK (apk/base.apk), and puts it inside each
 # APK builder.
 #   kit/kit.toml       as a player kit's (add_xbe_player_kit)
 #   kit/android.toml   how to build libmain.so: the compiler, its flags and the libraries. {kit} in a flag is the

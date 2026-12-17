@@ -153,7 +153,7 @@ uint32_t EyeVariant(const gpu::PixelKey& k) {
 //   0 the game's size; eye_pupil_width and eye_pupil_height scale it, on the texture's scale, whatever the iris's).
 //   Its edge and the iris's are a pixel soft whatever the size.
 // - The iris lies under a clear cornea, shifting a little against the eye's surface seen from aside (eye_depth);
-//   its structure from the iris map (eye_iris.png, tools/iris_map.py: fiber bundles, crypts, the collarette, furrows,
+//   its structure from the iris map (eye_iris.png, tools/graphics/iris_map.py: fiber bundles, crypts, the collarette, furrows,
 //   the pupil's ruff, as an ocularist paints them), 4096 round by 1024 across in polar form, its levels by the pixel's
 //   span (EyeField), so a close-up has a texel or more a pixel where the game's texture of 128 had a smudge; a faint
 //   lighter ring about the pupil (eye_iris_detail the map's strength).

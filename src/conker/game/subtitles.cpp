@@ -66,9 +66,9 @@ constexpr uint16_t kParagraph = 0xBD, kMarker = 0xFE;
 constexpr size_t kMaxChars = 2048;
 constexpr double kGone = 0.25;  // seconds undrawn before a bubble's subtitle goes, while the game runs
 
-constexpr size_t kLong = 90;  // a piece longer than this goes a sentence at a time (tools/subtitle_times.py's kLong)
+constexpr size_t kLong = 90;  // a piece longer than this goes a sentence at a time (tools/extract/subtitle_times.py's kLong)
 
-// the lines with no markers, timed a sentence at a time from their voice (tools/subtitle_times.py)
+// the lines with no markers, timed a sentence at a time from their voice (tools/extract/subtitle_times.py)
 struct Sentence {
     uint16_t at;  // the code it starts at
     uint32_t ms;  // from the voice's start
@@ -84,7 +84,7 @@ constexpr Timed kTimed[] = {
 #include "subtitle_times.inc"
 };
 
-// the speech lines' fixes (tools/text_fixes.py): the bubbles draw in capitals, so a lowercase "i", a name or a
+// the speech lines' fixes (tools/extract/text_fixes.py): the bubbles draw in capitals, so a lowercase "i", a name or a
 // sentence's first letter never showed, and a few slips with them. Patterns in a page, not lines, so that a mod's
 // text (the decensor's words are not as long as the censor's icons) keeps every fix whose surroundings it kept: the
 // text a fix changes with whole words of its page about it, tied to the page's start (anchor 1) or end (2). By the
@@ -101,7 +101,7 @@ constexpr TextFix kFixes[] = {
 };
 
 // every pattern of the language found in the page as read, the changes made in order of place, one overlapping an
-// earlier one dropped (tools/text_fixes.py's apply)
+// earlier one dropped (tools/extract/text_fixes.py's apply)
 std::u16string FixPage(const std::u16string& page, uint32_t language) {
     struct Edit {
         size_t at, length;
@@ -187,7 +187,7 @@ bool Upper(char16_t c) { return (c >= u'A' && c <= u'Z') || (c >= 0xC0 && c <= 0
 bool Digit(char16_t c) { return c >= u'0' && c <= u'9'; }
 bool Stop(char16_t c) { return c == u'.' || c == u'!' || c == u'?' || c == 0x2026; }
 
-// the text as the subtitles put it (tools/subtitle_times.py's tidy does the same, the timings keyed by the tidied
+// the text as the subtitles put it (tools/extract/subtitle_times.py's tidy does the same, the timings keyed by the tidied
 // line): a run of stops is the ellipsis character; two spaces are one ("Yes.  But"), three or more a line break (a
 // bubble's padding); no space before a comma or a full stop ("Hello ,", "wieder ."; not French's before ! ? : ;); a
 // space after a stop between a small letter and a capital ("a bit.To fool", "Huh!He's"; an ellipsis only before

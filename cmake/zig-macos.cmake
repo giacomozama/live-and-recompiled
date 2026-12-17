@@ -1,4 +1,4 @@
-# Build the macOS port (Apple Silicon) with the pinned Zig (tools/toolchains.cmake), from Linux: `zig c++` for
+# Build the macOS port (Apple Silicon) with the pinned Zig (tools/downloads.cmake), from Linux: `zig c++` for
 # aarch64-macos against a macOS SDK that is not in this repository, found in $SDKROOT (or -DXBE_MACOS_SDK=<path>). The SDK
 # is Apple's, for use on Apple hardware under their licence: a private build input, never committed or shipped.
 #
@@ -10,9 +10,9 @@
 set(CMAKE_SYSTEM_NAME Darwin)
 set(CMAKE_SYSTEM_PROCESSOR arm64)
 
-include(${CMAKE_CURRENT_LIST_DIR}/../tools/toolchains.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../tools/downloads.cmake)
 if(NOT EXISTS ${ZIG_HOST_DIR}/zig${HOST_EXE})
-    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/fetch-toolchain.cmake")
+    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/downloads.cmake")
 endif()
 
 if(NOT XBE_MACOS_SDK AND DEFINED ENV{SDKROOT})

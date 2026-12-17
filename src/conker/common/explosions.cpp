@@ -6,7 +6,7 @@
 //   level space, v2 its UV); four quads round the blast, each a frame of its own. The flipbook runs from the last cell
 //   to the first (the bottom row a small white-hot ball, the top row a dim dying crescent);
 // - the smoke: Level\Multiplayer\explosionSmoke, DXT5 128x256, 4 by 8 frames of 32x32, a program of its own.
-// Both are found by their pack keys (tools/dump_textures.py's key column), the same in every package that holds them.
+// Both are found by their pack keys (tools/extract/dump_textures.py's key column), the same in every package that holds them.
 //
 // With modern_explosions on, the game's quads are left undrawn (gpu::ProgramShading::texture_key, a post that
 // discards) and serve only to find the blasts (gpu::TextureWatch on the fire): a frame's fire quads that no blast

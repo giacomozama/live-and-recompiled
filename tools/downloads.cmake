@@ -1,4 +1,4 @@
-# toolchains.cmake - the pinned toolchain, fetched into toolchain/ ($XBE_TOOLCHAIN_ROOT) when needed:
+# downloads.cmake - what the builds download, pinned by hash, into toolchain/ ($XBE_TOOLCHAIN_ROOT) when needed:
 #
 #   zig         the compiler of every Windows build and of the release's Linux half: `zig c++` for x86_64-windows-gnu
 #               builds Game.exe (tools/build.bat, tools/build.sh), setup-windows.exe and the player kit's Windows half;
@@ -7,9 +7,18 @@
 #               machine to build the game with it, so the prebuilt half and the player's own build of the game code come from one
 #               compiler and one libc++. A new Zig needs a new player release too.
 #
-# Included by cmake/zig-windows.cmake, cmake/zig-glibc.cmake, cmake/zig-macos.cmake, fetch-toolchain.cmake, configure.cmake and
-# package.cmake. To update it: change the version and both SHA-256s (ziglang.org's download index lists them), then
-# delete the build folders that use it.
+# Included by cmake/zig-windows.cmake, cmake/zig-glibc.cmake, cmake/zig-macos.cmake, cmake/zig-android.cmake and
+# configure.cmake (package.cmake through it). To update Zig: change the version and its SHA-256s (ziglang.org's download
+# index lists them), then delete the build folders that use it. MoltenVK for the Mac and the Trebuchet MS installer are
+# pinned here too (below).
+#
+# Run by itself, on Linux or Windows, it downloads:
+#
+#   cmake -P tools/downloads.cmake                          Zig for this host
+#   cmake -DHOSTS="linux;windows" -P tools/downloads.cmake  for the hosts named (Setup carries its own; this is for
+#                                                           trying a kit by hand)
+#   cmake -DMOLTENVK=ON -P tools/downloads.cmake            and MoltenVK, for a macOS build (tools/build.sh)
+#   cmake -DTREBUC=ON -P tools/downloads.cmake              and the Trebuchet MS installer (tools/build.sh, run-linux.sh)
 
 set(ZIG_VERSION 0.17.0)
 set(ZIG_URL https://ziglang.org/download/${ZIG_VERSION})
@@ -102,3 +111,64 @@ function(toolchain_archive tool host var)
     file(RENAME ${file}.part ${file})
     set(${var} ${file} PARENT_SCOPE)
 endfunction()
+
+# MoltenVK, the Vulkan layer over Metal the macOS game draws with when the player picks Vulkan (Apache 2.0, its notice in
+# THIRD_PARTY.txt): Khronos's release for macOS. moltenvk_fetch(<var>): the archive is downloaded and checked into
+# toolchain/archives/, and the one file the game needs, libMoltenVK.dylib (a universal binary), taken out of it into
+# toolchain/moltenvk-<version>/, unless it is there already; var gets its path
+set(MOLTENVK_VERSION 1.4.2)
+set(MOLTENVK_SHA256 f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e)
+set(MOLTENVK_DIR ${TOOLCHAIN_ROOT}/moltenvk-${MOLTENVK_VERSION})
+set(MOLTENVK_DYLIB ${MOLTENVK_DIR}/libMoltenVK.dylib)
+function(moltenvk_fetch var)
+    set(${var} ${MOLTENVK_DYLIB} PARENT_SCOPE)
+    if(EXISTS ${MOLTENVK_DYLIB})
+        return()
+    endif()
+    set(archive ${TOOLCHAIN_ROOT}/archives/MoltenVK-${MOLTENVK_VERSION}-macos.tar)
+    message(STATUS "downloading MoltenVK ${MOLTENVK_VERSION}")
+    file(DOWNLOAD https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VERSION}/MoltenVK-macos.tar
+        ${archive} EXPECTED_HASH SHA256=${MOLTENVK_SHA256} SHOW_PROGRESS STATUS status)
+    list(GET status 0 code)
+    if(code)
+        file(REMOVE ${archive})
+        message(FATAL_ERROR "could not download MoltenVK ${MOLTENVK_VERSION}: ${status}")
+    endif()
+    set(unpacked ${TOOLCHAIN_ROOT}/.moltenvk-unpack)
+    file(REMOVE_RECURSE ${unpacked})
+    file(ARCHIVE_EXTRACT INPUT ${archive} DESTINATION ${unpacked}
+        PATTERNS MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib)
+    file(MAKE_DIRECTORY ${MOLTENVK_DIR})
+    file(COPY ${unpacked}/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib DESTINATION ${MOLTENVK_DIR})
+    file(REMOVE_RECURSE ${unpacked})
+endfunction()
+
+# Microsoft's trebuc32.exe, the Trebuchet MS installer (its licence in THIRD_PARTY.txt). trebuc_fetch(<var>): downloaded
+# into toolchain/archives/ unless it is there already, and checked; var gets its path
+function(trebuc_fetch var)
+    set(exe ${TOOLCHAIN_ROOT}/archives/trebuc32.exe)
+    set(${var} ${exe} PARENT_SCOPE)
+    file(DOWNLOAD https://github.com/pushcx/corefonts/raw/refs/heads/master/trebuc32.exe ${exe}
+        EXPECTED_HASH SHA256=5a690d9bb8510be1b8b4fe49f1f2319651fe51bbe54775ddddd8ef0bd07fdac9 STATUS status)
+    list(GET status 0 code)
+    if(code)
+        message(FATAL_ERROR "could not download trebuc32.exe: ${status}")
+    endif()
+endfunction()
+
+# run by itself (cmake -P tools/downloads.cmake), not included
+if(CMAKE_SCRIPT_MODE_FILE STREQUAL CMAKE_CURRENT_LIST_FILE)
+    if(NOT HOSTS)
+        set(HOSTS ${TOOLCHAIN_HOST})
+    endif()
+    foreach(host ${HOSTS})
+        toolchain_fetch(ZIG ${host})
+    endforeach()
+    if(TREBUC)
+        trebuc_fetch(exe)
+    endif()
+    if(MOLTENVK)
+        moltenvk_fetch(dylib)
+        message(STATUS "have ${dylib}")
+    endif()
+endif()

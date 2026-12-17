@@ -20,7 +20,7 @@ the character's. Layers, back to front:
 
 The game embeds it as src/conker/common/eye_iris.png, 8 bits a texel holding half the tone (0..2):
 
-  tools/iris_map.py src/conker/common/eye_iris.png [--preview out.png] [--texture tex_XXXX.bmp] [--seed N]
+  tools/graphics/iris_map.py src/conker/common/eye_iris.png [--preview out.png] [--texture tex_XXXX.bmp] [--seed N]
 
 (out.npy instead keeps the floats.)
 """

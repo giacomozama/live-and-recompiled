@@ -170,7 +170,7 @@ struct ProgramShading {
     // when set, its pixel shaders' hooks (coords, pre, ps, post) see PS_VARIANT as what this returns for the draw's
     // pixel key, 0 without: for shading meant for one combiner shape among the program's draws (a character's eyes)
     uint32_t (*variant)(const PixelKey& k) = nullptr;
-    // when set, the entry takes the draws whose texture on stage texture_stage (0 unless set) has this pack key (pack::Key, tools/dump_textures.py's
+    // when set, the entry takes the draws whose texture on stage texture_stage (0 unless set) has this pack key (pack::Key, tools/extract/dump_textures.py's
     // key column), before any entry by program, whatever vertex program they run or the fixed function on
     // untransformed vertices (no screen quad): match is not read. A program's draws set o.x0 = o.pos (clip space)
     // and o.x1 = 0, then run vs as usual; the fixed function's hand on o.x0 = the view space position (w 1) and

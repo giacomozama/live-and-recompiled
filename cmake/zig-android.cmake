@@ -1,4 +1,4 @@
-# Build the Android port with the pinned Zig (tools/toolchains.cmake): `zig c++` for aarch64 Android against the NDK's
+# Build the Android port with the pinned Zig (tools/downloads.cmake): `zig c++` for aarch64 Android against the NDK's
 # sysroot (Bionic's headers and the system libraries' link stubs), with Zig's own libc++ static, as the other builds
 # have it. The game is a shared library, libmain.so, that SDL's Java side loads; the player kit's Android half is built
 # here (add_xbe_android_kit), and the APK builder on the player's PC links the game code with the same Zig against the
@@ -15,9 +15,9 @@ set(CMAKE_SYSTEM_PROCESSOR aarch64)
 set(ANDROID TRUE)
 set(XBE_ANDROID_API 28)
 
-include(${CMAKE_CURRENT_LIST_DIR}/../tools/toolchains.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../tools/downloads.cmake)
 if(NOT EXISTS ${ZIG_HOST_DIR}/zig${HOST_EXE})
-    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/fetch-toolchain.cmake")
+    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/downloads.cmake")
 endif()
 
 if(NOT XBE_ANDROID_SYSROOT)

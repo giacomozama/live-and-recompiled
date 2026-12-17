@@ -15,7 +15,7 @@ How to build the port from a checkout and how to package a release. For playing,
 | `src/android/` | The Android app (Gradle, Kotlin): SDL's activity for the game and the first screen that unpacks the game on the device |
 | `src/harness/` | A headless Linux build for testing, with no window or GPU |
 | `cmake/` | `XbeRecomp.cmake` (the build of all of the above) and the Zig toolchain files |
-| `tools/` | `build.sh` and `build.bat`, `package.sh` and `package.bat`, the toolchain pin and a few Python helpers |
+| `tools/` | `build.sh` and `build.bat`, `package.sh` and `package.bat`, the toolchain pin and the Python helpers (`re/` for reverse engineering, `debug/` for debugging, `extract/` for reading the game's files, `graphics/` for making the port's art) |
 | `assets/`, `generated/`, `out/`, `toolchain/` | Not in git: the game, the recompiled code, the build folders and the downloaded Zig |
 
 ## Building the port
@@ -29,9 +29,9 @@ How to build the port from a checkout and how to package a release. For playing,
 - **Linux:** `cmake` (3.25 or newer), `ninja` and `git`. Add `extract-xiso`
   to build from a disc image, and Wine or Proton to run `Game.exe`. The native port (`--linux`) also needs the X11 and
   Wayland development headers SDL builds against (SDL loads the libraries themselves at run time), and a Vulkan 1.3
-  driver to run. `ndisasm` is only for `tools/xbe_disasm.py`.
+  driver to run. `ndisasm` is only for `tools/re/xbe_disasm.py`.
 - **Python 3** with `numpy` and `Pillow`, and `resvg` on the PATH: the build rasterizes the redrawn HUD art from its
-  SVGs (`tools/hud_art.py`, into the build folder; only the SVGs are in the repository). A release has them built in.
+  SVGs (`tools/graphics/hud_art.py`, into the build folder; only the SVGs are in the repository). A release has them built in.
 - **Windows:** CMake (3.25 or newer), Ninja and Git. `tools\build.bat` offers to install whichever is missing with
   `winget`. No Visual Studio: the compiler is the pinned Zig, as on Linux and in releases.
 
@@ -62,21 +62,24 @@ no window or GPU, for testing.
 
 ### On Windows
 
-1. Put the extracted game in `assets\`: `default.xbe` with `dvddata\` and `media\` beside it. (`tools\build.bat`
-   reads the files, not a disc image. `extract-xiso` has Windows builds.) From the digital release's package,
-   `setup-windows.exe` does the unpacking. Without the game the build configures only the tools, so build it with
-   `cmake -DWHAT=zig-windows -P tools\configure.cmake` and `cmake --build out\build\zig-windows\obj --target setup`,
-   then run `out\build\zig-windows\bin\setup-windows.exe --unpack path\to\DefaultPackage assets`.
-2. Run `tools\build.bat`. It checks for CMake, Ninja and Git, downloads Zig into `toolchain\` on the first
-   run, recompiles the XBE and builds the port. Later runs rebuild only what changed.
-3. Run `out\build\zig-windows\bin\Game.exe`.
+```bat
+tools\build.bat --windows --iso path\to\disc.iso    :: first build, from a disc image (needs extract-xiso)
+tools\build.bat --windows --store path\to\package   :: or from the digital release's DefaultPackage (or its folder)
+tools\build.bat --windows --game path\to\files      :: or from files you already extracted
+tools\build.bat --windows                           :: after a change: incremental
+out\build\zig-windows\bin\Game.exe
+```
 
-It's the same build as on Linux and in releases, with the same compiler and flags. `tools\build.bat --pdb` also writes
+It checks for CMake, Ninja and Git, downloads Zig into `toolchain\` on the first run, recompiles the XBE and builds the
+port. `--iso`, `--store` and `--game` put the game in `assets\`, as on Linux. `--android` builds the Android app (see
+[Android](#android)), `--all` both.
+
+It's the same build as on Linux and in releases, with the same compiler and flags. `tools\build.bat --windows --pdb` also writes
 `Game.pdb`, for debugging in Visual Studio or WinDbg; it makes builds slower, and
 `cmake -DXBE_PDB=OFF out\build\zig-windows\obj` turns it off again. (`tools/build.sh --windows --pdb` does the same on Linux.)
 The debug features (the `XBE_*` environment variables, the F3 to F8 keys and the settings menu's Debug tab) are in
-every build of `tools/build.sh`, `run-linux.sh` and `run-proton.sh`, which take `--no-debug-features`. `tools\build.bat`
-leaves them out unless `cmake -DXBE_DEBUG_FEATURES=ON out\build\zig-windows\obj` turns them on. A release's Setup has an "Include debug features" box (`--debug-features`).
+every build of `tools/build.sh`, `tools\build.bat`, `run-linux.sh` and `run-proton.sh`, which take
+`--no-debug-features`. A release's Setup has an "Include debug features" box (`--debug-features`).
 IDEs that read `CMakePresets.json` get the same build as the `zig-windows` preset, once `tools\build.bat` has fetched
 the compiler.
 
@@ -116,7 +119,7 @@ Put a supported release in `assets/` (any `tools/build.sh` above does that), the
 tools/package.sh                         # writes out/release/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
 ```
 
-It downloads the pinned Zig if it's missing (the pin is in `tools/toolchains.cmake`). Zig builds both halves of the kit: the Windows one (`out/build/zig-windows`: Setup,
+It downloads the pinned Zig if it's missing (the pin is in `tools/downloads.cmake`). Zig builds both halves of the kit: the Windows one (`out/build/zig-windows`: Setup,
 `xbe_recomp` and the runtime for `x86_64-windows-gnu`, with Zig's own mingw-w64 and static libc++), and the Linux one
 (`out/build/zig-glibc`): `setup-linux` and the native port's runtime against glibc 2.31 and Zig's static libc++.
 Setup's window is FLTK built twice, for Wayland alone (Cairo and Pango) and for X11 alone (Xft), into two modules
@@ -152,7 +155,7 @@ Both scripts run `tools/package.cmake`, which can also be run directly: `cmake -
 ### The Android release
 
 ```bash
-tools/package-android.sh             # writes out/release/LiveAndRecompiled-<version>-android-builder-windows.zip and -linux.tar.gz
+tools/package.sh --android           # writes out/release/LiveAndRecompiled-<version>-android-builder-windows.zip and -linux.tar.gz
 ```
 
 It needs what [Android](#android) above does. It builds the APK builder for both hosts, the Android kit
@@ -160,7 +163,7 @@ It needs what [Android](#android) above does. It builds the APK builder for both
 NDK's sysroot) and the base APK with Gradle (the app without `libmain.so`), puts the kit with each host's recompiler
 inside each builder, and tests the result as a player would: the packaged builder makes the APK from the game in
 `assets/`, and `apksigner verify` (when the SDK has it) checks its signature. `--no-test` and `--test-download` work as
-for `tools/package.sh`; on Windows it is `tools\package-android.bat`. See [docs/distribution.md](docs/distribution.md).
+for the desktop release; on Windows it is `tools\package.bat --android`. See [docs/distribution.md](docs/distribution.md).
 
 ## The digital release's package
 

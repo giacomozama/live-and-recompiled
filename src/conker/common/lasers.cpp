@@ -26,7 +26,7 @@ bool lasers::g_on = true;
 
 namespace {
 
-constexpr uint64_t kLaserKey = 0x9f532608d2bbb394ull;  // globaleffects\laser_beam_1_091099 (tools/dump_textures.py)
+constexpr uint64_t kLaserKey = 0x9f532608d2bbb394ull;  // globaleffects\laser_beam_1_091099 (tools/extract/dump_textures.py)
 
 // Over the combiner's output, before the alpha test: lv the place across (0..1), lg quad widths a host pixel, the core
 // (half width: the picture's 0.023 of the quad, at least 0.6 host pixels, a pixel's edge smoothed) and the glow (0.45

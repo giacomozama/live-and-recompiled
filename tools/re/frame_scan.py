@@ -13,8 +13,8 @@ It finds the shape, not whether the code runs every frame: most hits are one-off
 at run time (src/conker/game/frame_sites.cpp, XBE_FRAME_SITES).
 
 Run from the repo root (needs python capstone and a generated/game from a build):
-  python3 tools/frame_scan.py [--fields] > out.tsv   globals only, or object fields too
-  python3 tools/frame_scan.py --hooks                 every global and field site the recompiler emits as an
+  python3 tools/re/frame_scan.py [--fields] > out.tsv   globals only, or object fields too
+  python3 tools/re/frame_scan.py --hooks                 every global and field site the recompiler emits as an
                                                       instruction: src/conker/game/frame_sites.inc and the
                                                       [[hook]] entries in generated/frame_sites.toml
 """
@@ -405,7 +405,7 @@ if "--hooks" in sys.argv:
         if keep(k, txt) and at in emitted and at not in sites:
             sites[at] = (fva, kind, target(k), txt)
     with open(f"{ROOT}/src/conker/game/frame_sites.inc", "w") as f:
-        f.write("// written by tools/frame_scan.py --hooks: SITE(index, address, function, kind, target, instruction)\n")
+        f.write("// written by tools/re/frame_scan.py --hooks: SITE(index, address, function, kind, target, instruction)\n")
         for i, (at, (fva, kind, tgt, txt)) in enumerate(sorted(sites.items())):
             f.write(f'SITE({i}, 0x{at:X}, 0x{fva:X}, "{kind}", "{tgt}", "{txt}")\n')
     os.makedirs(f"{ROOT}/generated", exist_ok=True)

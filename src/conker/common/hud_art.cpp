@@ -1,5 +1,5 @@
 // HUD art redrawn as vectors (settings.toml redrawn_hud): src/conker/common/hud_art/svg/<name>.svg, each traced from the
-// game's texture of that name (globaleffects/sights/vertexSight), rasterized by tools/hud_art.py into the PNGs under
+// game's texture of that name (globaleffects/sights/vertexSight), rasterized by tools/graphics/hud_art.py into the PNGs under
 // hud_art/ (8 to 16 times the texture's size), which art.inc embeds with the name and size of the texture each stands in
 // for. The renderer draws the picture in that texture's place (gpu::Replacement), so the game's draws, their sizes and
 // texture coordinates stay its own.

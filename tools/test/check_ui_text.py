@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run as python3 -I tools/check_ui_text.py. Checks the overlay's text IDs: lists the ones in src/conker/game/ui_text.inc that no source file names, and the
+"""Run as python3 -I tools/test/check_ui_text.py. Checks the overlay's text IDs: lists the ones in src/conker/game/ui_text.inc that no source file names, and the
 ID-shaped string literals in ui.cpp and presets.cpp (lower case, underscores) that have no line. Exit status 1 on
 either. A line used only by code that builds its ID is listed under 'unused': name it in a comment there."""
 import re, sys, pathlib
 
-root = pathlib.Path(__file__).resolve().parent.parent / "src/conker/game"
+root = pathlib.Path(__file__).resolve().parents[2] / "src/conker/game"
 lit = r'"((?:[^"\\]|\\.)*)"'
 inc = (root / "ui_text.inc").read_text(encoding="utf-8")
 ids = re.findall(r'^\s*\{"([a-z0-9_]+)",', inc, re.M)

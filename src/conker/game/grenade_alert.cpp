@@ -204,7 +204,7 @@ X86_FUNC(sub_002DDB60) {
 namespace {
 
 // the HUD art's grenade (src/conker/common/hud_art/svg/globaleffects/modeIcons/MPgrenade.svg, white), rasterized by the
-// build (tools/hud_art.py) and shrunk here to kSprite texels a side by averaging, as an ImGui texture that the backend
+// build (tools/graphics/hud_art.py) and shrunk here to kSprite texels a side by averaging, as an ImGui texture that the backend
 // uploads; drawn tinted, ImGui multiplying its texels by the vertex colour. Made again if a renderer change dropped it
 constexpr int kSprite = 128;
 ImTextureData* GrenadeSprite() {

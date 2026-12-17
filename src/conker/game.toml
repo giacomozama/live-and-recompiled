@@ -272,7 +272,7 @@ XOnlineCleanup                                       = 0
 XOnlineStartup                                       = 0x4A0A8E
 
 [data]
-# proven from Conker's own inlined D3D8LTCG code (tools/xbe_disasm.py):
+# proven from Conker's own inlined D3D8LTCG code (tools/re/xbe_disasm.py):
 #   SetTextureStageState writes [0x547330 + stage*0x80 + field*4]  -> stage state table [4][32]
 #     (0x5473A0, which the signature scan reported, is stage*0x80 + TEXCOORDINDEX (field 28*4),
 #      NOT the table base; the sibling bodies at 0x537B2D/0x537B7B/0x537BC7 write the same base)
@@ -309,7 +309,7 @@ XPP_MemoryUnitType          = 0x5583D8
 
 # argument locations in API order for functions a link time code generated library compiled with another
 # convention: a register (eax ebx ecx edx esi edi ebp) or "stack" for the next stack slot, which the callee pops
-# proven by hand from the disassembly of each function in this xbe (tools/xbe_disasm.py), in the host's API
+# proven by hand from the disassembly of each function in this xbe (tools/re/xbe_disasm.py), in the host's API
 # argument order. Conker's D3D8LTCG passes some arguments in registers, unlike the reference titles.
 [abi]
 CDevice_KickOff = ["edx"]

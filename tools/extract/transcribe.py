@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Whisper word timings for voice clips (input to tools/subtitle_times.py).
+"""Whisper word timings for voice clips (input to tools/extract/subtitle_times.py).
 
-  python3 tools/transcribe.py MODEL 'WAV_GLOB' OUTDIR       e.g. large-v3 'out/speech/wav/*.wav' out/speech/json
+  python3 tools/extract/transcribe.py MODEL 'WAV_GLOB' OUTDIR       e.g. large-v3 'out/speech/wav/*.wav' out/speech/json
 
 Needs faster-whisper (a venv: python3 -m venv out/whisper-venv; out/whisper-venv/bin/pip install faster-whisper
 nvidia-cublas-cu12 'nvidia-cudnn-cu12==9.*', with LD_LIBRARY_PATH at the venv's nvidia/cublas/lib and
-nvidia/cudnn/lib) and ffmpeg, which decodes the clips (tools/xwb.py writes them). One JSON per clip; existing ones
+nvidia/cudnn/lib) and ffmpeg, which decodes the clips (tools/extract/xwb.py writes them). One JSON per clip; existing ones
 are kept.
 """
 import sys,json,os,glob,time,subprocess

@@ -18,7 +18,7 @@
 #
 # Included, it defines xbe_configure(<folder>); run as cmake -DWHAT=<folder> -P tools/configure.cmake, it configures
 # out/build/<folder>. A folder is configured once: delete its obj to configure it again.
-include(${CMAKE_CURRENT_LIST_DIR}/toolchains.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/downloads.cmake)
 get_filename_component(XBE_ROOT ${CMAKE_CURRENT_LIST_DIR}/.. ABSOLUTE)
 set(XBE_BUILDS ${XBE_ROOT}/out/build)
 

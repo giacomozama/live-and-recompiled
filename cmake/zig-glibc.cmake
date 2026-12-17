@@ -1,13 +1,13 @@
-# Build the native Linux port with the pinned Zig (tools/toolchains.cmake): `zig c++` against glibc 2.31, linked
+# Build the native Linux port with the pinned Zig (tools/downloads.cmake): `zig c++` against glibc 2.31, linked
 # dynamically, with Zig's libc++ static, so the game needs only glibc and runs on any distro since 2020. The player
 # kit's Linux half is built here, and Setup on Linux downloads the same Zig, so its build of the game code links with
 # it.
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
 
-include(${CMAKE_CURRENT_LIST_DIR}/../tools/toolchains.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../tools/downloads.cmake)
 if(NOT EXISTS ${ZIG_HOST_DIR}/zig${HOST_EXE})
-    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/fetch-toolchain.cmake")
+    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/downloads.cmake")
 endif()
 
 set(CMAKE_C_COMPILER ${ZIG_HOST_DIR}/zig${HOST_EXE} cc)

@@ -5,7 +5,7 @@
         {
             "name": "zig-windows",
             "displayName": "zig-windows (the pinned Zig; on Windows)",
-            "description": "What tools\\build.bat configures. Fetch the compiler first: cmake -P tools/fetch-toolchain.cmake",
+            "description": "What tools\\build.bat configures. Fetch the compiler first: cmake -P tools/downloads.cmake",
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/out/build/zig-windows/obj",
             "toolchainFile": "${sourceDir}/cmake/zig-windows.cmake",

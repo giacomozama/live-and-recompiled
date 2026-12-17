@@ -1,13 +1,13 @@
-# Build the Windows port with the pinned Zig (tools/toolchains.cmake), on Linux or on Windows: `zig c++` for
+# Build the Windows port with the pinned Zig (tools/downloads.cmake), on Linux or on Windows: `zig c++` for
 # x86_64-windows-gnu, with Zig's own mingw-w64 and static libc++. Game.exe for development (tools/build.bat,
 # tools/build.sh) and the player kit's Windows half are built here, and Setup on Windows downloads the same Zig, so its
 # build of the game code links with it: one compiler for every build and both systems.
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
 
-include(${CMAKE_CURRENT_LIST_DIR}/../tools/toolchains.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/../tools/downloads.cmake)
 if(NOT EXISTS ${ZIG_HOST_DIR}/zig${HOST_EXE})
-    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/fetch-toolchain.cmake")
+    message(FATAL_ERROR "zig missing in ${TOOLCHAIN_ROOT}: run cmake -P tools/downloads.cmake")
 endif()
 
 set(CMAKE_C_COMPILER ${ZIG_HOST_DIR}/zig${HOST_EXE} cc)

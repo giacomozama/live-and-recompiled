@@ -147,7 +147,7 @@ int FindReplacement(const TextureDesc& d, const uint8_t* p);
 std::shared_ptr<const Replacement> ReplacementPicture(int index);
 
 // A texture drawn from its own texels changed (a game's recolouring of a character's clothes): the game registers a
-// function for the texture's pack key (pack::Key, the key tools/dump_textures.py lists), which changes level 0's BGRA
+// function for the texture's pack key (pack::Key, the key tools/extract/dump_textures.py lists), which changes level 0's BGRA
 // texels in place, and the picture, with its levels made as a Replacement's are, is drawn in the texture's place. A
 // picture is made on a worker; asked again with RedrawAgain (what the functions draw has changed), the last one made
 // stays drawn until the new one is ready. Vulkan and Metal

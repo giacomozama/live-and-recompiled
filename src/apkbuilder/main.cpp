@@ -158,7 +158,7 @@ void SetEnv(const char* name, const fs::path& value) {
 }
 
 // A release carries its kit inside the builder: a zip of the kit's files appended to the executable, then a footer of
-// kMagic and the zip's size as 16 decimal digits (tools/package-android.cmake), as Setup's has it with its own magic.
+// kMagic and the zip's size as 16 decimal digits (tools/package.cmake), as Setup's has it with its own magic.
 // The tomls are read from it as they are, and the rest is unpacked into the working folder when it builds, again only
 // when the folder does not hold this kit already.
 constexpr char kMagic[] = "XBEAPK01";
@@ -209,7 +209,7 @@ bool LoadPayload(std::string& error) {
     return true;
 }
 
-const char* const kNoKit = "this APK builder has no kit inside (tools/package-android.cmake makes one that does)";
+const char* const kNoKit = "this APK builder has no kit inside (tools/package.cmake makes one that does)";
 
 // a file of the kit, read from the zip in the builder
 bool KitFile(const std::string& name, std::string& out, std::string& error) {

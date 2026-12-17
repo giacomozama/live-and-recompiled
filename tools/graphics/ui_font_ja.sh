@@ -3,7 +3,7 @@
 # ui.cpp and achievements.cpp's descriptions) from Noto Sans CJK JP (SIL OFL 1.1), merged into the overlay's font
 # (src/runtime/app/ui_font.cpp). Run it after adding Japanese text. Needs fontTools (pyftsubset) and Noto Sans CJK installed.
 set -e
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 src=${NOTO_CJK:-/usr/share/fonts/noto-cjk/NotoSansCJK-DemiLight.ttc}
 chars=$(mktemp)
 trap 'rm -f "$chars"' EXIT

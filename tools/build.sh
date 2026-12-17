@@ -145,8 +145,8 @@ if [ "$MACOS" = 1 ]; then
         if [ -f "$m" ]; then MOLTEN="$m"; break; fi
     done
 else
-    # the release's, downloaded once (tools/moltenvk.cmake)
-    cmake -P "$ROOT/tools/moltenvk.cmake"
+    # the release's, downloaded once (tools/downloads.cmake)
+    cmake -DMOLTENVK=ON -P "$ROOT/tools/downloads.cmake"
     for m in "${XBE_TOOLCHAIN_ROOT:-$ROOT/toolchain}"/moltenvk-*/libMoltenVK.dylib; do
         if [ -f "$m" ]; then MOLTEN="$m"; fi
     done
@@ -342,7 +342,7 @@ bundle_mac
 fi
 
 echo "[2/$STEPS] toolchain"
-"$ROOT/tools/fetch-toolchain.sh"
+cmake -P "$ROOT/tools/downloads.cmake"
 
 echo "[3/$STEPS] recompiler"
 configure_linux
@@ -392,7 +392,7 @@ if [ "$ANDROID" = 1 ]; then
         rm -rf "$FONTS"
         if ! command -v cabextract >/dev/null; then
             echo "      no cabextract: Trebuchet MS not in the app"
-        elif cmake -P "$ROOT/tools/trebuc.cmake" && cabextract -q -F Trebucbd.ttf -d "$FONTS/fonts" \
+        elif cmake -DTREBUC=ON -P "$ROOT/tools/downloads.cmake" && cabextract -q -F Trebucbd.ttf -d "$FONTS/fonts" \
                 "${XBE_TOOLCHAIN_ROOT:-$ROOT/toolchain}/archives/trebuc32.exe"; then
             cp "$ROOT/THIRD_PARTY.txt" "$FONTS/fonts/"
         else
@@ -412,7 +412,7 @@ if [ "$APK" = 1 ]; then
     [ "$WINDOWS" = 0 ] || builders+=(windows)
     [ "$LINUX" = 0 ] || builders+=(linux)
     [ "$MAC" = 0 ] || builders+=(macos)
-    cmake "-DBUILDERS=$(IFS=';'; echo "${builders[*]}")" "-DJOBS=$JOBS" -P "$ROOT/tools/package-android.cmake"
+    cmake -DANDROID=ON "-DBUILDERS=$(IFS=';'; echo "${builders[*]}")" "-DJOBS=$JOBS" -P "$ROOT/tools/package.cmake"
 fi
 
 if [ "$HARNESS" = 1 ]; then

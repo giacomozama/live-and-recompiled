@@ -2,7 +2,7 @@
 """Dump the game's textures to PNG by their asset names, as a texture pack's starting point or for redrawing HUD art
 (crosshairs, frames, bars) as vectors.
 
-    tools/dump_textures.py OUT [FILTER ...]
+    tools/extract/dump_textures.py OUT [FILTER ...]
 
 With no FILTER every texture is written, a texture pack's raw material: the unnamed ones too (level and model
 textures, most of the disc's) as OUT/unnamed/<package>/<key>.png, once each across packages.
@@ -35,7 +35,7 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import caff  # noqa: E402
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "dvddata", "aid")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "dvddata", "aid")
 
 # format: (name, bits per texel, swizzled, kind)
 FORMATS = {

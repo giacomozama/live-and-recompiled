@@ -1,5 +1,5 @@
 // Key sprites for the game's button prompts: PNGs embedded from src/conker/common/prompts/, one for every key a binding
-// can name, by tools/prompt_sprites.py, which writes sprites.inc there: the PNGs embedded and the table of them by
+// can name, by tools/graphics/prompt_sprites.py, which writes sprites.inc there: the PNGs embedded and the table of them by
 // keyboard::KeyName. Each is made a guest texture the first time a prompt asks for it: A8R8G8B8, swizzled, on a square
 // of a power of two with the sprite centred in it, as the icons it stands in for are square.
 #include "common/prompts.h"

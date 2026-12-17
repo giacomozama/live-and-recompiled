@@ -68,13 +68,13 @@ game's own pictures.
 
 ## Making a pack
 
-`tools/dump_textures.py` dumps the game's textures as PNGs, with an `index.tsv` of their names and keys. It reads the
+`tools/extract/dump_textures.py` dumps the game's textures as PNGs, with an `index.tsv` of their names and keys. It reads the
 extracted game data in `assets/dvddata/aid` in a source checkout and needs Python 3 with Pillow:
 
 ```sh
-python3 tools/dump_textures.py dump            # every texture
-python3 tools/dump_textures.py dump hud        # only the HUD's flat art
-python3 tools/dump_textures.py dump conker     # only names containing "conker"
+python3 tools/extract/dump_textures.py dump            # every texture
+python3 tools/extract/dump_textures.py dump hud        # only the HUD's flat art
+python3 tools/extract/dump_textures.py dump conker     # only names containing "conker"
 ```
 
 Named textures go to `dump/<name>.png`, in the folders their names give, so `Avatars/BloodPaw` is written as

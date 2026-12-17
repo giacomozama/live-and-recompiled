@@ -12,7 +12,7 @@ namespace app {
 // the .ttf's bytes, generated from Roboto's release (cmake/XbeRecomp.cmake)
 extern const unsigned char kUiFont[];
 extern const size_t kUiFontSize;
-// the Japanese characters of the overlay's text, from Noto Sans CJK JP (tools/ui_font_ja.sh)
+// the Japanese characters of the overlay's text, from Noto Sans CJK JP (tools/graphics/ui_font_ja.sh)
 extern const unsigned char kUiFontJa[];
 extern const size_t kUiFontJaSize;
 

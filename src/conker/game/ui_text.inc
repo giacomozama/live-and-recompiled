@@ -1,8 +1,8 @@
 // The overlay's text in the console languages the game has text for (ui.cpp T). Each line has an ID, which is what the
 // code names (Check("v_sync", ...), Hint("hint_...")), then the English text and German, French, Spanish, Italian and
-// Japanese. The ID stays as it is when the English is reworded, so no translation is lost; tools/check_ui_text.py
+// Japanese. The ID stays as it is when the English is reworded, so no translation is lost; tools/test/check_ui_text.py
 // lists IDs the code no longer uses or names but has no line. A %s or %d stays in the same order in every
-// translation. The Japanese characters are the ones tools/ui_font_ja.sh puts in the overlay's second font
+// translation. The Japanese characters are the ones tools/graphics/ui_font_ja.sh puts in the overlay's second font
 // (src/runtime/app/ui_font_ja.otf): run it again after adding any.
 struct Line {
     const char *id, *en, *de, *fr, *es, *it, *ja;
