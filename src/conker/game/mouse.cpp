@@ -774,6 +774,102 @@ void SnapSprings(uint32_t springs) {
     }
 }
 
+// Strafe mode (touch: the strafe wedge dragged to the stick, in a match): the camera keeps looking at the point it looked at when
+// the mode began, a spot kStrafeReach ahead of the camera's eye on its heading. Each frame the point's heading from the
+// eye is compared with last frame's and the camera turned by the
+// change, so moving past it turns the camera round it. The camera thumb still turns the camera, and the point goes with it: the
+// turn moves the point round the eye. The camera's heading is its view's forward row (as grenade_alert.cpp reads it).
+// The yaw runs against the heading by a sign (the guess below, which the turns seen correct): each turn of the yaw is set
+// against the turn of the camera's heading it brought.
+constexpr uint32_t kRecord = 0x8470DC, kRecordSize = 0x770, kRecordView = 0x2A8;
+constexpr uint32_t kViews = 0x84A13C, kViewSize = 0x2B0, kViewMatrix = 0x100, kProjection = 0xC0, kInverse = 0x80;
+constexpr float kStrafeReach = 600.0f, kRadToDeg = 57.29578f;
+struct Strafe {
+    bool on = false;
+    float tx = 0, tz = 0;       // the point
+    float bearing = 0;          // its heading from the player last frame, degrees
+    float sign = -1.0f;         // heading change per degree of yaw (the guess: right lowers the yaw, and is clockwise)
+    float vote = 0;             // sum of (yaw change * heading change) seen
+    bool seen = false;
+    float yaw = 0, heading = 0;  // last frame's
+};
+Strafe g_strafe[kPorts];
+// how far the camera has been turned to hold the point since strafe began, in degrees of heading: the movement stick is turned back
+// by it (touch::Merge), so strafing runs along a line instead of circling the point as the camera swings
+std::atomic<float> g_strafe_spin[kPorts] = {};
+
+float Wrap180(float d) {
+    while (d > 180.0f) d -= 360.0f;
+    while (d < -180.0f) d += 360.0f;
+    return d;
+}
+
+// the camera's heading and its eye's place (the last row of the inverse view matrix at +0x80, as photo_mode.cpp has it), if there
+bool StrafeView(int port, float& heading, float& px, float& pz) {
+    if (!Readable(R32(kRecord), 4)) return false;
+    const uint32_t rec = R32(kRecord) + uint32_t(port) * kRecordSize;
+    if (!Readable(rec, kRecordView + 1)) return false;
+    const uint32_t views = R32(kViews);
+    if (!Readable(views, 4)) return false;
+    const uint32_t view = views + uint32_t(mem::Base()[rec + kRecordView]) * kViewSize;
+    if (!Readable(view, kViewMatrix + 0x40)) return false;
+    // the view's forward row's sign: a left-handed view looks down +z (the projection's w row says which)
+    const float sz = RF(view + kProjection + 3 * 16 + 2 * 4) < 0 ? -1.0f : 1.0f;
+    const float fx = sz * RF(view + kViewMatrix + 2 * 16), fz = sz * RF(view + kViewMatrix + 2 * 16 + 8);
+    px = RF(view + kInverse + 3 * 16), pz = RF(view + kInverse + 3 * 16 + 8);
+    if (!std::isfinite(fx) || !std::isfinite(fz) || !std::isfinite(px) || !std::isfinite(pz) || std::hypot(fx, fz) < 0.01f) return false;
+    heading = std::atan2(fx, fz) * kRadToDeg;
+    return true;
+}
+
+// the yaw, in the turn's own sense (positive is a turn to the right, as Turn's mouse yaw), the camera needs this frame to hold
+// the point; also learns the sign. yaw_now is the turn's angle (+0x04). Once a frame per port, under Turn's frame lock
+float StrafeStep(int port, bool want, float yaw_now) {
+    Strafe& s = g_strafe[port];
+    float heading, px, pz;
+    const bool view = StrafeView(port, heading, px, pz);
+    if (view && s.seen) {
+        const float dy = Wrap180(yaw_now - s.yaw), dh = Wrap180(heading - s.heading);
+        if (std::fabs(dy) > 0.2f && std::fabs(dy) < 20.0f) s.vote = std::clamp(s.vote * 0.98f + dy * dh, -1e6f, 1e6f);
+        if (std::fabs(s.vote) > 1.0f) s.sign = s.vote > 0 ? 1.0f : -1.0f;
+    }
+    s.seen = view, s.yaw = yaw_now, s.heading = heading;
+    if (!want || !view) {
+        s.on = false;
+        g_strafe_spin[port].store(0.0f, std::memory_order_relaxed);
+        return 0.0f;
+    }
+    const float dist = kStrafeReach;
+    if (!s.on) {
+        s.on = true;
+        s.tx = px + std::sin(heading / kRadToDeg) * dist, s.tz = pz + std::cos(heading / kRadToDeg) * dist;
+        s.bearing = heading;
+        g_strafe_spin[port].store(0.0f, std::memory_order_relaxed);
+        if (Trace()) LOGR("mouse trace: p%d strafe on, heading %.1f from %.0f %.0f, point %.0f %.0f, sign %.0f", port, heading, px, pz, s.tx, s.tz, s.sign);
+        return 0.0f;
+    }
+    const float now = std::atan2(s.tx - px, s.tz - pz) * kRadToDeg, turn = Wrap180(now - s.bearing);
+    s.bearing = now;
+    g_strafe_spin[port].store(g_strafe_spin[port].load(std::memory_order_relaxed) + turn, std::memory_order_relaxed);
+    return -s.sign * turn;  // a heading change dh takes a yaw change dh / sign, which is yaw (right positive) -dh / sign
+}
+
+// the camera thumb's turn, in degrees of right-positive yaw, moves the point round the eye
+void StrafeRedirect(int port, float yaw) {
+    Strafe& s = g_strafe[port];
+    if (!s.on || yaw == 0.0f) return;
+    float heading, px, pz;
+    if (!StrafeView(port, heading, px, pz)) return;
+    const float dh = -s.sign * yaw, c = std::cos(dh / kRadToDeg), n = std::sin(dh / kRadToDeg);
+    // heading h has (sin h, cos h): a turn of dh adds to h
+    const float vx = s.tx - px, vz = s.tz - pz;
+    s.tx = px + vx * c + vz * n, s.tz = pz + vz * c - vx * n;
+    s.bearing = std::atan2(s.tx - px, s.tz - pz) * kRadToDeg;
+}
+
+[[maybe_unused]] const bool g_touch_pilot = (touch::SetPilotQuery([]() { return Piloting(0); }), true);
+[[maybe_unused]] const bool g_touch_spin = (touch::SetStrafeSpin([]() -> float { return g_strafe_spin[0].load(std::memory_order_relaxed); }), true);
+
 // 0x2F99A0, the camera's turn by the stick (see the hook at the end of the file), after it has run: this frame's
 // motion of the player whose actions they are (the first four of the actions structs, one a port), added to the turn
 // it worked out. The callers take that turn two ways. Most apply
@@ -866,11 +962,13 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     struct Frame {
         int64_t us = 0;
         int64_t dx = 0, dy = 0;
+        float strafe = 0;  // the yaw strafe mode adds, in the mouse's sense
         uint32_t served[8] = {};
         int served_count = 0;
     };
     static Frame frames[kPorts];
     int64_t dx, dy;
+    float strafe;
     {
         std::lock_guard frame_guard(frame_lock);
         Frame& f = frames[port];
@@ -883,13 +981,17 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
             g_motion[port].dx = g_motion[port].dy = 0;
             f.us = now;
             f.served_count = 0;
+            // strafe mode holds the camera on its point; what else turns it (the stick, the mouse) moves the point
+            f.strafe = StrafeStep(int(port), touch::Strafing(int(port)), RF(turn + kYaw));
+            StrafeRedirect(int(port), RF(turn + kYawTurn) + float(f.dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f);
         }
         for (int i = 0; i < f.served_count; i++)
             if (f.served[i] == turn) return;
         if (f.served_count < int(std::size(f.served))) f.served[f.served_count++] = turn;
         dx = f.dx, dy = f.dy;
+        strafe = f.strafe;
     }
-    if (!dx && !dy) return;
+    if (!dx && !dy && strafe == 0.0f) return;
     LOG_FIRST(1, "mouse: look turns the camera");
     if (ret == kWeaponTurnReturn && dx) {
         g_nudge_x[port].store(dx > 0 ? 1 : -1, std::memory_order_relaxed);
@@ -897,7 +999,7 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     }
 
     // counts into degrees: right lowers the yaw, up raises the pitch (as the stick does); raw y grows downward
-    const float yaw = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+    const float yaw = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f + strafe;
     float pitch = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
     if (InvertTurn(int(port))) pitch = -pitch;
     // the frame's turns, which come off the yaw and the pitch
