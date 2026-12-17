@@ -826,7 +826,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     }
     if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && !f->fire) {  // a short, still touch is a tap
         const float u = Unit(g_w, g_h);
-        if (SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
+        if (!f->moved && SDL_GetTicks() - f->down_ms < kDoubleMs && std::hypot(x - f->x0, y - f->y0) < 0.35f * u) {
             g_tap_up_ms = SDL_GetTicks();
             // with a melee weapon in hand, in the alien fight, or in a tank (a shot is a click, not a hold), the tap itself is the swing, on the lift: a look drag starts as a touch too
             // (a single-shot weapon fires on a tap that stayed put: a brief turn of the camera is not a shot)
@@ -835,7 +835,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     }
     // a held shot lifting leaves the same short window: the next touch resumes it, so an odd tap count still fires
     // (not after half a second of steady fire: that was a burst, and the next touch is a new one)
-    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && f->fire && SDL_GetTicks() - f->down_ms < kBurstMs)
+    // (nor after a drag that turned the view: back to back drags would each fire the next)
+    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_UP && f->fire && !f->moved && SDL_GetTicks() - f->down_ms < kBurstMs)
         g_tap_up_ms = SDL_GetTicks();
     // a wheel button touched briefly is a tap on its button (the game cycles on a short press): it is pressed for a tap's moment
     if (e.type == SDL_EVENT_FINGER_UP)

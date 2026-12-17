@@ -976,13 +976,15 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
         g_turned_us[port].store(now, std::memory_order_relaxed);
         g_turned_ret[port].store(ret, std::memory_order_relaxed);
         if (now - f.us >= 4000) {
+            // asked before g_lock: touch's lock is held while its look sink takes g_lock, so the other order deadlocks
+            const bool strafing = touch::Strafing(int(port));
             std::lock_guard motion(g_lock);
             f.dx = g_motion[port].dx, f.dy = g_motion[port].dy;
             g_motion[port].dx = g_motion[port].dy = 0;
             f.us = now;
             f.served_count = 0;
             // strafe mode holds the camera on its point; what else turns it (the stick, the mouse) moves the point
-            f.strafe = StrafeStep(int(port), touch::Strafing(int(port)), RF(turn + kYaw));
+            f.strafe = StrafeStep(int(port), strafing, RF(turn + kYaw));
             StrafeRedirect(int(port), RF(turn + kYawTurn) + float(f.dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f);
         }
         for (int i = 0; i < f.served_count; i++)
