@@ -447,7 +447,7 @@ bool PlayPair(const Finger*& a, const Finger*& b) {
 
 // the zoom is play's: a menu, a cutscene, a load, the settings menu or no touch controller drop it
 void DropZoom() {
-    if (!g_shown || MenuScreen() || Cutscene() || InTank() || InAlien()) g_zoom = false;
+    if (!g_shown || MenuScreen() || Cutscene() || InTank() || InAlien() || InMatch()) g_zoom = false;
 }
 
 Finger* Find(SDL_FingerID id) {
@@ -748,7 +748,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         f->lx = x, f->ly = y;
     }
     // a pinch in play: spreading holds LT (zoom in) and must start with the fingers close together, closing lets it go
-    if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && !InTank() && !InAlien() && PlayFinger(*f) && PlayPair(a, b)) {
+    if (const Finger *a, *b; e.type == SDL_EVENT_FINGER_MOTION && !g_zoom_done && !InMatch() && !InTank() && !InAlien() && PlayFinger(*f) && PlayPair(a, b)) {
         const float u = Unit(g_w, g_h), d = Apart(*a, *b);
         if (g_zoom_d0 < 8.0f * u && d > g_zoom_d0 + 1.5f * u) g_zoom = true, g_zoom_done = true;
         else if (g_zoom_d0 > 3.0f * u && d < g_zoom_d0 * 0.75f) g_zoom = false, g_zoom_done = true;
