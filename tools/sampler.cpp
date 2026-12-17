@@ -2,7 +2,7 @@
 // a thousand times a second, walks their stacks and names the frames from Game.pdb with the system's dbghelp, inline
 // frames included. See docs/performance.md.
 //
-//   toolchain\zig-0.16.0-windows\zig.exe c++ -O2 -target x86_64-windows-gnu tools\sampler.cpp -o sampler.exe ^
+//   toolchain\zig-0.17.0-windows\zig.exe c++ -O2 -target x86_64-windows-gnu tools\sampler.cpp -o sampler.exe ^
 //       -ldbghelp -lwinmm -lpsapi
 //   sampler.exe <pid> <seconds> [thread names, comma separated] [output file]
 //   sampler.exe (Get-Process Game).Id 15 "render,guest" profile.txt
