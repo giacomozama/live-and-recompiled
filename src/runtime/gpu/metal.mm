@@ -4715,6 +4715,7 @@ private:
     void FinishPicture(Image& image, uint32_t /*slot*/) { FinishPicture(image); }
     void CopyPicture(const Image& source, Image& destination) { CopyWhole(source, destination); }
     void DisplayKept(int slot, bool count) { Display(&generated_[slot], count); }
+    bool SwapDone() { return true; }  // no GPU wait between a frame's pictures here
     void DisplayAlone(Image* image, bool count) { Display(image, count); }
 
 public:

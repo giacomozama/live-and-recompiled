@@ -48,8 +48,10 @@ set(XBE_ZIG_TARGET aarch64-macos.13.0)
 set(XBE_MACOS_FLAGS "-target ${XBE_ZIG_TARGET} -isysroot ${XBE_MACOS_SDK} -iframework ${XBE_MACOS_SDK}/System/Library/Frameworks")
 set(CMAKE_C_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS} -idirafter ${XBE_MACOS_SDK}/usr/include")
 set(CMAKE_OBJC_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
-set(CMAKE_OBJCXX_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
-set(CMAKE_CXX_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS}")
+# float.h first in C++: the SDK's math.h includes it for INFINITY and NAN alone, and Zig's libc++ wrapper (0.17) then
+# counts it as included, so a later <float.h> leaves FLT_MAX undefined
+set(CMAKE_OBJCXX_FLAGS_INIT "${CMAKE_C_FLAGS_INIT} -include float.h")
+set(CMAKE_CXX_FLAGS_INIT "${XBE_MACOS_FLAGS} -g0 ${XBE_ZIG_EXTRA_FLAGS} -include float.h")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib -F${XBE_MACOS_SDK}/System/Library/Frameworks")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-L${XBE_MACOS_SDK}/usr/lib -F${XBE_MACOS_SDK}/System/Library/Frameworks")
 

@@ -17,10 +17,11 @@
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <cstdio>
+#else
+#include <sys/syscall.h>
 #endif
 #endif
 
