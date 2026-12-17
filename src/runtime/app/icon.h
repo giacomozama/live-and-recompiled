@@ -1,5 +1,5 @@
 // the window icon where an executable carries none (Linux: the game's SDL window, Setup's FLTK one): 256x256 straight
-// RGBA, rows top down, made by tools/icon.py from tools/icon.svg. Windows takes the exe's own (app/icon/icon.rc)
+// RGBA, rows top down, made by tools/art/icon.py from tools/art/icon.svg. Windows takes the exe's own (app/icon/icon.rc)
 #pragma once
 
 #include <cstdint>

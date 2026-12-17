@@ -205,7 +205,8 @@ if(MACOS)
     <key>CFBundleDisplayName</key><string>Live &amp; Recompiled Setup</string>
     <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled.setup</string>
     <key>CFBundleExecutable</key><string>setup-macos</string>
-    <key>CFBundleIconFile</key><string>Setup</string>
+    <key>CFBundleIconFile</key><string>LiveAndRecompiled</string>
+    <key>CFBundleIconName</key><string>LiveAndRecompiled</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -213,9 +214,9 @@ if(MACOS)
 </dict>
 </plist>
 ")
-    # the icon: the Windows one's pictures as an .icns (tools/make_icns.py)
-    execute_process(COMMAND python3 -I ${XBE_ROOT}/tools/make_icns.py ${XBE_ROOT}/src/runtime/app/icon/icon.ico
-        "${DEST}/${APP}/Contents/Resources/Setup.icns" COMMAND_ERROR_IS_FATAL ANY)
+    # without -I, which would hide a Pillow installed for the user
+    execute_process(COMMAND python3 ${XBE_ROOT}/tools/art/apple/apple_icon.py
+        ${XBE_ROOT}/tools/art/apple/LiveAndRecompiled.icon "${DEST}/${APP}/Contents/Resources" COMMAND_ERROR_IS_FATAL ANY)
     embed_kit(macos "${APP}" xbe_recomp)
     file(REMOVE_RECURSE ${KIT_FROM_macos})
 endif()

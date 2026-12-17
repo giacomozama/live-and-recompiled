@@ -12,8 +12,10 @@
 #                                  out/build/android/app/outputs/apk/debug/app-debug.apk (Gradle's debug key, with the
 #                                  debug features: XBE_* variables, F3-F8, the Debug tab;
 #                                  needs the NDK, the SDK and a JDK 21 or newer: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
-#   tools/build.sh --macos         the native macOS port (on macOS)
-#   tools/build.sh --all           every platform this system builds: Windows, Linux and Android, or macOS
+#   tools/build.sh --macos         the native macOS port and its .app. On Linux, cross-compiled for Apple Silicon into
+#                                  out/build/zig-macos/ against the SDK in SDKROOT
+#   tools/build.sh --all           every platform this system builds: Windows, Linux, Android and, with SDKROOT set,
+#                                  macOS; on macOS, macOS
 #
 # With them:
 #   tools/build.sh --iso FILE      first extract the disc image into assets/
@@ -25,7 +27,7 @@
 #   tools/build.sh --harness       the Linux headless harness, out/harness/conker (alone, or beside the platforms)
 #   tools/build.sh --pdb           with --windows: also write Game.pdb (off again: cmake -DXBE_PDB=OFF out/build/zig-windows)
 #
-# macOS, with --macos:
+# On macOS, with --macos:
 #   tools/build.sh --check         no game needed: build the tools and compile the host (runtime and hooks) alone
 #   tools/build.sh --debug         with the debug features (XBE_* variables, F3-F8, the Debug tab)
 #
@@ -68,7 +70,7 @@ while [ $# -gt 0 ]; do
         --harness) only_on "$1" 0; HARNESS=1 ;;
         --windows) only_on "$1" 0; WINDOWS=1 ;;
         --linux) only_on "$1" 0; LINUX=1 ;;
-        --macos) only_on "$1" 1; MAC=1 ;;
+        --macos) MAC=1 ;;
         --all) ALL=1 ;;
         --android) only_on "$1" 0; ANDROID=1 ;;
         --pdb) only_on "$1" 0; PDB=1 ;;
@@ -82,10 +84,19 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$ALL" = 1 ]; then
-    if [ "$MACOS" = 1 ]; then MAC=1; else WINDOWS=1 LINUX=1 ANDROID=1; fi
+    if [ "$MACOS" = 1 ]; then
+        MAC=1
+    else
+        WINDOWS=1 LINUX=1 ANDROID=1
+        if [ -n "${SDKROOT:-}" ]; then MAC=1; else echo "no macOS SDK (SDKROOT): --all leaves macOS out" >&2; fi
+    fi
 fi
 if [ "$WINDOWS$LINUX$ANDROID$MAC$HARNESS" = 00000 ]; then
-    echo "nothing to build: pass $([ "$MACOS" = 1 ] && echo --macos || echo "--windows, --linux, --android or --harness") or --all (-h for help)" >&2
+    echo "nothing to build: pass $([ "$MACOS" = 1 ] && echo --macos || echo "--windows, --linux, --android, --macos or --harness") or --all (-h for help)" >&2
+    exit 2
+fi
+if [ "$MAC" = 1 ] && [ "$MACOS" = 0 ] && [ -z "${SDKROOT:-}" ]; then
+    echo "--macos needs a macOS SDK: set SDKROOT to the .sdk folder (cmake/zig-macos.cmake)" >&2
     exit 2
 fi
 if [ "$PDB" = 1 ] && [ "$WINDOWS" = 0 ]; then echo "--pdb goes with --windows" >&2; exit 2; fi
@@ -101,6 +112,68 @@ ready_assets() {
         echo "      assets/ already holds a game (empty it to put in another)"
         return 1
     fi
+}
+
+# bundle_mac: an app bundle beside $BUILD/Game, with $PYTHON making its icon
+bundle_mac() {
+APP="$BUILD/Live & Recompiled.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BUILD/Game" "$APP/Contents/MacOS/Game"
+# MoltenVK beside the game, for the Vulkan renderer (app/main_sdl.cpp loads it from there)
+MOLTEN=""
+if [ "$MACOS" = 1 ]; then
+    for m in "$(brew --prefix molten-vk 2>/dev/null || true)/lib/libMoltenVK.dylib" /opt/homebrew/lib/libMoltenVK.dylib \
+             /usr/local/lib/libMoltenVK.dylib; do
+        if [ -f "$m" ]; then MOLTEN="$m"; break; fi
+    done
+else
+    # the release's, downloaded once (tools/moltenvk.cmake)
+    cmake -P "$ROOT/tools/moltenvk.cmake"
+    for m in "${XBE_TOOLCHAIN_ROOT:-$ROOT/toolchain}"/moltenvk-*/libMoltenVK.dylib; do
+        if [ -f "$m" ]; then MOLTEN="$m"; fi
+    done
+fi
+if [ -n "$MOLTEN" ]; then
+    # Homebrew's copy is read only, and so is the one a build before made: replaced, not written over
+    for to in "$BUILD/libMoltenVK.dylib" "$APP/Contents/MacOS/libMoltenVK.dylib"; do
+        rm -f "$to"
+        cp -L "$MOLTEN" "$to"
+        chmod u+w "$to"
+    done
+    echo "      MoltenVK: $MOLTEN (Vulkan available under Graphics, Display)"
+else
+    echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): Metal and OpenGL alone"
+fi
+# the game's files: assets/ beside the executable, as the game looks for it (app/game_files.cpp). A bundle built on
+# Linux goes to another machine, where it finds the assets/ it is put beside
+if [ "$MACOS" = 1 ]; then ln -s "$ASSETS" "$APP/Contents/MacOS/assets"; fi
+# the icon, before the signing below
+"$PYTHON" "$ROOT/tools/art/apple/apple_icon.py" "$ROOT/tools/art/apple/LiveAndRecompiled.icon" "$APP/Contents/Resources"
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Live &amp; Recompiled</string>
+    <key>CFBundleDisplayName</key><string>Live &amp; Recompiled</string>
+    <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled</string>
+    <key>CFBundleExecutable</key><string>Game</string>
+    <key>CFBundleIconFile</key><string>LiveAndRecompiled</string>
+    <key>CFBundleIconName</key><string>LiveAndRecompiled</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>GCSupportsControllerUserInteraction</key><true/>
+</dict>
+</plist>
+PLIST
+# (on Linux the linker's ad hoc signature of the executable is all it has)
+if [ "$MACOS" = 1 ]; then codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true; fi
+echo "      $BUILD/Game"
+echo "      $APP"
 }
 
 STEPS=$((3 + WINDOWS))
@@ -243,66 +316,7 @@ fi
 echo "[5/5] Game"
 cmake --build "$BUILD" --target Game -j "$JOBS"
 
-# an app bundle beside it: the executable and its icon, the game found by walking up from it to assets/
-APP="$BUILD/Live & Recompiled.app"
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BUILD/Game" "$APP/Contents/MacOS/Game"
-# MoltenVK beside the game, for the Vulkan renderer (app/main_sdl.cpp loads it from there)
-MOLTEN=""
-for m in "$(brew --prefix molten-vk 2>/dev/null || true)/lib/libMoltenVK.dylib" /opt/homebrew/lib/libMoltenVK.dylib \
-         /usr/local/lib/libMoltenVK.dylib; do
-    if [ -f "$m" ]; then MOLTEN="$m"; break; fi
-done
-if [ -n "$MOLTEN" ]; then
-    # Homebrew's copy is read only, and so is the one a build before made: replaced, not written over
-    for to in "$BUILD/libMoltenVK.dylib" "$APP/Contents/MacOS/libMoltenVK.dylib"; do
-        rm -f "$to"
-        cp -L "$MOLTEN" "$to"
-        chmod u+w "$to"
-    done
-    echo "      MoltenVK: $MOLTEN (Vulkan available under Graphics, Display)"
-else
-    echo "      no MoltenVK (brew install molten-vk for the Vulkan renderer): Metal and OpenGL alone"
-fi
-# the game's files: assets/ beside the executable, as the game looks for it (app/game_files.cpp)
-ln -s "$ASSETS" "$APP/Contents/MacOS/assets"
-# the icon from the Windows one, the largest picture it holds
-ICO="$ROOT/src/runtime/app/icon/icon.ico"
-if [ -f "$ICO" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
-    ICONSET="$BUILD/icon.iconset"
-    rm -rf "$ICONSET" && mkdir -p "$ICONSET"
-    if sips -s format png "$ICO" --out "$BUILD/icon.png" >/dev/null 2>&1; then
-        for s in 16 32 128 256 512; do
-            sips -z $s $s "$BUILD/icon.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
-            sips -z $((s * 2)) $((s * 2)) "$BUILD/icon.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
-        done
-        iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Game.icns" 2>/dev/null || true
-    fi
-    rm -rf "$ICONSET"
-fi
-cat > "$APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleName</key><string>Live &amp; Recompiled</string>
-    <key>CFBundleDisplayName</key><string>Live &amp; Recompiled</string>
-    <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled</string>
-    <key>CFBundleExecutable</key><string>Game</string>
-    <key>CFBundleIconFile</key><string>Game</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>LSMinimumSystemVersion</key><string>13.0</string>
-    <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
-    <key>NSHighResolutionCapable</key><true/>
-    <key>GCSupportsControllerUserInteraction</key><true/>
-</dict>
-</plist>
-PLIST
-codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
-echo "      $BUILD/Game"
-echo "      $APP"
+bundle_mac
     exit 0
 fi
 
@@ -325,6 +339,15 @@ if [ "$LINUX" = 1 ]; then
     echo "[+] native Linux port"
     cmake --build "$LIN" --target Game -j "$JOBS"
     echo "      $LIN/Game"
+fi
+
+if [ "$MAC" = 1 ]; then
+    echo "[+] macOS port (Apple Silicon)"
+    cmake -DWHAT=zig-macos -P "$ROOT/tools/configure.cmake"
+    BUILD="$ROOT/out/build/zig-macos"
+    cmake --build "$BUILD" --target Game -j "$JOBS"
+    PYTHON=python3
+    bundle_mac
 fi
 
 if [ "$ANDROID" = 1 ]; then

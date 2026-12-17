@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Makes the executables' icon from tools/icon.svg, into src/runtime/app/icon/:
+"""Makes the executables' icon from tools/art/icon.svg, into src/runtime/app/icon/:
 
     icon.ico    Windows: every size as PNG, linked into Game.exe and setup-windows.exe by icon.rc (Explorer, the
                 taskbar, SDL's window class)
     icon.rgba   256x256 straight RGBA, the window icon where an executable carries none (Linux: the game's SDL window,
                 Setup's FLTK one), embedded by app/icon.h
 
-    tools/icon.py
+    tools/art/icon.py
 
 Needs rsvg-convert and Pillow. The picture is centred on a transparent square.
 """
@@ -17,8 +17,8 @@ from pathlib import Path
 
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parent.parent
-SVG = ROOT / "tools/icon.svg"
+ROOT = Path(__file__).resolve().parents[2]
+SVG = ROOT / "tools/art/icon.svg"
 OUT = ROOT / "src/runtime/app/icon"
 ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 RGBA_SIZE = 256

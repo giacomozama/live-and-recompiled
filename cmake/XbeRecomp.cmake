@@ -155,7 +155,7 @@ target_include_directories(xbe_symbols PRIVATE ${XBE_ROOT_DIR}/src/runtime)
 target_compile_definitions(xbe_symbols PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(xbe_symbols PRIVATE Zydis tomlplusplus::tomlplusplus)
 
-# The executables' icon on Windows (src/runtime/app/icon, tools/icon.py): icon.rc compiled by `zig rc` into a .res that
+# The executables' icon on Windows (src/runtime/app/icon, tools/art/icon.py): icon.rc compiled by `zig rc` into a .res that
 # Game.exe's link line (and a player kit's, add_xbe_player_kit) and setup-windows.exe's take as an input. Linux
 # executables carry none: the windows set it from app/icon.h. icon.rc includes no headers, so zig rc looks for no
 # system include folders (/:auto-includes none): its search for the Windows SDK's crashed on some machines

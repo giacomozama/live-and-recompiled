@@ -13,6 +13,9 @@
 #include <shlobj.h>
 #else
 #include <miniz.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -72,23 +75,18 @@ std::string ShellWord(const std::string& s) {
     return out + "'";
 }
 
-// the game's icon as an .icns: one 256 x 256 picture (type ic08, a PNG), which is all a bundle's icon needs
-bool WriteIcns(const fs::path& path) {
-    size_t size = 0;
-    void* png = tdefl_write_image_to_png_file_in_memory_ex(app::kIcon, app::kIconSize, app::kIconSize, 4, &size,
-                                                           MZ_DEFAULT_LEVEL, MZ_FALSE);
-    if (!png) return false;
-    auto be32 = [](std::string& o, uint32_t v) {
-        for (int i = 3; i >= 0; i--) o += char((v >> (8 * i)) & 0xFF);
-    };
-    std::string icns = "icns";
-    be32(icns, uint32_t(16 + size));
-    icns += "ic08";
-    be32(icns, uint32_t(8 + size));
-    icns.append(static_cast<const char*>(png), size);
-    mz_free(png);
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    return f.write(icns.data(), std::streamsize(icns.size())) && f.flush();
+// the icon of the bundle Setup runs from (tools/art/apple/apple_icon.py), copied into the game's: Assets.car for the
+// glass icon of macOS 26, the .icns for the ones before. False for a Setup outside a bundle
+bool CopyIcon(const fs::path& resources) {
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string self(size, '\0');
+    if (_NSGetExecutablePath(self.data(), &size) != 0) return false;
+    const fs::path from = fs::path(self.c_str()).parent_path() / ".." / "Resources";
+    std::error_code ec;
+    for (const char* name : {"Assets.car", "LiveAndRecompiled.icns"})
+        if (!fs::copy_file(from / name, resources / name, ec)) return false;
+    return true;
 }
 
 }  // namespace
@@ -109,7 +107,7 @@ bool Add(const fs::path& exe, fs::path& made, std::string& error) {
         error = "cannot create " + made.string() + ": " + ec.message();
         return false;
     }
-    bool has_icon = WriteIcns(made / "Contents/Resources/Game.icns");
+    bool has_icon = CopyIcon(made / "Contents/Resources");
     {
         std::ofstream f(made / "Contents/MacOS/launch", std::ios::binary | std::ios::trunc);
         f << "#!/bin/sh\ncd " << ShellWord(exe.parent_path().string()) << " && exec " << ShellWord(exe.string()) << "\n";
@@ -127,7 +125,9 @@ bool Add(const fs::path& exe, fs::path& made, std::string& error) {
          "    <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled.launcher</string>\n"
          "    <key>CFBundleExecutable</key><string>launch</string>\n"
          "    <key>CFBundlePackageType</key><string>APPL</string>\n";
-    if (has_icon) f << "    <key>CFBundleIconFile</key><string>Game</string>\n";
+    if (has_icon)
+        f << "    <key>CFBundleIconFile</key><string>LiveAndRecompiled</string>\n"
+             "    <key>CFBundleIconName</key><string>LiveAndRecompiled</string>\n";
     f << "    <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n"
          "</dict>\n</plist>\n";
     if (!f.flush()) {

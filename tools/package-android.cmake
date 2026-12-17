@@ -192,7 +192,8 @@ if(MACOS)
     <key>CFBundleDisplayName</key><string>Live &amp; Recompiled APK Builder</string>
     <key>CFBundleIdentifier</key><string>io.github.giacomozama.liveandrecompiled.apkbuilder</string>
     <key>CFBundleExecutable</key><string>apk-builder-macos</string>
-    <key>CFBundleIconFile</key><string>Setup</string>
+    <key>CFBundleIconFile</key><string>LiveAndRecompiled</string>
+    <key>CFBundleIconName</key><string>LiveAndRecompiled</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -200,8 +201,9 @@ if(MACOS)
 </dict>
 </plist>
 ")
-    execute_process(COMMAND python3 -I ${XBE_ROOT}/tools/make_icns.py ${XBE_ROOT}/src/runtime/app/icon/icon.ico
-        "${DEST}/${APP}/Contents/Resources/Setup.icns" COMMAND_ERROR_IS_FATAL ANY)
+    # without -I, which would hide a Pillow installed for the user
+    execute_process(COMMAND python3 ${XBE_ROOT}/tools/art/apple/apple_icon.py
+        ${XBE_ROOT}/tools/art/apple/LiveAndRecompiled.icon "${DEST}/${APP}/Contents/Resources" COMMAND_ERROR_IS_FATAL ANY)
     embed_kit("${APP}" ${XBE_BUILDS}/zig-macos/xbe_recomp)
 endif()
 file(REMOVE_RECURSE ${DEST}/kit)
