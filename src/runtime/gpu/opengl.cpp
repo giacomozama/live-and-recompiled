@@ -44,6 +44,7 @@
 #include "gpu/shader_record.h"
 #include "gpu/targets.h"
 #include "gpu/smaa_tex.h"
+#include "gpu/texture_pack.h"
 #include "kernel/memory.h"
 
 namespace gpu {
@@ -509,6 +510,35 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     uint32_t driver_frames_ = 0;
     PerfClock::time_point driver_start_ = PerfClock::now();
     std::unordered_map<uint64_t, Image> textures_;
+    // a picture drawn in a texture's place (gpu::Replacement, a game's redrawn HUD art), found by the texels' hash at
+    // each upload, kept with the texture's entry in textures_ (its key)
+    struct Replaced {
+        int index = -1;
+        bool checked = false;  // looked for since the last upload
+        uint64_t tags = 0;     // ReplacementTags when looked for
+        Image image;
+    };
+    std::unordered_map<uint64_t, Replaced> replaced_;
+    // a picture drawn from the texture's own texels changed (gpu::SetRedraw, a game's recolouring), found by the
+    // texels' pack key, worked out at a bind after each upload while a redraw is set
+    struct Redrawn {
+        uint64_t key = 0;
+        bool key_due = true;   // uploaded since the key was worked out
+        bool dynamic = false;  // written again within seconds (a movie, a scrolling sign): never keyed
+        uint32_t uploads = 0;
+        uint64_t last_upload = 0;
+        RedrawTrack track;
+        Image image;
+    };
+    std::unordered_map<uint64_t, Redrawn> redrawn_;
+    // a glyph atlas drawn again from the player's font (gpu::FontAtlas), made again when the atlas or the title's
+    // texels changed
+    struct FontPicture {
+        uint64_t id = 0, signature = 0;
+        Image image;
+    };
+    std::unordered_map<uint64_t, FontPicture> fonts_;
+    bool smooth_[6] = {};  // the stage's texture is a replacement: sampled linear across all its levels (Sampler)
     // stages by source hash, programs by their stages' hashes
     std::unordered_map<uint64_t, Stage> stages_;
     std::unordered_map<uint64_t, Stage*> vertex_stages_, pixel_stages_;
@@ -2056,11 +2086,147 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         gl::TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(im.w), GLsizei(im.h), GL_BGRA, GL_UNSIGNED_BYTE, px.data());
         gl::PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     }
+    // ---- pictures drawn in a guest texture's place (Metal's ReplacedTexture and what it calls)
+    // a BGRA texture of levels levels, none filled yet
+    bool NewBgra(Image& im, uint32_t w, uint32_t h, uint32_t levels) {
+        im = Image{};
+        im.target = GL_TEXTURE_2D;
+        im.w = w;
+        im.h = h;
+        im.tex = Tex(NewTexture(GL_TEXTURE_2D));
+        return bool(im.tex);
+    }
+    void PutBgra(uint32_t level, uint32_t w, uint32_t h, const void* px) {
+        gl::PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        gl::TexImage2D(GL_TEXTURE_2D, GLint(level), GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_BGRA, GL_UNSIGNED_BYTE, px);
+    }
+    // a replacement's picture as a texture: its levels as made (BGRA, straight alpha, rows tight)
+    bool MakeReplacement(Image& im, const gpu::Replacement& r) {
+        if (r.levels.empty() || !r.w || !r.h) return false;
+        for (uint32_t l = 0; l < r.levels.size(); l++)
+            if (r.levels[l].size() < size_t(std::max(r.w >> l, 1u)) * std::max(r.h >> l, 1u) * 4) return false;
+        if (!NewBgra(im, r.w, r.h, uint32_t(r.levels.size()))) return false;
+        for (uint32_t l = 0; l < r.levels.size(); l++)
+            PutBgra(l, std::max(r.w >> l, 1u), std::max(r.h >> l, 1u), r.levels[l].data());
+        Complete(GL_TEXTURE_2D, uint32_t(r.levels.size()));
+        return true;
+    }
+    // the player's font's picture of a glyph atlas (ComposeFontAtlas over the title's level 0), each level after a box
+    // over the one before
+    bool MakeFontAtlas(Image& out, const TextureDesc& d, const FontAtlas& a, const uint8_t* guest,
+                       const uint32_t* colors) {
+        std::vector<uint8_t> px, up;
+        uint32_t pitch = 0;
+        DecodeLevel(d, 0, 0, guest, colors, px, pitch);
+        if (pitch != d.width * 4)
+            for (uint32_t y = 0; y < d.height && size_t(y + 1) * pitch <= px.size(); y++)
+                std::memmove(&px[size_t(y) * d.width * 4], &px[size_t(y) * pitch], d.width * 4);
+        px.resize(size_t(d.width) * 4 * d.height);
+        ComposeFontAtlas(a, px, up);
+        const uint32_t levels = FontAtlasLevels(a);
+        uint32_t uw = a.w * a.scale, uh = a.h * a.scale;
+        if (up.size() < size_t(uw) * uh * 4) return false;
+        const uint32_t w0 = uw, h0 = uh;
+        if (!NewBgra(out, w0, h0, levels)) return false;
+        PutBgra(0, uw, uh, up.data());
+        for (uint32_t l = 1; l < levels; l++) {
+            const uint32_t w = std::max(uw >> 1, 1u), h = std::max(uh >> 1, 1u);
+            px.resize(size_t(w) * 4 * h);
+            for (uint32_t y = 0; y < h; y++)
+                for (uint32_t x = 0; x < w; x++) {
+                    const uint32_t x0 = std::min(x * 2, uw - 1), x1 = std::min(x * 2 + 1, uw - 1);
+                    const uint32_t y0 = std::min(y * 2, uh - 1), y1 = std::min(y * 2 + 1, uh - 1);
+                    for (uint32_t c = 0; c < 4; c++) {
+                        const uint32_t sum = up[(size_t(y0) * uw + x0) * 4 + c] + up[(size_t(y0) * uw + x1) * 4 + c] +
+                                             up[(size_t(y1) * uw + x0) * 4 + c] + up[(size_t(y1) * uw + x1) * 4 + c];
+                        px[(size_t(y) * w + x) * 4 + c] = uint8_t((sum + 2) / 4);
+                    }
+                }
+            PutBgra(l, w, h, px.data());
+            up.swap(px);
+            uw = w;
+            uh = h;
+        }
+        Complete(GL_TEXTURE_2D, levels);
+        return true;
+    }
+    // a glyph atlas's picture from the player's font, null where the texture is none (or it can't be made)
+    Image* FontTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, int stage, Image* own,
+                       const uint32_t* colors) {
+        auto it = fonts_.find(key);
+        if (!AnyFontAtlas() && it == fonts_.end()) return nullptr;
+        std::shared_ptr<const FontAtlas> atlas;
+        if (fi.host == Host::BGRA8 && !fi.compressed) atlas = FontAtlasFor(d.data);
+        if (atlas && (atlas->w != d.width || atlas->h != d.height)) atlas.reset();
+        if (!atlas) {
+            if (it != fonts_.end()) fonts_.erase(it);
+            return nullptr;
+        }
+        FontPicture& f = it != fonts_.end() ? it->second : fonts_[key];
+        if (!f.image.tex || f.id != atlas->id || f.signature != own->signature) {
+            f.id = atlas->id;
+            f.signature = own->signature;
+            if (!MakeFontAtlas(f.image, d, *atlas, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), colors))
+                f.image = Image{};
+        }
+        if (!f.image.tex) return nullptr;
+        smooth_[stage] = true;
+        f.image.frame = frame_;
+        return &f.image;
+    }
+    // the picture drawn in place of the guest texture own (the title's, found by its key), once made: the title's until
+    // then
+    Image* ReplacedTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, const TexInfo& info, int stage,
+                           Image* own, const uint32_t* colors, uint64_t palette_hash) {
+        if (!own || info.sign || fi.depth || d.cube || d.depth > 1) return own;
+        if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
+        auto it = replaced_.find(key);
+        if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0))
+            return RedrawnOr(key, stage, d, own, colors, palette_hash);
+        Replaced& r = it != replaced_.end() ? it->second : replaced_[key];
+        if (const uint64_t tags = ReplacementTags(); !r.checked || r.tags != tags) {
+            r.checked = true;
+            r.tags = tags;
+            const int index = FindReplacement(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)));
+            if (index != r.index) r.image = Image{};
+            r.index = index;
+        }
+        if (r.index >= 0 && !r.image.tex)
+            if (const std::shared_ptr<const gpu::Replacement> picture = ReplacementPicture(r.index)) {
+                if (MakeReplacement(r.image, *picture)) LOGI("textures: %08X drawn as its replacement, %ux%u", d.data, picture->w, picture->h);
+                else r.index = -1;  // the title's texture stays, until its bytes change
+            }
+        if (!r.image.tex) return RedrawnOr(key, stage, d, own, colors, palette_hash);
+        smooth_[stage] = true;
+        r.image.frame = frame_;
+        return &r.image;
+    }
+    // the texture's recoloured picture (Redrawn), once made; the last one made while a newer is, the title's until then
+    Image* RedrawnOr(uint64_t key, int stage, const TextureDesc& d, Image* own, const uint32_t* colors,
+                     uint64_t palette_hash) {
+        auto it = redrawn_.find(key);
+        if (!AnyRedraw() && (it == redrawn_.end() || !it->second.image.tex)) return own;
+        Redrawn& r = it != redrawn_.end() ? it->second : redrawn_[key];
+        const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+        if (r.key_due && AnyRedraw()) {
+            r.key_due = false;
+            r.key = !r.dynamic && pack::Keyable(d) ? pack::Key(d, guest, palette_hash) : 0;
+        }
+        TrackRedraw(
+            r.track, r.dynamic ? 0 : r.key, d, guest, colors, bool(r.image.tex), [&] { r.image = Image{}; },
+            [&](const gpu::Replacement& picture) { return MakeReplacement(r.image, picture); });
+        if (!r.image.tex) return own;
+        smooth_[stage] = true;
+        r.image.frame = frame_;
+        return &r.image;
+    }
+
     Image* Texture(const State& s, int stage, TexInfo& info, bool& target, bool sampled) {
         PerfScope timing{g_perf.bind};
         TextureDesc d;
         info = {};
         target = false;
+        smooth_[stage] = false;
         if (!s.textures[stage] || !Describe(s.textures[stage], d)) return nullptr;
         const auto& fi = Format(d.format);
         info.kind = TextureKind(d);
@@ -2110,7 +2276,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         key = Hash(&info.sign, sizeof(info.sign), key);
         auto& im = textures_[key];
         const uint64_t epoch = DirtyEpoch(d.data);
-        if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash) return &im;
+        if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash) return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash);
         im.frame = frame_;
         auto check_start = PerfClock::now();
         const uint32_t texture_bytes = TotalSize(d);
@@ -2118,8 +2284,16 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         g_perf.sig += PerfMs(check_start);
         g_perf.sigs++;
         g_perf.sig_bytes += texture_bytes;
-        if (im.tex && im.signature == signature && im.epoch == epoch) return &im;
+        if (im.tex && im.signature == signature && im.epoch == epoch) return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash);
         PerfScope uploading{g_perf.texup};
+        // new bytes: the replacement looked up again, the recoloured picture's key worked out again
+        if (auto r = replaced_.find(key); r != replaced_.end()) r->second.checked = false;
+        if (auto r = redrawn_.find(key); r != redrawn_.end()) {
+            constexpr uint64_t kRewriteFrames = 180;
+            if (r->second.uploads++ && frame_ - r->second.last_upload < kRewriteFrames) r->second.dynamic = true;
+            r->second.last_upload = frame_;
+            r->second.key_due = true;
+        }
         g_perf.texups++;
         g_perf.texup_bytes += texture_bytes;
         im.frame = frame_;
@@ -2218,9 +2392,14 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 }
             }
         Complete(gl_target, levels);
-        return &im;
+        // the pixel buffer let go before a picture of another kind is made
+        if (unbind.on) {
+            gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            unbind.on = false;
+        }
+        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash);
     }
-    GLuint Sampler(const State& s, int stage, bool shadow, bool clamp = false) {
+    GLuint Sampler(const State& s, int stage, bool shadow, bool clamp = false, bool smooth = false) {
         const auto& t = s.tss[stage];
         struct Desc {
             uint32_t min, mag, wrap_s, wrap_t, wrap_r, aniso, compare, func;
@@ -2253,6 +2432,15 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         d.max_lod = std::max(d.max_lod, d.min_lod);
         d.compare = shadow ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE;
         d.func = Compare(s.rs[kRsShadowFunc]);
+        if (smooth) {
+            // a replacement's levels go down from its own size: linear across them all, as Vulkan's
+            d.min = GL_LINEAR_MIPMAP_LINEAR;
+            d.mag = GL_LINEAR;
+            d.min_lod = 0;
+            d.max_lod = 1000.0f;
+            d.bias = 0;
+            d.aniso = app::Get().aniso > 1 ? std::min(app::Get().aniso, 16u) : 1;
+        }
         Color(t[kTssBorderColor], d.border);
         auto& sampler = samplers_[Hash(&d, sizeof(d))];
         if (!sampler) {
@@ -2537,6 +2725,9 @@ public:
             // every texture deleted while the context is current
             targets_.clear();
             textures_.clear();
+            replaced_.clear();
+            redrawn_.clear();
+            fonts_.clear();
             feedback_.clear();
             depth_bytes_.clear();
             fields_.clear();
@@ -2554,6 +2745,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override {
         g_dlss_state = 4;  // no DLSS here: the menu says so and keeps the render size and FSR 1 (ui.cpp)
         g_opengl = true;
+        g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
         if (!width || !height) return false;
         guest_frame_ = {width, height};
         window_ = static_cast<SDL_Window*>(app::Window());
@@ -2830,7 +3022,7 @@ public:
         ReadStageTextures(s, rt, ds, target, t, views);
         const uint32_t sampled = SampledStages(s);
         for (int i = 0; i < 4; i++)
-            if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp);
+            if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp, smooth_[i]);
         step(3);
         if (shading) {
             views[4] = GetField(shading->field);
@@ -3127,8 +3319,14 @@ public:
         frame_++;
         if (frame_ % 120 == 0) {
             for (auto it = textures_.begin(); it != textures_.end();)
-                if (it->second.frame + 120 < frame_) it = textures_.erase(it);
-                else ++it;
+                if (it->second.frame + 120 < frame_) {
+                    replaced_.erase(it->first);
+                    redrawn_.erase(it->first);
+                    fonts_.erase(it->first);
+                    it = textures_.erase(it);
+                } else {
+                    ++it;
+                }
         }
     }
     void Redisplay(bool = true) override {

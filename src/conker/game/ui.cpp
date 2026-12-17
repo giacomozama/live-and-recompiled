@@ -3467,7 +3467,7 @@ void Draw(double fps) {
                     Check("floor_depth_of", &reflection::g_floor_depth);
                     Hint("hint_fixes_the_blur_on_shiny", true);
                     // the redrawn pictures are bound by the Vulkan and Metal renderers (gpu::Replacement)
-                    const bool no_replacements = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    const bool no_replacements = gpu::g_d3d11.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(no_replacements);
                     Check("redrawn_hud", &hud_art::g_on);
                     ImGui::EndDisabled();
@@ -3499,7 +3499,7 @@ void Draw(double fps) {
 
                 if (Section("fonts")) {
                     // the atlases are bound by the Vulkan and Metal renderers (gpu::FontAtlas)
-                    const bool no_fonts = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    const bool no_fonts = gpu::g_d3d11.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(no_fonts);
                     Check("hq_title_font", &game_fonts::g_title);
                     ImGui::EndDisabled();
@@ -3546,7 +3546,7 @@ void Draw(double fps) {
                 }
 
                 if (Section("conker_colors")) {
-                    const bool no_colors = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    const bool no_colors = gpu::g_d3d11.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(no_colors);
                     Check("custom_colors", &conker_colors::g_on);
                     ImGui::EndDisabled();
