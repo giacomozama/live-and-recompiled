@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <condition_variable>
 #include <cmath>
 #include <ctime>
 #include <deque>
@@ -37,6 +38,7 @@
 #include "gpu/fsr_hlsl.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
+#include "gpu/lightmap_stage.h"
 #include "gpu/opengl_glsl.h"
 #include "gpu/post_effects.h"
 #include "gpu/post_hlsl.h"
@@ -160,6 +162,7 @@ struct Image {
     uint64_t epoch = 0, signature = 0, frame = 0, palette_hash = 0;
     uint64_t fur_frame = UINT64_MAX;
     bool depth = false, drawn = false;
+    float boost = 1.0f;  // its size past the render scale as made (SizeBoost)
     Surface surface{};
     View view() const { return {tex.get(), target}; }
 };
@@ -210,6 +213,99 @@ struct Out { float4 p:SV_Position; float2 uv:TEXCOORD0; };
 Out vs(uint id:SV_VertexID) { Out o; o.uv=float2((id<<1)&2,id&2); o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1); return o; }
 float4 ps(Out i):SV_Target { float3 c=picture.Sample(samp,i.uv).rgb;
  return float4(saturate(pow(saturate(c), gamma)*fade+brightness),1); }
+)";
+// the display calibration's test patterns (g_calibrate) in the picture's place, as a signal put through the gamma and
+// brightness settings as the picture is (kBlit). p: the window's size, the pattern, the gamma power; q.x the brightness.
+// 1 black level: squares a little above black; 2 gamma: a square at the grey that has half of white's light against
+// lines of black and white, alike at gamma 2.2
+const char* kCalibHlsl = R"(
+cbuffer B : register(b1) { float4 p; float4 q; };
+bool Box(float2 v, float2 at, float2 half) { return all(abs(v - at) <= half); }
+float Pattern(float2 px) {
+    float2 v = float2((px.x - p.x * 0.5) / p.y, px.y / p.y);
+    const float y = 0.36;
+    int mode = (int)p.z;
+    if (mode == 1) {
+        const float steps[4] = {0.02, 0.04, 0.07, 0.12};
+        for (int k = 0; k < 4; k++)
+            if (Box(v, float2((k - 1.5) * 0.2, y), 0.06)) return steps[k];
+        return 0;
+    }
+    if (mode == 2) {
+        if (Box(v, float2(0, y), 0.08)) return pow(0.5, 1 / 2.2);
+        if (Box(v, float2(0, y), float2(0.42, 0.18))) return (int(px.y) & 1) ? 1 : 0;
+        return 0;
+    }
+    return 0;
+}
+float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float c = saturate(pow(saturate(Pattern(pos.xy)), p.w) + q.x);
+    return float4(c, c, c, 1);
+}
+)";
+// the lightmap smoother (vulkan.cpp's kLightmapSmoothHlsl as a pixel pass): the larger picture from PrepareLightmap's
+// field (lightmap.cpp), a pixel per texel of it. t0 the lightmap's texels (B, G, R, A) and t1 their structure tensor
+// (xx, xy, yy), both read with clamped texels and sampled bilinearly here; the direction followed along the edge both
+// ways. p: w, h, scale, steps; q.x along, q.y step. The lightmap's B, G, R, A go out as the target's R, G, B, A
+const char* kLightmapSmoothHlsl = R"(
+cbuffer B : register(b1) { float4 p; float4 q; };
+Texture2D<float4> img : register(t0);
+Texture2D<float4> ten : register(t1);
+float4 AtImg(int x, int y) { return img.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
+float4 AtTen(int x, int y) { return ten.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
+float4 SampleImg(float x, float y) {
+    float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
+    int ix = int(fx), iy = int(fy);
+    return (AtImg(ix, iy) * (1 - ax) + AtImg(ix + 1, iy) * ax) * (1 - ay) +
+           (AtImg(ix, iy + 1) * (1 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
+}
+float4 SampleTen(float x, float y) {
+    float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
+    int ix = int(fx), iy = int(fy);
+    return (AtTen(ix, iy) * (1 - ax) + AtTen(ix + 1, iy) * ax) * (1 - ay) +
+           (AtTen(ix, iy + 1) * (1 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
+}
+void Tangent(float x, float y, out float tx, out float ty, out float coh) {
+    float4 j = SampleTen(x, y);
+    float a = j.x, b = j.y, c = j.z;
+    float d = sqrt((a - c) * (a - c) + 4 * b * b);
+    float l1 = (a + c + d) * 0.5, l2 = (a + c - d) * 0.5;
+    float gx = b, gy = l1 - a;
+    if (abs(gx) + abs(gy) < 1e-12) { gx = a >= c ? 1.0 : 0.0; gy = a >= c ? 0.0 : 1.0; }
+    float len = sqrt(gx * gx + gy * gy);
+    tx = -gy / len;
+    ty = gx / len;
+    float s = l1 + l2;
+    coh = s > 0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0;
+}
+float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float2 id = floor(pos.xy);
+    float x = (id.x + 0.5) / p.z - 0.5, y = (id.y + 0.5) / p.z - 0.5;
+    float4 base = SampleImg(x, y);
+    float tx, ty, coh;
+    Tangent(x, y, tx, ty, coh);
+    float4 acc = base;
+    float wsum = 1;
+    for (int side = -1; side <= 1; side += 2) {
+        float px = x, py = y, dx = tx * side, dy = ty * side;
+        for (int k = 1; k <= int(p.w); k++) {
+            px += dx * q.y;
+            py += dy * q.y;
+            if (px < -0.5 || py < -0.5 || px > p.x - 0.5 || py > p.y - 0.5) break;
+            float dd = float(k) * q.y;
+            float wk = exp(-0.5 * dd * dd / (q.x * q.x));
+            acc += SampleImg(px, py) * wk;
+            wsum += wk;
+            float nx, ny, nc;
+            Tangent(px, py, nx, ny, nc);
+            if (nx * dx + ny * dy < 0) { nx = -nx; ny = -ny; }
+            dx = nx;
+            dy = ny;
+        }
+    }
+    float4 v = saturate(base + (acc / wsum - base) * coh);
+    return v.zyxw;
+}
 )";
 const char* kCopyColor = R"(
 Texture2D<float4> source : register(t0);
@@ -549,6 +645,77 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     };
     std::unordered_map<uint64_t, Packed> packed_;
     uint32_t lod_[6] = {};  // the stage's texture is a pack's picture: levels it has above the title's level 0 (Sampler)
+    // a level's baked lightmap made larger with its edges smoothed (app::Settings::smooth_lightmaps, lightmap.cpp): the
+    // field made on a worker, the picture by a pass here once it is ready
+    struct LightmapJob {
+        Host host = Host::BGRA8;
+        std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0, scale = 1;
+        float along = 5;
+        LightmapField field;
+        std::atomic<bool> done{false};
+    };
+    struct Lightmap {
+        uint32_t layers = 0;  // LightLayersGeneration it was looked up at
+        bool layer = false, lightmap = false, failed = false;
+        uint32_t params = 0;  // LightmapParams the job or image was made with
+        std::shared_ptr<LightmapJob> job;
+        Image image;
+    };
+    std::unordered_map<uint64_t, Lightmap> lightmaps_;
+    struct {
+        std::mutex lock;
+        std::condition_variable wake;
+        std::deque<std::shared_ptr<LightmapJob>> queue;
+        std::thread thread;
+        bool stop = false;
+    } lmw_;
+    // Character shadows (smooth_character_shadows): a silhouette the title draws small, at about the size it covers
+    // on screen, was a staircase at its edge. Once a draw multiplies one onto the frame its target is made again
+    // SilhouetteSupersample() times larger, and its reads average that back down (NoteStageReads)
+    std::unordered_set<uint32_t> silhouettes_;
+    static float SilhouetteSupersample() {
+        static const float n = [] {
+            const char* v = diag::Env("XBE_SHADOW_SS");  // 1 leaves them at the render scale, for an A/B
+            return v ? std::clamp(float(std::atof(v)), 1.0f, 4.0f) : 2.0f;
+        }();
+        return n;
+    }
+    // what Targets::Target makes the surface at data larger by
+    float SizeBoost(uint32_t data, bool depth) const {
+        return !depth && app::Get().smooth_character_shadows && silhouettes_.count(data) ? SilhouetteSupersample() : 1.0f;
+    }
+    // a draw's textures read: a draw multiplying a small target onto the frame notes it a silhouette, and a read of a
+    // larger one averages its texels, as the console's taps did
+    void NoteStageReads(const State& s, const Image* rt, StageTextures& t) {
+        const auto sm = [&](uint32_t method) { return s.simple[method >> 2]; };
+        const bool multiplies = sm(kMBlendEnable) && ((sm(kMSrcBlend) == 0x306 && sm(kMDestBlend) == 0) ||
+                                                      (sm(kMSrcBlend) == 0 && sm(kMDestBlend) == 0x300));
+        const bool to_frame = rt && !rt->depth && rt->guest.w == guest_frame_.w && rt->guest.h == guest_frame_.h;
+        for (int i = 0; i < 4; i++) {
+            const Image* tx = t.images[i];
+            if (!tx || !t.is_rt[i] || tx->depth) continue;
+            const bool off_frame = tx->guest.w != guest_frame_.w || tx->guest.h != guest_frame_.h;
+            if (multiplies && to_frame && off_frame && tx != rt && app::Get().smooth_character_shadows &&
+                SilhouetteSupersample() > 1.0f && silhouettes_.insert(tx->data).second)
+                LOGR("opengl: shadow silhouette %08X (%ux%u) drawn %gx larger from the next frame", tx->data, tx->guest.w,
+                     tx->guest.h, SilhouetteSupersample());
+            const float boost = tx->boost;
+            const float k = std::max(float(tx->w) / tx->guest.w, float(tx->h) / tx->guest.h);
+            if (boost <= 1.0f || k <= kUpscaledMin) continue;
+            // its softening reads its own target (a copy of it): each tap averages its console texel
+            if (rt && tx->data == rt->data) {
+                t.wide[i] = k;
+                t.box[i] = 1;
+                t.info[i].flags |= kTexWide;
+            } else if (multiplies) {
+                // laid onto the ground: each tap averages the boost's texels, one render scale texel
+                t.wide[i] = k;
+                t.box[i] = boost / k;
+                t.info[i].flags |= kTexWide;
+            }
+        }
+    }
     bool smooth_[6] = {};  // the stage's texture is a replacement: sampled linear across all its levels (Sampler)
     // stages by source hash, programs by their stages' hashes
     std::unordered_map<uint64_t, Stage> stages_;
@@ -2212,6 +2379,126 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         Complete(GL_TEXTURE_2D, levels);
         return true;
     }
+    // level 0 of a lightmap to the worker, which prepares its field
+    void QueueLightmap(Lightmap& l, const TextureDesc& d, const FormatInfo& fi, const uint8_t* guest,
+                       const uint32_t* colors) {
+        auto job = std::make_shared<LightmapJob>();
+        job->host = fi.host;
+        job->w = d.width;
+        job->h = d.height;
+        // lightmap_size texels across at most: at 512, 128 four times its size, 256 twice, 512 smoothed at its own
+        const app::Settings& set = app::Get();
+        job->scale = std::max(set.lightmap_size / std::max(d.width, d.height), 1u);
+        job->along = float(set.lightmap_smoothing);
+        l.params = LightmapParams(set);
+        uint32_t pitch = 0;
+        DecodeLevel(d, 0, 0, guest, colors, job->px, pitch);
+        if (fi.host == Host::BGRA8) {
+            if (pitch != d.width * 4)
+                for (uint32_t y = 0; y < d.height && size_t(y + 1) * pitch <= job->px.size(); y++)
+                    std::memmove(&job->px[size_t(y) * d.width * 4], &job->px[size_t(y) * pitch], d.width * 4);
+            job->px.resize(size_t(d.width) * 4 * d.height);
+        }
+        l.job = job;
+        std::lock_guard<std::mutex> lock(lmw_.lock);
+        lmw_.queue.push_back(job);
+        if (!lmw_.thread.joinable())
+            lmw_.thread = std::thread([this] {
+                for (;;) {
+                    std::shared_ptr<LightmapJob> j;
+                    {
+                        std::unique_lock<std::mutex> lock(lmw_.lock);
+                        lmw_.wake.wait(lock, [&] { return lmw_.stop || !lmw_.queue.empty(); });
+                        if (lmw_.stop) return;
+                        j = std::move(lmw_.queue.front());
+                        lmw_.queue.pop_front();
+                    }
+                    // a texture whose bytes changed, or that went, before its turn holds the only other reference
+                    if (j.use_count() == 1) continue;
+                    if (j->host != Host::BGRA8) {
+                        std::vector<uint8_t> px;
+                        DecodeBlocks(j->host, j->px.data(), j->w, j->h, px);
+                        j->px.swap(px);
+                    }
+                    PrepareLightmap(j->px, j->w, j->h, j->along, j->field);
+                    j->px = {};
+                    j->done.store(true, std::memory_order_release);
+                }
+            });
+        lmw_.wake.notify_one();
+    }
+    // the worker's field as the larger picture, with its levels
+    bool SmoothLightmap(Lightmap& l) {
+        const LightmapJob& j = *l.job;
+        const LightmapField& f = j.field;
+        const uint32_t w = j.w, h = j.h, ow = w * j.scale, oh = h * j.scale;
+        const size_t floats = size_t(w) * h * 4;
+        if (f.img.size() < floats || f.tensor.size() < floats) return false;
+        Image img, ten, out;
+        img.w = ten.w = w;
+        img.h = ten.h = h;
+        gl::PixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (!ColorTexture(img, GL_RGBA32F, GL_RGBA, GL_FLOAT, f.img.data()) ||
+            !ColorTexture(ten, GL_RGBA32F, GL_RGBA, GL_FLOAT, f.tensor.data()))
+            return false;
+        uint32_t levels = 1;
+        while ((std::max(ow, oh) >> levels) > 0) levels++;
+        out.target = GL_TEXTURE_2D;
+        out.w = ow;
+        out.h = oh;
+        out.tex = Tex(NewTexture(GL_TEXTURE_2D));
+        for (uint32_t lv = 0; lv < levels; lv++)
+            gl::TexImage2D(GL_TEXTURE_2D, GLint(lv), GL_RGBA8, GLsizei(std::max(ow >> lv, 1u)),
+                           GLsizei(std::max(oh >> lv, 1u)), 0, GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
+        Complete(GL_TEXTURE_2D, levels);
+        const float p[8] = {float(w), float(h), float(j.scale), float(std::max(f.steps, 0)), f.along, f.step, 0, 0};
+        if (!FullScreenPass(kLightmapSmoothHlsl, "ps", out, ViewportOf(ow, oh), {img.view(), ten.view()}, p))
+            return false;
+        gl::ActiveTexture(kEditUnit);
+        gl::BindTexture(GL_TEXTURE_2D, out.tex.get());
+        gl::GenerateMipmap(GL_TEXTURE_2D);  // each level a box over the one above
+        l.image = std::move(out);
+        return true;
+    }
+    // a lightmap's smoothed copy once made, null while it is made or where the texture is none
+    Image* LightmapTexture(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
+                           const uint32_t* colors) {
+        constexpr uint32_t kMin = 16, kMax = 512;
+        const app::Settings& set = app::Get();
+        auto it = lightmaps_.find(key);
+        const bool eligible = set.smooth_lightmaps && !d.linear &&
+                              (fi.host == Host::BGRA8 || fi.host == Host::BC1 || fi.host == Host::BC2 ||
+                               fi.host == Host::BC3) &&
+                              std::min(d.width, d.height) >= kMin && std::max(d.width, d.height) <= kMax;
+        if (!eligible) {
+            if (it != lightmaps_.end()) lightmaps_.erase(it);
+            return nullptr;
+        }
+        Lightmap& l = it != lightmaps_.end() ? it->second : lightmaps_[key];
+        if (const uint32_t gen = LightLayersGeneration(); l.layers != gen) {
+            l.layers = gen;
+            l.layer = LightLayer(d.data);
+            if (!l.layer) l.lightmap = false;
+        }
+        if (!l.lightmap && l.layer && MultipliesStage(s, stage)) l.lightmap = true;
+        if (!l.lightmap) return nullptr;
+        if ((l.image.tex || l.job || l.failed) && l.params != LightmapParams(set)) {
+            l.image = Image{};
+            l.job.reset();
+            l.failed = false;
+        }
+        if (!l.image.tex && !l.job && !l.failed)
+            QueueLightmap(l, d, fi, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), colors);
+        if (l.job && l.job->done.load(std::memory_order_acquire)) {
+            // a failed one stays failed, so the texture isn't queued again until it changes
+            if (!SmoothLightmap(l)) l.failed = true;
+            l.job.reset();
+        }
+        if (!l.image.tex) return nullptr;
+        smooth_[stage] = true;
+        l.image.frame = frame_;
+        return &l.image;
+    }
     // a glyph atlas's picture from the player's font, null where the texture is none (or it can't be made)
     Image* FontTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, int stage, Image* own,
                        const uint32_t* colors) {
@@ -2239,11 +2526,11 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     // the picture drawn in place of the guest texture own (the title's, found by its key), once made: the title's until
     // then
     Image* ReplacedTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, const TexInfo& info, int stage,
-                           Image* own, const uint32_t* colors, uint64_t palette_hash) {
+                           Image* own, const uint32_t* colors, uint64_t palette_hash, const State& s) {
         if (!own || info.sign || fi.depth || d.cube || d.depth > 1) return own;
         auto it = replaced_.find(key);
         if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0))
-            return RedrawnOr(key, stage, d, fi, own, colors, palette_hash);
+            return RedrawnOr(key, stage, d, fi, own, colors, palette_hash, s);
         Replaced& r = it != replaced_.end() ? it->second : replaced_[key];
         if (const uint64_t tags = ReplacementTags(); !r.checked || r.tags != tags) {
             r.checked = true;
@@ -2257,17 +2544,17 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 if (MakeReplacement(r.image, *picture)) LOGI("textures: %08X drawn as its replacement, %ux%u", d.data, picture->w, picture->h);
                 else r.index = -1;  // the title's texture stays, until its bytes change
             }
-        if (!r.image.tex) return RedrawnOr(key, stage, d, fi, own, colors, palette_hash);
+        if (!r.image.tex) return RedrawnOr(key, stage, d, fi, own, colors, palette_hash, s);
         smooth_[stage] = true;
         r.image.frame = frame_;
         return &r.image;
     }
     // the texture's recoloured picture (Redrawn), once made; the last one made while a newer is, the title's until then
     Image* RedrawnOr(uint64_t key, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
-                     const uint32_t* colors, uint64_t palette_hash) {
+                     const uint32_t* colors, uint64_t palette_hash, const State& s) {
         auto it = redrawn_.find(key);
         if (!AnyRedraw() && (it == redrawn_.end() || !it->second.image.tex))
-            return PackedOr(key, stage, d, fi, own, colors);
+            return PackedOr(key, s, stage, d, fi, own, colors);
         Redrawn& r = it != redrawn_.end() ? it->second : redrawn_[key];
         const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         if (r.key_due && AnyRedraw()) {
@@ -2277,7 +2564,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         TrackRedraw(
             r.track, r.dynamic ? 0 : r.key, d, guest, colors, bool(r.image.tex), [&] { r.image = Image{}; },
             [&](const gpu::Replacement& picture) { return MakeReplacement(r.image, picture); });
-        if (!r.image.tex) return PackedOr(key, stage, d, fi, own, colors);
+        if (!r.image.tex) return PackedOr(key, s, stage, d, fi, own, colors);
         smooth_[stage] = true;
         r.image.frame = frame_;
         return &r.image;
@@ -2318,7 +2605,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     }
     // the texture pack's picture for the texture, once made; a glyph atlas's from the player's font next, the title's
     // texture until then
-    Image* PackedOr(uint64_t key, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
+    Image* PackedOr(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
                     const uint32_t* colors) {
         if (auto it = packed_.find(key); it != packed_.end()) {
             Packed& p = it->second;
@@ -2338,6 +2625,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             }
         }
         if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
+        if (Image* lm = LightmapTexture(key, s, stage, d, fi, colors)) return lm;
         return own;
     }
 
@@ -2397,7 +2685,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         key = Hash(&info.sign, sizeof(info.sign), key);
         auto& im = textures_[key];
         const uint64_t epoch = DirtyEpoch(d.data);
-        if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash) return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash);
+        if (im.tex && im.frame == frame_ && im.epoch == epoch && im.palette_hash == pal.hash) return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash, s);
         im.frame = frame_;
         auto check_start = PerfClock::now();
         const uint32_t texture_bytes = TotalSize(d);
@@ -2405,7 +2693,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         g_perf.sig += PerfMs(check_start);
         g_perf.sigs++;
         g_perf.sig_bytes += texture_bytes;
-        if (im.tex && im.signature == signature && im.epoch == epoch) return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash);
+        if (im.tex && im.signature == signature && im.epoch == epoch) return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash, s);
         PerfScope uploading{g_perf.texup};
         // new bytes: the replacement looked up again, the recoloured picture's key worked out again
         if (auto r = replaced_.find(key); r != replaced_.end()) r->second.checked = false;
@@ -2430,6 +2718,11 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 p.key = pack::Key(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), pal.hash);
                 p.wait = true;
             }
+        }
+        if (auto m = lightmaps_.find(key); m != lightmaps_.end()) {
+            m->second.image = Image{};
+            m->second.job.reset();
+            m->second.failed = false;
         }
         g_perf.texups++;
         g_perf.texup_bytes += texture_bytes;
@@ -2534,7 +2827,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
             unbind.on = false;
         }
-        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash);
+        return ReplacedTexture(key, d, fi, info, stage, &im, pal.va ? pal.colors : nullptr, pal.hash, s);
     }
     GLuint Sampler(const State& s, int stage, bool shadow, bool clamp = false, bool smooth = false,
                    uint32_t lod = 0) {
@@ -2758,6 +3051,14 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             auto it = targets_.find(shown_);
             if (it != targets_.end()) picture = &it->second;
         }
+        // the calibration's test pattern instead of the picture, through the same gamma and brightness settings
+        const uint32_t calib = g_calibrate.load(std::memory_order_relaxed);
+        if (calib) {
+            const float p[8] = {float(ww_), float(wh_), float(calib), float(app::Get().gamma) / 220.0f,
+                                float(app::Get().brightness) / 100.0f, 0.0f, 0.0f, 0.0f};
+            FullScreenPass(kCalibHlsl, "ps", screen_, ViewportOf(ww_, wh_), {}, p);
+            picture = nullptr;
+        }
         const auto vp = PictureViewport();
         if (picture && picture->tex && !picture->depth && picture->samples == 1) {
             if (!app::Get().fsr || !DrawFsr(*picture, screen_, vp)) {
@@ -2851,6 +3152,13 @@ public:
     }
     ~OpenGLBackend() override {
         StopWarmUp();
+        {
+            std::lock_guard<std::mutex> lock(lmw_.lock);
+            lmw_.stop = true;
+        }
+        lmw_.wake.notify_all();
+        if (lmw_.thread.joinable()) lmw_.thread.join();
+        g_lightmap_smoothing = false;
         if (pairs_file_) std::fclose(pairs_file_);
         for (SDL_GLContext c : warm_contexts_) SDL_GL_DestroyContext(c);
         for (SDL_Window* w : warm_windows_) SDL_DestroyWindow(w);
@@ -2867,6 +3175,7 @@ public:
             redrawn_.clear();
             fonts_.clear();
             packed_.clear();
+            lightmaps_.clear();
             feedback_.clear();
             depth_bytes_.clear();
             fields_.clear();
@@ -2886,6 +3195,7 @@ public:
         g_opengl = true;
         pack::Start();
         g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
+        g_lightmap_smoothing = true;
         if (!width || !height) return false;
         guest_frame_ = {width, height};
         window_ = static_cast<SDL_Window*>(app::Window());
@@ -3471,6 +3781,7 @@ public:
                     redrawn_.erase(it->first);
                     fonts_.erase(it->first);
                     packed_.erase(it->first);
+                    lightmaps_.erase(it->first);
                     it = textures_.erase(it);
                 } else {
                     ++it;

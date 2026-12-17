@@ -2892,8 +2892,8 @@ void Draw(double fps) {
                     SettingSlider("brightness", &s.brightness);
                     Hint("hint_raises_or_lowers_the_black", true);
                     Beside("display_calibration");
-                    // the test patterns are Vulkan's and Metal's
-                    const bool no_patterns = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    // the test patterns are Vulkan's, OpenGL's and Metal's
+                    const bool no_patterns = gpu::g_d3d11.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(no_patterns);
                     if (ImGui::Button(T("calibrate_display"))) g_calib_step.store(0);
                     ImGui::EndDisabled();
@@ -3322,8 +3322,8 @@ void Draw(double fps) {
                             s.lightmap_size = kSizes[size];
                         Hint("hint_the_largest_a_smoothed_shadow", true);
                     }
-                    // silhouettes made larger: Vulkan's and Metal's
-                    const bool no_silhouettes = D3d11() && !gpu::g_metal.load(std::memory_order_relaxed);
+                    // silhouettes made larger: Vulkan's, OpenGL's and Metal's
+                    const bool no_silhouettes = gpu::g_d3d11.load(std::memory_order_relaxed);
                     ImGui::BeginDisabled(no_silhouettes);
                     Check("smooth_character_shadows", &s.smooth_character_shadows);
                     ImGui::EndDisabled();
