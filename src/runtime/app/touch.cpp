@@ -86,6 +86,13 @@ struct Finger {
     bool fire = false;       // an aim thumb that landed on the heels of a tap: it holds RT too
     float lx = 0, ly = 0;    // the camera thumb: where it was at its last step
     bool strafe = false;     // the left thumb began on the strafe wedge: a match's strafe mode, until it lifts
+    // the camera thumb's fling-and-hold (SpinTrack): a wide, fast sideways stroke that stops with the finger still down turns the
+    // camera on its own that way until the finger lifts
+    float vx = 0, run = 0;         // sideways speed (units a second, smoothed) and the stroke's travel (units, signed)
+    int arm = 0;                   // the way a fling went (-1 left, 1 right), 0 none
+    bool spin = false;             // turning on its own
+    uint64_t last_ms = 0, spin_ms = 0;
+    float rest_x = 0, spin0 = 0;   // the spin's furthest point of the finger, and the rate it began at
     bool latched = false;    // the left thumb began on the crouch corner: it ducks until it lifts; a camera thumb began on the Fire wedge
 };
 
@@ -479,8 +486,50 @@ Finger* Find(SDL_FingerID id) {
 
 // how far the left thumb goes from where it landed for the full throw
 float Range(float u) { return u * 1.33f; }
-// the camera stick's: a shorter throw, as a look wants little finger movement
-float LookRange(float u) { return u * 0.5f; }
+// how many points a millimetre of the glass is, from the device's own dots per inch (the display metrics' xdpi and ydpi), asked
+// once; 0 where it is not known
+float PointsPerMm() {
+    static float k = [] {
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+        float dpi = 0;
+        if (env && activity) {
+            auto clear = [&] { if (env->ExceptionCheck()) env->ExceptionClear(); };
+            jclass ac = env->GetObjectClass(activity);
+            jmethodID res = env->GetMethodID(ac, "getResources", "()Landroid/content/res/Resources;");
+            jobject r = res ? env->CallObjectMethod(activity, res) : nullptr;
+            clear();
+            jclass rc = r ? env->GetObjectClass(r) : nullptr;
+            jmethodID dm = rc ? env->GetMethodID(rc, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;") : nullptr;
+            jobject m = dm ? env->CallObjectMethod(r, dm) : nullptr;
+            clear();
+            if (m) {
+                jclass mc = env->GetObjectClass(m);
+                jfieldID fx = env->GetFieldID(mc, "xdpi", "F"), fy = env->GetFieldID(mc, "ydpi", "F");
+                clear();
+                if (fx && fy) dpi = 0.5f * (env->GetFloatField(m, fx) + env->GetFloatField(m, fy));
+                env->DeleteLocalRef(mc);
+            }
+            if (m) env->DeleteLocalRef(m);
+            if (rc) env->DeleteLocalRef(rc);
+            if (r) env->DeleteLocalRef(r);
+            env->DeleteLocalRef(ac);
+        }
+        if (activity && env) env->DeleteLocalRef(activity);
+        return dpi >= 100 && dpi <= 1000 ? dpi / 25.4f : 0.0f;  // pixels in a mm
+    }();
+    // the window's points are pixels over the density
+    const float density = SDL_GetWindowPixelDensity(static_cast<SDL_Window*>(app::Window()));
+    return k > 0 && density > 0 ? k / density : 0.0f;
+}
+
+// the camera stick's throw: what a console stick's cap travels to its gate, in the glass's own millimetres, so a thumb's
+// effort is the same on any phone (the screen's fraction where the dpi is not known)
+constexpr float kLookThrowMm = 6.0f;
+float LookRange(float u) {
+    const float pmm = PointsPerMm();
+    return pmm > 0 ? kLookThrowMm * pmm : u * 0.5f;
+}
 
 // the device's vibrator: a one-shot of ms at amplitude 1..255 (-1 the default strength), or cancel when ms is 0.
 // Any thread (SDL attaches it to the VM)
@@ -657,6 +706,38 @@ bool BackPressed() {
     return true;
 }
 
+// a fling: a stroke that keeps above kStrokeSpeed for kFlingRun units (nearly half the short side: more than an aim ever goes) and
+// is above kFlingSpeed as it gets there (all units a second) starts the camera turning on its own, from the finger's own speed,
+// so the turn carries on as the finger slows; the rate climbs from there to kSpinTop over kSpinRamp seconds (units of finger
+// travel a second, as a drag would turn). It goes on until the finger lifts or comes back
+constexpr float kFlingSpeed = 6.0f, kStrokeSpeed = 3.0f, kFlingRun = 4.0f, kSpinRate = 12.0f, kSpinTop = 40.0f, kSpinRamp = 0.8f;
+constexpr float kSpinBreak = 0.3f;  // units: the way back from its furthest point that ends a spin
+
+// a camera finger moved to (x, y): its sideways speed and stroke, the fling that starts a spin, the way back that ends one
+void SpinTrack(Finger& f, float x, float y) {
+    const float u = Unit(g_w, g_h);
+    const uint64_t now = SDL_GetTicks(), since = std::max(f.last_ms, f.down_ms);
+    const float dt = std::clamp(float(now - since) * 1e-3f, 0.004f, 0.1f), dx = (x - f.lx) / u;
+    f.last_ms = now;
+    f.vx += 0.5f * (dx / dt - f.vx);
+    if (f.spin) {
+        // the finger's furthest point the spin's way, and a way back from it is a new drag, not the spin's finger
+        if (float(f.arm) * (x - f.rest_x) > 0) f.rest_x = x;
+        else if (float(f.arm) * (x - f.rest_x) < -kSpinBreak * u) f.spin = false, f.arm = 0, f.run = 0;
+        return;
+    }
+    if (std::fabs(f.vx) >= kStrokeSpeed && (f.run == 0 || f.run * f.vx > 0)) {
+        // a stroke that dips in speed is still the stroke; a stall or a turn back is the end of it
+        f.run += dx;
+        if (std::fabs(f.run) >= kFlingRun && std::fabs(f.vx) >= kFlingSpeed) {
+            f.arm = f.run < 0 ? -1 : 1, f.spin = true, f.spin_ms = now, f.rest_x = x;
+            f.spin0 = std::max(std::fabs(f.vx), kSpinRate);
+        }
+    } else {
+        f.run = 0;
+    }
+}
+
 bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     wheel = 0;
     horizontal = false;
@@ -773,10 +854,15 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         }
     }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
-    if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
-        if (!AnalogLook()) {
+    // (the Fire wedge's finger is a camera thumb too: it holds RT and drags the view)
+    if ((f->control == kRightStick || f->control == kTrigger) && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
+        if (!AnalogLook() || f->control == kTrigger) {
+            SpinTrack(*f, x, y);
             const float k = kCountsPerUnit / Unit(g_w, g_h);
-            g_pool_x += (x - f->lx) * k, g_pool_y += (y - f->ly) * k;
+            // a spinning finger's own sideways drag the spin's way is not added: the spin's rate began at its speed
+            float mx = x - f->lx;
+            if (f->spin && float(f->arm) * mx > 0) mx = 0;
+            g_pool_x += mx * k, g_pool_y += (y - f->ly) * k;
         }
         f->lx = x, f->ly = y;
     }
@@ -862,7 +948,20 @@ void Merge(int port, input::Pad& pad) {
         g_pool_us = now;
         if (!Shown() || Cutscene() || !g_look_sink) {
             g_pool_x = g_pool_y = g_rest_x = g_rest_y = 0;
-        } else if (g_pool_x != 0 || g_pool_y != 0) {
+        } else {
+            // a fling turns the camera on its own: the rate ramps up from where the spin began
+            const uint64_t ms = SDL_GetTicks();
+            for (Finger& f : g_fingers) {
+                if ((f.control != kRightStick || AnalogLook()) && f.control != kTrigger) {
+                    f.spin = false;
+                    continue;
+                }
+                if (!f.spin) continue;
+                const float t = std::min(float(ms - f.spin_ms) * 1e-3f / kSpinRamp, 1.0f);
+                g_pool_x += float(f.arm) * (f.spin0 + (kSpinTop - f.spin0) * t) * dt * kCountsPerUnit;
+            }
+        }
+        if (g_pool_x != 0 || g_pool_y != 0) {
             const float share = 1.0f - std::exp(-dt / kLookEase);
             float ox = g_pool_x * share, oy = g_pool_y * share;
             g_pool_x -= ox, g_pool_y -= oy;
