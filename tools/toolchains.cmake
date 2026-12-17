@@ -11,15 +11,15 @@
 # package.cmake. To update it: change the version and both SHA-256s (ziglang.org's download index lists them), then
 # delete the build folders that use it.
 
-set(ZIG_VERSION 0.16.0)
+set(ZIG_VERSION 0.17.0)
 set(ZIG_URL https://ziglang.org/download/${ZIG_VERSION})
 set(ZIG_linux_ARCHIVE zig-x86_64-linux-${ZIG_VERSION}.tar.xz)
-set(ZIG_linux_SHA256 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00)
+set(ZIG_linux_SHA256 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026)
 set(ZIG_windows_ARCHIVE zig-x86_64-windows-${ZIG_VERSION}.zip)
-set(ZIG_windows_SHA256 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e)
+set(ZIG_windows_SHA256 b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428)
 # the compiler Setup on macOS (Apple Silicon) carries; nothing here runs it, a macOS Setup unpacks it on the player's Mac
 set(ZIG_macos_ARCHIVE zig-aarch64-macos-${ZIG_VERSION}.tar.xz)
-set(ZIG_macos_SHA256 b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489)
+set(ZIG_macos_SHA256 b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a)
 
 # this host, and where the toolchain goes: $XBE_TOOLCHAIN_ROOT, default toolchain/ at the repository root
 if(CMAKE_HOST_WIN32)

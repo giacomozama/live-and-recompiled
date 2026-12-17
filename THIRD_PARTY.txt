@@ -1840,7 +1840,7 @@ necessary.  Here is a sample; alter the names:
 That's all there is to it!
 
 
-libc++, libc++abi and libunwind from the LLVM Project (https://libcxx.llvm.org), bundled with Zig 0.16.0, in the games and Setup
+libc++, libc++abi and libunwind from the LLVM Project (https://libcxx.llvm.org), bundled with Zig 0.17.0, in the games and Setup
 
 ==============================================================================
 The LLVM Project is under the Apache License v2.0 with LLVM Exceptions:
@@ -2183,7 +2183,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-mingw-w64 (https://www.mingw-w64.org), bundled with Zig 0.16.0, in the Windows game and Setup
+mingw-w64 (https://www.mingw-w64.org), bundled with Zig 0.17.0, in the Windows game and Setup
 
 With exception of certain parts that are prominently marked as being
 in the Public Domain, BSD, or LGPL this Software is provided under the
