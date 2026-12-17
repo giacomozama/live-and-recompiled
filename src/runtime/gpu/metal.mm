@@ -1039,6 +1039,17 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         Image image;
     };
     std::unordered_map<uint64_t, FontPicture> fonts_;
+    // a texture pack's picture (gpu::pack), found by the texels' key at each upload, kept with the texture's entry in
+    // textures_ (its key)
+    struct Packed {
+        uint64_t key = 0, last_upload = 0;
+        uint32_t uploads = 0, shift = 0;  // shift: levels the picture has above the title's level 0
+        bool wait = false;                // the pack is making it: asked again at each bind
+        bool dynamic = false;             // written again within seconds (a movie, a scrolling sign): never keyed
+        Image image;
+    };
+    std::unordered_map<uint64_t, Packed> packed_;
+    uint32_t lod_[6] = {};  // the stage's texture is a pack's picture: levels it has above the title's level 0 (Sampler)
     // a level's baked lightmap made larger with its edges smoothed (app::Settings::smooth_lightmaps, lightmap.cpp): the
     // field made on a worker, the picture by a pass here once it is ready
     struct LightmapJob {
@@ -2767,7 +2778,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     }
 
     // a shadow or colour texture's sampler
-    id<MTLSamplerState> Sampler(const State& s, int stage, bool shadow, bool clamp = false, bool smooth = false) {
+    id<MTLSamplerState> Sampler(const State& s, int stage, bool shadow, bool clamp = false, bool smooth = false,
+                                  uint32_t lod = 0) {
         const auto& t = s.tss[stage];
         struct Desc {
             uint32_t min, mag, mip, wrap_s, wrap_t, wrap_r, aniso, compare;
@@ -2794,7 +2806,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         d.wrap_s = address(unit(t[kTssAddressU]));
         d.wrap_t = address(unit(t[kTssAddressV]));
         d.wrap_r = address(t[kTssAddressW]);
-        d.min_lod = float(t[kTssMaxMipLevel]);
+        d.min_lod = float(t[kTssMaxMipLevel] ? t[kTssMaxMipLevel] + lod : 0);
         d.max_lod = mips ? 1000.0f : 0.0f;
         d.max_lod = std::max(d.max_lod, d.min_lod);
         // the console tests texel OP r, Metal (as Vulkan) tests r OP texel
@@ -3093,7 +3105,6 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     Image* ReplacedTexture(uint64_t key, const TextureDesc& d, const FormatInfo& fi, const TexInfo& info, int stage,
                            Image* own, const uint32_t* colors, uint64_t palette_hash, const State& s) {
         if (!own || info.sign || fi.depth || d.cube || d.depth > 1) return own;
-        if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
         auto it = replaced_.find(key);
         if (!AnyReplacement() && (it == replaced_.end() || it->second.index < 0))
             return RedrawnOr(key, s, stage, d, fi, own, colors, palette_hash);
@@ -3120,7 +3131,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                      const uint32_t* colors, uint64_t palette_hash) {
         auto it = redrawn_.find(key);
         if (!AnyRedraw() && (it == redrawn_.end() || !it->second.image.tex))
-            return LightmapOr(key, s, stage, d, fi, own, colors);
+            return PackedOr(key, s, stage, d, fi, own, colors);
         Redrawn& r = it != redrawn_.end() ? it->second : redrawn_[key];
         const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         if (r.key_due && AnyRedraw()) {
@@ -3130,10 +3141,67 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         TrackRedraw(
             r.track, r.dynamic ? 0 : r.key, d, guest, colors, r.image.tex != nil, [&] { r.image = Image{}; },
             [&](const gpu::Replacement& picture) { return MakeReplacement(r.image, picture); });
-        if (!r.image.tex) return LightmapOr(key, s, stage, d, fi, own, colors);
+        if (!r.image.tex) return PackedOr(key, s, stage, d, fi, own, colors);
         smooth_[stage] = true;
         r.image.frame = frame_;
         return &r.image;
+    }
+    // a texture pack's picture as a texture: BC1 or BC3 as the pack made them, or decoded where the GPU has none
+    bool MakePackImage(Image& im, const pack::Picture& r) {
+        if (!r.width || !r.height || !r.levels || r.mips.size() < r.levels) return false;
+        const uint32_t block = r.alpha ? 16 : 8;
+        const Host host = r.alpha ? Host::BC3 : Host::BC1;
+        const bool compressed = bc_ && !cap_;
+        for (uint32_t l = 0; l < r.levels; l++) {
+            const uint32_t w = std::max(r.width >> l, 1u), h = std::max(r.height >> l, 1u);
+            if (r.mips[l].size() < size_t((w + 3) / 4) * ((h + 3) / 4) * block) return false;
+        }
+        id<MTLTexture> tex = NewTexture(MTLTextureType2D, MetalFormat(compressed ? host : Host::BGRA8), r.width, r.height,
+                                        1, r.levels, MTLTextureUsageShaderRead, MTLStorageModeShared);
+        if (!tex) return false;
+        std::vector<uint8_t> px;
+        for (uint32_t l = 0; l < r.levels; l++) {
+            const uint32_t w = std::max(r.width >> l, 1u), h = std::max(r.height >> l, 1u);
+            const void* bytes = r.mips[l].data();
+            size_t row = size_t((w + 3) / 4) * block;
+            if (!compressed) {
+                DecodeBlocks(host, r.mips[l].data(), w, h, px);
+                if (px.size() < size_t(w) * h * 4) return false;
+                bytes = px.data();
+                row = size_t(w) * 4;
+            }
+            [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:0];
+        }
+        im = Image{};
+        im.tex = tex;
+        im.kind = kView2D;
+        im.w = r.width;
+        im.h = r.height;
+        return true;
+    }
+    // the texture pack's picture for the texture, once made; a glyph atlas's from the player's font next, the title's
+    // texture until then
+    Image* PackedOr(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
+                    const uint32_t* colors) {
+        if (auto it = packed_.find(key); it != packed_.end()) {
+            Packed& p = it->second;
+            if (p.wait) {
+                pack::PictureRef r;
+                const pack::State st = pack::Find(p.key, d, r);
+                if (st != pack::State::Pending) p.wait = false;
+                if (st == pack::State::Ready && r) {
+                    if (MakePackImage(p.image, *r)) p.shift = r->shift;
+                    else p.image = Image{};  // the title's texture stays, until its bytes change
+                }
+            }
+            if (p.image.tex && app::Get().texture_pack) {
+                lod_[stage] = p.shift;
+                p.image.frame = frame_;
+                return &p.image;
+            }
+        }
+        if (Image* font = FontTexture(key, d, fi, stage, own, colors)) return font;
+        return LightmapOr(key, s, stage, d, fi, own, colors);
     }
     Image* LightmapOr(uint64_t key, const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, Image* own,
                       const uint32_t* colors) {
@@ -3147,6 +3215,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         info = {};
         target = false;
         smooth_[stage] = false;
+        lod_[stage] = 0;
         if (!s.textures[stage] || !Describe(s.textures[stage], d)) return nullptr;
         const auto& fi = Format(d.format);
         info.kind = TextureKind(d);
@@ -3215,6 +3284,22 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             if (r->second.uploads++ && frame_ - r->second.last_upload < kRewriteFrames) r->second.dynamic = true;
             r->second.last_upload = frame_;
             r->second.key_due = true;
+        }
+        // the pack's picture for them looked up again
+        if (auto r = packed_.find(key); r != packed_.end()) {
+            r->second.image = Image{};
+            r->second.wait = false;
+            r->second.key = 0;
+        }
+        if (!info.sign && !fi.depth && pack::Keyable(d) && (pack::Active() || packed_.count(key))) {
+            constexpr uint64_t kRewriteFrames = 180;
+            Packed& p = packed_[key];
+            if (p.uploads++ && frame_ - p.last_upload < kRewriteFrames) p.dynamic = true;
+            p.last_upload = frame_;
+            if (!p.dynamic && pack::Active()) {
+                p.key = pack::Key(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), pal.hash);
+                p.wait = true;
+            }
         }
         if (auto m = lightmaps_.find(key); m != lightmaps_.end()) {
             m->second.image = Image{};
@@ -3872,7 +3957,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         const bool clamp = UnitTexcoords(s, a);
         if (!plain)
             for (int i = 0; i < 4; i++)
-                if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, t.info[i].shadow != 0, clamp, smooth_[i]);
+                if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, t.info[i].shadow != 0, clamp, smooth_[i], lod_[i]);
         if (shading) {
             views[4] = GetField(shading->field);
             samplers[4] = samplers[5] = blit_sampler_;
@@ -4918,6 +5003,7 @@ public:
             replaced_.clear();
             redrawn_.clear();
             fonts_.clear();
+            packed_.clear();
             lightmaps_.clear();
             feedback_.clear();
             depth_bytes_.clear();
@@ -4993,6 +5079,7 @@ public:
         SetHdrAvailable(hdr_ok_);
         lm_ready_ = true;
         g_lightmap_smoothing = true;
+        pack::Start();
         g_font_atlases = true;  // the game patches its fonts only where a renderer draws their atlases
         MslInit();
         if (@available(macOS 14.0, *))
@@ -5271,7 +5358,7 @@ public:
         ReadStageTextures(s, rt, ds, target, t, views);
         const uint32_t sampled = SampledStages(s);
         for (int i = 0; i < 4; i++)
-            if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp, smooth_[i]);
+            if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp, smooth_[i], lod_[i]);
         step(3);
         if (shading) {
             views[4] = GetField(shading->field);
@@ -5709,6 +5796,7 @@ public:
                     replaced_.erase(it->first);
                     redrawn_.erase(it->first);
                     fonts_.erase(it->first);
+                    packed_.erase(it->first);
                     lightmaps_.erase(it->first);
                     it = textures_.erase(it);
                 } else {
