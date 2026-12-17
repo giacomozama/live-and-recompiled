@@ -403,7 +403,9 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     bool persistent_ = false;  // the rings persistently mapped (Ring::mapped)
     Ring vertices_{GL_ARRAY_BUFFER, 0, 0, 0, 8u << 20}, indices_{GL_ELEMENT_ARRAY_BUFFER, 0, 0, 0, 2u << 20},
         uniforms_{GL_UNIFORM_BUFFER, 0, 0, 0, 4u << 20};
-    double driver_timing_[11]{};  // 9: FillDrawConstants alone, 10: the blocks' compare and upload (both inside 6)
+    double driver_timing_[9]{};
+    double replay_timing_[9]{};  // the same steps for the draws of a frame drawn again
+    uint64_t replay_draws_ = 0;  // 9: FillDrawConstants alone, 10: the blocks' compare and upload (both inside 6)
     uint64_t vsc_puts_ = 0, dc_puts_ = 0, vsc_skips_ = 0;  // XBE_PERF: blocks written, fixed-function draws that kept the last one
     uint32_t last_vsc_span_ = 0;  // registers of last_vsc_ the bound block holds (a program's draw writes the ones it reads)
     bool last_dc_whole_ = true;  // the bound draw block holds xc and xs too
@@ -768,18 +770,50 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         std::fwrite(pair, sizeof(pair), 1, pairs_file_);
         std::fflush(pairs_file_);
     }
-    void StartWarmUp() {
+    // the warm-up on its thread: the first from the records the last run left, a later one (the settings changed) from
+    // the file as this run has it
+    void StartWarmUp(bool again = false) {
         if (warm_contexts_.empty()) return;
-        warm_.thread = std::thread([this] {
+        warm_stamp_ = shader_gen::Stamp(shader_gen::Context{});
+        warm_.stop = false;
+        warm_running_ = true;
+        warm_.thread = std::thread([this, again] {
             if (!SDL_GL_MakeCurrent(warm_windows_[0], warm_contexts_[0])) {
                 LOGR("opengl: the warm-up's context is not current: %s", SDL_GetError());
+                warm_running_ = false;
                 return;
             }
-            WarmUp();
+            WarmUp(again);
             gl::Finish();
             SDL_GL_MakeCurrent(warm_windows_[0], nullptr);
+            warm_running_ = false;
         });
     }
+    // the warm-up again once the settings menu has shut on settings that draw with other shaders (fog, a shading on or
+    // off), so they are made now and not as first drawn. A few frames after, for the settings to have settled; one
+    // still running for the old settings is stopped, and waited for over further frames
+    void CheckWarmUp() {
+        if (warm_contexts_.empty()) return;
+        if (shader_record::g_settings_closed.exchange(false)) warm_check_ = 3;
+        if (!warm_check_ || (warm_check_ > 1 && --warm_check_)) return;
+        const uint64_t stamp = shader_gen::Stamp(shader_gen::Context{});
+        if (!app::Get().shader_warmup || stamp == warm_stamp_) {
+            warm_check_ = 0;
+            return;
+        }
+        if (warm_running_) {
+            warm_.stop = true;
+            warm_stamp_ = 0;
+            return;
+        }
+        if (warm_.thread.joinable()) warm_.thread.join();
+        warm_check_ = 0;
+        LOGR("shaders: the settings changed, warming up again");
+        StartWarmUp(true);
+    }
+    uint64_t warm_stamp_ = 0;
+    int warm_check_ = 0;
+    std::atomic<bool> warm_running_{false};
     void StopWarmUp() {
         warm_.stop = true;
         if (warm_.thread.joinable()) warm_.thread.join();
@@ -829,13 +863,14 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         std::unordered_map<uint64_t, Stage> stages;  // by record id
         std::unordered_set<uint64_t> pairs;          // the programs' keys
     };
-    void WarmUp() {
+    void WarmUp(bool again) {
         struct Done {
             ~Done() { shader_record::SetWork(shader_record::Work::None); }
         } done;
         // what runs before recorded, by this renderer or another on this PC
         std::vector<shader_record::Entry> entries = std::move(warm_entries_);
-        shader_record::Programs programs = std::move(warm_programs_);
+        if (again) shader_record::ReadRecords(app::CacheDir() / "shaders.rec", RecordLayout(), entries);
+        shader_record::Programs programs = warm_programs_;
         shader_record::AddDiscPrograms(programs);  // the recorded vertex programs this machine hasn't run yet
         std::unordered_set<uint64_t> ids;
         for (const auto& e : entries) ids.insert(e.id);
@@ -2287,9 +2322,10 @@ public:
         hud_.Reset();
         auto step_start = PerfClock::now();
         auto step = [&](unsigned part) {
-            driver_timing_[part] += PerfMs(step_start);
+            (replaying_ ? replay_timing_ : driver_timing_)[part] += PerfMs(step_start);
             step_start = PerfClock::now();
         };
+        if (replaying_) replay_draws_++;
         const State& s = SpriteState(original, prim);
         const bool uncounted = std::exchange(uncounted_, false);
         if (!uncounted) serial_++;
@@ -2474,9 +2510,7 @@ public:
         step(5);
         DrawConstants c{};
         const GuestExtent extent = target.guest;
-        auto fill_start = PerfClock::now();
         FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
-        driver_timing_[9] += PerfMs(fill_start);
         auto constants_start = PerfClock::now();
         const uint64_t store = uniforms_.generation;
         Reserve(uniforms_, 2 * uint32_t(sizeof(s.vsc.v) + sizeof(c) + ubo_align_));
@@ -2503,7 +2537,6 @@ public:
             last_dc_valid_ = true;
             dc_puts_++;
         }
-        driver_timing_[10] += PerfMs(constants_start);
         g_perf.d_consts += PerfMs(constants_start);
         step(6);
         SetDrawFbo(Framebuffer(color_target ? color_target->tex.get() : 0,
@@ -2595,6 +2628,7 @@ public:
             EndShadingFrame();
             PollReports();
             ApplyRenderScale();
+            CheckWarmUp();
         }
         if (diag::Perf()) {
             LogPerf();
@@ -2602,12 +2636,19 @@ public:
             if (PerfMs(driver_start_) >= 1000) {
                 const double n = driver_frames_;
                 LOGR("opengl timing ms/frame: prepare %.2f targets %.2f vs %.2f textures/samplers %.2f ps/program %.2f "
-                     "stream %.2f constants %.2f (fill %.2f, compare/upload %.2f) bind %.2f submit/queries %.2f | per frame "
+                     "stream %.2f constants %.2f bind %.2f submit/queries %.2f | per frame "
                      "vertex blocks %.0f (%.0f fixed-function draws kept the last) draw blocks %.0f",
                      driver_timing_[0] / n, driver_timing_[1] / n, driver_timing_[2] / n, driver_timing_[3] / n,
-                     driver_timing_[4] / n, driver_timing_[5] / n, driver_timing_[6] / n, driver_timing_[9] / n,
-                     driver_timing_[10] / n, driver_timing_[7] / n, driver_timing_[8] / n, vsc_puts_ / n,
+                     driver_timing_[4] / n, driver_timing_[5] / n, driver_timing_[6] / n, driver_timing_[7] / n, driver_timing_[8] / n, vsc_puts_ / n,
                      vsc_skips_ / n, dc_puts_ / n);
+                LOGR("opengl timing: drawn again (%.0f draws a frame): prepare %.2f targets "
+                     "%.2f vs %.2f textures/samplers %.2f ps/program %.2f stream %.2f constants %.2f bind %.2f "
+                     "submit/queries %.2f",
+                     replay_draws_ / n, replay_timing_[0] / n,
+                     replay_timing_[1] / n, replay_timing_[2] / n, replay_timing_[3] / n, replay_timing_[4] / n,
+                     replay_timing_[5] / n, replay_timing_[6] / n, replay_timing_[7] / n, replay_timing_[8] / n);
+                std::fill(std::begin(replay_timing_), std::end(replay_timing_), 0.0);
+                replay_draws_ = 0;
                 vsc_puts_ = dc_puts_ = vsc_skips_ = 0;
                 std::fill(std::begin(driver_timing_), std::end(driver_timing_), 0.0);
                 driver_frames_ = 0;
