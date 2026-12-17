@@ -31,6 +31,8 @@
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
 
+#include "common/eject.h"
+#include "common/parachute.h"
 #include "common/touch_wheel.h"
 #include "common/bat_combo.h"
 #include "common/display.h"
@@ -1783,6 +1785,7 @@ bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
 [[maybe_unused]] const bool g_touch_wheel_query = (touch::SetWheelQuery(touch_wheel::Count), touch::SetWheelSelect(touch_wheel::Select), true);
 // in a vehicle the three buttons under the wheels give way: the steed keeps its weapon mode, the others lose all
 [[maybe_unused]] const bool g_touch_vehicle_query = (touch::SetVehicleQuery(touch_wheel::Vehicle), true);
+[[maybe_unused]] const bool g_touch_chute_query = (touch::SetChuteQuery(parachute::Touch), touch::SetEjectQuery(eject::Ready), true);
 [[maybe_unused]] const bool g_touch_posture_query = (touch::SetPostureQuery(touch_wheel::CanPosture), touch::SetZoomQuery(touch_wheel::CanZoom), true);
 // off the ground: 0x2D5340 takes the character as standing on it when the height above it, [player+0xDC] (0x2ED170 writes it
 // each tick: the height less the ground under, and zero once within 0.1 of it), is at most the float at 0x648CE4 (10.0)

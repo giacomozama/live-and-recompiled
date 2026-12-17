@@ -111,6 +111,8 @@ int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (
 bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
 bool (*g_zoom_query)() = nullptr;         // a match: the class has Zoom
+int (*g_chute_query)() = nullptr;         // a match: 1 a press of Jump would open the parachute, 2 it is out
+bool (*g_eject_query)() = nullptr;        // a match: the vehicle is left by the ejection (B held)
 bool (*g_posture_query)() = nullptr;      // a match: the class can change posture
 int (*g_vehicle_query)() = nullptr;        // a match: 0 on foot, 1 in the steed (the Thopter), 2 in another vehicle, 3 in the dropship (the Mule 52)
 int (*g_wheel_count)(int, int&) = nullptr;     // a match's wheel: its items and the chosen one
@@ -328,14 +330,20 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         // in the dropship Jump is a crosshair for LT, the weapon mode (the keyboard's Z)
         if (vehicle == 3) buttons.push_back({kLt, "Weapon", jx, jy, 0.95f * u});
         // in a tank, jeep, quadbike or turret there is nothing to jump: the button stays, bare and inert
-        else buttons.push_back({vehicle == 2 || vehicle == 4 ? int(kInert) : mc.jump, "Jump", jx, jy, 0.95f * u});
+        else buttons.push_back({vehicle == 2 || vehicle == 4 || (g_chute_query && g_chute_query() == 2) ? int(kInert) : mc.jump, "Jump", jx, jy, 0.95f * u});
         if (vehicle != 4) buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));  // the quadbike has no gun
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
         // (no zoom in the tank, jeeps, quadbike and turrets; the steed and the dropship keep it)
         if (vehicle != 2 && vehicle != 4 && (!g_zoom_query || g_zoom_query())) buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
         // the interact action (open a panel or board, leave a vehicle) is A on the pad in every scheme; where A is not Jump it
         // gets a small circle of its own, below Reload's segment (Reload may be gone, and it is A in some schemes only)
-        if (mc.jump != kA || vehicle >= 2) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
+        // (an aircraft can be ejected from at any time, B held: Eject sits beside Use, which lands or leaves it, and Use is drawn then in every scheme)
+        const bool eject = g_eject_query && g_eject_query();
+        if (eject || mc.jump != kA || vehicle >= 2) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
+        // (Eject is above Use, on the same ring about Jump, with the same gap between its edge and Use's as between Use's and Jump's:
+        // Use's centre is 1.514 from Jump's, a gap of 0.164 between the edges, so Eject's centre is 1.514 from Jump's and 0.964 from
+        // Use's, which is 2 asin(0.482 / 1.514) = 37.1 degrees further round, 157.1 from Jump's right)
+        if (eject) buttons.push_back({kB, "Eject", jx - 1.395f * u, jy + 0.588f * u, 0.4f * u});
         // (posture means nothing in a vehicle, nor for the classes that cannot change it: only the grunt, demolisher and long ranger can)
         if (!vehicle && (!g_posture_query || g_posture_query())) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
@@ -553,6 +561,8 @@ void SetScopeQuery(bool (*query)()) { g_scope_query = query; }
 void SetVehicleQuery(int (*query)()) { g_vehicle_query = query; }
 void SetPostureQuery(bool (*query)()) { g_posture_query = query; }
 void SetZoomQuery(bool (*query)()) { g_zoom_query = query; }
+void SetChuteQuery(int (*query)()) { g_chute_query = query; }
+void SetEjectQuery(bool (*query)()) { g_eject_query = query; }
 void SetWheelQuery(int (*count)(int, int&)) { g_wheel_count = count; }
 void SetWheelSelect(void (*select)(int, int)) { g_wheel_select = select; }
 void SetMatchControlsQuery(void (*query)(MatchControls&)) { g_controls_query = query; }
@@ -885,8 +895,8 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconThrust, kIconCount };
-constexpr int kAtlasCols = 4, kAtlasRows = 5;
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconThrust, kIconParachute, kIconEject, kIconCount };
+constexpr int kAtlasCols = 4, kAtlasRows = 6;
 ImTextureData* g_atlas = nullptr;
 
 bool AtlasReady() {
@@ -921,8 +931,10 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     const float side = b.r * 1.15f;
     int icon;
     if (b.control == kInert) return true;  // nothing to show
-    if (name == "Jump") icon = InMatch() && g_vehicle_query && g_vehicle_query() == 1 ? kIconThrust : kIconJump;  // the steed's Jump is its thrust
+    // the steed's Jump is its thrust; the sky jockey's, where a press opens the parachute, is a parachute
+    if (name == "Jump") icon = InMatch() && g_vehicle_query && g_vehicle_query() == 1 ? kIconThrust : InMatch() && g_chute_query && g_chute_query() == 1 ? kIconParachute : kIconJump;
     else if (name == "Use") icon = g_vehicle_query && g_vehicle_query() ? kIconArrowUp : kIconLightbulb;  // in a vehicle it leaves it
+    else if (name == "Eject") icon = kIconEject;
     else if (name == "Weapon") icon = kIconCrosshair;
     else if (name == "Duck") icon = kIconCrouch;
     else if (name == "Reload") icon = kIconReload;
@@ -1202,6 +1214,8 @@ void SetScopeQuery(bool (*)()) {}
 void SetVehicleQuery(int (*)()) {}
 void SetPostureQuery(bool (*)()) {}
 void SetZoomQuery(bool (*)()) {}
+void SetChuteQuery(int (*)()) {}
+void SetEjectQuery(bool (*)()) {}
 void SetWheelQuery(int (*)(int, int&)) {}
 void SetWheelSelect(void (*)(int, int)) {}
 void SetMatchControlsQuery(void (*)(MatchControls&)) {}

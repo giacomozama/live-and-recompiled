@@ -74,6 +74,12 @@ void SetVehicleQuery(int (*query)());
 void SetPostureQuery(bool (*query)());
 // the game's: a match's first player's class has the Zoom button. Any thread
 void SetZoomQuery(bool (*query)());
+// the game's: 1 a press of Jump would open the sky jockey's parachute (in the air, past the minimum fall), so Jump shows a parachute;
+// 2 the parachute is out, which nothing closes early: Jump is bare and inert; 0 otherwise. Any thread
+void SetChuteQuery(int (*query)());
+// the game's: the first player's vehicle can only be left by the ejection (an aircraft in the air): the Use button is an Eject button
+// that holds B (a hold of half a second ejects). Any thread
+void SetEjectQuery(bool (*query)());
 // the game's: choose a wheel's index'th item. Any thread
 void SetWheelSelect(void (*select)(int kind, int index));
 // a match's controls follow the player's profile scheme: the pad buttons that jump, reload and zoom (a pad bit below 8, the
