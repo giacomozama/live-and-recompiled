@@ -55,7 +55,7 @@ enum Control : int {
     // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
     // kCrouch: a finger that landed on the crouch corner: RT (single player's duck) until it leaves, then it is the left stick
     // kInert: a button that does nothing (a match's Jump in a tank, jeep, quadbike or turret)
-    // kTrigger: a finger that landed on a match's Fire wedge: nothing until it is dragged down to Jump, then it is the camera stick, holding RT
+    // kTrigger: a finger that landed on a match's Fire wedge: RT while it is held (a weapon a tap fires gets the tap's moment of RT)
 };
 
 struct Button {
@@ -319,7 +319,7 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
     const bool match = InMatch();
     std::vector<Button> buttons = {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};
     if (match) {
-        // a match: Jump under the thumb as in single player, the Fire wedge above it (drag it down onto Jump to aim while firing),
+        // a match: Jump under the thumb as in single player, the Fire wedge above it (RT while held),
         // Reload beside it and Zoom below; Crouch (a toggle: B) is a small circle on the movement side; the weapon cycle (Y), the
         // ability (X) and the vote (black) are small ones. The scheme says which buttons jump, reload and zoom
         const MatchControls mc = Controls();
@@ -499,13 +499,6 @@ bool DuckDragged(const Finger& f) { return f.control == kCrouch; }
 float DuckTravel(float u) { return 0.99f * u; }
 // how far it has moved: straight up the way the stick is, never below where it began
 float DuckRise(const Finger& f) { return std::min(f.y - f.y0, 0.0f); }
-
-// a match's Fire wedge as a finger drags it down toward Jump: how far it has moved, never above where it began; and how far
-// it must go for the finger to be the camera stick, still firing
-// how far the Fire wedge's finger has dragged down towards Jump; none where a tap fires (g_aim_query), where the wedge is the shot and
-// does not move
-float FireDrop(const Finger& f) { return InMatch() && g_aim_query && g_aim_query() ? 0.0f : std::max(f.y - f.y0, 0.0f); }
-float FireTravel(float u) { return 0.99f * u; }
 
 // the camera thumb is a mouse: its drag is relative motion, in the counts a mouse sends (the game's mouse look turns
 // the camera by them). A unit of drag (a tenth of the short side) is this many counts, 0.04 degrees each at the
@@ -726,13 +719,6 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             Tick();
         }
     }
-    // the Fire wedge dragged down onto Jump: the finger is the camera stick from there, centred where it is, and holds RT until
-    // it lifts
-    if (f->control == kTrigger && e.type == SDL_EVENT_FINGER_MOTION && FireDrop(*f) >= FireTravel(Unit(g_w, g_h))) {
-        f->control = kRightStick, f->latched = true, f->fire = true;
-        f->x0 = x, f->y0 = y, f->lx = x, f->ly = y;
-        Tick();
-    }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
     if (f->control == kRightStick && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
         if (!AnalogLook()) {
@@ -870,6 +856,8 @@ void Merge(int port, input::Pad& pad) {
             // Back: pressed on release (Handle)
         } else if (f.control < kMenu) {
             pad.analog[f.control - kA] = 0xFF;
+        } else if (f.control == kTrigger) {  // a match's Fire wedge: RT while held (a tap-fired weapon's shot is the landing's pulse)
+            if (!(InMatch() && g_aim_query && g_aim_query())) pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kFire) {
             pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kRightStick) {  // the camera thumb moves no stick: Handle sends its drag as mouse motion
@@ -995,13 +983,9 @@ void Draw() {
     const bool fire_held = std::any_of(std::begin(g_fingers), std::end(g_fingers), [](const Finger& f) { return f.control == kRightStick && f.fire; });
     float duck_dy = 0, ring = Range(u);  // ring: the resting stick's outer ring
     bool duck_latched = false;
-    float fire_dy = 0;  // a match's Fire wedge dragged down onto Jump; fire_latched: it got there, and the finger is the camera stick
-    bool fire_latched = false;
     for (const Finger& f : g_fingers) {
         if (DuckDragged(f)) duck_dy = DuckRise(f);
         if (f.control == kLeftStick && f.latched) duck_latched = true;
-        if (f.control == kTrigger) fire_dy = FireDrop(f);
-        if (f.control == kRightStick && f.latched) fire_latched = true;
     }
     // Jump and its ring give way to the underwater pair and back: the old buttons shrink away, then the new ones grow in
     static bool shown_under = false;
@@ -1022,13 +1006,6 @@ void Draw() {
     static float combat_grown = 1;
     combat_grown = Swim() != 3 && !Air() && !InRace() && !NoCombat() ? std::min(1.0f, combat_grown + dt_cluster) : std::max(0.0f, combat_grown - dt_cluster);
     const float combat_scale = combat_grown * combat_grown * (3 - 2 * combat_grown);
-    // a match's Jump grows to hold the Fire wedge as it bends over it, as the stick's ring does for Duck's, and eases back when the
-    // finger has become the camera stick
-    static float jump_t = 0;
-    {
-        const float tr = FireTravel(u), target = fire_latched ? 0.0f : std::clamp(fire_dy / tr, 0.0f, 1.0f);
-        jump_t += (target - jump_t) * (1.0f - std::exp(-std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.03f));
-    }
     bool placed[gpu::kHudSlots] = {};  // the squares that have a place this frame
     bool slots_on = InMatch();  // the squares' places (in a match, always: the game's panel pieces are left out where no square is), for the pictures the game draws into them (gpu::g_hud_slots)
     const std::vector<Button> layout = Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0);
@@ -1073,20 +1050,6 @@ void Draw() {
             gpu::g_hud_slot_dest[slot][3].store((b.y + b.r - inset - oy) / fh);
             slots_on = true;
             placed[slot] = true;
-        }
-        if (std::string_view(b.label) == "Jump" && InMatch()) {
-            const float thick = 0.9f * u, rho_end = 1.6f * u - FireTravel(u);
-            b.r += (rho_end + thick / 2 + 0.1f * u - b.r) * jump_t;
-        }
-        if (b.control == kTrigger) {
-            if (fire_latched) continue;  // aiming and firing: the wedge is gone until the finger lifts
-            // the same bend as Duck's, mirrored: the wedge keeps its size and rides the finger down, curving about Jump's centre
-            // (which stays put), so it ends as a thick arc over Jump
-            const float tr = FireTravel(u), t = std::clamp(fire_dy / tr, 0.0f, 1.0f);
-            const float thick = b.r1 - b.r0, rm0 = (b.r0 + b.r1) / 2, rho = rm0 - t * tr, mid = (b.a0 + b.a1) / 2;
-            const float half = (b.a1 - b.a0) / 2 * rm0 / rho;
-            b.y += t * tr;
-            b.r0 = rho - thick / 2, b.r1 = rho + thick / 2, b.a0 = mid - half, b.a1 = mid + half;
         }
         ImVec2 c(b.x, b.y);
         const bool picture = b.hw > 0 && b.shape == 0 && (b.control == kX || b.control == kLt || b.control == kY);  // the game's picture shows through: filled only while pressed
@@ -1165,10 +1128,7 @@ void Draw() {
     if (Cutscene() || MenuScreen()) svalid = false;
     if (Cutscene()) return;  // a cutscene shows nothing, not even a stick a thumb still holds
     const Finger* lf = nullptr;
-    // the camera stick's ring opens as the Fire wedge hands over to it
-    static float rs_open = 0;
-    rs_open = fire_latched ? std::min(1.0f, rs_open + dt / 0.12f) : 0.0f;
-    const float rs_scale = 0.7f + 0.3f * rs_open * rs_open * (3 - 2 * rs_open);
+    const float rs_scale = 0.7f;
     const bool analog_look = AnalogLook();
     for (const Finger& f : g_fingers) {
         if (f.control == kRightStick && analog_look) {  // a stick: its ring where the thumb landed, the knob under the thumb
