@@ -1162,14 +1162,9 @@ void Draw() {
         }
         if (!*b.label) continue;
         if (b.control == kStrafe) {
-            // the pack's arrows (touch_strafe.inc) bent along the wedge's middle arc, at the arc's full length less a margin; it bends
-            // further as the wedge does
-            const float rm = (b.r0 + b.r1) / 2, mid = (b.a0 + b.a1) / 2, half = (b.a1 - b.a0) / 2 - 0.12f * u / rm;
-            const float k = rm * half / 112.0f;  // pixels a unit of the outline's
-            for (const auto& q : kStrafeArrow) {
-                const float ang = mid + q[0] / 112.0f * half, r = rm + q[1] * k;
-                dl->PathLineTo(ImVec2(b.sx + std::cos(ang) * r, b.sy + std::sin(ang) * r));
-            }
+            // the pack's arrows (touch_strafe.inc), bent and sized ahead of time for the wedge: (angle from its middle, radius in u)
+            const float mid = (b.a0 + b.a1) / 2;
+            for (const auto& q : kStrafeArrow) dl->PathLineTo(ImVec2(b.sx + std::cos(mid + q[0]) * q[1] * u, b.sy + std::sin(mid + q[0]) * q[1] * u));
             dl->PathFillConcave(kText);
             continue;
         }
