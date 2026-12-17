@@ -608,6 +608,7 @@ struct Target {
     uint64_t epoch = 0, sig = 0;  // last lock seen, guest memory as last matched
     bool drawn = false;           // the GPU wrote it since the last readback
     bool grab = false;            // made at the frame's size as the frame grab (FrameGrab)
+    TextureDesc guest;            // a 32 bit color surface as guest memory lays it out (SyncAll); width 0 otherwise
     float boost = 1;              // its size past the render scale as made (TargetBoost)
     std::vector<uint8_t> read;    // what Sync left in guest memory
     ImageRef fb;                  // copy read by draws that sample the target they render to
@@ -1148,6 +1149,7 @@ public:
     void RecordPictures(const std::vector<Image*>& sources, const std::vector<std::string>& notes, uint32_t w, uint32_t h);
     void SaveRecorded();
     void Sync(uint32_t data, uint32_t size) override;
+    void SyncAll() override;
     void SyncLate(uint32_t data) override;
     bool DeliverLate(uint32_t data) override;
     void RecordLate(uint32_t data) override;
@@ -4305,6 +4307,9 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.gw = slot.gw;
     t.gh = slot.gh;
     t.data = slot.data;
+    if (TextureDesc d; !depth && DescribeSurface(s, d) && d.width == slot.gw && d.height == slot.gh) {
+        if (d.format == 0x06 || d.format == 0x07 || d.format == 0x12 || d.format == 0x1E) t.guest = d;
+    }
     if (!CreateTargetResource(t)) return nullptr;
     g_perf.targets++;
     CreateSampledTarget(t);
@@ -13358,6 +13363,7 @@ void VulkanBackend::RemakeTargets(app::Scale scale, app::Scale aside, uint32_t s
         t.epoch = o.epoch;
         t.sig = o.sig;
         t.drawn = o.drawn;
+        t.guest = o.guest;
         t.read = std::move(o.read);
         targets_[key] = std::move(t);
     }
@@ -13425,6 +13431,26 @@ void VulkanBackend::Sync(uint32_t data, uint32_t) {
     t.read = std::move(px);
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
+}
+
+// A save state copies guest memory, where a surface drawn and never locked holds whatever was there before: a state
+// loaded in another run had noise for Conker's light probes. The live targets stay as they are (drawn, at their size);
+// one whose memory was written since it was last matched has other data there now and is left alone
+void VulkanBackend::SyncAll() {
+    FlushRun();
+    std::vector<std::pair<uint64_t, Target*>> drawn;  // by the frame last used: of two that overlap, the newer first
+    for (auto& [key, t] : targets_)
+        if (t.drawn && t.res && t.guest.width) drawn.push_back({target_used_[t.data], &t});
+    std::sort(drawn.begin(), drawn.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (auto& [used, t] : drawn) {
+        if (MemSig(t->data, t->bytes) != t->sig) continue;
+        CopySource src = PrepareCopySource(*t, {});
+        std::vector<uint8_t> px;
+        if (!src.res || !ReadBack(*src.res, t->gw, t->gh, px)) continue;
+        StoreBgra(t->guest, px.data(), static_cast<uint8_t*>(kernel::HostPtr(t->data)));
+        t->read.clear();
+        t->sig = MemSig(t->data, t->bytes);
+    }
 }
 
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest

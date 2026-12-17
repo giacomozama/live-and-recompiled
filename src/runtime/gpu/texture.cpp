@@ -307,6 +307,21 @@ bool Describe(uint32_t header, TextureDesc& d) {
     return true;
 }
 
+void StoreBgra(const TextureDesc& d, const uint8_t* px, uint8_t* guest) {
+    if (d.linear) {
+        for (uint32_t y = 0; y < d.height; y++)
+            std::memcpy(guest + size_t(y) * d.pitch, px + size_t(y) * d.width * 4, size_t(d.width) * 4);
+        return;
+    }
+    uint32_t mx, my, mz;
+    SwizzleMasks(d.width, d.height, 1, mx, my, mz);
+    for (uint32_t y = 0; y < d.height; y++) {
+        const uint32_t row = Deposit(y, my);
+        for (uint32_t x = 0; x < d.width; x++)
+            std::memcpy(guest + size_t(Deposit(x, mx) | row) * 4, px + (size_t(y) * d.width + x) * 4, 4);
+    }
+}
+
 bool DescribeSurface(const Surface& s, TextureDesc& d) {
     if (!s.header) return false;
     return Describe(s.header, d);

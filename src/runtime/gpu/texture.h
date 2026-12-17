@@ -53,6 +53,9 @@ void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, const uint
 void DecodeDxt(Host kind, uint32_t w, uint32_t h, const std::vector<uint8_t>& blocks, uint32_t pitch,
                std::vector<uint8_t>& out, uint32_t& row_pitch);
 
+// BGRA texels, rows tightly packed, as a 32 bit surface of d's layout (linear or swizzled) at guest
+void StoreBgra(const TextureDesc& d, const uint8_t* px, uint8_t* guest);
+
 uint32_t LinearColorFormat(uint32_t fmt);
 uint32_t LinearDepthFormat(uint32_t fmt);
 void SurfaceSize(const Surface& s, uint32_t& w, uint32_t& h);

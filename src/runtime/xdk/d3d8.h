@@ -22,6 +22,8 @@ namespace d3d {
 gpu::State& State();
 std::recursive_mutex& Lock();
 
+// before guest memory is saved: the surfaces only the GPU holds, written back into it (Backend::SyncAll)
+void SyncTargets();
 // Save states: the device state the HLE keeps on the host (bound state, shaders by handle, surfaces, the chip's
 // program memory, the push buffer read point). Load puts it back with every state block marked changed and every
 // texture to be hashed again; false, nothing changed, when the part doesn't read whole. Title thread, at its Swap

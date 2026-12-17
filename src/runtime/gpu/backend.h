@@ -121,6 +121,9 @@ public:
     virtual void Sync(uint32_t data_va, uint32_t size) = 0;
     // a lock that does not wait for the GPU (NOOVERWRITE): a result a frame or two old is what the console gives too
     virtual void SyncLate(uint32_t data_va) = 0;
+    // a save state is about to copy guest memory: every color surface only the GPU holds, written back in the
+    // surface's own layout
+    virtual void SyncAll() {}
     // SyncLate in two for the render thread: DeliverLate (any thread) writes the newest finished copy to guest memory,
     // false when there is none recent; RecordLate (in order with the draws) starts a copy for a later lock
     virtual bool DeliverLate(uint32_t) { return false; }

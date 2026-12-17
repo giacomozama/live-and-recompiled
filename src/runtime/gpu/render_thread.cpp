@@ -74,7 +74,7 @@ constexpr uint32_t kMoveRing = 4u << 20, kMoveHeaders = 1u << 16;
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Redisplay, Refresh, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Note, PausePicture };
+enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Redisplay, Refresh, Sync, SyncAll, RecordLate, Flush, Gamma, ClearReport, GetReport, Note, PausePicture };
 
 struct Cmd {
     Op op;
@@ -315,6 +315,11 @@ public:
     }
 
     void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
+
+    void SyncAll() override {
+        cur_->cmds.push_back(Cmd{Op::SyncAll});
+        Wait(Submit(), WaitFor::ReadBack, "save state read-back");
+    }
 
     void SyncLate(uint32_t data) override {
         if (!inner_->DeliverLate(data)) {
@@ -1389,6 +1394,7 @@ private:
             case Op::Redisplay: inner_->Redisplay(c.a != 0); break;
             case Op::Refresh: DrawFrozen(); break;
             case Op::Sync: inner_->Sync(c.a, 0); break;
+            case Op::SyncAll: inner_->SyncAll(); break;
             case Op::RecordLate: inner_->RecordLate(c.a); break;
             case Op::Flush: inner_->Flush(); break;
             case Op::Gamma: inner_->SetGamma(data); break;

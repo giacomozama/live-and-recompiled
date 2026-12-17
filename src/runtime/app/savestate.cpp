@@ -126,6 +126,7 @@ std::vector<uint8_t> Build(kernel::Thread& t, uint64_t chain, size_t* memory_byt
     w.Tag("CTX1");
     w.Pod(ctx);
     kernel::SaveObjects(w);
+    d3d::SyncTargets();
     mem::Save(w, memory_bytes);
     d3d::Save(w);
     dsound::Save(w);

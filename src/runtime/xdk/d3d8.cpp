@@ -3209,6 +3209,12 @@ uint32_t NumberOf(const std::vector<std::shared_ptr<T>>& all, const std::shared_
 }
 }  // namespace
 
+void SyncTargets() {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));  // draws still pushed come first
+    if (g_backend) g_backend->SyncAll();
+}
+
 void Save(serial::Writer& w) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
