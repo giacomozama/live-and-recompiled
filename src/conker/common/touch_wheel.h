@@ -28,7 +28,7 @@ void After(uint32_t hud);
 // auto, flame and beam guns, minigun, turret) and for the special ones (the bazooka's guided and fire-and-forget), which keep the double tap's hold
 bool SingleTap();
 
-// any thread: what the first player sits in: 0 nothing, 1 the steed (the Thopter), 2 another vehicle (a tank, a jeep, a dropship, a turret)
+// any thread: what the first player sits in: 0 nothing, 1 the steed (the Thopter), 2 another vehicle (a tank, a jeep, a turret), 3 the dropship (the Mule 52)
 int Vehicle();
 
 // any thread: in the steed, which weapon is up: 0 the rockets (fired by the trigger's press), 1 the miniguns (held), 2 the missiles

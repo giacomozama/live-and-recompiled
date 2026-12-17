@@ -132,7 +132,10 @@ int Vehicle() {
     const uint32_t vehicle = table + (seat - 1) * kRecord;
     if (!Readable(vehicle + kKind, 0x10) || R32(vehicle + kKind) != 0x35) return 2;
     const uint32_t type = R32(vehicle + kType);
-    return type == 0xDF || type == 0xE9 ? 1 : 2;
+    if (type == 0xDF || type == 0xE9) return 1;
+    // the dropship (the Mule 52 is the same vehicle): types 0xEC (Future) and 0x12F (WWII) in the setup 0x2B5870 gives each
+    // vehicle record (its param_1[4] is the record's +0x68), the tank 0xEB / 0xDD, the jeep 0xEA / 0xE0 and the quadbike 0xE8 / 0xDE
+    return type == 0xEC || type == 0x12F ? 3 : 2;
 }
 
 namespace {

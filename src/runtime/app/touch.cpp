@@ -108,7 +108,7 @@ bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat i
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
 bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
-int (*g_vehicle_query)() = nullptr;        // a match: 0 on foot, 1 in the steed (the Thopter), 2 in another vehicle
+int (*g_vehicle_query)() = nullptr;        // a match: 0 on foot, 1 in the steed (the Thopter), 2 in another vehicle, 3 in the dropship (the Mule 52)
 int (*g_wheel_count)(int, int&) = nullptr;     // a match's wheel: its items and the chosen one
 void (*g_wheel_select)(int, int) = nullptr;
 // the wheel (0 items, 1 modes, 2 weapons) whose column of buttons is up, -1 none; and when each button last made a short press
@@ -176,7 +176,7 @@ bool InMatch() { return g_match_query && g_match_query(); }
 // a match's X, LT and Y squares are wheel buttons: held, they put a column up instead of pressing the button (the game's own
 // wheel, which a held button opens, is left shut); a short touch is a tap on it
 int WheelKind(int control) {
-    if (!InMatch()) return -1;
+    if (!InMatch() || (g_vehicle_query && g_vehicle_query() == 3)) return -1;
     return control == kX ? 0 : control == kLt ? 1 : control == kY ? 2 : -1;
 }
 constexpr int kWheelControl[3] = {kX, kLt, kY};
@@ -319,22 +319,25 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         // Reload beside it and Zoom below; Crouch (a toggle: B) is a small circle on the movement side; the weapon cycle (Y), the
         // ability (X) and the vote (black) are small ones. The scheme says which buttons jump, reload and zoom
         const MatchControls mc = Controls();
+        const int vehicle = g_vehicle_query ? g_vehicle_query() : 0;  // 0 on foot, 1 the steed, 2 another vehicle, 3 the dropship
         const float jx = w - 2.0f * u, jy = h - 1.9f * u, gap = 0.2f * u, in = 0.95f * u + gap, out = in + 0.9f * u;
-        buttons.push_back({mc.jump, "Jump", jx, jy, 0.95f * u});
+        // in the dropship Jump is a crosshair for LT, the weapon mode (the keyboard's Z)
+        if (vehicle == 3) buttons.push_back({kLt, "Weapon", jx, jy, 0.95f * u});
+        else buttons.push_back({mc.jump, "Jump", jx, jy, 0.95f * u});
         buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
         buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
         // the interact action (open a panel or board, leave a vehicle) is A on the pad in every scheme; where A is not Jump it
         // gets a small circle of its own, below Reload's segment (Reload may be gone, and it is A in some schemes only)
-        if (mc.jump != kA) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
-        buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
+        if (mc.jump != kA || vehicle == 3) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
+        // (posture means nothing in a vehicle, so the button is gone there)
+        if (!vehicle) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
         // (the game's pictures of them, its weapon panel's, are carried into the squares: gpu::kHudSlot)
         // in a vehicle the three give way: the steed's weapon mode alone stays (the middle one), another vehicle's none
-        const int vehicle = g_vehicle_query ? g_vehicle_query() : 0;
         for (const int i : {0, 1, 2}) {
-            if (vehicle == 2 || (vehicle == 1 && i != 1)) continue;
+            if (vehicle >= 2 || (vehicle == 1 && i != 1)) continue;
             Button b = {i == 0 ? kX : i == 1 ? kLt : kY, "", w / 2 + (i - 1) * 1.55f * u, h - 0.95f * u, 0.6f * u};
             b.hw = b.r, b.rho = 0.2f * u;
             buttons.push_back(b);
@@ -920,7 +923,8 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     const float side = b.r * 1.15f;
     int icon;
     if (name == "Jump") icon = kIconJump;
-    else if (name == "Use") icon = kIconLightbulb;
+    else if (name == "Use") icon = g_vehicle_query && g_vehicle_query() ? kIconArrowUp : kIconLightbulb;  // in a vehicle it leaves it
+    else if (name == "Weapon") icon = kIconCrosshair;
     else if (name == "Duck") icon = kIconCrouch;
     else if (name == "Reload") icon = kIconReload;
     else if (name == "Up") icon = kIconArrowUp;
