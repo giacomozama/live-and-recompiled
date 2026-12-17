@@ -65,7 +65,7 @@ namespace {
     X(CompileShader) X(GetShaderiv) X(GetShaderInfoLog) X(DeleteShader) X(CreateProgram) X(AttachShader)              \
     X(LinkProgram) X(GetProgramiv) X(GetProgramInfoLog) X(DeleteProgram) X(UseProgram) X(DrawArrays)                  \
     X(DrawElementsBaseVertex) X(PatchParameteri) X(GenQueries) X(DeleteQueries) X(BeginQuery) X(EndQuery)             \
-    X(GetQueryObjectuiv) X(Flush) X(FenceSync) X(ClientWaitSync) X(DeleteSync) X(ClipControl) X(DebugMessageCallback) \
+    X(GetQueryObjectuiv) X(QueryCounter) X(GetQueryObjectui64v) X(Flush) X(FenceSync) X(ClientWaitSync) X(DeleteSync) X(ClipControl) X(DebugMessageCallback) \
     X(BufferStorage) X(GetActiveUniform) X(GetUniformLocation) X(Uniform1i) X(GetActiveUniformBlockName)            \
     X(UniformBlockBinding) X(Finish)
 namespace gl {
@@ -404,6 +404,91 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     Ring vertices_{GL_ARRAY_BUFFER, 0, 0, 0, 8u << 20}, indices_{GL_ELEMENT_ARRAY_BUFFER, 0, 0, 0, 2u << 20},
         uniforms_{GL_UNIFORM_BUFFER, 0, 0, 0, 4u << 20};
     double driver_timing_[9]{};
+    // XBE_PERF: the GPU's time by what it drew, from timestamps where the kind of draw changes (kind 0 the plain draws,
+    // a shading's entry in g_program_shading from 1, then the passes of Present); a frame's read once its last is done
+    struct GpuMark {
+        GLuint query;
+        int kind;  // what drew from here to the next mark, -1 the frame's end
+    };
+    static constexpr int kGpuKinds = 160, kGpuPasses = kGpuKinds - 1, kGpuPlain = 64;  // shadings below, plain draws above
+    std::unordered_map<uint64_t, int> gpu_plain_;  // a plain draw's target and state to its kind
+    std::vector<std::string> gpu_plain_names_;
+    // a plain draw's kind: its target's size, samples, and whether it blends, writes depth, tests alpha
+    int GpuPlainKind(const State& s, const Image& target, uint32_t samples) {
+        const bool blend = SimpleState(s, kMBlendEnable) != 0, zw = SimpleState(s, kMZWriteEnable) != 0,
+                   at = SimpleState(s, kMAlphaTestEnable) != 0;
+        const uint64_t key = uint64_t(target.w) << 40 | uint64_t(target.h) << 20 | uint64_t(samples) << 8 |
+                             uint64_t(blend) << 2 | uint64_t(zw) << 1 | uint64_t(at);
+        auto [it, added] = gpu_plain_.try_emplace(key, kGpuPlain + int(gpu_plain_names_.size()));
+        if (added) {
+            char b[96];
+            std::snprintf(b, sizeof(b), "plain %ux%u %ux%s%s%s", target.w, target.h, samples, blend ? " blend" : "",
+                          zw ? " zwrite" : "", at ? " atest" : "");
+            gpu_plain_names_.push_back(b);
+            if (it->second >= kGpuPasses) it->second = kGpuPasses - 1;
+        }
+        return it->second;
+    }
+    std::vector<GpuMark> gpu_marks_;
+    std::deque<std::vector<GpuMark>> gpu_frames_;
+    int gpu_kind_ = -2;
+    double gpu_ms_[kGpuKinds]{};
+    uint64_t gpu_draws_[kGpuKinds]{}, gpu_verts_[kGpuKinds]{};  // the draws of each kind and their vertices
+    uint32_t gpu_count_ = 0;
+    void GpuMarkKind(int kind) {
+        if (!diag::Perf() || kind == gpu_kind_) return;
+        gpu_kind_ = kind;
+        GLuint q = 0;
+        gl::GenQueries(1, &q);
+        gl::QueryCounter(q, GL_TIMESTAMP);
+        gpu_marks_.push_back({q, kind});
+    }
+    void GpuFrameEnd() {
+        if (!diag::Perf()) return;
+        GpuMarkKind(-1);
+        gpu_kind_ = -2;
+        gpu_frames_.push_back(std::move(gpu_marks_));
+        gpu_marks_.clear();
+        while (!gpu_frames_.empty()) {
+            auto& f = gpu_frames_.front();
+            GLuint ready = 0;
+            if (f.size() >= 2) gl::GetQueryObjectuiv(f.back().query, GL_QUERY_RESULT_AVAILABLE, &ready);
+            if (!ready && f.size() >= 2 && gpu_frames_.size() <= 6) break;
+            if (ready) {
+                for (size_t i = 0; i + 1 < f.size(); i++) {
+                    GLuint64 a = 0, b = 0;
+                    gl::GetQueryObjectui64v(f[i].query, GL_QUERY_RESULT, &a);
+                    gl::GetQueryObjectui64v(f[i + 1].query, GL_QUERY_RESULT, &b);
+                    gpu_ms_[std::clamp(f[i].kind, 0, kGpuKinds - 1)] += double(b - a) / 1e6;
+                }
+                gpu_count_++;
+            }
+            for (const GpuMark& m : f) gl::DeleteQueries(1, &m.query);
+            gpu_frames_.pop_front();
+        }
+    }
+    void LogGpu() {
+        if (!gpu_count_) return;
+        std::string line;
+        double total = 0;
+        for (int k = 0; k < kGpuKinds; k++) {
+            if (gpu_ms_[k] <= 0) continue;
+            total += gpu_ms_[k];
+            char b[192];
+            std::string name = k == kGpuPasses ? "passes"
+                               : k >= kGpuPlain ? (size_t(k - kGpuPlain) < gpu_plain_names_.size() ? gpu_plain_names_[size_t(k - kGpuPlain)] : "other plain")
+                                                : "shading " + std::to_string(k) + " (" + std::string(g_program_shading[size_t(k) - 1].match).substr(0, 28) + ")";
+            std::snprintf(b, sizeof(b), "[%s: %.0f draws, %.0fk verts] %.2f, ", name.c_str(),
+                          double(gpu_draws_[k]) / gpu_count_, double(gpu_verts_[k]) / gpu_count_ / 1000.0,
+                          gpu_ms_[k] / gpu_count_);
+            line += b;
+        }
+        LOGR("opengl gpu ms/frame: %stotal %.2f over %u frames", line.c_str(), total / gpu_count_, gpu_count_);
+        std::fill(std::begin(gpu_ms_), std::end(gpu_ms_), 0.0);
+        std::fill(std::begin(gpu_draws_), std::end(gpu_draws_), 0);
+        std::fill(std::begin(gpu_verts_), std::end(gpu_verts_), 0);
+        gpu_count_ = 0;
+    }
     double replay_timing_[9]{};  // the same steps for the draws of a frame drawn again
     uint64_t replay_draws_ = 0;  // 9: FillDrawConstants alone, 10: the blocks' compare and upload (both inside 6)
     uint64_t vsc_puts_ = 0, dc_puts_ = 0, vsc_skips_ = 0;  // XBE_PERF: blocks written, fixed-function draws that kept the last one
@@ -2571,6 +2656,12 @@ public:
             bound_.patch = 3;
         }
         step(7);
+        if (diag::Perf()) {
+            const int kind = sh.shading ? std::min<int>(int(sh.shading), kGpuPlain - 1) : GpuPlainKind(s, target, samples);
+            GpuMarkKind(kind);
+            gpu_draws_[kind]++;
+            gpu_verts_[kind] += a.index_count ? a.index_count : a.draw_count;
+        }
         DrawFurShells(s, a, sh.shading, false);
         Query q;
         if (!replaying_ && SimpleState(s, kMCountEnable)) {
@@ -2624,6 +2715,7 @@ public:
         PacePictures();
         {
             PerfScope timing{g_perf.present};
+            GpuMarkKind(kGpuPasses);
             ShowFrame(image);
             EndShadingFrame();
             PollReports();
@@ -2631,6 +2723,7 @@ public:
             CheckWarmUp();
         }
         if (diag::Perf()) {
+            GpuFrameEnd();
             LogPerf();
             driver_frames_++;
             if (PerfMs(driver_start_) >= 1000) {
@@ -2641,6 +2734,7 @@ public:
                      driver_timing_[0] / n, driver_timing_[1] / n, driver_timing_[2] / n, driver_timing_[3] / n,
                      driver_timing_[4] / n, driver_timing_[5] / n, driver_timing_[6] / n, driver_timing_[7] / n, driver_timing_[8] / n, vsc_puts_ / n,
                      vsc_skips_ / n, dc_puts_ / n);
+                LogGpu();
                 LOGR("opengl timing: drawn again (%.0f draws a frame): prepare %.2f targets "
                      "%.2f vs %.2f textures/samplers %.2f ps/program %.2f stream %.2f constants %.2f bind %.2f "
                      "submit/queries %.2f",
