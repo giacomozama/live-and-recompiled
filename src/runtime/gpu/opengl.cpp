@@ -164,6 +164,7 @@ struct Image {
     bool depth = false, drawn = false;
     float boost = 1.0f;  // its size past the render scale as made (SizeBoost)
     Surface surface{};
+    TextureDesc layout;  // a color surface as it was when the target was made (Targets::SyncDrawn)
     View view() const { return {tex.get(), target}; }
 };
 
@@ -3899,6 +3900,25 @@ public:
         im.signature = MemSig(guest.data, TotalSize(guest));
     }
     void SyncLate(uint32_t data) override { Sync(data, 0); }
+    void SyncAll() override {
+        if (!context_) return;
+        Current();
+        std::vector<uint8_t> px;
+        SyncDrawn([&](Image& im, const TextureDesc& d) {
+            const Image* source = &im;
+            if (im.w != im.guest.w || im.h != im.guest.h) {
+                if (!NativeColor(im.guest)) return false;
+                Blit(im, WholeImage(im), native_color_, WholeImage(native_color_), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                source = &native_color_;
+            }
+            px.resize(size_t(im.guest.w) * im.guest.h * 4);
+            Neutral();
+            SetReadFbo(FramebufferOf(*source));
+            gl::ReadPixels(0, 0, GLsizei(im.guest.w), GLsizei(im.guest.h), GL_BGRA, GL_UNSIGNED_BYTE, px.data());
+            StoreBgra(d, px.data(), static_cast<uint8_t*>(kernel::HostPtr(d.data)));
+            return true;
+        });
+    }
     // XBE_INTERP_RECORD: a picture shown, kept at the console's size with its note in the ring
     void Record(const Image& picture, const std::string& note, uint32_t k, uint32_t n) {
         if (!picture.tex || picture.depth || picture.samples != 1) return;

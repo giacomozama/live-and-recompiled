@@ -3,8 +3,8 @@
 // made at the render resolution, filled from what the CPU wrote, resolved from their multisampled copies, resized and
 // copied. Vulkan has its own.
 //
-// Image has w, h, data, samples, guest, depth, drawn, epoch, signature, frame, surface, ms and newest. Self, the
-// backend deriving from this (a friend of it), has:
+// Image has w, h, data, samples, guest, depth, drawn, epoch, signature, frame, surface, ms and newest, and layout
+// for a renderer that calls SyncDrawn. Self, the backend deriving from this (a friend of it), has:
 //   kName, for the log
 //   CreateTargetImage(image), HasTexture(image), RenderSize(size), PictureViewport() and ViewportSize(viewport)
 //   Fill(image, pixels, pitch), BlitWhole(source, destination, linear) and ResolveColor(source, destination)
@@ -93,6 +93,9 @@ protected:
         im.data = mem::VirtualFromPhysical(surface.data);
         im.depth = depth;
         im.surface = surface;
+        // read now: the header is the title's to point elsewhere, or a copy the render thread renews (SyncDrawn)
+        if constexpr (requires { im.layout; })
+            if (!depth && !DescribeSurface(surface, im.layout)) im.layout = {};
         im.frame = frame_;
         if (!self.CreateTargetImage(im)) return nullptr;
         if (!im.depth) UploadTarget(im);
@@ -192,6 +195,7 @@ protected:
             im.depth = old.depth;
             im.drawn = old.drawn;
             im.surface = old.surface;
+            if constexpr (requires { im.layout; }) im.layout = old.layout;
             if (!self.CreateTargetImage(im)) return;
             const bool copied =
                 im.depth ? (!im.drawn || self.PreserveDepth(old, im)) : self.BlitWhole(old, im, true);
@@ -234,6 +238,22 @@ protected:
         im.signature = MemSig(d.data, TotalSize(d));
         if (im.ms) im.newest = Image::Newest::Single;
         return true;
+    }
+    // SyncAll's: write(image, desc) puts a target's pixels into guest memory, for each drawn 32 bit color target
+    // whose memory is as last matched (else other data is there now). The last used first: of two that overlap, the
+    // newer is written and the other then finds its memory changed
+    template <typename Write>
+    void SyncDrawn(Write write) {
+        std::vector<Image*> drawn;
+        for (auto& [key, im] : targets_)
+            if (!im.depth && im.drawn) drawn.push_back(&im);
+        std::sort(drawn.begin(), drawn.end(), [](const Image* a, const Image* b) { return a->frame > b->frame; });
+        for (Image* im : drawn) {
+            const TextureDesc& d = im->layout;
+            if (!Bgra32(d.format) || d.width != im->guest.w || d.height != im->guest.h) continue;
+            if (MemSig(d.data, TotalSize(d)) != im->signature || !Resolve(*im) || !write(*im, d)) continue;
+            im->signature = MemSig(d.data, TotalSize(d));
+        }
     }
     // a color target the CPU has written since, uploaded again
     void CpuWrite(Image& im) {

@@ -4308,7 +4308,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     t.gh = slot.gh;
     t.data = slot.data;
     if (TextureDesc d; !depth && DescribeSurface(s, d) && d.width == slot.gw && d.height == slot.gh) {
-        if (d.format == 0x06 || d.format == 0x07 || d.format == 0x12 || d.format == 0x1E) t.guest = d;
+        if (Bgra32(d.format)) t.guest = d;
     }
     if (!CreateTargetResource(t)) return nullptr;
     g_perf.targets++;

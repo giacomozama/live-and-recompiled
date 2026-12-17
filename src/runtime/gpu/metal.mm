@@ -413,6 +413,7 @@ struct Image {
     float boost = 1.0f;  // times the render scale it is made at (a shadow silhouette's, SizeBoost)
     bool depth = false, drawn = false;
     Surface surface{};
+    TextureDesc layout;  // a color surface as it was when the target was made (Targets::SyncDrawn)
     View view() const { return {tex, depth ? uint8_t(kViewDepth) : kind}; }
 };
 
@@ -5820,7 +5821,7 @@ public:
     }
     // no motion pass running (no depth kept, the draws left out): the render thread need not work out each draw's
     // constants before to have DrawMotion turn it away
-    bool MotionSkips() override { return !mfx_pass_ || MfxSkip('m'); }
+    bool MotionSkips(const State&) override { return !mfx_pass_ || MfxSkip('m'); }
     void MotionPass(bool on, uint32_t slot) override {
         Pool pool;
         const bool drawn = mfx_pass_;
@@ -5889,6 +5890,23 @@ public:
         im.signature = MemSig(guest.data, TotalSize(guest));
     }
     void SyncLate(uint32_t data) override { Sync(data, 0); }
+    void SyncAll() override {
+        Pool pool;
+        if (!queue_) return;
+        std::vector<uint8_t> px;
+        SyncDrawn([&](Image& im, const TextureDesc& d) {
+            const Image* source = &im;
+            if (im.w != im.guest.w || im.h != im.guest.h) {
+                if (!NativeColor(im.guest)) return false;
+                BlitColor(im, WholeImage(im), native_color_, WholeImage(native_color_), copy_sampler_);
+                source = &native_color_;
+            }
+            px.resize(size_t(im.guest.w) * im.guest.h * 4);
+            if (!ReadBack(*source, im.guest.w, im.guest.h, im.guest.w * 4, px.data())) return false;
+            StoreBgra(d, px.data(), static_cast<uint8_t*>(kernel::HostPtr(d.data)));
+            return true;
+        });
+    }
     // XBE_INTERP_RECORD: a picture shown, kept at the console's size with its note in the ring
     void Record(const Image& picture, const std::string& note, uint32_t k, uint32_t n) {
         if (!picture.tex || picture.depth || picture.samples != 1) return;
