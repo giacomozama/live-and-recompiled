@@ -177,7 +177,7 @@ if(WIN32)
     endfunction()
 endif()
 
-# macOS, built from a checkout (tools/build-macos.sh): xbe_unpack puts the game's files in assets/ from a disc image or
+# macOS, built from a checkout (tools/build.sh): xbe_unpack puts the game's files in assets/ from a disc image or
 # the digital release's package, as Setup's unpacker does. (Setup below is the other way, from the Zig build.)
 if(APPLE)
     add_executable(xbe_unpack ${XBE_ROOT_DIR}/src/macos/unpack.cpp ${XBE_ROOT_DIR}/src/setup/store.cpp

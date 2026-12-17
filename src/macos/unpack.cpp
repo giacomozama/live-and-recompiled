@@ -1,4 +1,4 @@
-// xbe_unpack: the game's files into a folder, for builds without Setup (tools/build-macos.sh). From a disc image
+// xbe_unpack: the game's files into a folder, for builds without Setup (tools/build.sh). From a disc image
 // (.iso: a whole disc dump, or its game partition alone) with the runtime's own reader (kernel/disc.cpp), or from the
 // digital release's package with Setup's unpacker (setup/store.cpp).
 //

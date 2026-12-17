@@ -1349,7 +1349,7 @@ int Run(int argc, char** argv) {
     flags |= SDL_WINDOW_FULLSCREEN;
 #endif
 #ifdef __APPLE__
-    // Vulkan on macOS is MoltenVK: the copy beside the game (tools/build-macos.sh puts it there), else wherever the
+    // Vulkan on macOS is MoltenVK: the copy beside the game (tools/build.sh puts it there), else wherever the
     // system finds one; without it the window is made for OpenGL
     if (gpu::RendererName() == "vulkan") {
         const std::filesystem::path molten = app::ExeDir() / "libMoltenVK.dylib";

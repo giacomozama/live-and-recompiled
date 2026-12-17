@@ -38,12 +38,12 @@ How to build the port from a checkout and how to package a release. For playing,
 ### On Linux
 
 ```bash
-tools/build.sh --iso path/to/disc.iso    # first build, from a disc image: extracts it into assets/
-tools/build.sh --store path/to/package   # or from the digital release's DefaultPackage (or its folder): unpacks into assets/
-tools/build.sh --game path/to/files      # or from files you already extracted: copies them into assets/
-tools/build.sh                           # after a change: incremental
+tools/build.sh --windows --iso path/to/disc.iso    # first build, from a disc image: extracts it into assets/
+tools/build.sh --windows --store path/to/package   # or from the digital release's DefaultPackage (or its folder): unpacks into assets/
+tools/build.sh --windows --game path/to/files      # or from files you already extracted: copies them into assets/
+tools/build.sh --windows                           # after a change: incremental
 umu-run out/build/zig-windows/Game.exe
-tools/build.sh --linux                   # also the native Linux port
+tools/build.sh --linux                             # the native Linux port
 out/build/zig-glibc/Game
 ```
 
@@ -73,7 +73,7 @@ builds `out/harness/conker`, a headless Linux build with no window or GPU, for t
 
 It's the same build as on Linux and in releases, with the same compiler and flags. `tools\build.bat --pdb` also writes
 `Game.pdb`, for debugging in Visual Studio or WinDbg; it makes builds slower, and
-`cmake -DXBE_PDB=OFF out\build\zig-windows` turns it off again. (`tools/build.sh --pdb` does the same on Linux.)
+`cmake -DXBE_PDB=OFF out\build\zig-windows` turns it off again. (`tools/build.sh --windows --pdb` does the same on Linux.)
 The debug features (the `XBE_*` environment variables, the F3 to F8 keys and the settings menu's Debug tab) are left
 out unless `cmake -DXBE_DEBUG_FEATURES=ON out\build\zig-windows` turns them on; `run-linux.sh` and `run-proton.sh` do,
 and take `--no-debug-features`. A release's Setup has an "Include debug features" box (`--debug-features`).
@@ -91,7 +91,7 @@ You need the [Android NDK](https://developer.android.com/ndk) (found at `$ANDROI
 `~/Android/Sdk`) and a JDK 21 or newer for Gradle (`$JAVA_HOME`).
 
 ```bash
-tools/build.sh --android     # also out/build/zig-android/libmain.so, and the app with it in, signed with Gradle's debug key:
+tools/build.sh --android     # out/build/zig-android/libmain.so, and the app with it in, signed with Gradle's debug key:
 adb install -r out/build/android/app/outputs/apk/debug/app-debug.apk
 ```
 
@@ -175,7 +175,7 @@ which the Microsoft Store has too, with the same code and data and only a differ
 setup-linux                              # the window: the game (package, image or files), working and game folder
 setup-linux --cli --source DefaultPackage --work DIR --game-dir DIR   # the same on the console
 setup-linux --unpack DefaultPackage outdir # only the unpacking
-tools/build.sh --store DefaultPackage    # builds setup-linux first, unpacks into assets/, builds the port
+tools/build.sh --windows --store DefaultPackage    # builds setup-linux first, unpacks into assets/, builds the port
 ```
 
 It is read only on the package, never touches keys or signatures, and takes about 5 GB of space and a few seconds.
