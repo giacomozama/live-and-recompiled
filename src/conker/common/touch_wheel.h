@@ -28,8 +28,14 @@ void After(uint32_t hud);
 // auto, flame and beam guns, minigun, turret) and for the special ones (the bazooka's guided and fire-and-forget), which keep the double tap's hold
 bool SingleTap();
 
-// any thread: what the first player sits in: 0 nothing, 1 the steed (the Thopter), 2 another vehicle (a tank, a jeep, a turret), 3 the dropship (the Mule 52)
+// any thread: what the first player sits in: 0 nothing, 1 the steed (the Thopter), 2 another vehicle (a tank, a jeep, a turret), 3 the dropship (the Mule 52), 4 the quadbike (another vehicle, with no gun)
 int Vehicle();
+
+// any thread: the first player's class can change posture (crouch and stand: the grunt, the demolisher and the long ranger);
+// true when no match runs or the class is not known
+bool CanPosture();
+// any thread: the first player's class has the Zoom button (not the sneeker); true when no match runs or the class is not known
+bool CanZoom();
 
 // any thread: in the steed, which weapon is up: 0 the rockets (fired by the trigger's press), 1 the miniguns (held), 2 the missiles
 // (held to lock on, let go to fire), the steed object's dword at +0xF1C; 0 elsewhere

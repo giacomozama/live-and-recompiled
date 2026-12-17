@@ -30,6 +30,7 @@ bool g_analog_look = false;
 #include <mutex>
 #include <vector>
 
+#include <map>
 #include <string_view>
 
 #include <jni.h>
@@ -50,9 +51,10 @@ enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack, kLs, kRs,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger,  // kSwipe: a finger on a frontend screen, which drags or taps
+    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger, kInert,  // kSwipe: a finger on a frontend screen, which drags or taps
     // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
     // kCrouch: a finger that landed on the crouch corner: RT (single player's duck) until it leaves, then it is the left stick
+    // kInert: a button that does nothing (a match's Jump in a tank, jeep, quadbike or turret)
     // kTrigger: a finger that landed on a match's Fire wedge: nothing until it is dragged down to Jump, then it is the camera stick, holding RT
 };
 
@@ -108,6 +110,8 @@ bool (*g_alien_query)() = nullptr;         // the fight with the alien: Combat i
 int (*g_swim_query)() = nullptr;           // 0 not swimming, 1 on the surface (Combat is Dive), 2 under it (up and down), 3 on a surface with no dive
 bool (*g_air_query)() = nullptr;           // off the ground, out of the water: Duck and Combat are gone
 int (*g_cover_query)() = nullptr;
+bool (*g_zoom_query)() = nullptr;         // a match: the class has Zoom
+bool (*g_posture_query)() = nullptr;      // a match: the class can change posture
 int (*g_vehicle_query)() = nullptr;        // a match: 0 on foot, 1 in the steed (the Thopter), 2 in another vehicle, 3 in the dropship (the Mule 52)
 int (*g_wheel_count)(int, int&) = nullptr;     // a match's wheel: its items and the chosen one
 void (*g_wheel_select)(int, int) = nullptr;
@@ -323,15 +327,17 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
         const float jx = w - 2.0f * u, jy = h - 1.9f * u, gap = 0.2f * u, in = 0.95f * u + gap, out = in + 0.9f * u;
         // in the dropship Jump is a crosshair for LT, the weapon mode (the keyboard's Z)
         if (vehicle == 3) buttons.push_back({kLt, "Weapon", jx, jy, 0.95f * u});
-        else buttons.push_back({mc.jump, "Jump", jx, jy, 0.95f * u});
-        buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));
+        // in a tank, jeep, quadbike or turret there is nothing to jump: the button stays, bare and inert
+        else buttons.push_back({vehicle == 2 || vehicle == 4 ? int(kInert) : mc.jump, "Jump", jx, jy, 0.95f * u});
+        if (vehicle != 4) buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));  // the quadbike has no gun
         if (g_gun_query && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
-        buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
+        // (no zoom in the tank, jeeps, quadbike and turrets; the steed and the dropship keep it)
+        if (vehicle != 2 && vehicle != 4 && (!g_zoom_query || g_zoom_query())) buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
         // the interact action (open a panel or board, leave a vehicle) is A on the pad in every scheme; where A is not Jump it
         // gets a small circle of its own, below Reload's segment (Reload may be gone, and it is A in some schemes only)
-        if (mc.jump != kA || vehicle == 3) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
-        // (posture means nothing in a vehicle, so the button is gone there)
-        if (!vehicle) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
+        if (mc.jump != kA || vehicle >= 2) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
+        // (posture means nothing in a vehicle, nor for the classes that cannot change it: only the grunt, demolisher and long ranger can)
+        if (!vehicle && (!g_posture_query || g_posture_query())) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
         // (the game's pictures of them, its weapon panel's, are carried into the squares: gpu::kHudSlot)
@@ -552,6 +558,8 @@ void SetSwimQuery(int (*query)()) { g_swim_query = query; }
 void SetAirQuery(bool (*query)()) { g_air_query = query; }
 void SetScopeQuery(bool (*query)()) { g_scope_query = query; }
 void SetVehicleQuery(int (*query)()) { g_vehicle_query = query; }
+void SetPostureQuery(bool (*query)()) { g_posture_query = query; }
+void SetZoomQuery(bool (*query)()) { g_zoom_query = query; }
 void SetWheelQuery(int (*count)(int, int&)) { g_wheel_count = count; }
 void SetWheelSelect(void (*select)(int, int)) { g_wheel_select = select; }
 void SetMatchControlsQuery(void (*query)(MatchControls&)) { g_controls_query = query; }
@@ -889,7 +897,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconThrust, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 5;
 ImTextureData* g_atlas = nullptr;
 
@@ -924,7 +932,8 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     const std::string_view name = b.label;
     const float side = b.r * 1.15f;
     int icon;
-    if (name == "Jump") icon = kIconJump;
+    if (b.control == kInert) return true;  // nothing to show
+    if (name == "Jump") icon = InMatch() && g_vehicle_query && g_vehicle_query() == 1 ? kIconThrust : kIconJump;  // the steed's Jump is its thrust
     else if (name == "Use") icon = g_vehicle_query && g_vehicle_query() ? kIconArrowUp : kIconLightbulb;  // in a vehicle it leaves it
     else if (name == "Weapon") icon = kIconCrosshair;
     else if (name == "Duck") icon = kIconCrouch;
@@ -938,8 +947,9 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
     struct Swap { int cur = -1, prev = -1; float t = 1; };
-    static Swap swaps[64];
-    Swap& w = swaps[b.control & 63];
+    // by the button's word, not its control: Use and Reload are both A in some schemes
+    static std::map<std::string_view, Swap> swaps;
+    Swap& w = swaps[name];
     if (w.cur < 0) w.cur = icon;
     else if (w.cur != icon) w.prev = w.cur, w.cur = icon, w.t = 0;
     w.t = std::min(1.0f, w.t + std::min(ImGui::GetIO().DeltaTime, 0.1f) / 0.18f);
@@ -1021,7 +1031,20 @@ void Draw() {
     }
     bool placed[gpu::kHudSlots] = {};  // the squares that have a place this frame
     bool slots_on = InMatch();  // the squares' places (in a match, always: the game's panel pieces are left out where no square is), for the pictures the game draws into them (gpu::g_hud_slots)
-    for (Button b : Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0)) {
+    const std::vector<Button> layout = Layout(size.x, size.y, shown_under ? 1 : 0, CrouchCorner(true) && duck_grown > 0 ? 1 : 0, combat_grown > 0 ? 1 : 0);
+    // a control two buttons share (Reload and Use are both A in some schemes) lights only the one the finger landed nearer to
+    auto touched = [&](const Button& b) {
+        for (const Finger& f : g_fingers) {
+            if (f.control != b.control) continue;
+            bool nearest = true;
+            const float d = (f.x0 - b.x) * (f.x0 - b.x) + (f.y0 - b.y) * (f.y0 - b.y);
+            for (const Button& o : layout)
+                if (&o != &b && o.control == b.control && (f.x0 - o.x) * (f.x0 - o.x) + (f.y0 - o.y) * (f.y0 - o.y) < d) nearest = false;
+            if (nearest) return true;
+        }
+        return false;
+    };
+    for (Button b : layout) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
         if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch) b = Shrunk(b, cluster);
         if (b.control == kCrouch) {
@@ -1067,7 +1090,7 @@ void Draw() {
         }
         ImVec2 c(b.x, b.y);
         const bool picture = b.hw > 0 && b.shape == 0 && (b.control == kX || b.control == kLt || b.control == kY);  // the game's picture shows through: filled only while pressed
-        const bool pressed = held(b.control) || (picture && g_column >= 0 && WheelKind(b.control) == g_column);
+        const bool pressed = touched(b) || (picture && g_column >= 0 && WheelKind(b.control) == g_column);
         const ImU32 fill = picture && !pressed ? IM_COL32(0, 0, 0, 0) : pressed || (b.control == kCrouch && std::any_of(std::begin(g_fingers), std::end(g_fingers), Ducking)) || (b.control == kRt && (held(kFire) || fire_held)) ? kPressed : kFill;
         if (b.hw > 0) {
             const float round = b.rho > 0 ? b.rho : b.r;  // a rounded square's corners, a pill's ends
@@ -1217,6 +1240,8 @@ void SetSwimQuery(int (*)()) {}
 void SetAirQuery(bool (*)()) {}
 void SetScopeQuery(bool (*)()) {}
 void SetVehicleQuery(int (*)()) {}
+void SetPostureQuery(bool (*)()) {}
+void SetZoomQuery(bool (*)()) {}
 void SetWheelQuery(int (*)(int, int&)) {}
 void SetWheelSelect(void (*)(int, int)) {}
 void SetMatchControlsQuery(void (*)(MatchControls&)) {}

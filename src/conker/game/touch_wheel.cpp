@@ -16,7 +16,9 @@
 #include "common/touch_wheel.h"
 
 #include <atomic>
+#include <cctype>
 #include <cstring>
+#include <string>
 
 #include "core/log.h"
 #include "cpu/x86_ops.h"
@@ -135,6 +137,7 @@ int Vehicle() {
     if (type == 0xDF || type == 0xE9) return 1;
     // the dropship (the Mule 52 is the same vehicle): types 0xEC (Future) and 0x12F (WWII) in the setup 0x2B5870 gives each
     // vehicle record (its param_1[4] is the record's +0x68), the tank 0xEB / 0xDD, the jeep 0xEA / 0xE0 and the quadbike 0xE8 / 0xDE
+    if (type == 0xE8 || type == 0xDE) return 4;
     return type == 0xEC || type == 0x12F ? 3 : 2;
 }
 
@@ -153,6 +156,43 @@ int SteedWeapon() {
     if (!object) return 0;
     const uint32_t mode = R32(object + 0xF1C);
     return mode < 3 ? int(mode) : 0;
+}
+
+// The first player's class from its full model's name ([[player+0x50C]] is the model, the table of names at 0x6A58F0: e.g.
+// "...CombatSquirrelMultiGrunt", "...CombatTedizMultiWWIIDemolisher"), lowercase; "" when no match runs, the model is not a
+// class's or cannot be read
+std::string ClassName() {
+    if (!mem::Base()[kMatch]) return "";
+    const uint32_t hud = g_hud.load(std::memory_order_relaxed);
+    const uint32_t inventory = hud ? Inventory(hud) : 0;
+    if (!inventory || !FirstPlayer(inventory)) return "";
+    const uint32_t player = R32(inventory + kOwner);
+    if (!Readable(player + 0x50C, 4)) return "";
+    const uint32_t list = R32(player + 0x50C);
+    if (!Readable(list, 4)) return "";
+    const uint32_t model = R32(list);
+    if (model >= 0x205) return "";
+    const uint32_t at = R32(0x6A58F0 + 4 * model);
+    if (!Readable(at, 96)) return "";
+    std::string name;
+    for (uint32_t i = 0; i < 95 && mem::Base()[at + i]; i++)
+        name += char(std::tolower(static_cast<unsigned char>(mem::Base()[at + i])));
+    return name.find("multi") == std::string::npos ? "" : name;
+}
+
+// The grunt, demolisher and sharpshooter (the long ranger) can change posture; the other classes cannot.
+bool CanPosture() {
+    const std::string name = ClassName();
+    if (name.empty()) return true;
+    for (const char* cls : {"grunt", "demolisher", "sharpshooter"})
+        if (name.find(cls) != std::string::npos) return true;
+    return false;
+}
+
+// The sneeker has no zoom (its drone's view is not the camera's).
+bool CanZoom() {
+    const std::string name = ClassName();
+    return name.find("sneeker") == std::string::npos && name.find("sneaker") == std::string::npos;
 }
 
 bool SingleTap() {

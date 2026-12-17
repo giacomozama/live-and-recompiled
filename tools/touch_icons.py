@@ -7,7 +7,7 @@ rasterizer; run this after changing an SVG:
 
 Needs resvg on PATH and Pillow. The SVGs are white shapes on clear; the order below is the atlas's cells, left to right,
 top to bottom (touch.cpp's Icon enum). Sources: sword, crosshair, gear, pause, door, lightbulb: Phosphor Icons (MIT, fill weight; shield too, the fat arrow-up and arrow-down, and magnifying-glass for the camera button); sword_off, crosshair_off: bespoke (Combat while combat mode is on); back: Tabler
-Icons (MIT, arrow-left); stance (a match's posture toggle): Phosphor arrows-vertical (fill); jump, crouch, reload (Phosphor's arrow-counter-clockwise bold with a magazine): drawn here.
+Icons (MIT, arrow-left); stance (a match's posture toggle): Phosphor arrows-vertical (fill); thrust (the steed's Jump): Phosphor rocket-launch (fill); jump, crouch, reload (Phosphor's arrow-counter-clockwise bold with a magazine): drawn here.
 """
 import os
 import subprocess
@@ -18,7 +18,7 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "..", "src", "runtime", "app")
-NAMES = ["jump", "crouch", "reload", "sword", "crosshair", "gear", "back", "pause", "door", "lightbulb", "sword_off", "crosshair_off", "shield", "arrow_up", "arrow_down", "zoom", "lightbulb_off", "stance"]
+NAMES = ["jump", "crouch", "reload", "sword", "crosshair", "gear", "back", "pause", "door", "lightbulb", "sword_off", "crosshair_off", "shield", "arrow_up", "arrow_down", "zoom", "lightbulb_off", "stance", "thrust"]
 CELL, COLS = 256, 4
 
 rows = (len(NAMES) + COLS - 1) // COLS
