@@ -459,7 +459,7 @@ Finger* Find(SDL_FingerID id) {
 // how far the left thumb goes from where it landed for the full throw
 float Range(float u) { return u * 1.33f; }
 // the camera stick's: a shorter throw, as a look wants little finger movement
-float LookRange(float u) { return u * 0.8f; }
+float LookRange(float u) { return u * 0.5f; }
 
 // the device's vibrator: a one-shot of ms at amplitude 1..255 (-1 the default strength), or cancel when ms is 0.
 // Any thread (SDL attaches it to the VM)
@@ -526,6 +526,16 @@ void Deflection(const Finger& f, float& x, float& y) {
     y = (f.y0 - f.y) / range;
     float len = std::sqrt(x * x + y * y);
     if (len > 1) x /= len, y /= len;
+    // the game reads each axis on its own, so a full diagonal of a round throw (0.71, 0.71) walks slower than straight:
+    // the movement stick's circle is stretched onto a square, a diagonal reaching 1 on both axes
+    if (f.control == kLeftStick) {
+        const float m = std::max(std::fabs(x), std::fabs(y));
+        if (m > 0) {
+            const float l = std::sqrt(x * x + y * y), k = l / m;
+            x = std::clamp(x * k, -1.0f, 1.0f);
+            y = std::clamp(y * k, -1.0f, 1.0f);
+        }
+    }
 }
 
 int16_t Axis(float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767); }
