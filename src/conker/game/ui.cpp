@@ -4070,7 +4070,7 @@ bool Welcome() {
 #else
     static int shape = 0;
 #endif
-    static int rate = -1, hud = 1, fur_tech = 0;
+    static int rate = -1, fur_tech = 0;
     if (rate < 0) {
         const uint32_t now_rate = std::min(display::g_frame_rate, display::MostFrameRate());
         rate = 0;
@@ -4199,11 +4199,6 @@ bool Welcome() {
             gap(0.8f);
         }
 
-        heading("hud_and_text");
-        Segmented("##hud", &hud, {"original", "enhanced"});
-        Hint("hint_enhanced_redraws_the_hud");
-        gap(0.8f);
-
 #ifdef __ANDROID__
         gap(0.4f);
 #else
@@ -4248,7 +4243,6 @@ bool Welcome() {
             }
 #endif
             fur::g_strands = fur_tech == 1;
-            hud_art::g_on = game_fonts::g_title = game_fonts::g_text = subtitles::g_redraw = hud == 1;
             // High with super fur takes the cheaper anti-aliasing
             if (preset == presets::kHigh && fur::g_strands) s.smaa = true, s.msaa = 1;
             start_at = now;

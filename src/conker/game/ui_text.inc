@@ -1575,8 +1575,6 @@ constexpr Line kLines[] = {
     {"fill_the_screen", "Fill the screen", "Bildschirm füllen", "Remplir l'écran", "Llenar la pantalla", "Riempi lo schermo", "画面全体"},
     {"4_3_original", "4:3 (original)", "4:3 (Original)", "4:3 (original)", "4:3 (original)", "4:3 (originale)", "4:3（オリジナル）"},
     {"16_9", "16:9", "16:9", "16:9", "16:9", "16:9", "16:9"},
-    {"hud_and_text", "HUD and text", "HUD und Text", "Affichage et texte", "HUD y texto", "HUD e testo", "HUDと文字"},
-    {"hint_enhanced_redraws_the_hud", "Enhanced redraws the HUD, fonts and speech bubbles sharp at any resolution.", "Verbessert zeichnet HUD, Schriften und Sprechblasen in jeder Auflösung scharf neu.", "Amélioré redessine l'affichage, les polices et les bulles, nets à toute résolution.", "Mejorado vuelve a dibujar el HUD, las fuentes y los bocadillos, nítidos a cualquier resolución.", "Potenziato ridisegna HUD, caratteri e fumetti, nitidi a ogni risoluzione.", "「強化」はHUD、フォント、吹き出しを描き直し、どの解像度でも鮮明にします。"},
     {"start", "Start", "Starten", "Commencer", "Empezar", "Inizia", "スタート"},
     {"enhanced", "Enhanced", "Verbessert", "Amélioré", "Mejorado", "Potenziato", "強化"},
     {"frozen_f7_resumes", "Frozen: F7 resumes, F8 steps a frame",
