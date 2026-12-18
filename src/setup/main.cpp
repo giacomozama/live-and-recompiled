@@ -200,8 +200,8 @@ void SetEnv(const char* name, const fs::path& value) {
 }
 
 // A release carries its kit inside Setup: a zip appended to the executable, then a footer of kMagic and the zip's size
-// as 16 decimal digits (tools/package.cmake). The zip holds the tomls (kit.toml, <os>.toml, android.toml), which Setup
-// reads as they are, and two archives, unpacked into the working folder when Setup builds: kKitArchive, the kit's files
+// as 16 decimal digits (tools/package.cmake). The zip holds the tomls (kit.toml, <os>.toml, android.toml) and the licences
+// (licenses.txt), which Setup reads as they are, and two archives, unpacked into the working folder when Setup builds: kKitArchive, the kit's files
 // for this host (config, xdk, include, lib, bin, ...), and kToolchainArchive, the compiler (all below one folder).
 constexpr char kMagic[] = "XBEKIT01";
 constexpr const char* kKitArchive = "kit.tar.xz";
@@ -875,6 +875,8 @@ KitInfo ReadKit() {
     std::string ignored;
     toml::table android;
     info.android = ParseToml("android.toml", android, ignored);
+    KitFile("licenses.txt", info.licenses, ignored);
+    std::erase(info.licenses, '\r');  // a release packaged on Windows
     info.game = t["exe"].value_or(std::string());
     if (std::string(kHost) == "windows" && !info.game.empty()) info.game += ".exe";
     ParseToml(std::string(kHost) + ".toml", o, info.error);

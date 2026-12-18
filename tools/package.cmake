@@ -307,9 +307,18 @@ function(package_setup)
         set(base zig-macos)
     endif()
     file(COPY ${XBE_BUILDS}/${base}/obj/package/Game/ DESTINATION ${DEST})
-    file(COPY ${XBE_ROOT}/LICENSE DESTINATION ${DEST})
-    # Windows opens a file by its extension, so that archive carries the licence as LICENSE.txt
-    file(COPY_FILE ${XBE_ROOT}/LICENSE ${DEST}/LICENSE.txt ONLY_IF_DIFFERENT)
+    # the licences go inside each Setup, which shows them (its Licenses button): no text files beside it
+    file(READ ${XBE_ROOT}/LICENSE license)
+    file(READ ${XBE_ROOT}/THIRD_PARTY.txt third_party)
+    string(REPEAT "-" 80 line)
+    set(rule "\n${line}\n\n")
+    set(licenses "${license}${rule}${third_party}")
+    set(nvidia_license)
+    if(EXISTS ${DEST}/NVIDIA_RTX_SDKS_LICENSE.txt)
+        # NVIDIA's terms, for its DLSS library in the Windows and Linux kits
+        file(READ ${DEST}/NVIDIA_RTX_SDKS_LICENSE.txt nvidia_license)
+    endif()
+    file(REMOVE ${DEST}/THIRD_PARTY.txt ${DEST}/NVIDIA_RTX_SDKS_LICENSE.txt)
     if("linux" IN_LIST PLATFORMS)
         # the Linux half beside it: kit.toml and the rest are the same in both
         file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/linux.toml DESTINATION ${DEST}/kit)
@@ -405,9 +414,15 @@ function(package_setup)
             file(COPY ${trebuc_exe} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${stage}/trebuc)
             set(font trebuc)
         endif()
-        # everything but the tomls in two .xz files, which are smaller by far than file by file: the compiler's (from
-        # zig_kit_path) and the rest
-        set(tomls kit.toml ${os}.toml)
+        # everything but the tomls and the licences in two .xz files, which are smaller by far than file by file: the
+        # compiler's (from zig_kit_path) and the rest
+        set(tomls kit.toml ${os}.toml licenses.txt)
+        file(WRITE ${stage}/licenses.txt "${licenses}")
+        if(nvidia_license AND NOT os STREQUAL "macos")
+            # headed by a name and address, as THIRD_PARTY.txt's sections are: Setup lists them
+            file(APPEND ${stage}/licenses.txt
+                "${rule}NVIDIA RTX SDKs License (https://github.com/NVIDIA/DLSS)\n\n${nvidia_license}")
+        endif()
         set(packed config xdk include lib bin ${files} ${font})
         if(ANDROID)
             list(APPEND tomls android.toml)
@@ -508,27 +523,21 @@ function(package_setup)
 
     message(STATUS "[5/5] archives")
     # one archive per platform, each a LiveAndRecompiled/ folder with that platform's Setup
-    function(archive os setup license ext)
+    function(archive os setup ext)
         set(arch x86_64)
         if(os STREQUAL "macos")
             set(arch arm64)
         endif()
-        # NVIDIA's terms, for its DLSS library in the kit
-        set(nvidia)
-        if(EXISTS ${OUT}/${NAME}/NVIDIA_RTX_SDKS_LICENSE.txt AND NOT os STREQUAL "macos")
-            set(nvidia ${NAME}/NVIDIA_RTX_SDKS_LICENSE.txt)
-        endif()
-        write_archive(${NAME}-${version}-${os}-${arch}.${ext} ${OUT}
-            ${NAME}/${setup} ${NAME}/${license} ${NAME}/THIRD_PARTY.txt ${nvidia})
+        write_archive(${NAME}-${version}-${os}-${arch}.${ext} ${OUT} ${NAME}/${setup})
     endfunction()
     if("windows" IN_LIST PLATFORMS)
-        archive(windows setup-windows.exe LICENSE.txt zip)
+        archive(windows setup-windows.exe zip)
     endif()
     if("linux" IN_LIST PLATFORMS)
-        archive(linux setup-linux LICENSE tar.gz)
+        archive(linux setup-linux tar.gz)
     endif()
     if(MACOS)
-        archive(macos "Live & Recompiled Setup.app" LICENSE zip)
+        archive(macos "Live & Recompiled Setup.app" zip)
     endif()
 endfunction()
 

@@ -74,6 +74,8 @@ struct Window {
     int checks_y = 0;  // where the check boxes start
     Fl_Button* install = nullptr;
     Fl_Button* close = nullptr;
+    Fl_Group* form = nullptr;      // everything below the title
+    Fl_Group* licenses = nullptr;  // shown in the form's place
     Fl_Progress* bar = nullptr;
     Fl_Text_Display* log = nullptr;
     Fl_Text_Buffer* text = nullptr;
@@ -266,6 +268,77 @@ public:
     }
 };
 
+// a list to click in, drawn as the log is for its scroll bar (FLTK's browsers can't take another): a line for each
+// section of the licences' text, which a click shows in that view, alone
+class SectionList : public LogView {
+public:
+    using LogView::LogView;
+
+    // the sections: this program's own, then every paragraph that opens with a name and its address, as
+    // THIRD_PARTY.txt's do (the Trebuchet MS one has none)
+    void Fill(const std::string& text, Fl_Text_Display* view) {
+        view_ = view;
+        text_ = text;
+        std::string names;
+        auto add = [&](const std::string& name, size_t at) {
+            if (!names.empty()) names += '\n';
+            names += name;
+            starts_.push_back(int(at));
+        };
+        add("Live & Recompiled: GNU General Public License", 0);
+        bool after_blank = true;
+        for (size_t at = 0; at < text.size();) {
+            size_t end = std::min(text.find('\n', at), text.size());
+            const std::string line = text.substr(at, end - at);
+            size_t url = line.find(" (https://");
+            if (url == std::string::npos && line.starts_with("Trebuchet MS (")) url = line.find(" (");
+            if (after_blank && url != std::string::npos) add(line.substr(0, url), at);
+            after_blank = line.empty();
+            at = end + 1;
+        }
+        buffer()->text(names.c_str());
+        Show(0);
+    }
+
+    int handle(int event) override {
+        if (Fl::event_inside(mVScrollBar) || event == FL_MOUSEWHEEL) return LogView::handle(event);
+        switch (event) {
+            case FL_ENTER:
+            case FL_MOVE: window()->cursor(FL_CURSOR_DEFAULT); return 1;  // not the text's I-beam
+            case FL_PUSH: Pick(); return 1;
+            case FL_DRAG:
+            case FL_RELEASE: return 1;
+            default: return LogView::handle(event);
+        }
+    }
+
+private:
+    void Pick() {
+        const int at = buffer()->line_start(xy_to_position(Fl::event_x(), Fl::event_y()));
+        const size_t n = size_t(buffer()->count_lines(0, at));
+        if (n < starts_.size()) Show(n);
+    }
+
+    // section n's line marked, and its text, from the top, in the view
+    void Show(size_t n) {
+        const int at = buffer()->skip_lines(0, int(n));
+        buffer()->select(at, buffer()->line_end(at));
+
+        const size_t from = starts_[n];
+        size_t to = n + 1 < starts_.size() ? size_t(starts_[n + 1]) : text_.size();
+        // the program's own licence ends at package.cmake's rule, before THIRD_PARTY.txt's title
+        if (n == 0) to = std::min(to, text_.find("\n" + std::string(80, '-') + "\n"));
+        // without the blank lines and rules before the next one
+        while (to > from && (text_[to - 1] == '\n' || text_[to - 1] == '-')) to--;
+        view_->buffer()->text(text_.substr(from, to - from).c_str());
+        view_->scroll(1, 0);
+    }
+
+    Fl_Text_Display* view_ = nullptr;
+    std::string text_;         // all the licences
+    std::vector<int> starts_;  // where each line's section starts in it
+};
+
 // a rounded box with room before the text, for the inputs and the log
 const Fl_Boxtype kInsetBox = FL_FREE_BOXTYPE;
 void DrawInset(int x, int y, int w, int h, Fl_Color c) {
@@ -436,6 +509,20 @@ void Start(Fl_Widget*, void*) {
     });
 }
 
+// the licences in the form's place, and back
+void ToggleLicenses(Fl_Widget*, void*) {
+    Window& u = *g_ui;
+    const bool on = !u.licenses->visible();
+    if (on) {
+        u.form->hide();
+        u.licenses->show();
+    } else {
+        u.licenses->hide();
+        u.form->show();
+    }
+    u.win->redraw();
+}
+
 // a folder or file into the input beside the button
 void Browse(Row& row, bool file) {
     Fl_Native_File_Chooser chooser;
@@ -552,6 +639,8 @@ int RunWindow(const Options& defaults) {
     version->labelcolor(kMuted);
     version->labelsize(13);
     y += 48;
+    const int body_y = y;
+    u.form = new Fl_Group(0, body_y, W, H - body_y);
 
     // what to build for, this computer by default
 #ifdef _WIN32
@@ -664,6 +753,11 @@ int RunWindow(const Options& defaults) {
     u.unsigned_apk->callback(Changed);
     y = u.checks_y + 4 * row_h + 12;  // room for the most boxes a target shows: four
 
+    auto* licenses = new FlatButton(M, y, browse_w, row_h, "Licenses");
+    licenses->color(kButton);
+    licenses->labelcolor(kText);
+    licenses->callback(ToggleLicenses);
+    if (u.kit.licenses.empty()) licenses->deactivate();
     u.install = new FlatButton(W - M - browse_w - 8 - 150, y, 150, row_h, "Start");
     u.install->callback(Start);
     u.install->color(kAccent);
@@ -690,6 +784,34 @@ int RunWindow(const Options& defaults) {
     u.log->textfont(FL_COURIER);
     u.log->textsize(12);
     u.log->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+    u.form->end();
+
+    u.licenses = new Fl_Group(0, body_y, W, H - body_y);
+    auto* license_text = new Fl_Text_Buffer();
+    const int list_h = 180;
+    auto* sections = new SectionList(M, body_y, W - 2 * M, list_h);
+    sections->buffer(new Fl_Text_Buffer());
+    sections->box(kInsetBox);
+    sections->color(kField);
+    sections->textcolor(kText);
+    sections->textsize(13);
+    sections->scrollbar_align(FL_ALIGN_RIGHT);  // no horizontal bar, which would be FLTK's own
+    const int text_y = body_y + list_h + 12;
+    auto* view = new LogView(M, text_y, W - 2 * M, H - text_y - M - row_h - 12);
+    view->buffer(license_text);
+    view->box(kInsetBox);
+    view->color(kLog);
+    view->textcolor(kText);
+    view->textfont(FL_COURIER);
+    view->textsize(12);
+    view->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+    sections->Fill(u.kit.licenses, view);
+    auto* back = new FlatButton(W - M - browse_w, H - M - row_h, browse_w, row_h, "Back");
+    back->color(kButton);
+    back->labelcolor(kText);
+    back->callback(ToggleLicenses);
+    u.licenses->end();
+    u.licenses->hide();
     // a fixed size and its own app id: tiling window managers and compositors float such a window, and a rule can match
     // the id (WM_CLASS on X11, app_id on Wayland)
     u.win->size_range(W, H, W, H);

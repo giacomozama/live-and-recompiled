@@ -188,4 +188,4 @@ Program grant you additional permission to convey the resulting work.
 
 The DLSS support uses this: the DLSS module (`src/dlss`, built as `xbe_dlss.dll` and `libxbe_dlss.so`) links NVIDIA's
 NGX library, and NVIDIA's DLSS library ships beside the game. Both of NVIDIA's are under NVIDIA's own terms
-(`NVIDIA_RTX_SDKS_LICENSE.txt` in the release), not this project's.
+(shown by Setup's Licenses button), not this project's.

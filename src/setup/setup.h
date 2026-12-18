@@ -33,6 +33,7 @@ struct KitInfo {
     std::string game;                     // the executable's file name, in the game folder
     std::string error;                    // set when the kit cannot be read
     bool android = false;                 // the kit can build the Android app
+    std::string licenses;                 // the licences' text, for the window to show
 };
 
 // the APK's file name in the output folder
