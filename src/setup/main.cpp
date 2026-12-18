@@ -7,8 +7,7 @@
 // unpacks the compiler the kit carries for this host into work/toolchain/<os>-<host> (once), recompiles the game,
 // compiles the result with that compiler and links the game beside itself. It runs on Windows, on Linux and on macOS
 // (Apple Silicon), and builds for the system it runs on: <exe>.exe on Windows (Zig's mingw-w64), the native <exe> on
-// Linux (Zig, against glibc) and on macOS (Zig, linked against the frameworks of the Mac's own Xcode or command line
-// tools), all with the Zig the kit pins. On macOS the kit is the kit.payload file beside the executable (in the app's
+// Linux (Zig, against glibc) and on macOS (Zig, linked against the kit's stubs of the system libraries), all with the Zig the kit pins. On macOS the kit is the kit.payload file beside the executable (in the app's
 // Resources), not appended to it.
 //
 //   setup-windows.exe, setup-linux, setup-macos         a window: pick the game, the working folder and the folder
@@ -806,32 +805,6 @@ bool EnsureToolchain(const fs::path& kit_dir, const Kit& k) {
     return true;
 }
 
-#ifdef __APPLE__
-// Apple's SDK on this Mac, which the link needs for the frameworks (Cocoa, Metal and so on): the compiler and the C
-// library come with Setup, these stubs come with Xcode or its command line tools. Empty with why in `error` when there is none
-std::string FindMacSdk(std::string& error) {
-    std::string sdk;
-    if (FILE* p = popen("/usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null", "r")) {
-        char line[4096];
-        if (std::fgets(line, sizeof(line), p)) sdk = line;
-        pclose(p);
-    }
-    while (!sdk.empty() && (sdk.back() == '\n' || sdk.back() == '\r')) sdk.pop_back();
-    std::error_code ec;
-    if (sdk.empty() || !fs::is_directory(fs::path(sdk) / "System/Library/Frameworks", ec)) {
-        // the command line tools alone, when xcrun is not set up
-        for (const char* d : {"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"})
-            if (fs::is_directory(fs::path(d) / "System/Library/Frameworks", ec)) sdk = d;
-    }
-    if (sdk.empty() || !fs::is_directory(fs::path(sdk) / "System/Library/Frameworks", ec)) {
-        error = "The game is linked with Apple's developer tools, which this Mac does not have yet.\n"
-                "Open Terminal, run   xcode-select --install   (a download of a few hundred MB), and run Setup again.";
-        return {};
-    }
-    return sdk;
-}
-#endif
-
 // the game's files in `assets` below the game folder, from wherever the source has them
 bool Stage(const setup::Options& opt, const Kit& k, Source& src, fs::path& assets_out) {
     fs::path assets = opt.game_dir / "assets";
@@ -1122,14 +1095,6 @@ bool Build(const Options& opt) {
     Say("Recompiling %s for %s. This takes a few minutes and only needs doing once.\n\n", k.title.c_str(),
         k.target == "windows" ? "Windows" : k.target == "macos" ? "macOS" : "Linux");
 
-#ifdef __APPLE__
-    // before the long part (and the game's unpacking), not after it
-    std::string mac_sdk = FindMacSdk(error);
-    if (mac_sdk.empty()) {
-        Say("%s\n", error.c_str());
-        return fail();
-    }
-#endif
     // 1. the game
     Source src = Resolve(opt.source, k);
     if (src.kind == Kind::Missing) {
@@ -1289,10 +1254,10 @@ bool Build(const Options& opt) {
         std::sort(order.begin(), order.end(), [&](const fs::path& a, const fs::path& b) { return rank(a) < rank(b); });
         for (auto& o : order) put(o.generic_string());
 #ifdef __APPLE__
-        put("-isysroot");
-        put(mac_sdk);
-        put("-F" + mac_sdk + "/System/Library/Frameworks");
-        put("-L" + mac_sdk + "/usr/lib");
+        // the system libraries' stubs, the kit's own (tools/macos_stubs.py): the Mac needs none of Apple's tools
+        const std::string stubs = (work / "lib/macos/sdk").generic_string();
+        put("-F" + stubs + "/System/Library/Frameworks");
+        put("-L" + stubs + "/usr/lib");
 #endif
         for (auto& s : k.ldflags) put(s);
         // with the debug features, their host in place of the other

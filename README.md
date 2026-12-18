@@ -103,7 +103,7 @@ Run `setup-windows.exe`, then `Game.exe` in the game folder. **Add a desktop ico
 
 ### Linux and Steam Deck
 
-Run `./setup-linux`, then `./Game` in the game folder. **Add the game to the applications menu** makes a `.desktop`
+Run `./setup-linux` (from Desktop mode on Steam Deck), then `./Game` in the game folder. **Add the game to the applications menu** makes a `.desktop`
 entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to see it).
 
 - "Permission denied" means your archive tool dropped the executable bit: `chmod +x setup-linux`.
@@ -114,10 +114,9 @@ entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to
 
 ### macOS
 
-1. If you don't have Apple's command line tools, run `xcode-select --install` in Terminal (a few hundred MB).
-2. Open **Live & Recompiled Setup.app**. It isn't signed by an Apple developer, so the first time Control-click it and
+1. Open **Live & Recompiled Setup.app**. It isn't signed by an Apple developer, so the first time Control-click it and
    choose Open, or press **Open Anyway** under System Settings > Privacy & Security.
-3. Run `Game` in the game folder. **Add the game to Applications** puts it in Launchpad and Spotlight.
+2. Run `Game` in the game folder. **Add the game to Applications** puts it in Launchpad and Spotlight.
 
 ### Android
 

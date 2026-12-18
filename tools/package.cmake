@@ -266,6 +266,13 @@ function(package_setup)
         file(COPY ${XBE_BUILDS}/zig-macos/obj/xbe_recomp DESTINATION ${KIT_FROM_macos}/bin)
         kit_toolchain(macos macos)
         message(STATUS "      Setup for macOS carries Zig ${ZIG_VERSION} for the native Game")
+        # the stubs the player's Mac links with in place of Apple's SDK, into the kit's lib/macos/sdk
+        set(sdk "$ENV{SDKROOT}")
+        if(XBE_MACOS_SDK)
+            set(sdk "${XBE_MACOS_SDK}")
+        endif()
+        execute_process(COMMAND python3 ${XBE_ROOT}/tools/macos_stubs.py ${KIT_FROM_macos} ${ZIG_HOST_DIR}/zig${HOST_EXE}
+            ${sdk} COMMAND_ERROR_IS_FATAL ANY)
         # MoltenVK, beside the game (Setup puts a kit's files there), for the Vulkan renderer: the game loads libMoltenVK.dylib
         # from its own folder (app/main_sdl.cpp). The kit's macos.toml lists it
         moltenvk_fetch(dylib)
