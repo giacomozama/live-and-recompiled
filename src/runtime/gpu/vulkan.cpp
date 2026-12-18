@@ -1072,6 +1072,8 @@ class VulkanBackend final : public Backend {
 public:
     ~VulkanBackend() override;
     bool Init(uint32_t width, uint32_t height) override;
+    // a GPU with what the renderer needs, asked before there is a window (VulkanUsable)
+    bool Probe() { return CreateInstance() && PickDevice(); }
     // no target is made before the title's device: the scale follows the size at once
     void SetGuestSize(uint32_t width, uint32_t height) override {
         guest_w_ = width;
@@ -2873,8 +2875,8 @@ bool VulkanBackend::PickDevice() {
         vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, qs.data());
         int family = -1;
         for (uint32_t i = 0; i < qn && family < 0; i++) {
-            VkBool32 present = VK_FALSE;
-            vkGetPhysicalDeviceSurfaceSupportKHR(d, i, surface_, &present);
+            VkBool32 present = surface_ ? VK_FALSE : VK_TRUE;  // no surface yet: the probe takes any
+            if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(d, i, surface_, &present);
             if ((qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) family = int(i);
         }
         if (!lacks && family < 0) lacks = "a queue that draws and presents to the window";
@@ -13655,5 +13657,6 @@ void VulkanBackend::SetGamma(const uint8_t* ramp) {
 }  // namespace
 
 std::unique_ptr<Backend> CreateVulkanBackend() { return std::make_unique<VulkanBackend>(); }
+bool VulkanUsable() { return std::make_unique<VulkanBackend>()->Probe(); }
 
 }  // namespace gpu

@@ -175,12 +175,15 @@ std::unique_ptr<Backend> CreateBackend(uint32_t width, uint32_t height, bool& ok
 inline std::unique_ptr<Backend> g_early;
 std::unique_ptr<Backend> CreateVulkanBackend();
 std::unique_ptr<Backend> CreateOpenGLBackend();
+// a GPU here has what the Vulkan renderer needs; needs no window
+bool VulkanUsable();
 #ifdef __APPLE__
 std::unique_ptr<Backend> CreateMetalBackend();
 #endif
 // the renderer to draw with: XBE_RENDERER, else the settings' (app::Settings::renderer); the window is made for it
 std::string RendererName();
-// the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK)
+// the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK; Android: no
+// GPU for Vulkan)
 void ForceRenderer(const std::string& name);
 #ifdef _WIN32
 std::unique_ptr<Backend> CreateD3D11Backend();

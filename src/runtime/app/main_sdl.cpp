@@ -1367,6 +1367,13 @@ int Run(int argc, char** argv) {
         }
     }
 #endif
+#ifdef __ANDROID__
+    // asked before the window is made, which is for one API: a device Vulkan can't draw on gets OpenGL ES
+    if (gpu::RendererName() == "vulkan" && !gpu::VulkanUsable()) {
+        LOGW("vulkan: unavailable, drawing with OpenGL ES");
+        gpu::ForceRenderer("opengl");
+    }
+#endif
 #ifdef __APPLE__
     if (gpu::RendererName() == "metal")
         app::g_window = SDL_CreateWindow(app::Utf8(title).c_str(), 1280, 720, flags | SDL_WINDOW_METAL);

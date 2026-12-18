@@ -120,10 +120,15 @@ entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to
 
 ### Android
 
-You need a 64-bit ARM device with Android 9 or newer, about 6 GB free, and a GPU driver with Vulkan 1.1 or newer that
-has push descriptors, dynamic rendering, extended dynamic state, timeline semaphores and host query reset (Vulkan 1.3
-includes all of these but push descriptors). A controller is recommended; without one, controls are drawn on the screen.
-The app is built on your computer and the game's files are copied to the device separately.
+You need a 64-bit ARM device with Android 9 or newer, about 6 GB free, and a GPU driver with one of these:
+
+- **Vulkan** (used when the device can): Vulkan 1.1 or newer with push descriptors, dynamic rendering, extended dynamic state,
+  timeline semaphores and host query reset (Vulkan 1.3 includes all of these but push descriptors).
+- **OpenGL ES 3.2**, used on its own where Vulkan can't be. It can also be picked under Graphics, Display, followed
+  by a restart.
+
+A controller is recommended; without one, controls are drawn on the screen. The app is built on your computer and the
+game's files are copied to the device separately.
 
 1. **Build the app** with the APK builder for your computer: `apk-builder-windows.exe`, `./apk-builder-linux` or
    **Live & Recompiled APK Builder.app** (on macOS, open it as [Setup](#macos)). Pick your copy
