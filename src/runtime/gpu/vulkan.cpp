@@ -67,6 +67,7 @@
 #endif
 
 #include "app/app.h"
+#include "app/screenshot.h"
 #include "app/touch.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -1532,6 +1533,16 @@ private:
     bool KeepPicture(const Surface& front, uint32_t slot);
     bool AcquireImage(uint32_t& bi, VkSemaphore acquired);
     void DrawFrame(Image* picture, uint32_t bi, bool fsr = true, Image* mask = nullptr);
+    // the screenshot (app/screenshot.h): the picture drawn once more at its size in the window into an image of its own,
+    // copied to a buffer that is read a few frames later, when the GPU is done with it
+    template <class Draw>
+    void RecordShot(uint32_t w, uint32_t h, const Draw& draw);
+    void ReadShot();
+    ImageRef shot_image_;
+    BufferRef shot_buffer_;
+    uint32_t shot_w_ = 0, shot_h_ = 0;
+    uint64_t shot_frame_ = 0;
+    bool shot_wait_ = false;  // this picture is not the one to take (an in-between one comes first)
     void BuildUi();
     void DrawUi();
     void QueuePresent(uint32_t bi);
@@ -11953,6 +11964,44 @@ void VulkanBackend::DrawUi() {
     ForgetDrawCmd();
 }
 
+template <class Draw>
+void VulkanBackend::RecordShot(uint32_t w, uint32_t h, const Draw& draw) {
+    if (shot_buffer_ || !screenshot::Take()) return;
+    shot_image_ = NewImage({.fmt = kBgra, .w = w, .h = h,
+                            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+    shot_buffer_ = NewBuffer(uint64_t(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    if (!shot_image_ || !shot_buffer_) {
+        shot_buffer_ = nullptr;
+        screenshot::Fail();
+        return;
+    }
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    BeginClearedRendering(*shot_image_, kBlack);
+    SetViewport(0, 0, float(w), float(h));
+    SetScissor(0, 0, int32_t(w), int32_t(h));
+    draw();
+    Transition(*shot_image_, kSrc);
+    Barrier();
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {w, h, 1};
+    vkCmdCopyImageToBuffer(cmd_, shot_image_->image, kSrc, shot_buffer_->buf, 1, &r);
+    HostBarrier();
+    shot_w_ = w;
+    shot_h_ = h;
+    shot_frame_ = frame_;
+}
+
+void VulkanBackend::ReadShot() {
+    if (!shot_buffer_ || frame_ < shot_frame_ + kFrames) return;
+    vkQueueWaitIdle(queue_);  // once a screenshot: nothing of its frame is left on the GPU
+    vmaInvalidateAllocation(vma_, shot_buffer_->alloc, 0, VK_WHOLE_SIZE);
+    const size_t bytes = size_t(shot_w_) * shot_h_ * 4;
+    screenshot::Save({shot_buffer_->map, shot_buffer_->map + bytes}, shot_w_, shot_h_, size_t(shot_w_) * 4, true);
+    shot_buffer_ = nullptr;
+    shot_image_ = nullptr;
+}
+
 // a picture of the frame, readable (null: none), into the swap chain image bi, the overlay over it; fsr false draws
 // it without FSR's upscaling and sharpening whatever the settings (the menu's blurred picture)
 void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask) {
@@ -12077,6 +12126,27 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
             final_src = fsr_rcas_->view;
             sharpened = true;
         }
+    }
+    if (final_src && !shot_wait_) {
+        RecordShot(out_w, out_h, [&] {
+            float uv[4] = {0, 0, 1, 1};
+            const float shown = gamma / 2.2f;  // as SDR shows it, on an HDR display too
+            if (sharpened) {
+                Blit(final_src, uv, {.rtv = kBgra});
+            } else if (fsr) {
+                float p[12];
+                rcas_params(p, out_w, out_h);
+                p[5] = shown;
+                p[7] = 0.0f;  // no simulated colour vision deficiency
+                if (mark) Transition(*mark, kRead);
+                Alloc cb = Upload(kPassCbBytes);
+                std::memcpy(cb.cpu, p, sizeof(p));
+                DrawFullScreen(EnsurePassPipeline(kFsrHlsl, "rcas", kBgra, -1), cb,
+                               {final_src, lut_->view, mark ? mark->Sampled() : VK_NULL_HANDLE, VK_NULL_HANDLE});
+            } else {
+                Blit(final_src, uv, {.gamma = gamma_, .power = shown, .level = level, .rtv = kBgra});
+            }
+        });
     }
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}}, kNone{{0, 0, 0, 0}};
     BeginClearedRendering(bb, kBlack);
@@ -13051,6 +13121,7 @@ void VulkanBackend::CountFps(uint32_t pictures) {
 // wait for it
 void VulkanBackend::Present(const Surface& front) {
     held_since_ = {};
+    ReadShot();
     light_ = false;  // foreseen again at the end for the next frame
     if (!std::exchange(world_fog_seen_, false)) std::memset(world_fog_, 0, sizeof(world_fog_));
     FlushRun();
@@ -13190,7 +13261,9 @@ void VulkanBackend::Present(const Surface& front) {
         }
         if (!acquired) break;
         BeginCommands(f.present[i]);
+        shot_wait_ = i + 1 < pictures.size();
         DrawFrame(i < shows.size() ? shows[i] : nullptr, bi, true, i < masks.size() ? masks[i] : nullptr);
+        shot_wait_ = false;
         g_perf.p_frame += PerfLap(perf_t);
         const auto offset = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(gen_period_ * spacing * double(i)));
@@ -13273,6 +13346,7 @@ void VulkanBackend::Redisplay(bool blur) {
     if (blur && held_since_ == Clock::time_point{}) held_since_ = Clock::now();
     float k = blur ? std::min(std::chrono::duration<float>(Clock::now() - held_since_).count() / kBlurSeconds, 1.0f) : 0.0f;
     k = k * k * (3.0f - 2.0f * k);
+    ReadShot();
     ShowHeld();
     ResizeSwap();
     ApplyFade();

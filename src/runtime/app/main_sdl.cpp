@@ -96,7 +96,7 @@ std::atomic<uint32_t> g_surface_losses{0};
 
 // virtual-key codes and the keys SDL names by position; the generic Shift, Ctrl and Alt take either side
 constexpr int kVkShift = 0x10, kVkCtrl = 0x11, kVkAlt = 0x12;
-constexpr int kVkF3 = 0x72, kVkF4 = 0x73, kVkF7 = 0x76, kVkF8 = 0x77, kVkF9 = 0x78, kVkF11 = 0x7A, kVkF12 = 0x7B;
+constexpr int kVkF3 = 0x72, kVkF4 = 0x73, kVkF7 = 0x76, kVkF8 = 0x77, kVkF9 = 0x78, kVkF11 = 0x7A, kVkF2 = 0x71;
 
 const std::array<SDL_Scancode, 256>& ScancodeOf() {
     static const auto table = [] {
@@ -443,7 +443,7 @@ bool Handle(const SDL_Event& e) {
                 if (vk == kVkF4 && !e.key.repeat) gpu::g_record_dump = true;
                 // F5 and F6 are the save states' (src/conker/game/ui.cpp)
                 if (vk == kVkF9 && !e.key.repeat) x86_profile_dump();
-                if (vk == kVkF12 && !e.key.repeat) x86_profile_mark();
+                if (vk == kVkF2 && !e.key.repeat) x86_profile_mark();
                 if (vk == kVkF7 && !e.key.repeat) gpu::ToggleFreeze();
                 if (vk == kVkF8) gpu::StepFrozen();  // on auto repeat too: frame by frame while held
             }

@@ -327,7 +327,7 @@ std::vector<ProfileEntry>& ProfileEntries() {
     return v;
 }
 std::atomic<uint32_t> g_profile_trigger{0};
-std::atomic<int> g_profile_marked{-1};  // F12's mark, -1 until first pressed: the trigger splits until then
+std::atomic<int> g_profile_marked{-1};  // F2's mark, -1 until first pressed: the trigger splits until then
 uint32_t g_frames_held = 0, g_frames_idle = 0;
 }  // namespace
 
@@ -358,7 +358,7 @@ void x86_profile_frame() {
     }
 }
 
-// F12 (main_sdl.cpp): frames from here count as held, until F12 again; once pressed, the trigger no longer splits
+// F2 (main_sdl.cpp): frames from here count as held, until F2 again; once pressed, the trigger no longer splits
 // "calls with the trigger held, calls without, name", after a line with the frame counts
 void x86_profile_dump() {
     static int n = 0;

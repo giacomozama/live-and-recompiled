@@ -1131,7 +1131,9 @@ void Pad(int port, input::Pad& pad) {
 
 void PhotoLook(int only, float& yaw, float& pitch) {
     yaw = pitch = 0;
-    if (!g_held.load()) return;
+    // (asked before the lock: the touch controller hands its drag to this one's while holding its own)
+    const bool touched = touch::Active(0);
+    if (!g_held.load() && !touched) return;
     std::lock_guard lock(g_lock);
     for (int port = 0; port < kPorts; port++) {
         Motion& m = g_motion[port];

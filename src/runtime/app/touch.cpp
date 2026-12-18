@@ -37,6 +37,7 @@ bool g_southpaw = false;
 #include <jni.h>
 
 #include "app/app.h"
+#include "app/screenshot.h"
 #include "core/input.h"
 #include "gpu/shaders.h"
 #include "kernel/kernel.h"
@@ -53,10 +54,12 @@ enum Control : int {
     kUp, kDown, kLeft, kRight, kStart, kBack, kLs, kRs,
     kA = 8, kB, kX, kY, kBlack, kWhite, kLt, kRt,
     kMenu = 16, kControls,
-    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger, kInert,  // kSwipe: a finger on a frontend screen, which drags or taps
+    kLeftStick = 32, kRightStick, kSwipe, kFire, kCrouch, kTrigger, kInert, kPhoto, kShutter,  // kSwipe: a finger on a frontend screen, which drags or taps
     // kFire: a second finger on the right half while the aim thumb is down: RT, for as long as it is held
     // kCrouch: a finger that landed on the crouch corner: RT (single player's duck) until it leaves, then it is the left stick
     // kInert: a button that does nothing (a match's Jump in a tank, jeep, quadbike or turret)
+    // kPhoto: single player's photo button and photo mode's way back out, acting on the lift; kShutter: photo mode's
+    // screenshot button
     // kTrigger: a finger that landed on a match's Fire wedge: RT while it is held (a weapon a tap fires gets the tap's moment of RT)
 };
 
@@ -176,6 +179,8 @@ uint64_t g_pulse_ms[3] = {};
 constexpr uint64_t kWheelMs = 250;  // a hold this long on X, LT or Y puts its column up; a shorter touch presses the button for a tap
 bool (*g_scope_query)() = nullptr;         // a match's camera is zoomed in (a scope): the camera thumb drags
 void (*g_controls_query)(MatchControls&) = nullptr;
+int (*g_photo_query)() = nullptr;          // 1 photo mode can be asked for, 2 it is on
+void (*g_photo_toggle)() = nullptr;
 // a tap on a frontend screen: where, and when (SDL_GetTicks)
 // (atomics, not under g_lock: Pointer is read by app::KeyDown from inside input's own lock, while Handle holds g_lock and
 // asks input, so a lock in Pointer would be taken in the other order)
@@ -241,6 +246,9 @@ MatchControls Controls() {
 
 bool InMatch() { return Ready(g_match_query) && g_match_query(); }
 
+int PhotoState() { return Ready(g_photo_query) ? g_photo_query() : 0; }
+bool InPhoto() { return PhotoState() == 2; }
+
 // a match's X, LT and Y squares are wheel buttons: held, they put a column up instead of pressing the button (the game's own
 // wheel, which a held button opens, is left shut); a short touch is a tap on it
 int WheelKind(int control) {
@@ -262,7 +270,7 @@ float Unit(float w, float h) { return std::min(w, h) / 10; }
 // the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B), and not
 // in the water, on its surface or under it (in_water: as if it were out of it, for the corner shrinking away)
 bool CrouchCorner(bool in_water = false) {
-    return !MenuScreen() && !Cutscene() && !InTank() && !InRace() && (in_water || (Swim() == 0 && !Air())) && !(Ready(g_match_query) && g_match_query()) && !(Ready(g_melee_combat_query) && g_melee_combat_query()) &&
+    return !InPhoto() && !MenuScreen() && !Cutscene() && !InTank() && !InRace() && (in_water || (Swim() == 0 && !Air())) && !(Ready(g_match_query) && g_match_query()) && !(Ready(g_melee_combat_query) && g_melee_combat_query()) &&
            !(Ready(g_ranged_query) && g_ranged_query());
 }
 
@@ -376,12 +384,26 @@ std::vector<Button> LayoutRight(float w, float h, int under, int duck, int comba
     // a frontend screen keeps Back (B) and Menu
     // the Options circle (a gear) in the top right corner, the Back arrow's size; a frontend screen keeps it and a Back arrow in the top left corner
     const Button options = {kMenu, "Options", w - 0.9f * u, 0.9f * u, 0.55f * u};
+    // photo mode: a Back arrow out of it, the underwater pair's pill to fly up and down, and the shutter beside it
+    if (InPhoto()) {
+        std::vector<Button> photo = {{kPhoto, "Exit", 0.9f * u, 0.9f * u, 0.55f * u}};
+        const float cx = w - 2.0f * u, cy = h - 2.0f * u, half_w = 0.95f * u, half_h = 1.45f * u, gap = 0.2f * u;
+        for (const int up : {1, 0}) {
+            Button b = {up ? kRt : kLt, up ? "Up" : "Down", cx, cy + (up ? -1 : 1) * (gap / 2 + half_h) / 2, 0.62f * u};
+            b.shape = 4, b.sx = cx, b.sy = cy, b.r1 = half_w, b.r0 = half_h, b.o0 = gap / 2, b.rho = 0.2f * u, b.side = up ? -1.0f : 1.0f;
+            photo.push_back(b);
+        }
+        photo.push_back({kShutter, "Shutter", cx - half_w - gap - 1.15f * u, h - 1.9f * u, 1.15f * u});
+        return photo;
+    }
     if (Covered()) return {};
     if (CoverKind() == 4) return {};  // the intro cutscenes ignore Pause: nothing to press
     if (Cutscene()) return {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};  // a cutscene keeps Pause alone
     if (MenuScreen()) return {{kB, "", 0.9f * u, 0.9f * u, 0.55f * u}, options};
     const bool match = InMatch();
     std::vector<Button> buttons = {{kStart, "Pause", 0.9f * u, 0.9f * u, 0.55f * u}};
+    // single player's photo mode, in the top right corner
+    if (PhotoState() == 1) buttons.push_back({kPhoto, "Photo", w - 0.9f * u, 0.9f * u, 0.55f * u});
     if (match) {
         // a match: Jump under the thumb as in single player, the Fire wedge above it (RT while held),
         // Reload beside it and Zoom below; Crouch (a toggle: B) is a small circle on the movement side; the weapon cycle (Y), the
@@ -458,7 +480,7 @@ std::vector<Button> Layout(float w, float h, int under = -1, int duck = -1, int 
     std::vector<Button> buttons = LayoutRight(w, h, under, duck, combat);
     if (!Southpaw() || MenuScreen() || Cutscene()) return buttons;
     for (Button& b : buttons) {
-        if (b.control == kStart || b.control == kMenu || b.hw > 0) continue;
+        if (b.control == kStart || b.control == kMenu || b.control == kPhoto || b.hw > 0) continue;
         b.x = w - b.x;
         if (b.shape == 0) continue;
         b.sx = w - b.sx;
@@ -539,7 +561,7 @@ bool PlayPair(const Finger*& a, const Finger*& b) {
 
 // the zoom is play's: a menu, a cutscene, a load, the settings menu or no touch controller drop it
 void DropZoom() {
-    if (!g_shown || MenuScreen() || Cutscene() || InTank() || InAlien() || InMatch()) g_zoom = false;
+    if (!g_shown || MenuScreen() || Cutscene() || InTank() || InAlien() || InMatch() || InPhoto()) g_zoom = false;
 }
 
 Finger* Find(SDL_FingerID id) {
@@ -710,6 +732,7 @@ void SetEjectQuery(bool (*query)()) { g_eject_query = query; }
 void SetWheelQuery(int (*count)(int, int&)) { g_wheel_count = count; }
 void SetWheelSelect(void (*select)(int, int)) { g_wheel_select = select; }
 void SetMatchControlsQuery(void (*query)(MatchControls&)) { g_controls_query = query; }
+void SetPhotoQuery(int (*query)(), void (*toggle)()) { g_photo_query = query, g_photo_toggle = toggle; }
 
 bool Active(int port) {
     if (port != 0) return false;
@@ -755,7 +778,9 @@ bool BackPressed() {
     g_h = float(h);
     if (!Shown()) return false;
     for (const Button& b : Layout(g_w, g_h)) {
-        if (b.control == kStart) g_start_ms = SDL_GetTicks();
+        if (InPhoto()) {  // out of photo mode
+            if (Ready(g_photo_toggle)) g_photo_toggle();
+        } else if (b.control == kStart) g_start_ms = SDL_GetTicks();
         else if (b.control == kB && !*b.label) g_back_ms = SDL_GetTicks(), g_back_set = true;
         else continue;
         break;
@@ -888,7 +913,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     if (const Finger *a, *b; f->control == kSwipe && g_drag.down && f->id == g_drag_finger && !Pair(a, b))
         DragMove(x, y, e.type != SDL_EVENT_FINGER_MOTION, Unit(g_w, g_h), g_h);
     // Options, Back (a frontend screen's) and Pause act when the finger lifts over the button it landed on, not when it lands
-    if (e.type == SDL_EVENT_FINGER_UP && (f->control == kMenu || f->control == kStart || (f->control == kB && MenuScreen()))) {
+    if (e.type == SDL_EVENT_FINGER_UP && (f->control == kMenu || f->control == kStart || f->control == kPhoto || f->control == kShutter || (f->control == kB && MenuScreen()))) {
         const int control = f->control;
         bool inside = false;
         for (const Button& b : Layout(g_w, g_h)) {
@@ -900,6 +925,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         if (inside) {
             if (control == kStart) g_start_ms = SDL_GetTicks();
             else if (control == kB) g_back_ms = SDL_GetTicks(), g_back_set = true;
+            else if (control == kPhoto && Ready(g_photo_toggle)) g_photo_toggle();
+            else if (control == kShutter) screenshot::Request();
         }
         return inside && control == kMenu;
     }
@@ -1037,6 +1064,9 @@ void Merge(int port, input::Pad& pad) {
     DropZoom();
     pad.connected = true;
     if (g_zoom) pad.analog[kLt - kA] = 0xFF;
+    // photo mode reads the sticks and the pill's triggers alone: no tap, held or wheel press moves its camera
+    const bool photo = InPhoto();
+    if (photo) g_fire_n = 0;
     // Back (the arrow or a pinch): B, or the pad's Back where it asks to quit
     auto back = [&] {
         if (Ready(g_back_query) && g_back_query()) pad.buttons |= 1 << kBack;
@@ -1084,10 +1114,10 @@ void Merge(int port, input::Pad& pad) {
             pad.analog[f.control - kA] = 0xFF;
         } else if (f.control == kTrigger) {  // a match's Fire wedge: RT while held (a tap-fired weapon's shot is the landing's pulse)
             if (!(InMatch() && Ready(g_aim_query) && g_aim_query())) pad.analog[kRt - kA] = 0xFF;
-        } else if (f.control == kFire) {
+        } else if (f.control == kFire && !photo) {
             pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kRightStick) {  // the camera thumb moves no stick: Handle sends its drag as mouse motion
-            if (f.fire) pad.analog[kRt - kA] = 0xFF;
+            if (f.fire && !photo) pad.analog[kRt - kA] = 0xFF;
             if (analog_look) {  // the touch_analog_look setting, and a match's: it is the right stick, centred where the thumb landed
                 float x, y;
                 Deflection(f, x, y);
@@ -1111,7 +1141,7 @@ void Merge(int port, input::Pad& pad) {
 
 // the icons' atlas (touch_icons/*.svg, tools/graphics/touch_icons.py): white shapes on clear, tinted where drawn; the order is the
 // tool's
-enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconThrust, kIconParachute, kIconEject, kIconCount };
+enum Icon : int { kIconJump, kIconCrouch, kIconReload, kIconSword, kIconCrosshair, kIconGear, kIconBack, kIconPause, kIconDoor, kIconLightbulb, kIconSwordOff, kIconCrosshairOff, kIconShield, kIconArrowUp, kIconArrowDown, kIconZoom, kIconLightbulbOff, kIconStance, kIconThrust, kIconParachute, kIconEject, kIconCamera, kIconCount };
 constexpr int kAtlasCols = 4, kAtlasRows = 6;
 ImTextureData* g_atlas = nullptr;
 
@@ -1251,7 +1281,7 @@ void Draw() {
     };
     for (Button b : layout) {
         if (combat_scale < 1 && b.shape == 3 && std::string_view(b.label) == "Combat") b = ShrunkAbout(b, b.x, b.y, combat_scale);
-        if (cluster < 1 && b.control != kStart && b.control != kMenu && b.control != kCrouch ) b = Shrunk(b, cluster);
+        if (cluster < 1 && !InPhoto() && b.control != kStart && b.control != kMenu && b.control != kPhoto && b.control != kCrouch) b = Shrunk(b, cluster);
         if (b.control == kCrouch) {
             if (duck_latched) continue;  // crouch mode: the button is gone until the finger lifts
             // the wedge keeps its size (its middle line's length, its thickness) and rides the finger up, bending as it goes: the
@@ -1304,6 +1334,14 @@ void Draw() {
         if (b.control == kB && !*b.label) {  // the back arrow, a door where Back asks to quit
             if (Ready(g_back_query) && g_back_query()) DrawAtlasIcon(dl, kIconDoor, c, b.r * 1.2f);
             else DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
+            continue;
+        }
+        if (std::string_view(b.label) == "Exit") {
+            DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
+            continue;
+        }
+        if (b.control == kPhoto || b.control == kShutter) {
+            DrawAtlasIcon(dl, kIconCamera, c, b.r * 1.2f);
             continue;
         }
         if (b.control == kStart) {  // the Pause circle, Options' size
@@ -1436,6 +1474,7 @@ void SetEjectQuery(bool (*)()) {}
 void SetWheelQuery(int (*)(int, int&)) {}
 void SetWheelSelect(void (*)(int, int)) {}
 void SetMatchControlsQuery(void (*)(MatchControls&)) {}
+void SetPhotoQuery(int (*)(), void (*)()) {}
 bool Active(int) { return false; }
 void Rumble(int, uint16_t, uint16_t) {}
 void ControllerUsed() {}

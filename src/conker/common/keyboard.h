@@ -29,6 +29,7 @@ enum Action : int {
     kQuit,  // the console's Back, on the pub's pictures only, where it asks to quit (no Xbox Live here)
     kHideHud,  // hides and shows the HUD (display::ToggleHud, ui.cpp): any player's; no button
     kPhotoMode,  // photo mode on and off (photo::Toggle, ui.cpp): any player's; no button
+    kScreenshot,  // saves the picture to Pictures (screenshot::Request, ui.cpp): any player's; no button
     kActions
 };
 

@@ -49,6 +49,7 @@
 #include <backends/imgui_impl_metal.h>
 
 #include "app/app.h"
+#include "app/screenshot.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -4537,12 +4538,17 @@ private:
             vsync_ = vsync;
         }
         if (const bool want = hdr_ok_ && app::Get().hdr; want != hdr_on_) ConfigureHdr(want);
+        // a screenshot reads the picture back, from the drawable where it is drawn straight into it
+        const bool shot = screenshot::Take();
+        if (shot) layer_.framebufferOnly = NO;
         id<CAMetalDrawable> drawable = nil;
         {
             PerfScope timing{g_perf.swap};
             drawable = [layer_ nextDrawable];
         }
+        if (shot) layer_.framebufferOnly = YES;
         if (!drawable) {
+            if (shot) screenshot::Request();
             MLOG(4, "metal: no drawable to show a picture on");
             return;
         }
@@ -4606,6 +4612,22 @@ private:
                     MLOG(6, "metal: the picture's pass could not be encoded");
             }
         }
+        // the picture as it is here, before the overlay
+        id<MTLBuffer> shot_buffer = nil;
+        id<MTLCommandBuffer> shot_commands = nil;
+        const uint32_t shot_x = uint32_t(std::lround(vp.x)), shot_y = uint32_t(std::lround(vp.y));
+        const uint32_t shot_w = std::min<uint32_t>(uint32_t(std::lround(vp.w)), canvas.w - shot_x);
+        const uint32_t shot_h = std::min<uint32_t>(uint32_t(std::lround(vp.h)), canvas.h - shot_y);
+        if (shot) {
+            EndEncoder();
+            shot_buffer = [canvas.tex.device newBufferWithLength:size_t(shot_w) * shot_h * 4 options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> blit = [Cmd() blitCommandEncoder];
+            [blit copyFromTexture:canvas.tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(shot_x, shot_y, 0)
+                       sourceSize:MTLSizeMake(shot_w, shot_h, 1) toBuffer:shot_buffer destinationOffset:0
+           destinationBytesPerRow:size_t(shot_w) * 4 destinationBytesPerImage:size_t(shot_w) * shot_h * 4];
+            [blit endEncoding];
+            shot_commands = Cmd();
+        }
         bool overlay = false;
         if (ui_) {
             std::lock_guard lock(app::UiLock());
@@ -4659,6 +4681,11 @@ private:
         {
             PerfScope timing{g_perf.swap};
             Commit(drawable);
+        }
+        if (shot_buffer) {
+            [shot_commands waitUntilCompleted];
+            const uint8_t* at = static_cast<const uint8_t*>(shot_buffer.contents);
+            screenshot::Save({at, at + shot_buffer.length}, shot_w, shot_h, size_t(shot_w) * 4, true);
         }
         SetBucket(0);
         if (count) CountPicture();

@@ -92,6 +92,9 @@ struct MatchControls {
     bool southpaw = false;
 };
 void SetMatchControlsQuery(void (*query)(MatchControls&));
+// the game's: 1 where the photo button shows (single player in play), 2 in photo mode, else 0; toggle asks it on or off.
+// Any thread
+void SetPhotoQuery(int (*query)(), void (*toggle)());
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);

@@ -1,13 +1,19 @@
 package io.github.giacomozama.liveandrecompiled
 
+import android.Manifest
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.system.Os
 import android.util.Log
 import android.view.WindowInsets
@@ -104,6 +110,44 @@ class GameActivity : SDLActivity() {
         focused = hasFocus
         holdGame()
         if (hasFocus) hideBars()
+    }
+
+    // a screenshot's PNG into the gallery's Pictures; called by native code (screenshot.cpp). Android 9 has to be given
+    // the storage permission first: asked at the first screenshot, which is not saved
+    @Suppress("DEPRECATION")
+    fun saveScreenshot(name: String, png: ByteArray): Boolean = try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+            try {
+                contentResolver.openOutputStream(uri)!!.use { it.write(png) }
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+            true
+        } else if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            runOnUiThread { requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1) }
+            false
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            dir.mkdirs()
+            val file = File(dir, name)
+            file.writeBytes(png)
+            MediaScannerConnection.scanFile(this, arrayOf(file.path), arrayOf("image/png"), null)
+            true
+        }
+    } catch (e: Exception) {
+        Log.e(TAG, "screenshot not saved", e)
+        false
     }
 
     // once a second: the battery's draw in watts (unplugged, or it is the charger's), its temperature, and the

@@ -31,6 +31,7 @@
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
 
+#include "common/photo.h"
 #include "common/eject.h"
 #include "common/parachute.h"
 #include "common/touch_wheel.h"
@@ -1795,6 +1796,12 @@ bool PauseOff() {
     return (warp::CurrentLevel() >= 0 && warp::Frontend()) || mem::Base()[kMatchPaused] || (warp::Multiplayer() && mouse::GameMenu()) ||
            NowUs() - g_pause_us.load(std::memory_order_relaxed) <= kShownUs;
 }), true);
+
+// the photo button: single player in play (no menu, cutscene, movie or load), and photo mode's own controls while it is on
+[[maybe_unused]] const bool g_touch_photo_query = (touch::SetPhotoQuery([] {
+    if (photo::Active()) return 2;
+    return warp::CurrentLevel() >= 0 && !warp::Frontend() && !warp::Multiplayer() && !mem::Base()[0x7819D5] ? 1 : 0;
+}, photo::Toggle), true);
 
 // Black and White show in a match only
 [[maybe_unused]] const bool g_touch_match_query = (touch::SetMatchQuery([] { return mem::Base()[0x7819D5] != 0; }), true);

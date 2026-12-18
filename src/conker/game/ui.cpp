@@ -44,6 +44,7 @@
 #include "common/game_fonts.h"
 #include "common/display.h"
 #include "common/photo.h"
+#include "app/screenshot.h"
 #include "common/fur.h"
 #include "common/gamepad.h"
 #include "common/grass.h"
@@ -1432,7 +1433,7 @@ void DrawKeys(int player) {
         {"weapons", 1, 0, {{kAttack, "attack_fire"}, {kAim, "aim_equip_weapon"}, {kWeaponMode, "first_person_mode"},
                      {kReload, "reload"}, {kUse, "use_story"}}},
         {"game", 0, 1, {{kPause, "pause"}, {kQuit, "quit_title_menu"}, {kHideHud, "hide_hud"},
-                  {kPhotoMode, "photo_mode"}}},
+                  {kPhotoMode, "photo_mode"}, {kScreenshot, "screenshot"}}},
         {"multiplayer", 1, 1, {{kAbility, "abilities"}, {kCycle, "cycle_equipped_hold"}, {kVote, "vote_kick"},
                          {kChat, "chat_shift_everyone"}}},
     };
@@ -2183,6 +2184,9 @@ void DrawNoticeToast(bool below) {
     const uint32_t refused = photo::Refusals();
     if (refused != refused_seen) Notice("photo_mode_unavailable");
     refused_seen = refused;
+    static uint32_t saved_seen = 0, failed_seen = 0;
+    if (const uint32_t n = screenshot::Saved(); n != saved_seen) saved_seen = n, Notice("screenshot_saved");
+    if (const uint32_t n = screenshot::Failed(); n != failed_seen) failed_seen = n, Notice("screenshot_failed");
     static uint32_t seen = 0;
     static double since = -100.0;
     static const char* shown = nullptr;
@@ -4284,7 +4288,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
                 else
                     savestate::Request(wp == kF5 ? savestate::Op::Save : savestate::Op::Load, g_state_slot.load());
             }
-            // the Hide HUD and Photo mode keys, any player's (keyboard::kHideHud, kPhotoMode); not while a rebind
+            // the Hide HUD, Photo mode and Screenshot keys, any player's (keyboard::kHideHud and on); not while a rebind
             // waits for its key or a name is typed on the on-screen keyboard (chat's line took its keys above)
             if (!(lp & (1 << 30)) && !g_rebinding.load() && !menus::Typing()) {
                 auto bound = [&](keyboard::Action action) {
@@ -4295,6 +4299,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
                 };
                 if (bound(keyboard::kHideHud)) display::ToggleHud();
                 if (bound(keyboard::kPhotoMode)) photo::Toggle();
+                if (bound(keyboard::kScreenshot)) screenshot::Request();
             }
             // not on auto repeat; the menu window and the game both take the key, the menu only when open
             // Escape cancels a rebind waiting for its key instead (PollRebind)

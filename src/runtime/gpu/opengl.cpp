@@ -32,6 +32,7 @@
 #include <backends/imgui_impl_opengl3.h>
 
 #include "app/app.h"
+#include "app/screenshot.h"
 #include "app/touch.h"
 #include "core/diag.h"
 #include "core/log.h"
@@ -3111,6 +3112,16 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                                             float(app::Get().brightness) / 100.0f, 0};
                 Pass(blit_ps_, screen_, vp, {picture->view()}, constants, sizeof(constants));
             }
+        }
+        // the screenshot: the picture as it is here, before the overlay
+        if (picture && screenshot::Take()) {
+            const uint32_t x = uint32_t(std::lround(vp.x)), y = uint32_t(std::lround(vp.y));
+            const uint32_t w = std::min<uint32_t>(uint32_t(std::lround(vp.w)), ww_ - x);
+            const uint32_t h = std::min<uint32_t>(uint32_t(std::lround(vp.h)), wh_ - y);
+            std::vector<uint8_t> pixels(size_t(w) * h * 4);
+            SetReadFbo(FramebufferOf(screen_));
+            gl::ReadPixels(GLint(x), GLint(y), GLsizei(w), GLsizei(h), GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            screenshot::Save(std::move(pixels), w, h, size_t(w) * 4, false);
         }
         // onto the window, flipped: its rows run bottom up
         Neutral();
