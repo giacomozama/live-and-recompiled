@@ -3038,7 +3038,7 @@ void Draw(double fps) {
                 // the picture's size and what rebuilds it; hoisted so the quality section sees what runs even folded
                 const int dlss_state = gpu::g_dlss_state.load();
                 const int fsr3_state = gpu::g_fsr3_state.load();
-                // pick: 0 none, 1 FSR 1.0, 2 FSR 3.1, 3 DLSS, 4 and 5 MetalFX's, 6 Snapdragon's SGSR 1 (FSR 1.0's sharpening over it)
+                // pick: 0 none, 1 FSR 1.0, 2 FSR 3.1, 3 DLSS, 4 and 5 MetalFX's, 6 Snapdragon's SGSR 1 (which does its own sharpening)
 #ifndef __ANDROID__
                 // SGSR 1 is Android's alone: a setting carried over from there is FSR 1.0 (s.fsr) here
                 if (s.upscaler == "sgsr1") s.upscaler = "off";
@@ -3083,8 +3083,7 @@ void Draw(double fps) {
                     const bool dlss_can = up_pending ? vk : dlss_state == 1;
 #endif
                     const bool fsr3_can = up_pending ? vk : fsr3_state == 1 && !D3d11();
-                    const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u) |
-                                            (pick != 6 && !vk ? 16u : 0u);
+                    const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u);
                     // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
                     const bool metalfx = MetalRows();
                     // Metal lists neither FSR 3.1 nor DLSS (not there); its row maps back to pick's values
@@ -3104,8 +3103,7 @@ void Draw(double fps) {
                         int vi = 0;
                         for (int i = 0; i < 3; i++)
                             if (kPicks[i] == pick) vi = i;
-                        picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_sgsr1"},
-                                           pick != 6 && !vk ? 4u : 0u);
+                        picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_sgsr1"});
 #elif defined(__APPLE__)
                         static constexpr int kPicks[] = {0, 1, 2};
                         int vi = 0;
@@ -3119,7 +3117,7 @@ void Draw(double fps) {
                         for (int i = 0; i < 4; i++)
                             if (kPicks[i] == pick) vi = i;
                         picked = Segmented("upscaling", &vi, {"upscaler_none", "upscaler_fsr1", "upscaler_fsr3", "upscaler_dlss"},
-                                           greyed & ~16u);
+                                           greyed);
 #endif
                         if (picked) pick = kPicks[vi];
                     }
@@ -3128,8 +3126,8 @@ void Draw(double fps) {
                         s.fsr = pick == 1 || pick == 6;
                     }
                     const char* why = nullptr;
-                    if (up_pending && pick >= 2)
-                        why = (pick == 2 || pick == 3 || pick == 6) && !vk ? NoVulkanRows() : "hint_restart_the_game_for_this";
+                    if (up_pending && pick >= 2 && pick != 6)
+                        why = (pick == 2 || pick == 3) && !vk ? NoVulkanRows() : "hint_restart_the_game_for_this";
                     else if (pick == 3)
                         why = dlss_state == 4   ? NoVulkan()
                               : dlss_state == 3 ? "hint_the_dlss_files_aren_t"

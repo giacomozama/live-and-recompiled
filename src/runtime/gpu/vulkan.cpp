@@ -12021,9 +12021,8 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
     for (size_t i = 0; picture && upscale_ && i < fg_outs_.size(); i++)
         if (fg_outs_[i].get() == picture || fg_mixs_[i].get() == picture) upscaled = true;
     fsr = fsr && (upscaled ? set.dlss_sharpness > 0 : set.fsr);
-    // SGSR 1 takes the sharpness setting itself, as its edge sharpness: RCAS adds none over it
-    const bool sgsr_sharp = !upscaled && set.upscaler == "sgsr1";
-    const float sharpness = sgsr_sharp ? 0.0f : float(upscaled ? set.dlss_sharpness : set.fsr_sharpness) / 100.0f;
+    // RCAS's strength: none over SGSR 1's upscale, which takes the setting itself as its edge sharpness (below)
+    float sharpness = float(upscaled ? set.dlss_sharpness : set.fsr_sharpness) / 100.0f;
     const float fur_share = upscaled && !mark ? 1.0f : float(set.fur_sharpness) / 100.0f;
     // 16:9 when the console reports a widescreen display, else 4:3, or the shape a patched title draws
     float aspect = app::FrameAspect();
@@ -12091,6 +12090,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                 Pass(kFsrHlsl, sgsr ? "sgsr" : "easu", kBgra, *fsr_easu_, out_w, out_h, src_views, con, -1, 20);
                 Transition(*fsr_easu_, kRead);
                 final_src = fsr_easu_->view;
+                if (sgsr) sharpness = 0.0f;
             }
         }
     }

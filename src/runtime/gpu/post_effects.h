@@ -314,7 +314,8 @@ protected:
         KeepPauseAfterPost(*target);
         self.KeepHdrWorld(*target);
     }
-    // FSR 1: the picture upscaled to the output (EASU) where it is smaller, then sharpened onto the screen (RCAS).
+    // FSR 1: the picture upscaled to the output (EASU, or SGSR 1 in its place with the upscaler setting "sgsr1") where
+    // it is smaller, then sharpened onto the screen (RCAS; not over SGSR 1's upscale, which takes the sharpness itself).
     // already_scaled: the picture came out of an upscaler (MetalFX's) and is only a little smaller than the output:
     // no second upscale pass, RCAS reads it through the linear sampler at the output's pixels (a bilinear step up,
     // sharpened, in one pass)
@@ -325,25 +326,38 @@ protected:
         const auto [screen_w, screen_h] = Self::ViewportSize(viewport);
         const uint32_t width = self.RenderSize(screen_w), height = self.RenderSize(screen_h);
         const float fur_sharpening = picture.fur_frame != UINT64_MAX ? set.fur_sharpness / 100.0f : 1.0f;
+        const bool sgsr = set.upscaler == "sgsr1";
         Image* source = &picture;
+        float sharpening = set.fsr_sharpness / 100.0f;
         if (!already_scaled && (picture.w < width || picture.h < height)) {
             const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
             const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;
-            const float constants[] = {ratio_x,       ratio_y,        0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,
-                                       inv_w,         inv_h,          inv_w,                 -inv_h,
-                                       -inv_w,        2 * inv_h,      inv_w,                 2 * inv_h,
-                                       0.0f,          4 * inv_h,      float(width),          float(height),
-                                       fur_sharpening, 0.0f,          0.0f,                  0.0f};
+            float constants[] = {ratio_x,       ratio_y,        0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,
+                                 inv_w,         inv_h,          inv_w,                 -inv_h,
+                                 -inv_w,        2 * inv_h,      inv_w,                 2 * inv_h,
+                                 0.0f,          4 * inv_h,      float(width),          float(height),
+                                 fur_sharpening, 0.0f,          0.0f,                  0.0f};
+            if (sgsr) {
+                // con0 the input's texel size and size; con4 the edge threshold, the sharpness and the edge direction
+                constants[0] = inv_w;
+                constants[1] = inv_h;
+                constants[2] = float(picture.w);
+                constants[3] = float(picture.h);
+                constants[17] = 8.0f / 255.0f;
+                constants[18] = set.fsr_sharpness / 100.0f;
+                constants[19] = 1.0f;
+            }
             if (!self.ScratchColor(fsr_easu_, width, height) ||
-                !self.FullScreenPass(kFsrHlsl, "easu", fsr_easu_, self.ViewportOf(width, height), {self.In(picture)},
+                !self.FullScreenPass(kFsrHlsl, sgsr ? "sgsr" : "easu", fsr_easu_, self.ViewportOf(width, height), {self.In(picture)},
                                      constants))
                 return false;
             source = &fsr_easu_;
+            if (sgsr) sharpening = 0.0f;
         }
         // con1.w the colour vision simulation (none here); con2.x no separate fur mark, con2.y the fade
         const float constants[] = {1.0f / width,
                                    1.0f / height,
-                                   set.fsr_sharpness / 100.0f,
+                                   sharpening,
                                    0.0f,
                                    fur_sharpening,
                                    float(set.gamma) / 220.0f,
