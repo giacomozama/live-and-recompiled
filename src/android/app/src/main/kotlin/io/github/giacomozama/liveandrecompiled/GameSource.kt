@@ -1,4 +1,4 @@
-package org.liveandrecompiled.app
+package io.github.giacomozama.liveandrecompiled
 
 import android.content.ContentResolver
 import android.net.Uri

@@ -1,7 +1,7 @@
-// The Android app's own calls into libmain.so (org.liveandrecompiled.app.Native, android/): before the game runs, the
-// app's first screen puts the player's copy of the game in its assets folder. The player picks it with Android's
-// document picker, which hands out file descriptors: a disc image (.iso), or the digital release's Data files, are
-// unpacked from those here; extracted files the app copies itself and has checked here.
+// The Android app's own calls into libmain.so (io.github.giacomozama.liveandrecompiled.Native, android/): before the
+// game runs, the app's first screen puts the player's copy of the game in its assets folder. The player picks it with
+// Android's document picker, which hands out file descriptors: a disc image (.iso), or the digital release's Data
+// files, are unpacked from those here; extracted files the app copies itself and has checked here.
 //
 // Progress goes to the app through its Progress.report(done, total, text), on the calling thread; each call returns
 // the empty string, or why it failed.
@@ -149,22 +149,22 @@ extern "C" {
 
 // the activity paused or without the window's focus, or back: the game is held as the F1 menu holds it
 // (kernel::Hold), its clocks and sound stopped, until it has both again
-JNIEXPORT void JNICALL Java_org_liveandrecompiled_app_Native_setPaused(JNIEnv*, jclass, jboolean paused) {
+JNIEXPORT void JNICALL Java_io_github_giacomozama_liveandrecompiled_Native_setPaused(JNIEnv*, jclass, jboolean paused) {
     kernel::HoldFor(kernel::kHoldBackground, paused);
 }
 
 // the panel's HDR peak: the game's peak setting at 0 follows it
-JNIEXPORT void JNICALL Java_org_liveandrecompiled_app_Native_setDisplayHdr(JNIEnv*, jclass, jint peak) {
+JNIEXPORT void JNICALL Java_io_github_giacomozama_liveandrecompiled_Native_setDisplayHdr(JNIEnv*, jclass, jint peak) {
     app::SetDisplayHdr(0, uint32_t(std::max(peak, 0)));
 }
 
 // the release this build accepts, for the app to show
-JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_expectedSha1(JNIEnv* env, jclass) {
+JNIEXPORT jstring JNICALL Java_io_github_giacomozama_liveandrecompiled_Native_expectedSha1(JNIEnv* env, jclass) {
     return env->NewStringUTF(kImageSha1);
 }
 
 // "" when dir holds the game's files with the default.xbe this build was made from
-JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_verify(JNIEnv* env, jclass, jstring dir) {
+JNIEXPORT jstring JNICALL Java_io_github_giacomozama_liveandrecompiled_Native_verify(JNIEnv* env, jclass, jstring dir) {
     fs::path xbe = fs::path(Path(env, dir)) / kXbe;
     std::ifstream f(xbe, std::ios::binary);
     if (!f) return Result(env, "There is no default.xbe in the game's files.");
@@ -177,8 +177,8 @@ JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_verify(JNIEnv* e
 }
 
 // a disc image, open as fd, into the folder out
-JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_unpackIso(JNIEnv* env, jclass, jint fd, jstring out,
-                                                                          jobject progress) {
+JNIEXPORT jstring JNICALL Java_io_github_giacomozama_liveandrecompiled_Native_unpackIso(
+        JNIEnv* env, jclass, jint fd, jstring out, jobject progress) {
     t_report = MakeReporter(env, progress);
     kernel::Disc disc;
     std::string error;
@@ -199,8 +199,8 @@ JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_unpackIso(JNIEnv
 }
 
 // the digital release's Data0000, Data0001, ..., open as fds in order, into the folder out
-JNIEXPORT jstring JNICALL Java_org_liveandrecompiled_app_Native_unpackPackage(JNIEnv* env, jclass, jintArray fds,
-                                                                              jstring out, jobject progress) {
+JNIEXPORT jstring JNICALL Java_io_github_giacomozama_liveandrecompiled_Native_unpackPackage(
+        JNIEnv* env, jclass, jintArray fds, jstring out, jobject progress) {
     t_report = MakeReporter(env, progress);
     std::vector<int> data(size_t(env->GetArrayLength(fds)));
     env->GetIntArrayRegion(fds, 0, jsize(data.size()), reinterpret_cast<jint*>(data.data()));

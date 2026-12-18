@@ -160,7 +160,7 @@ The renderer needs Vulkan 1.3 with push descriptors. Phones' GPUs without geomet
 without BC textures the DXT ones are decoded when they are uploaded. The app keeps the game's files in its own storage
 (`files/assets`); its first screen unpacks them there from what the player picks (`SetupActivity.kt`, and
 `src/runtime/app/android.cpp` for the disc image and the package). `adb logcat` shows SDL's messages; the game's log is
-in `Android/data/org.liveandrecompiled.conker/files/logs`.
+in `Android/data/io.github.giacomozama.liveandrecompiled/files/logs`.
 
 ## Building a release
 

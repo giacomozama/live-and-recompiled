@@ -19,11 +19,11 @@ val fontAssets = (findProperty("fontAssets") as String?)?.let(::file)
 layout.buildDirectory.set(repo.resolve("out/build/android/app"))
 
 android {
-    namespace = "org.liveandrecompiled.app"
+    namespace = "io.github.giacomozama.liveandrecompiled"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "org.liveandrecompiled.conker"
+        applicationId = "io.github.giacomozama.liveandrecompiled"
         minSdk = 28
         targetSdk = 37
         versionCode = (findProperty("versionCode") as String?)?.toInt() ?: 1

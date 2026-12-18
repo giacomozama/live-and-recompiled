@@ -1,4 +1,4 @@
-package org.liveandrecompiled.app
+package io.github.giacomozama.liveandrecompiled
 
 // what the app asks of libmain.so before the game runs (src/runtime/app/android.cpp): each call returns "" or why it
 // failed

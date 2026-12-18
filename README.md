@@ -143,7 +143,7 @@ Keep the builder's signing key, `android-signing.toml` in `%APPDATA%\LiveAndReco
 `~/.config/LiveAndRecompiled` or `~/Library/Application Support/LiveAndRecompiled`: Android only installs a new build
 over the old one if the same key signed both.
 
-The back button opens the menu. Logs are in `Android/data/org.liveandrecompiled.conker/files/logs`. To use another copy
+The back button opens the menu. Logs are in `Android/data/io.github.giacomozama.liveandrecompiled/files/logs`. To use another copy
 of the game, clear the app's storage in Android's settings, which deletes the saves too.
 
 ## Contributing
