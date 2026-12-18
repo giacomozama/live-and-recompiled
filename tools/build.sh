@@ -20,6 +20,8 @@
 #
 # With them:
 #   tools/build.sh --no-debug-features   without them, as a player's game is
+#   tools/build.sh --release       with --android: a release APK, app-release.apk (minified, not debuggable, signed with
+#                                  Gradle's debug key so it installs over a debug one)
 #   tools/build.sh --iso FILE      first extract the disc image into assets/
 #   tools/build.sh --store PATH    first unpack the digital release's DefaultPackage (or its folder) into assets/
 #   tools/build.sh --game DIR      first copy extracted files into assets/ (default.xbe, dvddata/, media/)
@@ -62,6 +64,7 @@ WRITE_PDB=0
 HOST_CHECK=0
 DEBUG_FEATURES=ON
 BUILD_APK_BUILDER=0
+ANDROID_RELEASE=0
 
 [ "$(uname -s)" = Darwin ] && ON_MACOS=1
 if [ "$ON_MACOS" = 1 ]; then
@@ -127,6 +130,10 @@ while [ $# -gt 0 ]; do
 		only_on "$1" 0
 		BUILD_ANDROID=1
 		;;
+	--release)
+		only_on "$1" 0
+		ANDROID_RELEASE=1
+		;;
 	--apk-builder)
 		only_on "$1" 0
 		BUILD_APK_BUILDER=1
@@ -167,6 +174,10 @@ if [ "$BUILD_ALL" = 1 ]; then
 		BUILD_WINDOWS=1 BUILD_LINUX=1 BUILD_ANDROID=1
 		if [ -n "${SDKROOT:-}" ]; then BUILD_MACOS=1; else echo "no macOS SDK (SDKROOT): --all leaves macOS out" >&2; fi
 	fi
+fi
+if [ "$ANDROID_RELEASE" = 1 ] && [ "$BUILD_ANDROID" = 0 ]; then
+	echo "--release goes with --android" >&2
+	exit 2
 fi
 if [ "$BUILD_WINDOWS$BUILD_LINUX$BUILD_ANDROID$BUILD_MACOS$BUILD_HARNESS" = 00000 ]; then
 	echo "nothing to build: pass $([ "$ON_MACOS" = 1 ] && echo --macos || echo "--windows, --linux, --android, --macos or --harness") or --all (-h for help)" >&2
@@ -485,10 +496,12 @@ if [ "$BUILD_ANDROID" = 1 ]; then
 			echo "      Trebuchet MS not in the app"
 		fi
 	fi
-	(cd "$ROOT/src/android" && ./gradlew -q assembleDebug -PnativeLibs="$ANDROID_OBJ/apk" \
-		${FONT_ASSETS:+-PfontAssets="$FONT_ASSETS"})
-	cp "$ROOT/out/build/android/app/outputs/apk/debug/app-debug.apk" "$ANDROID_BIN/"
-	echo "      $ANDROID_BIN/app-debug.apk (adb install -r it)"
+	apk_type=debug apk_task=assembleDebug apk_args=()
+	[ "$ANDROID_RELEASE" = 0 ] || { apk_type=release apk_task=assembleRelease apk_args=(-PsignWithDebugKey); }
+	(cd "$ROOT/src/android" && ./gradlew -q "$apk_task" -PnativeLibs="$ANDROID_OBJ/apk" \
+		${apk_args[@]+"${apk_args[@]}"} ${FONT_ASSETS:+-PfontAssets="$FONT_ASSETS"})
+	cp "$ROOT/out/build/android/app/outputs/apk/$apk_type/app-$apk_type.apk" "$ANDROID_BIN/"
+	echo "      $ANDROID_BIN/app-$apk_type.apk (adb install -r it)"
 fi
 
 if [ "$BUILD_APK_BUILDER" = 1 ]; then

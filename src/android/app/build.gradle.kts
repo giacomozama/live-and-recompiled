@@ -6,6 +6,8 @@
 //   fontAssets   a folder with fonts/Trebucbd.ttf (Trebuchet MS Bold, the game's text font) to add to the APK's assets
 //                (a developer build: the release's APK builder puts the font in itself)
 //   versionName, versionCode
+//   signWithDebugKey  sign the release APK with Gradle's debug key, so it installs (tools/build.sh --release); without
+//                it the release APK is unsigned, as the APK builder takes it
 plugins {
     id("com.android.application")
 }
@@ -37,7 +39,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // SDL's own rules, from the same SDL tree as its Java sources, and ours
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"),
+                sdlJava.resolve("../../../proguard-rules.pro"), "proguard-rules.pro")
+            if (hasProperty("signWithDebugKey")) signingConfig = signingConfigs.getByName("debug")
         }
     }
 
