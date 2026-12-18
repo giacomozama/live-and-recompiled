@@ -81,6 +81,10 @@ void AnswerQuit(bool yes);
 // Yes / No); 0 with none, the cursor there already, or the list without that word. Game thread
 int ListSelect(uint32_t list);
 
+// round a popup's buttons (0x224170, display.cpp), whose clicks and taps press their face button; centred: they are
+// drawn 4:3 in the middle of the display. Game thread
+void PopupButtons(bool on, bool centred = false);
+
 // from the HUD 0x1C7C60, before it draws a match's HUD (the object at hud) and with 0 after: the player whose HUD it
 // is, whose keys the weapon panel's button icons show (ConkerHudQuad). Game thread
 void HudPlayer(uint32_t hud);
@@ -103,8 +107,11 @@ bool GlyphScreen(float sx[4], float sy[4]);
 uint32_t GameText(const char* en, const char* de, const char* fr, const char* es, const char* it);
 
 // with XBE_SHOW_CLICKABLE set, a rectangle round each place a tap or click does something: the lists' items, the
-// Configure hint, the pause screens' buttons and the Yes / No and Play / Erase words. Drawn by the settings menu's
+// Configure hint, the pause screens' and popups' buttons and the Yes / No and Play / Erase words. Drawn by the settings menu's
 // frame (ui.cpp), on the render thread
 void DrawClickable();
+
+// a rounded outline round the popup button under the cursor (under a finger while it taps). Drawn with DrawClickable's
+void DrawPopupHover();
 
 }  // namespace menus

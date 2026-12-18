@@ -1317,6 +1317,10 @@ ButtonPlan g_buttons;
 
 X86_EXTERN_FUNC(__imp__sub_00224170);
 X86_FUNC(sub_00224170) {
+    struct Clickable {
+        Clickable() { menus::PopupButtons(true, g_pause_scoped); }
+        ~Clickable() { menus::PopupButtons(false); }
+    } clickable;
     const uint32_t entries = kernel::R32(ctx.esp + 4);
     if (!g_popup_bar || base[entries + 0x40]) return __imp__sub_00224170(ctx, base);
     constexpr uint32_t kMode = 0x42C91F, kNudgeX = 0x8756CC;

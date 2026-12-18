@@ -2309,6 +2309,7 @@ void Draw(double fps) {
     bat_combo::Draw();  // the bat combo's timing ring
     grenade_alert::Draw();  // a match's grenade nearby icons
     menus::DrawClickable();  // the multiplayer menu's tap targets
+    menus::DrawPopupHover();  // the popup button under the cursor
     PadFrame(g_open.load(), g_quit.load());
     const bool open = g_open.load();
     const bool quit = g_quit.load();

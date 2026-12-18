@@ -436,7 +436,143 @@ void PanelEnd() {
     if (TraceMouse() && changed) LogList(g_shown, "panel");
 }
 
+// A popup's buttons ("Delete this profile?", a match's "Quit?"): 0x224170 takes each one's face from 0x200EE0 (eax 1 to
+// 4: A, B, X, Y), then draws its icon (0x2237B0: by 0x21D4B0, its middle at edx and half its sides on the stack, in
+// pixels) and its label (0x223370: glyphs, ConkerListGlyph's units) each into a 256 by 256 texture, which 0x21AE40 lays
+// on a quad in front of the UI's camera. The button's area is what was drawn into the texture, placed on that quad
+struct Area {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    bool Empty() const { return x0 > x1 || y0 > y1; }
+    void Add(float x, float y) {
+        x0 = std::min(x0, x), y0 = std::min(y0, y);
+        x1 = std::max(x1, x), y1 = std::max(y1, y);
+    }
+};
+struct PopupButton {
+    Area area;  // the back buffer's pixels, before the squeeze to 4:3 of a centred one
+    int face = -1;
+    bool centred = false;
+    int64_t seen_us = 0;
+};
+constexpr int kMaxPopupButtons = 16;  // four players' popups
+std::mutex g_popup_lock;
+PopupButton g_popup[kMaxPopupButtons];  // under g_popup_lock
+bool g_popup_drawing = false;           // 0x224170 runs, game thread
+PopupButton g_popup_now;                // the button it is drawing
+Area g_popup_texture;                   // what was drawn for the next quad, in fractions of its texture
+
+bool PopupShown(int64_t now) {
+    std::lock_guard lock(g_popup_lock);
+    for (const PopupButton& b : g_popup)
+        if (now - b.seen_us <= kShownUs) return true;
+    return false;
+}
+
+// the button drawn is complete: over the one of its face in the same place, else the longest unseen
+void KeepPopupButton() {
+    const PopupButton now = std::exchange(g_popup_now, {});
+    if (now.face < 0 || now.area.Empty()) return;
+    std::lock_guard lock(g_popup_lock);
+    PopupButton* to = &g_popup[0];
+    for (PopupButton& b : g_popup) {
+        if (b.face == now.face && b.area.x0 < now.area.x1 && now.area.x0 < b.area.x1 && b.area.y0 < now.area.y1 &&
+            now.area.y0 < b.area.y1) {
+            to = &b;
+            break;
+        }
+        if (b.seen_us < to->seen_us) to = &b;
+    }
+    *to = now;
+    to->seen_us = NowUs();
+}
+
+// where a popup button is clicked and outlined on the display, in the back buffer's pixels: what was drawn, a little
+// around it, and squeezed into the middle's 4:3 if its popup is
+Area PopupOnDisplay(const PopupButton& b, float bw) {
+    const float wider = app::FrameAspect() * 0.75f, pad = (b.area.y1 - b.area.y0) * 0.25f;
+    Area a = {b.area.x0 - pad, b.area.y0 - pad, b.area.x1 + pad, b.area.y1 + pad};
+    if (b.centred && wider >= 1.01f) a.x0 = (a.x0 - bw / 2) / wider + bw / 2, a.x1 = (a.x1 - bw / 2) / wider + bw / 2;
+    return a;
+}
+
+// the popup button under the point (the display's), in out; false with none
+bool PopupButtonAt(float x, float y, float bw, int64_t now, PopupButton& out) {
+    std::lock_guard lock(g_popup_lock);
+    for (const PopupButton& b : g_popup) {
+        const Area a = PopupOnDisplay(b, bw);
+        if (now - b.seen_us <= kShownUs && x >= a.x0 && x <= a.x1 && y >= a.y0 && y <= a.y1) {
+            out = b;
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
+
+void menus::PopupButtons(bool on, bool centred) {
+    if (!on) KeepPopupButton();
+    g_popup_drawing = on;
+    g_popup_now = {};
+    g_popup_now.centred = centred;
+    g_popup_texture = {};
+    if (on) mouse::InMenu();
+}
+
+X86_EXTERN_FUNC(__imp__sub_00200EE0);
+X86_FUNC(sub_00200EE0) {
+    if (g_popup_drawing) {
+        const bool centred = g_popup_now.centred;
+        KeepPopupButton();
+        g_popup_now.centred = centred;
+        g_popup_now.face = ctx.eax >= 1 && ctx.eax <= 4 ? int(ctx.eax) - 1 : -1;
+    }
+    __imp__sub_00200EE0(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_0021D4B0);
+X86_FUNC(sub_0021D4B0) {
+    if (g_popup_drawing) {
+        const float x = F32(ctx.edx), y = F32(ctx.edx + 4), w = F32(ctx.esp + 4), h = F32(ctx.esp + 8);
+        g_popup_texture.Add((x - w) / kTexture, (y - h) / kTexture);
+        g_popup_texture.Add((x + w) / kTexture, (y + h) / kTexture);
+    }
+    __imp__sub_0021D4B0(ctx, base);
+}
+
+// [[hook]] before 0x21B4DF, in 0x21AE40, the textured quad's corners placed: at esp+0x20, 0x30 bytes apart, the top
+// left, top right, bottom right and bottom left, seen by the camera at [0x84B868]
+void ConkerPopupQuad(X86Context& ctx, uint8_t* base) {
+    (void)base;
+    constexpr uint32_t kCamera = 0x84B868, kCameraView = 0x10, kCameraProjection = 0x90;
+    if (!g_popup_drawing) return;
+    const Area drawn = std::exchange(g_popup_texture, {});
+    const uint32_t camera = R32(kCamera);
+    float bw = 640, bh = 480;
+    if (g_popup_now.face < 0 || drawn.Empty() || !camera || !BackBuffer(bw, bh)) return;
+    float matrix[16];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            float sum = 0;
+            for (int k = 0; k < 4; k++)
+                sum += F32(camera + kCameraView + uint32_t(r * 4 + k) * 4) *
+                       F32(camera + kCameraProjection + uint32_t(k * 4 + c) * 4);
+            matrix[r * 4 + c] = sum;
+        }
+    Vertex v[4];
+    for (int i = 0; i < 4; i++) {
+        const uint32_t at = ctx.esp + 0x20 + uint32_t(i) * 0x30;
+        v[i] = {F32(at), F32(at + 4), F32(at + 8), 0, 0};
+    }
+    for (int i = 0; i < 4; i++) {
+        const float u = i == 1 || i == 2 ? drawn.x1 : drawn.x0, t = i >= 2 ? drawn.y1 : drawn.y0;
+        const Vertex p = {v[0].x + u * (v[1].x - v[0].x) + t * (v[3].x - v[0].x),
+                          v[0].y + u * (v[1].y - v[0].y) + t * (v[3].y - v[0].y),
+                          v[0].z + u * (v[1].z - v[0].z) + t * (v[3].z - v[0].z), 0, 0};
+        float sx, sy;
+        if (Screen(matrix, p, bw, bh, sx, sy)) g_popup_now.area.Add(sx, sy);
+    }
+}
 
 // [[hook]] before 0x20D4F9, an item's text (edi the item's offset): its glyphs are this item's
 void ConkerListItem(X86Context& ctx, uint8_t* base) {
@@ -475,6 +611,10 @@ void ConkerListItemDrawn(X86Context& ctx, uint8_t* base) {
 // [[hook]] before 0x3D343A, a glyph placed: into the item drawing
 void ConkerListGlyph(X86Context& ctx, uint8_t* base) {
     (void)base;
+    if (g_popup_drawing) {  // a popup button's label
+        g_popup_texture.Add(ctx.xmm[2].f[0] / kTexture + 0.5f, ctx.xmm[0].f[0] / kTexture + 0.5f);
+        g_popup_texture.Add(ctx.xmm[3].f[0] / kTexture + 0.5f, ctx.xmm[1].f[0] / kTexture + 0.5f);
+    }
     if (g_item < 0) return;
     const float l = ctx.xmm[2].f[0], r = ctx.xmm[3].f[0], t = ctx.xmm[0].f[0], b = ctx.xmm[1].f[0];
     std::lock_guard lock(g_list_lock);
@@ -2059,7 +2199,8 @@ void menus::Pad(int port, input::Pad& pad) {
     // presses A there as well
     const bool roster = wheel_only && char_stage == 3;
     // the on-screen keyboard over a list takes the mouse itself (sub_002563E0)
-    if (ui::Open() || app::Background() || Typing() || (!list && !pub && !pause && !wheel_only)) {
+    const bool popup = PopupShown(now);
+    if (ui::Open() || app::Background() || Typing() || (!list && !pub && !pause && !wheel_only && !popup)) {
         p = {};
         p.button = app::KeyDown(1);  // the click that shut the settings menu is not one here
         g_wheel.store(0);
@@ -2108,6 +2249,28 @@ void menus::Pad(int port, input::Pad& pad) {
         // the list's cursor did not answer the step: leave it where it is
         if (p.press && l.cursor == p.from) p.target = -1, p.pick = false;
         p.press = 0, p.face = -1;
+    }
+
+    // a popup is over everything else: a click on one of its buttons presses the button's face, and nothing else
+    // of the mouse's does anything
+    if (popup) {
+        float x = -1, y = -1, wx = -1, wy = -1, bw = 640, bh = 480;
+        const bool button = app::KeyDown(1), clicked = button && !p.button;
+        p.button = button;
+        p.target = -1, p.pick = false, p.choose_us = 0, p.drag_y = -1, p.drag = 0;
+        g_wheel.store(0);
+        if (!clicked || !CursorInFrame(x, y, wx, wy, bw, bh)) return;
+        // CursorInFrame's point is the title's frame under a match's centred pause menu: back to the display's
+        if (const float wider = app::FrameAspect() * 0.75f; wider >= 1.01f && display::MatchPauseCentred())
+            x = (x - bw / 2) / wider + bw / 2;
+        PopupButton over;
+        const bool in = PopupButtonAt(x, y, bw, now, over);
+        if (TraceMouse()) LOGR("menu mouse: popup click at %.1f,%.1f on button %d", x, y, in ? over.face : -1);
+        if (!in) return;
+        p.face = over.face;
+        p.press_us = now;
+        pad.analog[over.face] = 0xFF;
+        return;
     }
 
     // a finger's scroll of a long list: the drag's notches are its own, and the cursor goes to the item it is at
@@ -2687,6 +2850,26 @@ uint32_t menus::GameText(const char* en, const char* de, const char* fr, const c
 #include <imgui.h>
 // With XBE_SHOW_CLICKABLE set: the list's items, the hint, the pause prompts and the words outlined on the screen. An item's box is found by walking the panel's screen area on a
 // grid and noting where each item is hit (the panel is bent, so its texture does not map to the screen by a rectangle)
+void menus::DrawPopupHover() {
+    float wx, wy, ww, wh, bw = 640, bh = 480;
+    if (ui::Open() || app::Background() || !app::Cursor(wx, wy, ww, wh) || ww <= 0 || wh <= 0) return;
+    if (!BackBuffer(bw, bh) || bw <= 0 || bh <= 0) return;
+    const float aspect = app::FrameAspect();
+    const float vw = std::min(ww, wh * aspect), vh = vw / aspect;
+    const float ox = (ww - vw) / 2, oy = (wh - vh) / 2;
+    PopupButton b;
+    if (!PopupButtonAt((wx - ox) / vw * bw, (wy - oy) / vh * bh, bw, NowUs(), b)) return;
+    // the window's points to the overlay's
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const float sx = display.x / ww, sy = display.y / wh;
+    auto at = [&](float x, float y) { return ImVec2((ox + x / bw * vw) * sx, (oy + y / bh * vh) * sy); };
+    const Area a = PopupOnDisplay(b, bw);
+    const ImVec2 lo = at(a.x0, a.y0), hi = at(a.x1, a.y1);
+    constexpr ImU32 kBorder = IM_COL32(255, 190, 50, 230);  // the labels' amber
+    ImGui::GetForegroundDrawList()->AddRect(lo, hi, kBorder, (hi.y - lo.y) * 0.3f, 0,
+                                            std::max(1.0f, vh * sy / 240.0f));
+}
+
 void menus::DrawClickable() {
     static const bool on = diag::Env("XBE_SHOW_CLICKABLE") != nullptr;
     if (!on) return;
@@ -2754,6 +2937,15 @@ void menus::DrawClickable() {
         const float pad = (pr.y1 - pr.y0) * 0.25f;
         dl->AddRect(window(pr.x0 - kSlack, pr.y0 - pad), window(right, pr.y1 + pad), kPrompt, 0, 0, 2.0f);
     }
+    {
+        std::lock_guard popups(g_popup_lock);
+        for (const PopupButton& b : g_popup) {
+            if (now - b.seen_us > kShownUs) continue;
+            const Area a = PopupOnDisplay(b, bw);
+            dl->AddRect(ImVec2(ox + a.x0 / bw * vw, oy + a.y0 / bh * vh), ImVec2(ox + a.x1 / bw * vw, oy + a.y1 / bh * vh),
+                        kPrompt, 0, 0, 2.0f);
+        }
+    }
     auto word = [&](const Prompt& pr) {
         if (now - pr.seen_us <= kShownUs)
             dl->AddRect(window(pr.x0 - kSlack, pr.y0 - kSlack), window(pr.x1 + kSlack, pr.y1 + kSlack), kPrompt, 0, 0, 2.0f);
@@ -2763,4 +2955,5 @@ void menus::DrawClickable() {
 }
 #else
 void menus::DrawClickable() {}
+void menus::DrawPopupHover() {}
 #endif

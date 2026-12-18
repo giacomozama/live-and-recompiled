@@ -93,7 +93,7 @@ if [ "$DO_BUILD" = 1 ]; then
     if [ "$PROTON_RUN" = 1 ]; then
         BESIDE=("$BIN/xbe_dlss.dll" "$BIN/nvngx_dlss.dll" "$BIN/nvngx_dlssg.dll")
     else
-        BESIDE=("$BIN/texture-upscaler" "$BIN"/libxbe_dlss.so "$BIN"/xbe_nvml_shim.so
+        BESIDE=("$BIN"/libxbe_dlss.so "$BIN"/xbe_nvml_shim.so
                 "$BIN"/libnvidia-ngx-dlss.so.* "$BIN"/libnvidia-ngx-dlssg.so.*)
     fi
     for f in "${BESIDE[@]}"; do
