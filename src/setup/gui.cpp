@@ -76,6 +76,8 @@ struct Window {
     Fl_Button* close = nullptr;
     Fl_Group* form = nullptr;      // everything below the title
     Fl_Group* licenses = nullptr;  // shown in the form's place
+    Fl_Group* options = nullptr;  // the choices; the log takes their place
+    Fl_Button* left = nullptr;     // "Licenses", or "Back" from a finished build's log
     Fl_Progress* bar = nullptr;
     Fl_Text_Display* log = nullptr;
     Fl_Text_Buffer* text = nullptr;
@@ -434,6 +436,28 @@ void Refresh(Window& u) {
     if ((!p.ok && !u.built) || u.running || (android && u.built)) u.install->deactivate();
 }
 
+// the button at the left: "Back" while a log that is done with shows, "Licenses" otherwise
+void LeftButton(Window& u) {
+    const bool back = u.log->visible() && !u.running;
+    u.left->label(back ? "Back" : "Licenses");
+    if (back || !u.kit.licenses.empty()) u.left->activate();
+    else u.left->deactivate();
+    u.left->redraw();
+}
+
+// the log in the choices' place, and back
+void ShowLog(Window& u, bool on) {
+    if (on) {
+        u.options->hide();
+        u.log->show();
+    } else {
+        u.log->hide();
+        u.options->show();
+    }
+    LeftButton(u);
+    u.win->redraw();
+}
+
 void Lock(Window& u, bool busy) {
     for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.source.input), static_cast<Fl_Widget*>(u.source.browse),
                          static_cast<Fl_Widget*>(u.source.browse_file), static_cast<Fl_Widget*>(u.work.input),
@@ -461,6 +485,7 @@ void Finished(void*) {
     u.close->label("Close");
     u.close->activate();
     Refresh(u);
+    LeftButton(u);
     if (u.close_when_done) u.win->hide();
 }
 
@@ -500,6 +525,7 @@ void Start(Fl_Widget*, void*) {
     u.install->label("Working ...");
     u.install->deactivate();
     u.text->text("");
+    ShowLog(u, true);
     u.close->label("Cancel");
     Progressed(0);
     Options o = Read(u);
@@ -521,6 +547,12 @@ void ToggleLicenses(Fl_Widget*, void*) {
         u.form->show();
     }
     u.win->redraw();
+}
+
+void LeftClicked(Fl_Widget* w, void* data) {
+    Window& u = *g_ui;
+    if (u.log->visible() && !u.running) ShowLog(u, false);
+    else ToggleLicenses(w, data);
 }
 
 // a folder or file into the input beside the button
@@ -606,7 +638,7 @@ int RunWindow(const Options& defaults) {
     Fl::set_color(FL_SELECTION_COLOR, 0x4c, 0x8d, 0xff);
     Fl::set_boxtype(kInsetBox, DrawInset, 8, 4, 16, 8);
 
-    const int W = 680, H = 806, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int W = 600, H = 592, M = 22, label_h = 22, row_h = 32, browse_w = 100;
     static const char* const kTitle = "Live & Recompiled Setup";
     u.win = new Fl_Double_Window(W, H, kTitle);
     u.win->color(kBackground);
@@ -641,6 +673,9 @@ int RunWindow(const Options& defaults) {
     y += 48;
     const int body_y = y;
     u.form = new Fl_Group(0, body_y, W, H - body_y);
+    // room for the source, the folders and the most boxes a target shows (four), down to the buttons
+    const int buttons_y = H - M - 24 - 20 - row_h;
+    u.options = new Fl_Group(0, body_y, W, buttons_y - body_y);
 
     // what to build for, this computer by default
 #ifdef _WIN32
@@ -695,21 +730,21 @@ int RunWindow(const Options& defaults) {
         y += row_h;
     };
 
-    row(u.source, "Your copy of the game: the DefaultPackage file, a disc image (.iso) or the folder with the extracted files", defaults.source, true);
+    row(u.source, "Your copy of the game: DefaultPackage, disc image (.iso) or extracted folder", defaults.source, true);
     u.source.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->source, false); });
     u.status = new Fl_Box(M - 3, y + 2, W - 2 * M, label_h, "");
     u.status->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
     u.status->labelsize(13);
     y += label_h + 18;
 
-    row(u.work, "Working folder: where Setup unpacks its compiler (about 400 MB) and its temporary files", defaults.work, false);
+    row(u.work, "Working folder: for Setup's compiler (about 400 MB) and temporary files", defaults.work, false);
     u.work.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->work, false); });
     y += 18;
     const int target_y = y;
     row(u.game, "Game folder: where Setup puts the finished game and its data files", defaults.game_dir, false);
     u.game.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->game, false); });
     y = target_y;
-    row(u.out, "Output folder: where Setup puts the app, LiveAndRecompiled.apk, to install on your device", defaults.out_dir, false);
+    row(u.out, "Output folder: for LiveAndRecompiled.apk, to install on your device", defaults.out_dir, false);
     u.out.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->out, false); });
     y += 20;
     u.checks_y = y;
@@ -751,13 +786,13 @@ int RunWindow(const Options& defaults) {
     u.unsigned_apk->labelcolor(kMuted);
     u.unsigned_apk->labelsize(13);
     u.unsigned_apk->callback(Changed);
-    y = u.checks_y + 4 * row_h + 12;  // room for the most boxes a target shows: four
+    u.options->end();
+    y = buttons_y;
 
-    auto* licenses = new FlatButton(M, y, browse_w, row_h, "Licenses");
-    licenses->color(kButton);
-    licenses->labelcolor(kText);
-    licenses->callback(ToggleLicenses);
-    if (u.kit.licenses.empty()) licenses->deactivate();
+    u.left = new FlatButton(M, y, browse_w, row_h, "Licenses");
+    u.left->color(kButton);
+    u.left->labelcolor(kText);
+    u.left->callback(LeftClicked);
     u.install = new FlatButton(W - M - browse_w - 8 - 150, y, 150, row_h, "Start");
     u.install->callback(Start);
     u.install->color(kAccent);
@@ -773,10 +808,9 @@ int RunWindow(const Options& defaults) {
     u.bar->minimum(0);
     u.bar->maximum(1);
     u.bar->value(0);
-    y += 24 + 16;
 
     u.text = new Fl_Text_Buffer();
-    u.log = new LogView(M, y, W - 2 * M, H - y - M);
+    u.log = new LogView(M, body_y, W - 2 * M, buttons_y - 12 - body_y);
     u.log->buffer(u.text);
     u.log->box(kInsetBox);
     u.log->color(kLog);
@@ -784,6 +818,7 @@ int RunWindow(const Options& defaults) {
     u.log->textfont(FL_COURIER);
     u.log->textsize(12);
     u.log->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+    u.log->hide();
     u.form->end();
 
     u.licenses = new Fl_Group(0, body_y, W, H - body_y);
@@ -822,7 +857,9 @@ int RunWindow(const Options& defaults) {
     if (!u.kit.error.empty()) {
         u.text->text((u.kit.error + "\n").c_str());
         u.install->deactivate();
+        ShowLog(u, true);
     }
+    LeftButton(u);
     SetSink(Sink);
     SetProgress(Progressed);
     u.auto_source = defaults.source.empty() || defaults.source_found;
