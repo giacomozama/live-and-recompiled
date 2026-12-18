@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.system.Os
 import android.util.Log
@@ -81,7 +82,9 @@ class GameActivity : SDLActivity() {
     }
 
     // the game is held while the activity is paused or its window lacks the focus: the notification shade and, at
-    // first, the overview take the focus alone
+    // first, the overview take the focus alone. Not at the start: Google Play Games' overlay, which the system makes for
+    // a game, takes the focus at a tap while it is being set up and keeps it until another tap, the game still in view
+    private val createdAt = SystemClock.uptimeMillis()
     private var resumed = false
     private var focused = true
 
@@ -107,7 +110,7 @@ class GameActivity : SDLActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        focused = hasFocus
+        focused = hasFocus || SystemClock.uptimeMillis() - createdAt < START_FOCUS_MS
         holdGame()
         if (hasFocus) hideBars()
     }
@@ -191,5 +194,6 @@ class GameActivity : SDLActivity() {
 
     private companion object {
         const val TAG = "LRBench"
+        const val START_FOCUS_MS = 10_000L
     }
 }
