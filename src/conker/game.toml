@@ -625,7 +625,7 @@ at = 0x1ED983  # 0x1ECF40, the message log drawn: its colour table's green and r
 call = "ConkerMessageColours"
 
 [[hook]]
-at = 0x203CE9  # the quit prompt's A: the word the mouse clicked
+at = 0x203CE9  # the quit prompt's A: the quit keys' answer
 call = "ConkerQuitChoice"
 
 # a frontend option row's trigger icons as the move left / right keys (menus.cpp TriggerIcon)

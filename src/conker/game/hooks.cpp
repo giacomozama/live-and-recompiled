@@ -2505,8 +2505,16 @@ X86_FUNC(sub_0024D170) {
 // the D-pad and the arrow keys moved it only with down (Yes) and up (No). In such a list the D-pad's bits are swapped
 // for the call as the stick's axes are: left counts as down, right as up, up as right and down as left. Not while
 // [0x862D08] holds. (After Conker: Live & Recompiled's fix.)
+//
+// The mouse chooses a dialog's word by the answers, not by the pad (menus::ListSelect): after the call, the one for
+// the next item (the first argument's byte) or the one before (the second's) is set, and 0x249D00 moves the cursor and
+// plays its sound as for a press.
 X86_EXTERN_FUNC(__imp__sub_00249ED0);
 X86_FUNC(sub_00249ED0) {
+    const uint32_t list = ctx.eax, next = kernel::R32(ctx.esp + 4), prev = kernel::R32(ctx.esp + 8);
+    auto select = [&] {
+        if (const int step = menus::ListSelect(list)) base[step > 0 ? next : prev] = 1;
+    };
     const uint32_t pad = base[0x776558];
     uint32_t rec = 0;
     if (base[ctx.eax + 0x29] && !base[0x862D08]) {
@@ -2519,6 +2527,7 @@ X86_FUNC(sub_00249ED0) {
     }
     if (!rec || !mem::IsCommitted(rec + 8)) {
         __imp__sub_00249ED0(ctx, base);
+        select();
         return;
     }
     const uint8_t was = base[rec + 8];
@@ -2526,6 +2535,7 @@ X86_FUNC(sub_00249ED0) {
                             (was & 8u ? 1u : 0u));
     __imp__sub_00249ED0(ctx, base);
     base[rec + 8] = was;
+    select();
 }
 
 // A character's world matrix is built before each draw (0x808F0, the character's index on the stack) from three

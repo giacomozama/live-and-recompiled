@@ -76,6 +76,10 @@ bool FaceFixed(int page, int face);
 std::array<int, 2> QuitBackKeys();
 // the quit prompt's next A answers with this, whichever word is lit (within half a second). Game thread
 void AnswerQuit(bool yes);
+// from the hook on a UI list's input (0x249ED0): the step, 1 to the next item or -1 to the one before, that takes this
+// list's cursor to the word the mouse chose on a dialog (the pause screen's Yes / No, a game's page's Play / Erase or
+// Yes / No); 0 with none, the cursor there already, or the list without that word. Game thread
+int ListSelect(uint32_t list);
 
 // from the HUD 0x1C7C60, before it draws a match's HUD (the object at hud) and with 0 after: the player whose HUD it
 // is, whose keys the weapon panel's button icons show (ConkerHudQuad). Game thread

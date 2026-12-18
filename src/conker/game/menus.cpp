@@ -314,7 +314,7 @@ X86_FUNC(sub_00240570) {
 // no list, in the pub, each notch presses left (away from the player) or right, from picture to picture (zoomed into
 // Chapters, up or down through a page's scenes first, ChapterStep), and a click presses A on the one in front; on a
 // game's page asking Play or Erase, or Yes or No, the wheel and the cursor move between the words and a click on one
-// answers with it (ShownSlotChoice). XBE_TRACE_MENU_MOUSE logs the list and its panel as they change, and
+// answers with it (ShownSlotChoice), the dialog's list's cursor set to the word (ListSelect). XBE_TRACE_MENU_MOUSE logs the list and its panel as they change, and
 // each click.
 namespace {
 
@@ -621,10 +621,6 @@ namespace {
 struct Prompt {
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     int64_t seen_us = 0;
-    // a word's look this frame, to tell the highlighted one: its tallest glyph, and the color of its glyphs past the
-    // shadow (the brightest, ARGB)
-    float glyph = 0;
-    uint32_t color = 0;
 };
 std::mutex g_prompt_lock;
 Prompt g_prompts[4];  // by face button: A B X Y, under g_prompt_lock
@@ -1124,16 +1120,14 @@ void ConkerHudPromptQuadDrawn(X86Context& ctx, uint8_t* base) {
 // before) and else Yes (0x1F9AB0, quit). Every string is drawn by 0x3D3D00 (the text at [esp+4], from character ecx),
 // each glyph a quad of four 28-byte vertices at 0x807230 sent at 0x3D3981; on the pause screen they are in the text's
 // own units, which the vertex shader takes through c0..c3 and then the viewport's scale and offset (c-38, c-37).
-// While Yes or No draws, ConkerTextQuad keeps its glyphs' box in the back buffer's pixels, and how tall and bright it is
-// drawn. The cursor moved over one presses down (Yes) or up (No) until the prompt highlights it (Highlighted: the word
-// drawn taller or brighter), and a click on one presses A, and ConkerQuitChoice, where the prompt tests the value,
-// makes it the word clicked.
+// While Yes or No draws, ConkerTextQuad keeps its glyphs' box in the back buffer's pixels. The cursor moved over one
+// selects it in the prompt's list (ListSelect), and a click on one presses A once it is selected.
 namespace {
 
 int g_word = 0;  // the string drawing is Yes (1) or No (2), game thread
-std::atomic<int> g_quit_choice{-1};  // the word clicked: 1 Yes, 0 No, -1 none
+std::atomic<int> g_quit_choice{-1};  // the quit keys' answer (AnswerQuit): 1 Yes, 0 No, -1 none
 std::atomic<int64_t> g_quit_choice_us{0};
-constexpr int64_t kChoiceUs = 500000;  // a click's choice waits this long for the prompt's A
+constexpr int64_t kChoiceUs = 500000;  // an answer waits this long for the prompt's A, a chosen word for its list
 
 // a string to match the prompt's words by: its spaces aside, ASCII letters in lower case, up to 16 characters
 std::u16string WordKey(uint32_t va) {
@@ -1178,21 +1172,6 @@ int WordAt(float x, float y, int64_t now) {
     return 0;
 }
 
-// the word the quit prompt highlights, 1 Yes or 2 No, -1 unknown: the one drawn taller, or else brighter
-int Highlighted(int64_t now) {
-    std::lock_guard lock(g_prompt_lock);
-    const Prompt& yes = g_words[0];
-    const Prompt& no = g_words[1];
-    if (now - yes.seen_us > kShownUs || now - no.seen_us > kShownUs) return -1;
-    if (yes.glyph > no.glyph * 1.04f) return 1;
-    if (no.glyph > yes.glyph * 1.04f) return 2;
-    auto light = [](uint32_t c) { return int(c >> 16 & 0xFF) + int(c >> 8 & 0xFF) + int(c & 0xFF); };
-    const int ly = light(yes.color), ln = light(no.color);
-    if (ly > ln + 24) return 1;
-    if (ln > ly + 24) return 2;
-    return -1;
-}
-
 // The frontend's UI page ([[0x85E550]]: [page+0x14] the elements' ids, to [page+0x18], [page+4] the elements): the
 // element of the id, 0 none
 uint32_t UiElement(int id) {
@@ -1208,20 +1187,15 @@ uint32_t UiElement(int id) {
 // A game's picture in the pub zoomed into ([0x776220] past [0x648D10], [0x776278] 0, picture [0x77625E] 3 to 5), run
 // by 0x1FB430 by its page's state [0x849874], which is also the id of the UI element holding the page's choice, at
 // +0x14 (0x205130). A saved game asks Play or Erase (state 0x1B, a game in progress, the slot's type +0xC 5; 0x14
-// for type 4: 0 Play, else Erase), Erase then Erase Game? Yes or
-// No (0x1A: 1 Yes, else No). The UI's choice goes up to 0 and down to 1 (as the pause screen's quit prompt, by the
-// same UI code), though the two words sit side by side; Play / Erase the other way round (SlotPress). Play is left
-// of Erase, Yes left of No. The words are the
+// for type 4), Erase then Erase Game? Yes or No (0x1A). Play is left of Erase, Yes left of No. The words are the
 // frontend's strings PLAY, ERASE, ERASE_YES and ERASE_NO (UIFrontend), kept from the string lookup 0x3F9CB0.
 enum SlotWord { kSlotPlay, kSlotErase, kSlotYes, kSlotNo, kSlotWords };
-constexpr int kSlotValue[kSlotWords] = {0, 1, 1, 0};  // the choice's value each word stands for
 std::u16string g_slot_text[kSlotWords] = {u"play", u"erase", u"yes", u"no"};  // under g_yes_no_lock
 Prompt g_slot_boxes[kSlotWords];  // under g_prompt_lock
 int g_slot_word = -1;  // the string drawing is this word, game thread
 
 struct SlotChoice {
     int state = 0;
-    uint32_t element = 0;
     int left = -1, right = -1;  // the words, -1 when the page asks neither choice
 };
 
@@ -1244,34 +1218,7 @@ SlotChoice ShownSlotChoice() {
         if (TraceMouse() && std::exchange(told, c.state) != c.state) LOGR("menu mouse: game page %02X", c.state);
         return c;
     }
-    c.element = UiElement(c.state);
-    if (!c.element) c.left = c.right = -1;
     return c;
-}
-
-// the press that moves the page's choice to want. The UI's list (0x249D00) steps its cursor by up and down alone (left
-// and right tick a box), and a list can take them the other way round (+0x2C): Yes / No goes down to 1, Play / Erase
-// did not, so it starts the other way round, and a press that left the choice where it was turns its page's way
-// (SlotChecked)
-bool g_slot_flip[2] = {true, false};  // Play / Erase, Yes / No: up steps to 1. Game thread
-struct SlotCheck {
-    int pair = -1, want = 0;
-};
-SlotCheck g_slot_check;  // the press last made, game thread
-int SlotPair(const SlotChoice& c) { return c.left == kSlotPlay ? 0 : 1; }
-
-uint16_t SlotPress(const SlotChoice& c, int want) {
-    constexpr uint16_t kUp = 1 << 0, kDown = 1 << 1;  // the pad's d-pad bits
-    g_slot_check = {SlotPair(c), want};
-    return (want != 0) != g_slot_flip[SlotPair(c)] ? kDown : kUp;
-}
-
-// once the last press has run its course: the choice not where it went turns the page's way round
-void SlotChecked(const SlotChoice& c, int value) {
-    const SlotCheck check = std::exchange(g_slot_check, SlotCheck{});
-    if (check.pair != SlotPair(c) || value == check.want) return;
-    g_slot_flip[check.pair] = !g_slot_flip[check.pair];
-    if (TraceMouse()) LOGR("menu mouse: game page %02X choice stayed at %d, the other way round", c.state, value);
 }
 
 // the word of the page's two under the point, -1 none
@@ -1293,7 +1240,55 @@ bool SlotWordsSeen(const SlotChoice& c, int64_t now) {
            now - g_slot_boxes[c.right].seen_us <= kShownUs;
 }
 
+// The dialogs' words are the items of a UI list (0x249980's: the items' pointers from [list+0x18] to [list+0x1C], each
+// its text at +0x14, the cursor at +0x24, which lights its item). The mouse's word is held here until the list with it
+// has its cursor there (ListSelect, from the list's input each frame), or for kChoiceUs
+std::mutex g_select_lock;
+std::u16string g_select;  // the word wanted, empty none; under g_select_lock, as the two below
+int64_t g_select_us = 0;
+bool g_selected = false;  // the list's cursor got there
+
+void Select(const std::u16string& word) {
+    std::lock_guard lock(g_select_lock);
+    g_select = word, g_select_us = NowUs(), g_selected = false;
+}
+
+bool Selected() {
+    std::lock_guard lock(g_select_lock);
+    return g_selected;
+}
+
+// Yes 0, No 1, as the pause screen's list has them
+std::u16string YesNo(int word) {
+    std::lock_guard lock(g_yes_no_lock);
+    return g_yes_no[word];
+}
+
+std::u16string SlotText(int word) {
+    std::lock_guard lock(g_yes_no_lock);
+    return g_slot_text[word];
+}
+
 }  // namespace
+
+int menus::ListSelect(uint32_t list) {
+    constexpr uint32_t kItems = 0x18, kItemsEnd = 0x1C, kCursor = 0x24, kText = 0x14;
+    std::lock_guard lock(g_select_lock);
+    if (g_select.empty() || NowUs() - g_select_us > kChoiceUs) return 0;
+    const uint32_t items = R32(list + kItems), end = R32(list + kItemsEnd);
+    if (!items || end <= items || end - items > 4 * kMaxItems) return 0;
+    for (uint32_t i = 0; i < (end - items) / 4; i++) {
+        const uint32_t item = R32(items + i * 4);
+        const uint32_t text = item ? R32(item + kText) : 0;
+        if (!text || WordKey(text) != g_select) continue;
+        const int cursor = int32_t(R32(list + kCursor));
+        if (cursor != int(i)) return int(i) > cursor ? 1 : -1;
+        g_select.clear();
+        g_selected = true;
+        return 0;
+    }
+    return 0;
+}
 
 X86_EXTERN_FUNC(__imp__sub_003D3D00);
 X86_FUNC(sub_003D3D00) {
@@ -1382,7 +1377,6 @@ void ConkerTextQuad(X86Context& ctx, uint8_t* base) {
         g_label_x0 = std::min(g_label_x0, x0), g_label_x1 = std::max(g_label_x1, x1);
         if (!g_word) return;
     }
-    const uint32_t color = R32(kQuad + 0x10);  // the first vertex's diffuse
     const int64_t now = NowUs();
     std::lock_guard lock(g_prompt_lock);
     Prompt& pr = g_words[g_word - 1];
@@ -1393,12 +1387,9 @@ void ConkerTextQuad(X86Context& ctx, uint8_t* base) {
         pr = {x0, y0, x1, y1, now};
     }
     pr.seen_us = now;
-    pr.glyph = std::max(pr.glyph, y1 - y0);
-    auto light = [](uint32_t c) { return (c >> 16 & 0xFF) + (c >> 8 & 0xFF) + (c & 0xFF); };
-    if (light(color) >= light(pr.color)) pr.color = color;
 }
 
-// [[hook]] before 0x203CE9, the quit prompt's A: eax the value it goes by (0 No), the word clicked instead
+// [[hook]] before 0x203CE9, the quit prompt's A: eax the value it goes by (0 No), AnswerQuit's instead
 void ConkerQuitChoice(X86Context& ctx, uint8_t* base) {
     (void)base;
     const int choice = g_quit_choice.exchange(-1);
@@ -1425,8 +1416,7 @@ struct Pointer {
     bool released = false;  // and let go, since release_us
     int64_t release_us = 0;
     int64_t step_us = 0;  // the step's first press
-    int word = 0;  // the quit prompt's word (1 Yes, 2 No) the highlight goes to, 0 none
-    int steps = 0;  // presses toward it so far
+    int64_t choose_us = 0;  // a click on a dialog's word, A once its list has it (Selected), 0 none
     int jump = -1;  // the item a frontend list was sent to (g_jump), -1 none
     int64_t jump_us = 0;  // when
     int64_t swipe_us = 0;  // when a finger's swipe last stepped a list
@@ -2149,16 +2139,8 @@ void menus::Pad(int port, input::Pad& pad) {
     if (const int w = g_wheel.load(); std::abs(w) >= kNotch) {
         if (const SlotChoice slot = pub ? ShownSlotChoice() : SlotChoice{}; slot.left >= 0) {
             g_wheel.fetch_sub(w > 0 ? kNotch : -kNotch);
-            const int want = kSlotValue[w > 0 ? slot.left : slot.right];
-            const int value = R32(slot.element + 0x14) ? 1 : 0;
-            SlotChecked(slot, value);
-            if (TraceMouse()) LOGR("menu mouse: game page %02X choice %d, wheel to %d", slot.state, value, want);
-            if (value == want) return;
-            p.target = -1, p.pick = false, p.word = 0;
-            p.press = SlotPress(slot, want);
-            p.from = -1;
-            p.press_us = now;
-            pad.buttons |= p.press;
+            p.target = -1, p.pick = false;
+            Select(SlotText(w > 0 ? slot.left : slot.right));
             return;
         }
         const int chapter_step = pub ? ChapterStep(w > 0, g_swipe.load()) : -1;
@@ -2247,9 +2229,8 @@ void menus::Pad(int port, input::Pad& pad) {
 
     // the pub: a click anywhere picks the picture in front (gamepad::Pad takes A on Options for the settings menu)
     if (pub) {
-        // a game's page asking Play or Erase, or Yes or No: the cursor moved over a word lights it (by the presses
-        // that move the choice, at most two), a click on one answers with it (its value into the choice, then A), and
-        // a click elsewhere does nothing
+        // a game's page asking Play or Erase, or Yes or No: the cursor moved over a word selects it, a click on one
+        // selects it and then presses A, and a click elsewhere does nothing
         if (const SlotChoice slot = ShownSlotChoice(); slot.left >= 0 && SlotWordsSeen(slot, now)) {
             float x = -1, y = -1, wx = -1, wy = -1, bw = 640, bh = 480;
             const bool button = app::KeyDown(1), clicked = button && !p.button;
@@ -2258,39 +2239,27 @@ void menus::Pad(int port, input::Pad& pad) {
             const bool moved = wx != p.x || wy != p.y;
             p.x = wx, p.y = wy;
             const int over = in ? SlotWordAt(slot, x, y, now) : -1;
-            if (clicked) {
-                p.word = 0;
-                if (TraceMouse()) {
-                    std::lock_guard lock(g_prompt_lock);
-                    const Prompt &l = g_slot_boxes[slot.left], &r = g_slot_boxes[slot.right];
-                    LOGR("menu mouse: game page %02X click at %.1f,%.1f on word %d (left %.1f,%.1f to %.1f,%.1f, right "
-                         "%.1f,%.1f to %.1f,%.1f)",
-                         slot.state, x, y, over, l.x0, l.y0, l.x1, l.y1, r.x0, r.y0, r.x1, r.y1);
-                }
-                if (over < 0) return;
-                W32(slot.element + 0x14, uint32_t(kSlotValue[over]));
+            if (clicked && TraceMouse()) {
+                std::lock_guard lock(g_prompt_lock);
+                const Prompt &l = g_slot_boxes[slot.left], &r = g_slot_boxes[slot.right];
+                LOGR("menu mouse: game page %02X click at %.1f,%.1f on word %d (left %.1f,%.1f to %.1f,%.1f, right "
+                     "%.1f,%.1f to %.1f,%.1f)",
+                     slot.state, x, y, over, l.x0, l.y0, l.x1, l.y1, r.x0, r.y0, r.x1, r.y1);
+            }
+            if (clicked && over >= 0) {
+                Select(SlotText(over));
+                p.choose_us = now;
+            } else if (moved && over >= 0 && !p.choose_us) {
+                Select(SlotText(over));
+            }
+            if (p.choose_us && (Selected() || now - p.choose_us > kChoiceUs)) {
+                const bool there = Selected();
+                p.choose_us = 0;
+                if (!there) return;
                 p.face = 0;
                 p.press_us = now;
                 pad.analog[0] = 0xFF;
-                return;
             }
-            if (p.word && p.word - 1 != slot.left && p.word - 1 != slot.right) p.word = 0;  // the page moved on
-            if (moved && over >= 0 && over + 1 != p.word) p.word = over + 1, p.steps = 0;
-            if (!p.word) return;
-            const int want = kSlotValue[p.word - 1], value = R32(slot.element + 0x14) ? 1 : 0;
-            SlotChecked(slot, value);
-            if (value == want || p.steps >= 2) {
-                p.word = 0;
-                return;
-            }
-            p.steps++;
-            p.press = SlotPress(slot, want);
-            if (TraceMouse())
-                LOGR("menu mouse: game page %02X over word %d, choice %d, presses %s", slot.state, p.word - 1, value,
-                     p.press == kPadDown ? "down" : p.press == kPadUp ? "up" : p.press == kPadLeft ? "left" : "right");
-            p.from = -1;
-            p.press_us = now;
-            pad.buttons |= p.press;
             return;
         }
         float wx, wy, ww, wh;
@@ -2304,7 +2273,7 @@ void menus::Pad(int port, input::Pad& pad) {
     }
 
     // single player's pause screen: a click on a prompt presses its button; on the quit prompt the cursor moved over
-    // Yes or No moves the highlight there, and a click on one answers with it
+    // Yes or No selects it, and a click on one selects it and then presses A
     if (pause) {
         float x = -1, y = -1, wx = -1, wy = -1, bw = 640, bh = 480;
         const bool button = app::KeyDown(1), clicked = button && !p.button;
@@ -2312,40 +2281,26 @@ void menus::Pad(int port, input::Pad& pad) {
         const bool in = CursorInFrame(x, y, wx, wy, bw, bh);
         const bool moved = wx != p.x || wy != p.y;
         p.x = wx, p.y = wy;
+        const int word = in ? WordAt(x, y, now) : 0;
         if (!clicked) {
-            if (const int word = in && moved ? WordAt(x, y, now) : 0; word && word != p.word) p.word = word, p.steps = 0;
-            if (!p.word) return;
-            // while the other is lit (or once on arriving when which is lit is not known), the press that lights it:
-            // the prompt's highlight goes by down to Yes and up to No, though the two sit side by side
-            const int lit = Highlighted(now);
-            const uint16_t toward =
-                (lit > 0 ? lit != p.word && p.steps < 2 : p.steps < 1) ? (p.word == 1 ? kPadDown : kPadUp) : 0;
-            if (toward && TraceMouse()) {
-                std::lock_guard lock(g_prompt_lock);
-                LOGR("menu mouse: over %s, lit %d (Yes %.1f high %08X, No %.1f high %08X), presses %s",
-                     p.word == 1 ? "Yes" : "No", lit, g_words[0].glyph, g_words[0].color, g_words[1].glyph,
-                     g_words[1].color, toward == kPadDown ? "down" : "up");
+            if (p.choose_us) {
+                const bool there = Selected();
+                if (!there && now - p.choose_us <= kChoiceUs) return;
+                p.choose_us = 0;
+                if (!there) return;
+                p.face = 0;
+                p.press_us = now;
+                pad.analog[0] = 0xFF;
+            } else if (word && moved) {
+                Select(YesNo(word - 1));
             }
-            if (!toward) {
-                p.word = 0;
-                return;
-            }
-            p.steps++;
-            p.press = toward;
-            p.from = -1;
-            p.press_us = now;
-            pad.buttons |= toward;
             return;
         }
-        p.word = 0;
-        // the quit prompt's words: the one clicked is the answer, and A gives it
-        if (const int word = in ? WordAt(x, y, now) : 0) {
+        p.choose_us = 0;
+        if (word) {
             if (TraceMouse()) LogPrompts(x, y, word == 1 ? -2 : -3, now);
-            g_quit_choice_us.store(now);
-            g_quit_choice.store(word == 1 ? 1 : 0);
-            p.face = 0;
-            p.press_us = now;
-            pad.analog[0] = 0xFF;
+            Select(YesNo(word - 1));
+            p.choose_us = now;
             return;
         }
         const int face = in ? PromptAt(x, y, now) : -1;
