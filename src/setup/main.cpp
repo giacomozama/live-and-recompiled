@@ -201,10 +201,11 @@ void SetEnv(const char* name, const fs::path& value) {
 
 // A release carries its kit inside Setup: a zip appended to the executable, then a footer of kMagic and the zip's size
 // as 16 decimal digits (tools/package.cmake). The zip holds the tomls (kit.toml, <os>.toml, android.toml), which Setup
-// reads as they are, and kKitArchive, everything else: the kit's files for this host (config, xdk, include, lib, bin,
-// ...) and, in toolchain/, the compiler. That one is unpacked into the working folder when Setup builds.
+// reads as they are, and two archives, unpacked into the working folder when Setup builds: kKitArchive, the kit's files
+// for this host (config, xdk, include, lib, bin, ...), and kToolchainArchive, the compiler (all below one folder).
 constexpr char kMagic[] = "XBEKIT01";
 constexpr const char* kKitArchive = "kit.tar.xz";
+constexpr const char* kToolchainArchive = "toolchain.tar.xz";
 constexpr size_t kMagicSize = 8, kFooterSize = kMagicSize + 16;
 
 std::vector<uint8_t> g_kit_zip;
@@ -617,26 +618,44 @@ bool UnpackKit(const fs::path& dir, const Kit& k, double from, double to) {
     Say("Unpacking the tools needed to build the game...\n");
 
     mz_zip_archive z{};
-    size_t size = 0;
-    void* archive = nullptr;
-    if (mz_zip_reader_init_mem(&z, g_kit_zip.data(), g_kit_zip.size(), 0)) {
-        archive = mz_zip_reader_extract_file_to_heap(&z, kKitArchive, &size, 0);
-        mz_zip_reader_end(&z);
-    }
-    if (!archive) {
+    if (!mz_zip_reader_init_mem(&z, g_kit_zip.data(), g_kit_zip.size(), 0)) {
         Say("Cannot read the kit inside Setup.\n");
         return false;
     }
+    // the archives this folder lacks, the bar shared between them by their size
+    std::vector<const char*> wanted;
+    if (need_kit) wanted.push_back(kKitArchive);
+    if (need_tc) wanted.push_back(kToolchainArchive);
+    uint64_t total = 0, read = 0;
+    for (const char* name : wanted) {
+        int i = mz_zip_reader_locate_file(&z, name, nullptr, 0);
+        mz_zip_archive_file_stat st;
+        if (i >= 0 && mz_zip_reader_file_stat(&z, mz_uint(i), &st)) total += st.m_uncomp_size;
+    }
+    bool ok = true;
     std::string error;
-    auto dest = [&](const std::string& name) -> fs::path {
-        if (name.rfind("toolchain/", 0) == 0) return need_tc ? fresh / name.substr(10) : fs::path();
-        return need_kit ? dir / name : fs::path();
-    };
-    bool ok = UnpackTarXz(static_cast<const uint8_t*>(archive), size, dest, [&](double fraction) {
-        Progress(from + (to - from) * fraction);
-        return !g_cancel;
-    }, error);
-    mz_free(archive);
+    for (const char* name : wanted) {
+        size_t size = 0;
+        void* archive = mz_zip_reader_extract_file_to_heap(&z, name, &size, 0);
+        if (!archive) {
+            error = "the kit inside Setup has no " + std::string(name);
+            ok = false;
+        } else {
+            // the compiler's files are below one folder, named as its release was: its place here is fresh
+            const bool tc = name == kToolchainArchive;
+            auto dest = [&](const std::string& file) -> fs::path {
+                return tc ? fresh / file.substr(file.find('/') + 1) : dir / file;
+            };
+            ok = UnpackTarXz(static_cast<const uint8_t*>(archive), size, dest, [&](double fraction) {
+                Progress(from + (to - from) * (double(read) + fraction * double(size)) / double(total));
+                return !g_cancel;
+            }, error);
+            read += size;
+            mz_free(archive);
+        }
+        if (!ok) break;
+    }
+    mz_zip_reader_end(&z);
     if (!ok) {
         if (!error.empty()) Say("Could not unpack the tools into %s: %s\n", dir.string().c_str(), error.c_str());
         fs::remove_all(fresh, ec);
