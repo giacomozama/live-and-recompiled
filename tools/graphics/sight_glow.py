@@ -53,7 +53,7 @@ def render(text, width, height):
     try:
         with open(svg, 'w') as f:
             f.write(text)
-        subprocess.run(['resvg', '-w', str(width), '-h', str(height), svg, png], check=True)
+        subprocess.run(['resvg', '--quiet', '-w', str(width), '-h', str(height), svg, png], check=True)
         return np.asarray(Image.open(png).convert('RGBA')).astype(np.float64) / 255
     finally:
         for p in (svg, png):

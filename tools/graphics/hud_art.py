@@ -123,10 +123,6 @@ def main():
             picture(cropped(text, tx - pad[0] / k, ty - pad[1] / k, fw / k, fh / k), fw, fh, os.path.join(OUT, fpng))
             embeds.append(f"const unsigned char kArtFull{i}[] = {{\n#embed \"{fpng}\"\n}};")
             full = f"kArtFull{i}, sizeof(kArtFull{i})"
-            print(f"{name}: {tw}x{th} -> {pw}x{ph}, the whole canvas {fw}x{fh} (texels past the square: left "
-                  f"{pad[0]}, top {pad[1]}, right {pad[2]}, bottom {pad[3]})")
-        else:
-            print(f"{name}: {tw}x{th} -> {pw}x{ph}")
         game_name = name.replace("/", "\\\\")  # the game's paths' separators, escaped for C
         rows.append(f'    {{"{game_name}", {tw}, {th}, {pw}, {ph}, kArt{i}, sizeof(kArt{i}), {full}, '
                     f'{{{pad[0]}, {pad[1]}, {pad[2]}, {pad[3]}}}}},')
