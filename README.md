@@ -19,23 +19,24 @@ trademarks of their respective owners.
 
 ## Features
 
-- **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30.
-- **Any aspect ratio** - Play the game at any aspect ratio.
-- **Better graphics** - Vulkan rendering at any resolution (with D3D11 on Windows and OpenGL 4.0+ renderers as options for weaker machines, and Metal, Vulkan or OpenGL on macOS, picked under Graphics, Display), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS, per-pixel lighting, ambient occlusion, smooth baked and character shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
+- **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30, through frame interpolation or AMD FSR 3, NVIDIA DLSS or MetalFX frame generation.
+- **Any aspect ratio** - Play the game at any aspect ratio, with an adjustable field of view.
+- **Better graphics** - Vulkan rendering at any resolution (with additional support for D3D11, OpenGL/ES, and Metal for maximum compatibility), anti-aliasing, upscaling with AMD FSR 1.0 or 3.1, NVIDIA DLSS, MetalFX (macOS) or SGSR (Android), per-pixel lighting, ambient occlusion, smooth baked and character shadows, detailed eyes, dynamic water, smooth depth of field, motion blur, HDR output, and toggles for fog, vignette and more.
 - **Redone fur** - Optional strand-based fur with hair lighting, tuned per character.
+- **Conker's colors** - Recolor his hoodie, shorts, shoes, fur and eyes.
 - **Redrawn HUD and text** - Vector-drawn sights, menu and multiplayer HUD art, redrawn speech bubbles or subtitles, and high-quality fonts.
-- **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons.
-- **Multiplayer** - Full multiplayer support, with local split-screen, LAN autodiscovery and direct IP over the internet. It adds text chat, a Friendly Fire match option, accessibility options, a controller aim assist toggle, netcode fixes, a visible medgun beam, high quality character models.
+- **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons, and touch controls on Android.
+- **Multiplayer** - Full multiplayer support, with local split-screen, LAN autodiscovery and direct IP over the internet. It adds text chat, a Friendly Fire match option, accessibility options, a controller aim assist toggle, netcode fixes, a visible medgun beam, high quality character models, colorblind-friendly team colors, health bars, player outlines, rank emblems and name toggles, a nearby grenade indicator and a combo timing ring for the Sneeker.
 - **Save states** - Five slots, saved with F5 and loaded with F6. A state only loads in the build that saved it.
 - **Photo mode** - Press P to freeze the game and fly the camera around (single player and local one-view matches). F10 hides
-  the HUD during play.
+  the HUD during play, and F12 takes a screenshot.
 - **Achievements** - Local achievements, kept with your saves.
 - **Mods** - Convenient, plug-and-play modding layer to easily install mods, such as the [Decensor Patch/Mod](https://github.com/nastys/conker-live-and-reloaded-decensor) by nastys.
-- **Texture packs** - Replace the game's textures with your own pictures (Vulkan only). See [TEXTURE_PACKS.md](TEXTURE_PACKS.md).
-- **Quality of life** - Bypass loading screens and skip any cutscene without having seen it once first, by holding any button. Optional English speech bubbles in the throne monologues.
+- **Texture packs** - Replace the game's textures with your own pictures. See [TEXTURE_PACKS.md](TEXTURE_PACKS.md).
+- **Quality of life** - Bypass loading screens and skip any cutscene without having seen it once first. Optional English speech bubbles in the throne monologues, and an easier baseball bat combo.
 - **Improvements to the original game** - Bugfixes, animation improvements, improved rope physics, real hoodie cord and zipper physics.
 - **Steam Deck** - Runs the Linux release, and Setup can add the game to your Steam library.
-- **Settings menu** - A comprehensive settings menu worthy of a PC game, translated into the game's languages, with a first-launch welcome screen offering graphics presets.
+- **Settings menu** - A comprehensive settings menu worthy of a PC game, translated into the game's languages.
 
 The settings are in the Esc menu and in `settings.toml`.
 
