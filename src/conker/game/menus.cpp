@@ -258,6 +258,8 @@ X86_FUNC(sub_0020C3B0) {
 namespace {
 void PanelBegin();
 void PanelEnd();
+void ScrollDraw();
+void ScrollDrawn();
 uint32_t JumpBegin(X86Context& ctx);
 void JumpEnd(uint32_t added);
 }  // namespace
@@ -267,7 +269,9 @@ X86_FUNC(sub_0020C870) {
     mouse::InMenu();  // a list set up once and drawn on (the map choice) keeps the cursor free too
     AllRows rows(ListRows());
     PanelBegin();  // the mouse: the panel it puts the list on
+    ScrollDraw();  // a finger's scroll: where the text is
     __imp__sub_0020C870(ctx, base);
+    ScrollDrawn();
     PanelEnd();
 }
 
@@ -1478,7 +1482,140 @@ void JumpEnd(uint32_t added) {
     if (added) W32(kMenuPresses, R32(kMenuPresses) & ~added);
 }
 
+// A finger's drag scrolls a list longer than its window (count and headings past [0x6BD4C8]): the text follows the finger,
+// runs on from a fling and comes to rest on an item. The draw (0x20C870) eases the text's place [0x849918] (speed
+// [0x849920]) toward the cursor's item's [0x84991C], or puts it there outright; after that, at 0x20D143, the place (a
+// local at esp+0xC too) is the scroll's instead (ConkerListScroll), and the cursor is sent after it (menus::Pad), the
+// item nearest. As the swipes' steps, a drag up goes up the list.
+constexpr uint32_t kTextAt = 0x849918, kTextSpeed = 0x849920, kTextTarget = 0x84991C;
+constexpr uint32_t kRowHeight = 0x6BD4C4, kRowSpacing = 0x648F10, kHeadingGap = 0x648D10, kListRows = 0x6BD4C8;
+constexpr uint32_t kListOpen = 0x6BD4CC, kListScreen = 0x6BD4BC, kFixedScreen = 0x26;
+constexpr float kRow = 1.0f / 10;      // a finger's travel for one item, of the window's height
+constexpr float kCoast = 0.3f;         // a fling's time constant: it goes its speed's worth of this on
+constexpr float kTopSpeed = 40.0f;     // items a second
+constexpr float kSettle = 0.1f;        // the time constant to the nearest item from a finger that had stopped
+constexpr int64_t kStopTapUs = 250000;  // a tap that stops a fling is not a click, this long after its lift
+
+struct Scroll {
+    uint32_t items = 0, screen = 0;  // the list it is of
+    int count = 0;
+    uint32_t serial = 0;  // the finger's last landing seen (touch::Drag)
+    bool scrollable = false, active = false, held = false;
+    bool based = false;   // base is the last draw's: the text's place of an item less its own offset
+    float base = 0;
+    float pos = 0, start = 0;  // the item at the middle, and where it was as the finger landed
+    float from = 0, to = 0, tau = kSettle;  // the run on after a lift
+    int64_t lift_us = 0, stop_tap_us = 0;
+    bool stopped = false;  // the finger landed on a running list
+    bool placed = false;   // this draw's text goes at place
+    float place = 0;
+};
+Scroll g_scroll;  // game thread
+std::atomic<int> g_scroll_item{-1};  // the item the scroll is at, for the cursor, -1 none
+
+bool Heading(int i) { return mem::Base()[R32(kListItems) + uint32_t(i) * kItemSize + 0x100] != 0; }
+
+// an item's place in the text, against the first's (the draw's [0x84991C])
+float ItemOffset(int i) {
+    const float h = kernel::G<float>(kRowHeight), pitch = h * kernel::G<float>(kRowSpacing);
+    int headings = 0;
+    for (int k = 0; k < i; k++) headings += Heading(k);
+    return -(float(i) * pitch + float(headings) * h + (Heading(i) ? h * kernel::G<float>(kHeadingGap) : 0.0f));
+}
+
+void ScrollStop() {
+    g_scroll.active = g_scroll.held = false;
+    g_scroll_item.store(-1);
+}
+
+void ScrollDraw() {
+    Scroll& s = g_scroll;
+    s.placed = false;
+    const uint32_t items = R32(kListItems), screen = R32(kListScreen);
+    const int count = int32_t(R32(kListCount)), cursor = int32_t(R32(kListCursor));
+    if (items != s.items || screen != s.screen || count != s.count) {
+        ScrollStop();
+        s.items = items, s.screen = screen, s.count = count;
+        s.based = false;
+    }
+    int headings = 0;
+    for (int i = 0; items && count <= kMaxItems && i < count; i++) headings += Heading(i);
+    s.scrollable = items && count > 1 && count <= kMaxItems && cursor >= 0 && cursor < count &&
+                   count + headings > int32_t(R32(kListRows)) && screen != kFixedScreen && kernel::G<float>(kListOpen) == 1.0f;
+    const touch::MenuDrag d = touch::Drag();
+    const bool landed = d.serial != s.serial;
+    if (!s.scrollable) {
+        ScrollStop();
+        s.serial = d.serial;
+        return;
+    }
+    const int64_t now = NowUs();
+    const float last = float(count - 1);
+    if (landed) {
+        s.serial = d.serial;
+        s.stopped = s.active && std::fabs(s.to - s.pos) > 0.5f;
+        // a touch on a list all but at rest is that touch and no more
+        if (s.active && !s.stopped) ScrollStop();
+        s.start = s.active ? s.pos : float(cursor);
+        s.held = true;
+    }
+    if (s.held) {
+        if (d.vertical) s.active = true;
+        if (s.active) {
+            float pos = s.start + d.dy / kRow;
+            // past an end it gives a little
+            if (pos < 0) pos = std::max(pos * 0.3f, -0.4f);
+            if (pos > last) pos = last + std::min((pos - last) * 0.3f, 0.4f);
+            s.pos = pos;
+        }
+        if (!d.down && !d.past && !s.stopped) {  // a tap: the list goes back as it was, and the click is the menu's
+            ScrollStop();
+        } else if (!d.down) {
+            s.held = false;
+            const float speed = d.vertical ? std::clamp(d.speed / kRow, -kTopSpeed, kTopSpeed) : 0.0f;
+            if (s.stopped && !d.vertical) s.stop_tap_us = now + kStopTapUs;
+            s.from = s.pos, s.lift_us = now;
+            s.to = std::clamp(std::round(s.pos + speed * kCoast), 0.0f, last);
+            // its first speed the finger's, where the way to the item allows
+            const float way = s.to - s.from;
+            s.tau = std::fabs(speed) > 2 && way * speed > 0 ? std::clamp(way / speed, 0.08f, 0.45f) : kSettle;
+        }
+    } else if (s.active) {
+        s.pos = s.to - (s.to - s.from) * std::exp(-float(now - s.lift_us) * 1e-6f / s.tau);
+        const bool there = std::fabs(s.to - s.pos) < 0.02f && cursor == int(s.to);
+        // (a second past the rest, a cursor that never got there is left)
+        if (now >= s.stop_tap_us && (there || now - s.lift_us > int64_t((s.tau * 8 + 1) * 1e6f))) ScrollStop();
+    }
+    if (!s.active) return;
+    const float at = std::clamp(s.pos, 0.0f, last);
+    g_scroll_item.store(int(std::lround(at)));
+    if (!s.based) return;
+    // between two items, and past an end by the row's own pitch
+    const int i = std::min(int(at), count - 2);
+    const float a = ItemOffset(i), b = ItemOffset(i + 1);
+    s.place = s.base + a + (b - a) * (s.pos - float(i));
+    s.placed = true;
+}
+
+void ScrollDrawn() {
+    Scroll& s = g_scroll;
+    const int cursor = int32_t(R32(kListCursor));
+    if (!s.scrollable || cursor < 0 || cursor >= s.count) return;
+    s.base = kernel::G<float>(kTextTarget) - ItemOffset(cursor);
+    s.based = true;
+}
+
 }  // namespace
+
+// [[hook]] before 0x20D143: the text's place, the game's ease done
+void ConkerListScroll(X86Context& ctx, uint8_t* base) {
+    (void)base;
+    const Scroll& s = g_scroll;
+    if (!s.placed) return;
+    kernel::G<float>(ctx.esp + 0xC) = s.place;
+    kernel::G<float>(kTextAt) = s.place;
+    kernel::G<float>(kTextSpeed) = 0;
+}
 
 // the spring: xmm0 the frame's seconds, edx the value, ecx its speed, then on the stack the target, the gap's weight
 // and the speed's rate (the caller's pushes, popped by it)
@@ -1974,6 +2111,29 @@ void menus::Pad(int port, input::Pad& pad) {
         // the list's cursor did not answer the step: leave it where it is
         if (p.press && l.cursor == p.from) p.target = -1, p.pick = false;
         p.press = 0, p.face = -1;
+    }
+
+    // a finger's scroll of a long list: the drag's notches are its own, and the cursor goes to the item it is at
+    const int scrolled = list ? g_scroll_item.load() : -1;
+    if (g_swipe.load() == 1 && list && g_scroll.scrollable && touch::Drag().vertical) g_wheel.store(0);
+    if (scrolled >= 0 && (touch::Drag().past || g_scroll.stopped)) {  // (within a tap's reach it may yet be one)
+        g_wheel.store(0);
+        p.button = app::KeyDown(1);  // no click while it moves
+        p.target = -1, p.pick = false;
+        if (scrolled == l.cursor || scrolled >= l.count) return;
+        if (now - g_frontend_us.load() <= kShownUs) {  // it goes there in one frame (JumpBegin)
+            if (scrolled == p.jump && now - p.jump_us < kJumpUs) return;
+            p.jump = scrolled, p.jump_us = now;
+            g_jump_us.store(now);
+            g_jump.store(scrolled);
+            return;
+        }
+        p.target = scrolled;  // a step at a time, as to the mouse's item
+        p.press = scrolled > l.cursor ? kPadDown : kPadUp;
+        p.from = l.cursor;
+        p.paced = true, p.released = false, p.step_us = now, p.press_us = now;
+        pad.buttons |= p.press;
+        return;
     }
 
     // a notch of the wheel: a step, over where the cursor points

@@ -97,6 +97,50 @@ struct Finger {
 
 std::mutex g_lock;
 Finger g_fingers[10];
+// the frontend's finger as a list sees it (Drag), and its last moves for the speed it lifts at
+MenuDrag g_drag;
+SDL_FingerID g_drag_finger = 0;
+float g_drag_x = 0, g_drag_y = 0;  // where it landed
+struct DragAt {
+    uint64_t ms;
+    float y;
+};
+DragAt g_drag_trail[16];
+unsigned g_drag_moves = 0;
+constexpr uint64_t kTrailMs = 100, kStillMs = 60;  // the speed is over the trail's last moves; no move this long, it had stopped
+
+void DragDown(SDL_FingerID id, float x, float y) {
+    g_drag = {g_drag.serial + 1, true, false, false, 0, 0};
+    g_drag_finger = id, g_drag_x = x, g_drag_y = y;
+    g_drag_trail[0] = {SDL_GetTicks(), y};
+    g_drag_moves = 1;
+}
+
+// its moves and its lift, u the touch unit and h the window's height
+void DragMove(float x, float y, bool up, float u, float h) {
+    const float dx = x - g_drag_x, dy = y - g_drag_y;
+    const uint64_t now = SDL_GetTicks();
+    // (the list moves from a twitch, so that it does not jump to the finger once past a tap's reach)
+    if (!g_drag.vertical && dx * dx + dy * dy > 0.05f * u * 0.05f * u && std::fabs(dy) >= std::fabs(dx)) g_drag.vertical = true;
+    if (dx * dx + dy * dy > 0.35f * u * 0.35f * u) g_drag.past = true;
+    g_drag.dy = dy / h;
+    if (!up) {
+        g_drag_trail[g_drag_moves++ % std::size(g_drag_trail)] = {now, y};
+        return;
+    }
+    g_drag.down = false;
+    const unsigned kept = std::min<unsigned>(g_drag_moves, std::size(g_drag_trail));
+    const DragAt last = g_drag_trail[(g_drag_moves - 1) % std::size(g_drag_trail)];
+    if (now - last.ms > kStillMs) return;
+    DragAt first = last;
+    for (unsigned i = 1; i < kept; i++) {
+        const DragAt& a = g_drag_trail[(g_drag_moves - 1 - i) % std::size(g_drag_trail)];
+        if (last.ms - a.ms > kTrailMs) break;
+        first = a;
+    }
+    // (at least a frame's time: two events in the same millisecond or two would read as a huge speed)
+    if (first.ms != last.ms) g_drag.speed = (y - first.y) / h * 1000.0f / float(std::max<uint64_t>(now - first.ms, 16));
+}
 float g_w = 0, g_h = 0;  // the window, in points, as of the last finger
 bool g_shown = false;
 bool (*g_menu_query)() = nullptr;
@@ -687,6 +731,11 @@ void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 void ControllerUsed() { g_touched = false; }
 void OtherUsed() { g_other = true; }
 
+MenuDrag Drag() {
+    std::lock_guard lock(g_lock);
+    return g_drag;
+}
+
 bool Pointer(float& x, float& y, bool& down) {
     if (!g_tap_set.load()) return false;
     const int64_t age = int64_t(SDL_GetTicks()) - int64_t(g_tap_ms.load());  // negative: a second tap's click not yet due
@@ -812,7 +861,9 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             const float dx = std::max(std::fabs(x - b.x) - std::max(b.hw - b.r, 0.0f), 0.0f);
             if (dx * dx + (y - b.y) * (y - b.y) <= r * r) f->control = b.control;
         }
+        if (f->control == kSwipe) DragDown(f->id, x, y);
         if (const Finger *a, *b; f->control == kSwipe && Pair(a, b)) {
+            g_drag.down = g_drag.vertical = false;
             // the second finger: a pinch, not a drag or a tap
             for (Finger& g : g_fingers)
                 if (g.control == kSwipe) g.moved = true;
@@ -834,6 +885,8 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     if (!f) return false;
     f->x = x;
     f->y = y;
+    if (const Finger *a, *b; f->control == kSwipe && g_drag.down && f->id == g_drag_finger && !Pair(a, b))
+        DragMove(x, y, e.type != SDL_EVENT_FINGER_MOTION, Unit(g_w, g_h), g_h);
     // Options, Back (a frontend screen's) and Pause act when the finger lifts over the button it landed on, not when it lands
     if (e.type == SDL_EVENT_FINGER_UP && (f->control == kMenu || f->control == kStart || (f->control == kB && MenuScreen()))) {
         const int control = f->control;
@@ -1353,6 +1406,7 @@ void Init() {}
 bool Handle(const void*, int& wheel, bool& horizontal) { return wheel = 0, horizontal = false; }
 void SetMenuQuery(bool (*)()) {}
 void SetHostMenuQuery(bool (*)()) {}
+MenuDrag Drag() { return {}; }
 bool Pointer(float&, float&, bool&) { return false; }
 bool BackPressed() { return false; }
 void SetBackQuery(bool (*)()) {}

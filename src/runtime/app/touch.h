@@ -95,6 +95,15 @@ void SetMatchControlsQuery(void (*query)(MatchControls&));
 // window thread or game thread: a tap's point in the window's points while the menu's click holds it, down for its
 // first moments. False when there is none
 bool Pointer(float& x, float& y, bool& down);
+// The last finger on a frontend screen, for a list that scrolls with it: serial counts the landings (0 none yet), down while
+// the finger is, vertical from its first move mostly up or down, past once it has gone beyond a tap's reach, dy how far from where it landed (of the window's height,
+// down positive), speed how fast it was going as it lifted (heights a second, 0 for one that had stopped). Any thread
+struct MenuDrag {
+    uint32_t serial = 0;
+    bool down = false, vertical = false, past = false;
+    float dy = 0, speed = 0;
+};
+MenuDrag Drag();
 // window thread: Android's back button: does what the top left button does now (Back or the door on a frontend screen,
 // Pause in play). False while the controller is hidden, when the key goes on as Escape
 bool BackPressed();

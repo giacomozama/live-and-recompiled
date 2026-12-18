@@ -565,6 +565,10 @@ call = "ConkerOnlineOptions"
 on_true = 0x24051A
 
 [[hook]]
+at = 0x20D143  # a menu list's text placed, after its ease to the cursor's item: a finger's scroll has its own place
+call = "ConkerListScroll"
+
+[[hook]]
 at = 0x20D4F9  # a menu list's item text: the glyphs that follow are its, for the mouse
 call = "ConkerListItem"
 
