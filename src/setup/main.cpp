@@ -21,7 +21,9 @@
 // is the game: its DefaultPackage (the digital release's package, unpacked for you), a disc image (.iso), a folder
 // with the extracted default.xbe, or a folder holding one of these. The game's files are put in
 // assets/ below the game folder, where the game looks for them, unless they are already there. --work is where the
-// kit, the compiler and, while building, the generated code and objects go (work, beside Setup); --game-dir is where the game is linked (game, beside Setup). Both are made when missing.
+// kit, the compiler and, while building, the generated code and objects go (a folder in the system's temporary one);
+// --game-dir is where the game is linked (game, beside Setup, on Windows; ~/Games/LiveAndRecompiled/game elsewhere).
+// Both are made when missing.
 // --portable puts portable.txt in the game folder, so the game keeps its settings and saves there. --shortcut adds a
 // desktop icon (Windows) or a launcher in the applications menu (Linux) for the game. --debug-features
 // links the kit's host with the debug features (the XBE_* variables, the F3 to F8 keys, the settings menu's Debug tab)
@@ -72,6 +74,7 @@ extern char** environ;
 #endif
 
 #include "gpu/disc_programs.h"
+#include "default_folders.h"
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
 #include "setup.h"
@@ -977,7 +980,7 @@ std::string BuildStamp(bool debug_features) {
 fs::path BuiltGame(const Options& opt) {
     Kit k;
     std::string error;
-    fs::path work = opt.work.empty() ? opt.root / "work" : opt.work;
+    fs::path work = opt.work.empty() ? TempWork("setup", opt.root / "work") : opt.work;
     if (!LoadKit(work, k, error)) return {};
     fs::path game_dir = opt.game_dir.empty() ? opt.root / "game" : opt.game_dir, game = game_dir / k.Game();
     std::error_code ec;
@@ -1024,7 +1027,7 @@ Options Defaults(const fs::path& root) {
     o.root = root;
     o.jobs = std::max(1u, std::thread::hardware_concurrency());
     o.game_dir = root / "game";
-    o.work = root / "work";
+    o.work = TempWork("setup", root / "work");
     return o;
 }
 
@@ -1104,7 +1107,7 @@ bool Build(const Options& opt) {
     };
 
     // the working folder holds the kit, the compiler and, while building, the generated code and objects
-    fs::path work = opt.work.empty() ? root / "work" : opt.work;
+    fs::path work = opt.work.empty() ? TempWork("setup", root / "work") : opt.work;
     Kit k;
     std::string error;
     if (!LoadKit(work, k, error) || !UnpackKit(work, error)) {
@@ -1356,8 +1359,8 @@ const char kOptions[] =
     "                     (.iso), the folder with default.xbe in it, or a folder holding one of these.\n"
     "                     Needed on the console; the window looks for the Microsoft Store install on Windows\n"
     "  --work DIR         where the kit, the compiler and, while building, the generated code go\n"
-    "                     (default: work, beside Setup)\n"
-    "  --game-dir DIR     where the game is made, with its files in assets/ below it (default: game, beside Setup)\n"
+    "                     (default: a folder in the system's temporary one)\n"
+    "  --game-dir DIR     where the game is made, with its files in assets/ below it (default: game, in the --root folder)\n"
     "  --jobs N           how many files to compile at once (default: the number of CPU threads)\n"
     "  --keep             leave the generated code and the unpacked kit in the work folder, for troubleshooting\n"
     "                     (default: removed when done; the compiler is always removed)\n"
@@ -1369,8 +1372,12 @@ const char kOptions[] =
     "  --launcher         start the game; when it is not built yet, or was built by another version of Setup or\n"
     "                     with other --debug-features, build it first (on the console, as --cli) and then start\n"
     "                     it. For game launchers: point one at Setup with this flag\n"
-    "  --root DIR         treat DIR as the folder Setup is in, for the work and game defaults\n"
+    "  --root DIR         the folder the game folder is in by default\n"
+#ifdef _WIN32
     "                     (default: Setup's own folder)\n"
+#else
+    "                     (default: ~/Games/LiveAndRecompiled)\n"
+#endif
     "  --unpack PACKAGE OUTDIR\n"
     "                     only unpack the digital release's package into OUTDIR, nothing else\n"
     "  --help, -h         this text\n";
@@ -1378,7 +1385,7 @@ const char kOptions[] =
 }  // namespace
 
 int main(int argc, char** argv) {
-    fs::path root = ExeDir();
+    fs::path root = DefaultsRoot(ExeDir());
     for (int i = 1; i + 1 < argc; i++)
         if (std::strcmp(argv[i], "--root") == 0) root = fs::absolute(argv[i + 1]);
     {

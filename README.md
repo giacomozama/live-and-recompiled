@@ -4,8 +4,7 @@
   <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="400">
 </p>
 
-An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Windows, Linux and
-[macOS](#macos), and experimentally [Android](#android).
+An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Windows, Linux, [macOS](#macos), and [Android](#android).
 
 This project is **NOT** affiliated with or endorsed by Rare or Microsoft. *Conker* and *Conker: Live & Reloaded* are
 trademarks of their respective owners.
@@ -56,105 +55,91 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the known issues.
 
 ## Installation
 
-Releases contain neither the game's code nor its assets. Setup performs the entire extraction and recompilation process on your PC, which might require several minutes.
+Releases contain neither the game's code nor its assets. Setup builds the game on your computer from your own copy,
+which takes a few minutes. Nothing of the game is uploaded.
 
-**Supported versions**
+**Supported versions** (modified copies, such as patched disc images, are not accepted):
 - The USA disc release (`default.xbe` SHA-1 = `2232a1b3874d67b4bb4cf53a940420d2dab59535`)
 - The European disc release (`default.xbe` SHA-1 = `68a37f0d03d73dabc86a848df5ec1820dd551254`)
-- The digital XBOX Backwards Compatibility release from the XBOX Store (the same `default.xbe` as the European disc).
+- The digital XBOX Backwards Compatibility release from the XBOX Store (the same `default.xbe` as the European disc)
 
-Modified copies, such as patched disc images, are not accepted.
+**Your copy** can be any one of:
+- a disc image (`.iso`)
+- the folder with the extracted files (`default.xbe` with the game's folders beside it)
+- the XBOX Store release's `DefaultPackage`, with its `DefaultPackage.data` folder beside it (needs about 5 GB free)
 
-Download the release for your system, `LiveAndRecompiled-<version>-windows-x86_64.zip` or `LiveAndRecompiled-<version>-linux-x86_64.tar.gz`, and unpack it.
-Then it is two steps: run Setup, run the game.
+The XBOX Store installs to `C:\XboxGames\Conker- Live and Reloaded\Content\Game` by default. Run the original game
+once before using those files, or they might not decode correctly.
 
-1. **Run Setup**: `setup-windows.exe` on Windows, or `./setup-linux` on Linux (double-click it, or run it in a terminal).
-   Its window asks for three things; the last two are already filled in:
-   - **The game**: your `DefaultPackage` (the digital XBOX Backwards Compatibility release, with its
-     `DefaultPackage.data` folder beside it), your disc image (`.iso`), or the folder with the extracted files
-     (`default.xbe` with the game's folders beside it). Setup unpacks a package (a few seconds; it needs about 5 GB free) and
-     puts the game's files in an `assets` folder in the game folder, where the game looks for them.
-     - **Windows:** if it is installed from the XBOX Store in its default place
-       (`C:\XboxGames\Conker- Live and Reloaded\Content\Game`, not encrypted), pick that folder.
-       - **NOTE:** You have to run the original app once first, otherwise the files will not decode correctly.
-     - **Linux:** if you bought it on the XBOX Store, ~~download its package with the
-       [Xodus project](https://github.com/xodus-gaming/xodus) or~~ (package moved MSIXVC2 and xodus currently lacks support) copy it from a Windows install. You can use streaming mode to extract the files automatically.
-   - **Working folder**: `work` beside Setup by default (made if it's missing). The compiler that comes inside Setup is unpacked into it (once) and the
-     game is built there. Setup removes the temporary files and the unpacked compiler when done.
-   - **Game folder**: `game` beside Setup by default; where the game is made, with the game's files in an `assets` folder inside it.
+On non-Windows systems, you'll have to copy that folder from a Windows installation, or use [~~Xodus~~](https://github.com/xodus-gaming/xodus)
+(the Windows Store package has changed to the MSIXVC2 format, which Xodus doesn't support at the moment. You can try third-party forks like
+[nexus-backend](https://github.com/domsvoboda/nexus-backend) in the meanwhile).
 
-   Tick **Add a desktop icon** (Windows) or **Add the game to the applications menu** (Linux, a `.desktop` file in
-   `~/.local/share/applications`, or under `$XDG_DATA_HOME`) for a shortcut to the game; on the console it is
-   `--shortcut`. On a Steam Deck the option is **Add the game to Steam**, which adds a non-Steam game to your library (restart
-   Steam to see it).
+| System | Download | Run |
+|---|---|---|
+| [Windows](#windows) | `LiveAndRecompiled-<version>-windows-x86_64.zip` | `setup-windows.exe` |
+| [Linux and Steam Deck](#linux-and-steam-deck) | `LiveAndRecompiled-<version>-linux-x86_64.tar.gz` | `./setup-linux` |
+| [macOS](#macos) (Apple Silicon, 13+) | `LiveAndRecompiled-<version>-macos-arm64.zip` | `Live & Recompiled Setup.app` |
+| [Android](#android) | `LiveAndRecompiled-<version>-android-builder-*` | the APK builder |
 
-   Press Start. Setup checks your copy is a supported version, unpacks the compiler (first time only), recompiles
-   the game and writes the executable. This takes a few minutes. Nothing of the game is uploaded.
-   - **Windows:** builds with the [Zig](https://ziglang.org) inside Setup and writes `Game.exe`.
-   - **Linux:** builds with the [Zig](https://ziglang.org) inside Setup and writes the native `Game`. If it says permission
-     denied, your archive tool dropped the executable bit: `chmod +x setup-linux`. Setup itself needs only glibc; its
-     window needs your desktop's own libraries, which a desktop already has: on Wayland, Wayland, xkbcommon, Cairo and
-     Pango; on X11, X11 and Xft. If they're missing, Setup says "no wayland window" or "no x11 window" in the terminal
-     and builds there instead (`--cli`, below). To get the window on a minimal system: on Debian or Ubuntu, `sudo apt
-     install libwayland-client0 libwayland-cursor0 libxkbcommon0 libcairo2 libpango-1.0-0 libpangocairo-1.0-0` (Wayland)
-     or `libx11-6 libxft2` (X11); on Arch, `sudo pacman -S wayland libxkbcommon cairo pango` or `libx11 libxft`.
+### Setup
 
-   Without a display, or with any option, Setup runs in the terminal instead: `./setup-linux --cli --source
-   path/to/DefaultPackage --work /tmp/conker-work --game-dir ~/Games/Conker`. `--source` is required and the other
-   options default to the same as the window (`--help` lists them).
-2. **Run `Game.exe`** (Windows) **or `./Game`** (Linux), in the game folder chosen during Setup.
+On Windows, Linux and macOS, unpack the download and run Setup. It asks for:
+- **The game:** your copy, in any of the forms above.
+- **Working folder:** in your system's temporary folder by default. The compiler inside Setup is unpacked here and
+  the game is built in it; both are removed afterwards.
+- **Game folder:** `game` by default. The finished game goes here, its files in `assets`.
 
-Setup keeps nothing it generated except the game. Run it again after updating to a new release.
+By default the game folder is beside Setup on Windows, and in `~/Games/LiveAndRecompiled` on Linux and macOS.
+
+Press Start, then run the game from the game folder. Run Setup again after updating to a new release.
+
+Setup also runs in a terminal, when there is no display or when given options: `--cli --source <your copy>`, with
+`--work`, `--game-dir` and `--shortcut` optional (`--help` lists them all).
+
+### Windows
+
+Run `setup-windows.exe`, then `Game.exe` in the game folder. **Add a desktop icon** makes a shortcut.
+
+### Linux and Steam Deck
+
+Run `./setup-linux`, then `./Game` in the game folder. **Add the game to the applications menu** makes a `.desktop`
+entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to see it).
+
+- "Permission denied" means your archive tool dropped the executable bit: `chmod +x setup-linux`.
+- "no wayland window" or "no x11 window" means a library is missing and Setup carries on in the terminal. For the
+  window, install on Debian or Ubuntu `libwayland-client0 libwayland-cursor0 libxkbcommon0 libcairo2 libpango-1.0-0
+  libpangocairo-1.0-0` (Wayland) or `libx11-6 libxft2` (X11); on Arch `wayland libxkbcommon cairo pango` or
+  `libx11 libxft`.
 
 ### macOS
 
-For Apple Silicon Macs with macOS 13 or newer. The steps are the ones above, with these differences:
+1. If you don't have Apple's command line tools, run `xcode-select --install` in Terminal (a few hundred MB).
+2. Open **Live & Recompiled Setup.app**. It isn't signed by an Apple developer, so the first time Control-click it and
+   choose Open, or press **Open Anyway** under System Settings > Privacy & Security.
+3. Run `Game` in the game folder. **Add the game to Applications** puts it in Launchpad and Spotlight.
 
-1. **Apple's command line tools** are needed to link the game. If you don't have them, run `xcode-select --install` in
-   Terminal (a download of a few hundred MB). Setup tells you when they are missing.
-2. Download `LiveAndRecompiled-<version>-macos-arm64.zip`, unpack it and open **Live & Recompiled Setup.app**. The app
-   isn't signed by an Apple developer, so macOS blocks it the first time: Control-click it and choose Open, or on newer
-   versions of macOS press **Open Anyway** under System Settings > Privacy & Security.
-3. In Setup's window, **change the working folder and the game folder** to folders of your own, such as
-   `~/Games/Conker/work` and `~/Games/Conker/game`. The ones filled in are inside the Setup app itself.
-4. Press Start, then run `Game` in the game folder. **Add the game to Applications** puts a `Live & Recompiled.app` in
-   `~/Applications`, so that Launchpad and Spotlight find it.
+### Android
 
-The XBOX Store's package has to be copied from a Windows PC, as on Linux.
+You need a 64-bit ARM device with Android 9 or newer, a Vulkan 1.3 GPU with push descriptors (recent Snapdragon,
+Dimensity, Exynos or Tensor) and about 6 GB free. A controller is recommended; without one, controls are drawn on the
+screen. The app is built on your computer and the game's files are copied to the device separately.
 
-## Android
+1. **Build the app** with the APK builder for your computer: `apk-builder-windows.exe`, `./apk-builder-linux` or
+   **Live & Recompiled APK Builder.app** (on macOS, open it as [Setup](#macos)). Pick your copy
+   and press Build APK. It writes `LiveAndRecompiled.apk` beside itself on Windows, or in
+   `~/Games/LiveAndRecompiled/android` on Linux and macOS. `--cli` runs it in a terminal.
+2. **Install it:** copy the APK to the device and open it, or `adb install LiveAndRecompiled.apk`.
+3. **Copy your copy of the game** to the device.
+4. **Open the app** and choose the disc image or the folder. It unpacks the game's files (a few minutes), after which
+   you can delete the copy.
 
-> [!NOTE]
-> The Android version is experimental and hasn't been tested on a device yet.
+Keep the builder's signing key, `android-signing.toml` in `%APPDATA%\LiveAndRecompiled`,
+`~/.config/LiveAndRecompiled` or `~/Library/Application Support/LiveAndRecompiled`: Android only installs a new build
+over the old one if the same key signed both.
 
-The app is built on your PC, like the PC version, and the game's files are copied onto the device separately.
-
-**What you need:** a 64-bit ARM device with Android 9 or newer and a Vulkan 1.3 GPU that has push descriptors
-(recent Snapdragon, Dimensity, Exynos or Tensor phones and tablets), about 6 GB of free space on it, and your copy
-of the game (any of the supported versions above). A controller is recommended; without one, controls are drawn on
-the screen.
-
-1. **Build the app** on Windows, Linux or macOS: download `LiveAndRecompiled-<version>-android-builder-windows.zip`,
-   `-linux.tar.gz` or `-macos-arm64.zip`, unpack it and run `apk-builder-windows.exe`, `./apk-builder-linux` or
-   **Live & Recompiled APK Builder.app** (opened the first time as [Setup on macOS](#macos) is, and with its working
-   and output folders changed to ones outside the app). Pick your copy of the game
-   (only its `default.xbe` is read on the PC) and press Build APK. It downloads [Zig](https://ziglang.org) the first
-   time (about 100 MB), recompiles the game for Android and writes `LiveAndRecompiled.apk`, signed with a key it makes
-   for your computer (`android-signing.toml` in `%APPDATA%\LiveAndRecompiled`, `~/.config/LiveAndRecompiled` or
-   `~/Library/Application Support/LiveAndRecompiled`). Keep that
-   file: Android only installs a new build over the old one when the same key signed both. Without a display, or with
-   `--cli`, it runs in the terminal (`--help` lists the options).
-2. **Install it**: copy the APK to the device and open it (allow installing from that app when asked), or
-   `adb install LiveAndRecompiled.apk`.
-3. **Copy the game to the device**: the disc image (`.iso`), the folder with the extracted files, or the Xbox Store
-   release's `DefaultPackage` with its `DefaultPackage.data` folder.
-4. **Open the app** and pick the game: "Choose a disc image" for an `.iso`, "Choose a folder" for the rest. It checks
-   the version and unpacks the game's files into the app's own storage (a few minutes), then starts the game. You can
-   delete the copy you picked afterwards.
-
-The back button opens the menu. Settings and saves stay in the app's storage; logs are in
-`Android/data/org.liveandrecompiled.conker/files/logs` on the device's storage. To use another copy of the game,
-clear the app's storage in Android's settings (which deletes the saves too).
+The back button opens the menu. Logs are in `Android/data/org.liveandrecompiled.conker/files/logs`. To use another copy
+of the game, clear the app's storage in Android's settings, which deletes the saves too.
 
 ## Contributing
 

@@ -59,6 +59,7 @@ extern char** environ;
 #include "apkbuilder.h"
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
+#include "setup/default_folders.h"
 #include "setup/mspack/mspack.h"
 #include "setup/store.h"
 
@@ -886,7 +887,7 @@ Options Defaults(const fs::path& root) {
     Options o;
     o.root = root;
     o.jobs = std::max(1u, std::thread::hardware_concurrency());
-    o.work = root / "work";
+    o.work = TempWork("apk-builder", root / "work");
     o.out_dir = root;
     o.key = SettingsDir(root) / "android-signing.toml";
     return o;
@@ -939,7 +940,7 @@ bool Build(const Options& opt) {
     };
 
     // the working folder holds the kit, the compiler and, while building, the generated code and objects
-    fs::path work = opt.work.empty() ? opt.root / "work" : opt.work;
+    fs::path work = opt.work.empty() ? TempWork("apk-builder", opt.root / "work") : opt.work;
     Kit k;
     std::string error;
     if (!LoadKit(work, k, error) || !UnpackKit(work, error)) {
@@ -1140,7 +1141,9 @@ bool Build(const Options& opt) {
 }  // namespace apkbuilder
 
 int main(int argc, char** argv) {
+    // where the APK goes: apart from Setup's in the home folder
     fs::path root = ExeDir();
+    if (DefaultsRoot(root) != root) root = DefaultsRoot(root) / "android";
     for (int i = 1; i + 1 < argc; i++)
         if (std::strcmp(argv[i], "--root") == 0) root = fs::absolute(argv[i + 1]);
     {
