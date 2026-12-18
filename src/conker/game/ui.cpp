@@ -3684,8 +3684,6 @@ void Draw(double fps) {
 #ifdef __ANDROID__
                 // (the same for both players: the one on-screen controller drives the first)
                 if (Section("touch_controls")) {
-                    Check("analog_camera_stick", &touch::g_analog_look);
-                    Hint("hint_analog_camera_stick", true);
                     Check("left_handed_layout", &touch::g_southpaw);
                     Hint("hint_left_handed_layout", true);
                 }

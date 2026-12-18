@@ -781,12 +781,6 @@ std::span<const app::Setting> Registry() {
             .storage = &game_fonts::g_text,
             .def = true,
         },
-        // the touch controller's camera thumb as a right stick (touch.cpp)
-        {
-            .key = "touch_analog_look",
-            .storage = &touch::g_analog_look,
-            .def = false,
-        },
         // the touch controller mirrored for left-handed play (touch.cpp)
         {
             .key = "touch_southpaw",

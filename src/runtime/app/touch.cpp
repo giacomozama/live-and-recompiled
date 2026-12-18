@@ -257,7 +257,7 @@ int WheelKind(int control) {
 }
 constexpr int kWheelControl[3] = {kX, kLt, kY};
 
-// the camera thumb is a right stick, centred where it landed, by the touch_analog_look setting (single player and a match alike;
+// the camera thumb is a right stick, centred where it landed, by g_analog_look (single player and a match alike;
 // it drags the camera by default); a match's scope always drags it, the game's zoomed aim turning slowly by a stick
 bool AnalogLook() { return g_analog_look && !(InMatch() && Ready(g_scope_query) && g_scope_query()); }
 
