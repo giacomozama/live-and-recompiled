@@ -797,6 +797,59 @@ const char* NoVulkanRows() {
                           : "hint_not_available_with_opengl";
 }
 
+// A saved choice this run can't use goes back to its default: called each frame, the menu up or not. HDR, the
+// renderer and the controllers keep theirs, to be used again once they can be
+void CorrectSettings() {
+    app::Settings& s = app::Get();
+    bool changed = false;
+    // the display and the GPU, once at launch: one unplugged later in the run is kept
+    static bool checked = false;
+    if (!std::exchange(checked, true)) {
+        const auto gone = [](const std::vector<std::string>& there, const std::string& name) {
+            return !name.empty() && !there.empty() && std::find(there.begin(), there.end(), name) == there.end();
+        };
+        if (gone(app::Monitors(), s.monitor)) {
+            LOGR("settings: the monitor \"%s\" isn't connected, back to Automatic", s.monitor.c_str());
+            s.monitor.clear(), changed = true;
+        }
+        // OpenGL and Metal list only the adapter they got, under a name of their own: the setting is Vulkan's and D3D11's
+        if (!gpu::g_opengl.load(std::memory_order_relaxed) && gone(gpu::Adapters(), s.gpu)) {
+            LOGR("settings: the graphics adapter \"%s\" isn't there, back to Automatic", s.gpu.c_str());
+            s.gpu.clear(), changed = true;
+        }
+    }
+    // the upscaler and the frame generator, against the renderer running. A renderer picked and not running yet has
+    // choices of its own until the restart, and XBE_RENDERER, a test's override, leaves the settings be
+    const char* forced = diag::Env("XBE_RENDERER");
+    if (!RendererPending() && !(forced && *forced)) {
+        const bool metal = gpu::g_metal.load(std::memory_order_relaxed);
+        const std::string& up = s.upscaler;
+        const bool up_runs = up == "dlss"   ? gpu::g_dlss_state.load() == 1
+                             : up == "fsr3" ? gpu::g_fsr3_state.load() == 1
+                             : up == "metalfx" ? metal
+                             : up == "metalfx_temporal"
+                                 ? metal && !gpu::g_metalfx_temporal_failed.load(std::memory_order_relaxed)
+                                 : true;
+        if (!up_runs) {
+            LOGR("settings: the upscaler \"%s\" can't run here, back to none", up.c_str());
+            s.upscaler = "off", s.fsr = false, changed = true;
+        }
+        // MetalFX's state is 0 until it is first asked for; it makes the one picture between alone. (A rate past
+        // DLSS's most comes down instead, display.cpp)
+        const std::string& gen = s.frame_generator;
+        const bool gen_runs = gen == "fsr3"   ? gpu::g_fsr3_fg_state.load() == 1
+                              : gen == "dlss" ? gpu::g_dlssg_state.load() == 1
+                              : gen == "metalfx"
+                                  ? metal && gpu::g_mfx_fg_state.load() <= 1 && s.frame_generation <= 2
+                                  : true;
+        if (!gen_runs) {
+            LOGR("settings: the frame generator \"%s\" can't run here, back to the game's", gen.c_str());
+            s.frame_generator = "game", changed = true;
+        }
+    }
+    if (changed) app::SaveChanged();
+}
+
 void Hint(const char* text, bool checkbox = false) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const bool inline_hint = g_row.open && g_row.frame == ImGui::GetFrameCount();
@@ -2303,6 +2356,7 @@ void Draw(double fps) {
     static bool was_open = false;
     static bool titled = false;
     static int last_look = -1;
+    CorrectSettings();  // before the menu reads them
     MenuStyle();
     chat::Draw(T("team"), T("all"));  // under the menu
     subtitles::Draw();  // the speech bubbles as subtitles, under the menu too
@@ -2961,8 +3015,8 @@ void Draw(double fps) {
                     } else if (app::Get().frame_generation > 1) {
                         int gen = s.frame_generator == "dlss" ? 2 : s.frame_generator == "fsr3" ? 1 : 0;
                         // FSR 3 makes up to three pictures between the game's frames (2x to 4x), and only in the
-                        // Vulkan renderer's shaders; a choice that can't run is greyed unless chosen (the setting
-                        // kept, the game's drawing again meanwhile)
+                        // Vulkan renderer's shaders; a choice that can't run is greyed (a saved one goes back to the
+                        // game's, CorrectSettings)
                         const int fg_state = gpu::g_fsr3_fg_state.load();
                         const bool vk = VulkanRows();
                         const bool fsr_runs = fg_pending ? vk : fg_state == 1 && !D3d11();
@@ -3070,9 +3124,8 @@ void Draw(double fps) {
                 if (Section("upscaling_and_sharpening")) {
                     // Upscaling, one setting: none, FSR 1.0 (app::Settings::fsr, over the render size), or FSR 3.1 or
                     // DLSS (app::Settings::upscaler), which set the render size themselves. A choice the GPU or
-                    // renderer can't run is greyed out unless it is the one chosen (so it can be left); a renderer
-                    // without either (D3D11, OpenGL) draws as if none were chosen, the setting kept, their rows left
-                    // out. The hint says what the choice does, or why it can't
+                    // renderer can't run is greyed out, and a saved one goes back to none (CorrectSettings). The
+                    // hint says what the choice does, or why it can't
                     // A renderer picked and not running yet lists its own choices, greyed only where it has none (DLSS
                     // on macOS), the hint saying to restart
                     const bool up_pending = RendererPending();
