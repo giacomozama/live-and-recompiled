@@ -74,14 +74,23 @@ class GameActivity : SDLActivity() {
         if (peak > 0) Native.setDisplayHdr(peak.toInt())
     }
 
+    // the game is held while the activity is paused or its window lacks the focus: the notification shade and, at
+    // first, the overview take the focus alone
+    private var resumed = false
+    private var focused = true
+
+    private fun holdGame() = Native.setPaused(!resumed || !focused)
+
     override fun onPause() {
-        Native.setPaused(true)
+        resumed = false
+        holdGame()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
-        Native.setPaused(false)
+        resumed = true
+        holdGame()
     }
 
     override fun onDestroy() {
@@ -92,6 +101,8 @@ class GameActivity : SDLActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        focused = hasFocus
+        holdGame()
         if (hasFocus) hideBars()
     }
 

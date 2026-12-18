@@ -328,6 +328,8 @@ void KeepFullscreenOnFocusLoss();
 // Android: the app is in the background and its window has no surface. The renderer lets go of its own and says so
 // (render thread), and makes a new one once this is false again. Never set elsewhere
 bool SurfacePaused();
+// Android: how many times the app has gone into the background, each taking the window's surface with it
+uint32_t SurfaceLosses();
 // any thread: counted by each picture the game and the renderer put on screen; the Android watchdog (crash_posix.cpp)
 // logs every thread's stack when it stops moving for a while with the app in front
 inline std::atomic<uint64_t> g_heartbeat{0};

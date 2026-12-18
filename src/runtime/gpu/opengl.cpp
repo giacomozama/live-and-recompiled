@@ -6,8 +6,12 @@
 // Without it (Intel's Windows driver for the HD 4000) the last vertex stage does the same (opengl_glsl.h's flip) and
 // the front face is swapped.
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include "gpu/opengl_es.h"
+#else
 #define GL_GLEXT_PROTOTYPES 1
 #include <SDL3/SDL_opengl.h>
+#endif
 
 
 #include <algorithm>
@@ -28,6 +32,7 @@
 #include <backends/imgui_impl_opengl3.h>
 
 #include "app/app.h"
+#include "app/touch.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -79,6 +84,17 @@ bool Load() {
 #define XBE_GL_LOAD(name) name = reinterpret_cast<decltype(name)>(SDL_GL_GetProcAddress("gl" #name));
     XBE_GL_FUNCTIONS(XBE_GL_LOAD)
 #undef XBE_GL_LOAD
+#ifdef __ANDROID__
+    es::tex_image = TexImage2D, es::tex_sub_image = TexSubImage2D, es::tex_image_3d = TexImage3D;
+    es::read_pixels = ReadPixels, es::pixel_store = PixelStorei, es::sampler_f = SamplerParameterf;
+    es::draw_buffers = reinterpret_cast<PFNGLDRAWBUFFERSPROC>(SDL_GL_GetProcAddress("glDrawBuffers"));
+    es::storage_multisample = reinterpret_cast<PFNGLTEXSTORAGE2DMULTISAMPLEPROC>(SDL_GL_GetProcAddress("glTexStorage2DMultisample"));
+    TexImage2D = es::TexImage2D, TexSubImage2D = es::TexSubImage2D, TexImage3D = es::TexImage3D;
+    ReadPixels = es::ReadPixels, PixelStorei = es::PixelStorei, SamplerParameterf = es::SamplerParameterf;
+    DrawBuffer = es::DrawBuffer, TexImage2DMultisample = es::TexImage2DMultisample, PolygonMode = es::PolygonMode;
+    QueryCounter = es::QueryCounter, GetQueryObjectui64v = es::GetQueryObjectui64v;
+    ClipControl = nullptr, ViewportIndexedf = nullptr, BufferStorage = nullptr;  // the fallbacks draw
+#endif
     // those a 4.0 context may lack, used only where present: ClipControl (ARB_clip_control),
     // ViewportIndexedf (else integer viewports), DebugMessageCallback (XBE_GL_DEBUG), BufferStorage (else the rings
     // mapped a piece at a time)
@@ -374,7 +390,11 @@ AttribFormat Attrib(uint32_t format) {
         case DXGI_FORMAT_R16_SNORM: return {1, GL_SHORT, true, false, 2};
         case DXGI_FORMAT_R16_SINT: return {1, GL_SHORT, false, true, 2};
         case DXGI_FORMAT_R8G8B8A8_UNORM: return {4, GL_UNSIGNED_BYTE, true, false, 4};
+        #ifdef __ANDROID__  // red and blue swapped as the stream is put in (SwapColors)
+        case DXGI_FORMAT_B8G8R8A8_UNORM: return {4, GL_UNSIGNED_BYTE, true, false, 4};
+#else
         case DXGI_FORMAT_B8G8R8A8_UNORM: return {GL_BGRA, GL_UNSIGNED_BYTE, true, false, 4};
+#endif
         case DXGI_FORMAT_R8G8_UNORM: return {2, GL_UNSIGNED_BYTE, true, false, 2};
         case DXGI_FORMAT_R8_UNORM: return {1, GL_UNSIGNED_BYTE, true, false, 1};
         default: return {};
@@ -441,7 +461,7 @@ constexpr uint64_t kShaderCacheMagic = 0x3145484341434C47ull;  // GLCACHE1: a st
 // a stage's or program's key apart when it does glClipControl's work
 constexpr uint64_t kFlipKey = 0x9E3779B97F4A7C15ull;
 // bump when HlslToGlsl makes other GLSL of the same source
-constexpr uint64_t kGlslRevision = 4;
+constexpr uint64_t kGlslRevision = 5;
 constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurHlsl's
 
 // a buffer written a piece at a time behind the GPU (D3D11's NO_OVERWRITE maps), started over, orphaned, when full
@@ -3042,7 +3062,31 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         wh_ = h;
         return true;
     }
+#ifdef __ANDROID__
+    // The app in the background has no surface: the thread drawing lets go of the context and waits here (the title
+    // with it, once the render queue fills), then binds it to the new surface. A trip missed between two pictures is
+    // seen by the count. False (nothing to draw onto) on the window's thread, which may not wait: the events that end
+    // it are its own
+    bool AwaitForeground() {
+        if (!app::SurfacePaused() && app::SurfaceLosses() == surface_losses_) return true;
+        SDL_GL_MakeCurrent(window_, nullptr);
+        if (SDL_IsMainThread()) {
+            owner_ = {};  // bound again by the next to draw
+            return false;
+        }
+        app::SurfaceReleased();
+        while (app::SurfacePaused()) SDL_Delay(10);
+        surface_losses_ = app::SurfaceLosses();
+        if (!SDL_GL_MakeCurrent(window_, context_)) LOGE("opengl: context not current: %s", SDL_GetError());
+        vsync_ = -1;  // a new surface's swap interval
+        return true;
+    }
+    uint32_t surface_losses_ = 0;
+#endif
     void Display(Image* picture = nullptr, bool count = true) {
+#ifdef __ANDROID__
+        if (context_ && !AwaitForeground()) return;
+#endif
         if (!context_ || !Resize()) return;
         SetDrawFbo(FramebufferOf(screen_));
         Neutral();
@@ -3083,6 +3127,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             if (app::Welcoming()) app::DrawWelcome();
             else if (app::kGame.ui) app::kGame.ui(fps_);
             if (hold_text_) DrawLoadingText();
+            touch::Draw();
             ImGui::Render();
             if (clip_control_) gl::ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);  // ImGui draws the window's way up
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -3225,6 +3270,24 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     }
     void DisplayKept(int slot, bool count) { Display(&generated_[slot], count); }
     void DisplayAlone(Image* image, bool count) { Display(image, count); }
+#ifdef __ANDROID__
+    // ES takes no BGRA vertex colors: the streams holding them copied, red and blue swapped
+    void SwapColors(Assembled& a) {
+        for (uint32_t slot = 0; slot < a.buffer_count && slot < 16; slot++) {
+            auto& b = a.buffers[slot];
+            std::vector<uint8_t>& copy = swapped_[slot];
+            bool copied = false;
+            for (int r = 0; r < 16; r++) {
+                const auto& e = a.elements[r];
+                if (!((a.regs >> r) & 1) || e.buffer != slot || e.format != DXGI_FORMAT_B8G8R8A8_UNORM || !b.stride) continue;
+                if (!copied) copy.assign(b.src, b.src + b.bytes), copied = true;
+                for (size_t at = e.offset; at + 4 <= copy.size(); at += b.stride) std::swap(copy[at], copy[at + 2]);
+            }
+            if (copied) b.src = copy.data();
+        }
+    }
+    std::array<std::vector<uint8_t>, 16> swapped_;
+#endif
     // a vertex attribute at its register's location, set again only when it changed
     bool Attribute(int r, const VertexElement& e, uint32_t stride, uint32_t base) {
         const uint32_t offset = base + e.offset;
@@ -3315,15 +3378,16 @@ public:
             return false;
         }
         const bool debug = diag::Env("XBE_GL_DEBUG") != nullptr;
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, kGlEs ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0);
         for (int minor : {2, 1, 0}) {
-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+            if (minor < kGlMinor) break;  // ES 3.2: geometry and tessellation shaders
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, kGlMajor);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
             if ((context_ = SDL_GL_CreateContext(window_))) break;
         }
         if (!context_) {
-            LOGE("opengl: no OpenGL 4.0 context: %s", SDL_GetError());
+            LOGE("opengl: no OpenGL 4.0 (ES 3.2) context: %s", SDL_GetError());
             return false;
         }
         owner_ = std::this_thread::get_id();
@@ -3347,7 +3411,7 @@ public:
         // GLSL 4.00 gets its location layouts from ARB_separate_shader_objects; without 4.20's binding layouts
         // (macOS: 4.1, no ARB_shading_language_420pack) the program binds its samplers and blocks by name
         pack420_ = since(2) || has("GL_ARB_shading_language_420pack");
-        if (!since(1) && (!has("GL_ARB_separate_shader_objects") || !pack420_)) {
+        if (major >= 4 && !since(1) && (!has("GL_ARB_separate_shader_objects") || !pack420_)) {
             LOGE("opengl: the driver lacks ARB_shading_language_420pack or ARB_separate_shader_objects");
             return false;
         }
@@ -3360,9 +3424,14 @@ public:
         s3tc_ = has("GL_EXT_texture_compression_s3tc");
         anisotropic_ = has("GL_EXT_texture_filter_anisotropic") || has("GL_ARB_texture_filter_anisotropic");
         glsl_version_ = since(2) ? 420 : since(1) ? 410 : 400;
+#ifdef __ANDROID__
+        // what 4.x has and ES 3.2 too
+        pack420_ = stencil_texturing_ = true;
+        glsl_version_ = 320;
+#endif
         {
             GLint formats = 0;
-            if (gl::GetProgramBinary && gl::ProgramBinary && (since(1) || has("GL_ARB_get_program_binary")))
+            if (gl::GetProgramBinary && gl::ProgramBinary && (major == 3 || since(1) || has("GL_ARB_get_program_binary")))
                 gl::GetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
             const char* off = diag::Env("XBE_GL_PROGRAM_CACHE");
             program_cache_on_ = formats > 0 && !(off && *off == '0');
@@ -3419,7 +3488,7 @@ public:
         if (!blit_vs_ || !blit_ps_ || !Link({blit_vs_, blit_ps_})) return false;
         {
             std::lock_guard lock(app::UiLock());
-            ui_ = ImGui_ImplOpenGL3_Init("#version 400 core");
+            ui_ = ImGui_ImplOpenGL3_Init(glsl_version_ == 320 ? "#version 300 es" : "#version 400 core");
         }
         Invalidate();
         gl::BindVertexArray(vao_);
@@ -3538,6 +3607,9 @@ public:
         // as assembled, its vertices read through its own layout; the attributes take the kept one)
         const KeptGeometry* kept = as_drawn ? KeptFor(a, index_bytes) : nullptr;
         if (!kept && !AlignStreams(a, color_buffers_, [](uint32_t format) { return Attrib(format).bytes; })) return;
+#ifdef __ANDROID__
+        if (!kept) SwapColors(a);
+#endif
         step(0);
         Image* rt = nullptr;
         Image* ds = nullptr;

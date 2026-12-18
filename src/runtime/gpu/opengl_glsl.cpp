@@ -70,11 +70,17 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         spirv_cross::CompilerGLSL c(std::move(spirv));
         auto o = c.get_common_options();
         o.version = version;
+        #ifdef __ANDROID__
+        o.es = true;
+        o.fragment.default_float_precision = spirv_cross::CompilerGLSL::Options::Highp;
+        o.fragment.default_int_precision = spirv_cross::CompilerGLSL::Options::Highp;
+#else
         o.es = false;
+#endif
         o.vulkan_semantics = false;
         o.enable_420pack_extension = pack420;
         // GLSL before 4.10 names stage inputs and outputs by location only with the extension
-        o.separate_shader_objects = version < 410;
+        o.separate_shader_objects = !o.es && version < 410;
         // depth 0 to 1 and the rows are glClipControl's, without it the last vertex stage's (a geometry shader's
         // below: SPIRV-Cross fixes up at the entry point's end only, past its vertices)
         o.vertex.fixup_clipspace = flip && (stage == EShLangVertex || stage == EShLangTessEvaluation);
@@ -122,6 +128,12 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
             binds.push_back({uint8_t(unit), uint8_t(t), uint8_t(s), 0, target});
         }
         glsl = c.compile();
+        // ES has no noperspective but by NVIDIA's extension, which Mali lacks: the quads' positions (QuadHlsl) are
+        // interpolated with perspective there, the same for 2D draws, whose w is one across a quad
+        if (o.es) {
+            for (const char* word : {"#extension GL_NV_shader_noperspective_interpolation : require\n", "noperspective "})
+                for (size_t at; (at = glsl.find(word)) != std::string::npos;) glsl.erase(at, std::strlen(word));
+        }
         // a pixel shader that discards every pixel (its alpha test folded to false) ends its value function in
         // discard alone; NVIDIA's compiler wants a return there
         if (stage == EShLangFragment) {

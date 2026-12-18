@@ -147,8 +147,8 @@ uint64_t TotalSize(const kernel::Disc::Entry& dir) {
 
 extern "C" {
 
-// the activity's onPause and onResume: the game is held as the F1 menu holds it (kernel::Hold), its clocks and sound
-// stopped, until the app is back
+// the activity paused or without the window's focus, or back: the game is held as the F1 menu holds it
+// (kernel::Hold), its clocks and sound stopped, until it has both again
 JNIEXPORT void JNICALL Java_org_liveandrecompiled_app_Native_setPaused(JNIEnv*, jclass, jboolean paused) {
     kernel::HoldFor(kernel::kHoldBackground, paused);
 }

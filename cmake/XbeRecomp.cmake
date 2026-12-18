@@ -24,9 +24,9 @@ set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
 set(SDL_RENDER OFF CACHE BOOL "" FORCE)
 set(SDL_GPU OFF CACHE BOOL "" FORCE)
 set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
-# Android: Vulkan draws, so SDL's OpenGL ES and its libraries stay out
+# Android: the OpenGL renderer draws with OpenGL ES there
 if(ANDROID)
-    set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+    set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
     set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
 endif()
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.22 GIT_SHALLOW TRUE)
@@ -389,14 +389,11 @@ list(APPEND XBE_IMGUI_SOURCES ${XBE_UI_FONT_JA})
 # handover; each side's own sources are left out of the other's build.
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_ROOT_DIR}/src/runtime/*/*.cpp)
 list(APPEND XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
-# app/android.cpp, the JNI calls of the Android app's own activities, goes to Android alone, and the OpenGL renderer
-# stays out of it (no desktop OpenGL there).
+# app/android.cpp, the JNI calls of the Android app's own activities, goes to Android alone.
 if(ANDROID)
     # with the digital release's unpacker, Setup's, which it reads the player's package with
     list(APPEND XBE_RUNTIME_SOURCES ${XBE_ROOT_DIR}/src/setup/store.cpp)
     set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/app/android.cpp PROPERTIES INCLUDE_DIRECTORIES ${XBE_ROOT_DIR}/src)
-    list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/gpu/(opengl|opengl_glsl)\\.cpp$")
-    list(REMOVE_ITEM XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
 else()
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/app/android\\.cpp$")
 endif()
@@ -652,7 +649,8 @@ function(add_xbe_image target xbe config partitions game_dir)
         # the app's libmain.so, which SDL's activity loads and calls SDL_main in
         add_library(${target} SHARED ${GEN_SOURCES})
         set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
-        target_link_options(${target} PRIVATE ${XBE_ANDROID_LINK_OPTIONS})
+        # ES 2/3's library ahead of SDL's ES 1 one: ImGui's OpenGL backend links its calls, which bind to the first
+        target_link_options(${target} PRIVATE ${XBE_ANDROID_LINK_OPTIONS} -lGLESv2)
     else()
         add_executable(${target} WIN32 ${GEN_SOURCES})
     endif()
@@ -912,7 +910,7 @@ function(add_xbe_android_kit target title)
         list(APPEND libs ${lib}/$<TARGET_FILE_NAME:${l}>)
     endforeach()
     list(APPEND libs ${lib}/libSDL3.a)
-    set(system_libs OpenSLES ${XBE_HOST_SYSTEM_LIBS} m)
+    set(system_libs OpenSLES GLESv2 GLESv1_CM ${XBE_HOST_SYSTEM_LIBS} m)  # ES 2 first, as above
     foreach(l ${system_libs})
         list(APPEND libs -l${l})
     endforeach()

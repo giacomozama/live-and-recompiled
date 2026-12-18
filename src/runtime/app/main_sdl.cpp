@@ -59,6 +59,7 @@
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
+#include "gpu/opengl_glsl.h"
 #include "gpu/shader_gen.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
@@ -91,6 +92,7 @@ std::atomic<double> g_refresh_hz{60};  // the same, unrounded
 // own when g_surface_released is set
 std::atomic<bool> g_surface_paused{false};
 std::atomic<bool> g_surface_released{false};
+std::atomic<uint32_t> g_surface_losses{0};
 
 // virtual-key codes and the keys SDL names by position; the generic Shift, Ctrl and Alt take either side
 constexpr int kVkShift = 0x10, kVkCtrl = 0x11, kVkAlt = 0x12;
@@ -1059,6 +1061,7 @@ std::vector<uint8_t> ReadApkAsset(const char* name) {
 
 bool SurfacePaused() { return g_surface_paused.load(); }
 void SurfaceReleased() { g_surface_released.store(true); }
+uint32_t SurfaceLosses() { return g_surface_losses.load(); }
 
 bool VulkanSurface(void* instance, void* surface) {
 #ifdef __APPLE__
@@ -1322,6 +1325,7 @@ int Run(int argc, char** argv) {
             if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
                 app::g_surface_released = false;
                 app::g_surface_paused = true;
+                app::g_surface_losses++;
                 for (int i = 0; i < 100 && !app::g_surface_released.load(); i++) SDL_Delay(5);
             } else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
                 app::g_surface_paused = false;
@@ -1370,9 +1374,10 @@ int Run(int argc, char** argv) {
     // the OpenGL renderer's window is an OpenGL one (a window is made for one API): a GL 4.0 core context's
     // framebuffer, double buffered, no depth of its own (gpu/opengl.cpp draws into its own targets)
     if (!app::g_window && gpu::RendererName() == "opengl") {
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                            gpu::kGlEs ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, gpu::kGlMajor);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, gpu::kGlMinor);
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
         SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);

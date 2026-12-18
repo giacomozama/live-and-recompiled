@@ -6,6 +6,17 @@
 
 namespace gpu {
 
+// the context the OpenGL renderer and its window ask for: desktop GL 4.0 core, on Android OpenGL ES 3.2 (the same
+// renderer, opengl_es.h filling in what ES lacks)
+#ifdef __ANDROID__
+inline constexpr bool kGlEs = true;
+inline constexpr int kGlMajor = 3, kGlMinor = 2;
+#else
+inline constexpr bool kGlEs = false;
+inline constexpr int kGlMajor = 4, kGlMinor = 0;
+#endif
+
+
 // the GL targets a sampler reads (GL_TEXTURE_2D, _CUBE_MAP, _3D, _2D_MULTISAMPLE), without GL's headers
 constexpr uint32_t kGlTexture2D = 0x0DE1, kGlTextureCube = 0x8513, kGlTexture3D = 0x806F, kGlTexture2DMs = 0x9100;
 
