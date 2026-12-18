@@ -4,8 +4,8 @@
   <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="400">
 </p>
 
-An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Linux and Windows, and
-experimentally [Android](#android).
+An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Windows, Linux and
+[macOS](#macos), and experimentally [Android](#android).
 
 This project is **NOT** affiliated with or endorsed by Rare or Microsoft. *Conker* and *Conker: Live & Reloaded* are
 trademarks of their respective owners.
@@ -22,7 +22,7 @@ trademarks of their respective owners.
 
 - **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30.
 - **Any aspect ratio** - Play the game at any aspect ratio.
-- **Better graphics** - Vulkan rendering at any resolution (with D3D11 on Windows and OpenGL 4.0+ renderers as options for weaker machines, picked under Graphics, Display), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS, per-pixel lighting, ambient occlusion, smooth baked and character shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
+- **Better graphics** - Vulkan rendering at any resolution (with D3D11 on Windows and OpenGL 4.0+ renderers as options for weaker machines, and Metal, Vulkan or OpenGL on macOS, picked under Graphics, Display), SMAA or MSAA anti-aliasing, upscaling with AMD FSR 1.0, FSR 3.1 or NVIDIA DLSS, per-pixel lighting, ambient occlusion, smooth baked and character shadows, dynamic water, motion blur, HDR10 output, and toggles for fog, vignette and more.
 - **Redone fur** - Optional strand-based fur with hair lighting, tuned per character.
 - **Redrawn HUD and text** - Vector-drawn sights, menu and multiplayer HUD art, redrawn speech bubbles or subtitles, and high-quality fonts.
 - **Controls** - Full gamepad and keyboard + mouse support, with key prompts in place of button icons.
@@ -42,7 +42,8 @@ The settings are in the Esc menu and in `settings.toml`.
 
 Settings and saves live in `%APPDATA%\LiveAndRecompiled` on Windows and in `~/.config/LiveAndRecompiled` and
 `~/.local/share/LiveAndRecompiled` on Linux; logs and caches in `%LOCALAPPDATA%\LiveAndRecompiled`, or
-`~/.local/state` and `~/.cache` on Linux. Put an empty `portable.txt` beside the game's executable to keep them all
+`~/.local/state` and `~/.cache` on Linux. On macOS, settings and saves are in
+`~/Library/Application Support/LiveAndRecompiled`, logs in `~/Library/Logs` and caches in `~/Library/Caches`. Put an empty `portable.txt` beside the game's executable to keep them all
 in its folder instead.
 
 ## Status
@@ -105,6 +106,22 @@ Then it is two steps: run Setup, run the game.
 
 Setup keeps nothing it generated except the game. Run it again after updating to a new release.
 
+### macOS
+
+For Apple Silicon Macs with macOS 13 or newer. The steps are the ones above, with these differences:
+
+1. **Apple's command line tools** are needed to link the game. If you don't have them, run `xcode-select --install` in
+   Terminal (a download of a few hundred MB). Setup tells you when they are missing.
+2. Download `LiveAndRecompiled-<version>-macos-arm64.zip`, unpack it and open **Live & Recompiled Setup.app**. The app
+   isn't signed by an Apple developer, so macOS blocks it the first time: Control-click it and choose Open, or on newer
+   versions of macOS press **Open Anyway** under System Settings > Privacy & Security.
+3. In Setup's window, **change the working folder and the game folder** to folders of your own, such as
+   `~/Games/Conker/work` and `~/Games/Conker/game`. The ones filled in are inside the Setup app itself.
+4. Press Start, then run `Game` in the game folder. **Add the game to Applications** puts a `Live & Recompiled.app` in
+   `~/Applications`, so that Launchpad and Spotlight find it.
+
+The XBOX Store's package has to be copied from a Windows PC, as on Linux.
+
 ## Android
 
 > [!NOTE]
@@ -117,11 +134,14 @@ The app is built on your PC, like the PC version, and the game's files are copie
 of the game (any of the supported versions above). A controller is recommended; without one, controls are drawn on
 the screen.
 
-1. **Build the app** on Windows or Linux: download `LiveAndRecompiled-<version>-android-builder-windows.zip` or
-   `-linux.tar.gz`, unpack it and run `apk-builder-windows.exe` or `./apk-builder-linux`. Pick your copy of the game
+1. **Build the app** on Windows, Linux or macOS: download `LiveAndRecompiled-<version>-android-builder-windows.zip`,
+   `-linux.tar.gz` or `-macos-arm64.zip`, unpack it and run `apk-builder-windows.exe`, `./apk-builder-linux` or
+   **Live & Recompiled APK Builder.app** (opened the first time as [Setup on macOS](#macos) is, and with its working
+   and output folders changed to ones outside the app). Pick your copy of the game
    (only its `default.xbe` is read on the PC) and press Build APK. It downloads [Zig](https://ziglang.org) the first
    time (about 100 MB), recompiles the game for Android and writes `LiveAndRecompiled.apk`, signed with a key it makes
-   for your PC (`android-signing.toml` in `%APPDATA%\LiveAndRecompiled` or `~/.config/LiveAndRecompiled`). Keep that
+   for your computer (`android-signing.toml` in `%APPDATA%\LiveAndRecompiled`, `~/.config/LiveAndRecompiled` or
+   `~/Library/Application Support/LiveAndRecompiled`). Keep that
    file: Android only installs a new build over the old one when the same key signed both. Without a display, or with
    `--cli`, it runs in the terminal (`--help` lists the options).
 2. **Install it**: copy the APK to the device and open it (allow installing from that app when asked), or
@@ -144,7 +164,8 @@ New feature suggestions and/or PRs are also welcome.
 
 ## Building from source
 
-See [BUILDING.md](BUILDING.md).
+On Linux, with your game in `assets/`, `tools/run.sh` compiles the port and runs it (`--proton` for the Windows build
+under Proton). See [BUILDING.md](BUILDING.md) for what it needs and for the other platforms.
 
 ## Credits
 

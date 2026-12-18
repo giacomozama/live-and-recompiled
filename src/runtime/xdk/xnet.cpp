@@ -9,7 +9,7 @@
 // An XNADDR carries its owner's address and port, and its Ethernet address the two mixed, so copies sharing an IP
 // still differ.
 // With --instance N the game binds 127.0.0.N and a broadcast goes to the other loopback instances; with --port too,
-// it is a copy like any other (run-linux.sh --instances: the first hosts, the others join it on 127.0.0.1).
+// it is a copy like any other (tools/run.sh --instances: the first hosts, the others join it on 127.0.0.1).
 // Join address (host[:port], a host past the LAN or another copy on this PC): the system link search's broadcasts
 // also go to it, and every broadcast goes to the peers a broadcast can't reach (past the LAN, or on another port).
 // A broadcast also goes to this PC's other copies on system link ports 3074-3081, so they find each other unjoined.

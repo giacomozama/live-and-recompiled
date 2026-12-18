@@ -412,7 +412,7 @@ if [ "$APK" = 1 ]; then
     [ "$WINDOWS" = 0 ] || builders+=(windows)
     [ "$LINUX" = 0 ] || builders+=(linux)
     [ "$MAC" = 0 ] || builders+=(macos)
-    cmake -DANDROID=ON "-DBUILDERS=$(IFS=';'; echo "${builders[*]}")" "-DJOBS=$JOBS" -P "$ROOT/tools/package.cmake"
+    cmake "-DBUILDERS=$(IFS=';'; echo "${builders[*]}")" "-DJOBS=$JOBS" -P "$ROOT/tools/package.cmake"
 fi
 
 if [ "$HARNESS" = 1 ]; then

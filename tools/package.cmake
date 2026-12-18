@@ -1,7 +1,7 @@
-# package.cmake - build a player release, on Linux or Windows. Without -DANDROID=ON it is the desktop one:
-# setup-windows.exe and setup-linux, each with the kit (everything but the game's code) inside it, and on Linux with a
-# macOS SDK ($SDKROOT) the Mac's Setup too: an app bundle with the kit beside its executable. With -DANDROID=ON it is the
-# Android one: apk-builder-linux and apk-builder-windows.exe (and the Mac's app bundle), each with the Android kit inside.
+# package.cmake - build the player releases, on Linux or Windows: setup-windows.exe and setup-linux, each with the kit
+# (everything but the game's code) inside it, and with a macOS SDK ($SDKROOT) the Mac's Setup too: an app bundle with the
+# kit beside its executable. Then the Android release (-DAPK_BUILDER=OFF leaves it out): the APK builders for the same
+# platforms (apk-builder-windows.exe, apk-builder-linux and the Mac's app bundle), each with the Android kit inside.
 #
 # Players build the game on their own machine from their own copy: Setup takes the game from where it is pointed, unpacks
 # the pinned Zig it carries for its host, recompiles the game, compiles the result and links it: Game.exe on Windows, the
@@ -10,27 +10,28 @@
 # builds with Gradle, signed with the player's own key; the game's files go onto the device separately, and the app unpacks
 # them there the first time it runs. Nothing in a release is the title's code.
 #
-#   cmake -P tools/package.cmake                    build the kit, test it against the game in assets/, zip it
-#   cmake -DANDROID=ON -P tools/package.cmake       the Android release
-#   cmake -DTEST=OFF ... -P tools/package.cmake     skip the test
+#   cmake -P tools/package.cmake                    every Setup this host can build: tested against the game in assets/, zipped
+#   cmake "-DPLATFORMS=windows;linux;macos" -P tools/package.cmake      only the named platforms'
+#   cmake -DAPK_BUILDER=OFF -P tools/package.cmake  the Setups alone
+#   cmake -DTEST=OFF ... -P tools/package.cmake     skip the tests
 #   cmake -DJOBS=N ... -P tools/package.cmake       parallel jobs (default: every core)
-#   cmake -DANDROID=ON -DTEST_DOWNLOAD=ON -P tools/package.cmake    test with the compiler the APK builder downloads
-#   cmake -DANDROID=ON "-DBUILDERS=linux;windows;macos" -P tools/package.cmake
+#   cmake -DTEST_DOWNLOAD=ON -P tools/package.cmake    test with the compiler the APK builder downloads
+#   cmake "-DBUILDERS=linux;windows;macos" -P tools/package.cmake
 #       only the named hosts' APK builders, with the kit inside, into out/build/zig-*/bin/: no test, no archives,
-#       out/release left alone (tools/build.sh --apk-builder)
-# tools/package.sh and tools/package.bat run it with the same options as flags.
+#       out/release left alone (--apk-builder of tools/build.sh and tools\build.bat)
+# tools/package.sh and tools/package.bat run it, the platforms named by their flags.
 #
 # Output in out/release/:
 #   LiveAndRecompiled/, LiveAndRecompiled-<version>-windows-x86_64.zip and, packaged on Linux,
 #   LiveAndRecompiled-<version>-linux-x86_64.tar.gz and, with a macOS SDK, -macos-arm64.zip
-#   with -DANDROID=ON: LiveAndRecompiled-android/, LiveAndRecompiled-<version>-android-builder-windows.zip and, packaged on
+#   for the APK builders: LiveAndRecompiled-android/, LiveAndRecompiled-<version>-android-builder-windows.zip and, packaged on
 #   Linux, -android-builder-linux.tar.gz and, with a macOS SDK, -android-builder-macos-arm64.zip
 # Everything is built with the pinned Zig: Game.exe and setup-windows.exe for Windows, on either host, and on Linux
 # setup-linux and the native game's prebuilt host against glibc 2.31 (the X11, Wayland, Pango, Cairo and audio headers
 # SDL and FLTK need are Linux's): a release packaged on Windows has setup-windows.exe (or apk-builder-windows.exe) alone.
-# The test runs this host's Setup or APK builder.
+# A test runs this host's Setup or APK builder, so it is skipped when this host is not among the platforms.
 #
-# The Android release needs, besides what the desktop one does: an Android NDK (for its sysroot, cmake/zig-android.cmake
+# The APK builders need, besides what the Setups do: an Android NDK (for its sysroot, cmake/zig-android.cmake
 # finds it), the Android SDK with platform 37 ($ANDROID_HOME, default ~/Android/Sdk) and a JDK 21 or newer for Gradle
 # ($JAVA_HOME).
 cmake_minimum_required(VERSION 3.25)
@@ -38,6 +39,34 @@ include(${CMAKE_CURRENT_LIST_DIR}/configure.cmake)
 
 set(OUT ${XBE_ROOT}/out/release)
 set(NAME LiveAndRecompiled)
+if(CMAKE_HOST_WIN32)
+    set(HOST windows)
+else()
+    set(HOST linux)
+endif()
+if(NOT DEFINED PLATFORMS)
+    set(PLATFORMS ${HOST})
+    if(NOT CMAKE_HOST_WIN32)
+        list(APPEND PLATFORMS windows)
+        if(DEFINED ENV{SDKROOT} OR XBE_MACOS_SDK)
+            list(APPEND PLATFORMS macos)
+        else()
+            message(STATUS "no macOS SDK (SDKROOT): macOS is left out")
+        endif()
+    endif()
+endif()
+foreach(p ${PLATFORMS})
+    if(NOT p MATCHES "^(windows|linux|macos)$")
+        message(FATAL_ERROR "-DPLATFORMS takes windows, linux and macos, not '${p}'")
+    elseif(CMAKE_HOST_WIN32 AND NOT p STREQUAL "windows")
+        message(FATAL_ERROR "Windows packages for Windows alone, not ${p}")
+    elseif(p STREQUAL "macos" AND NOT DEFINED ENV{SDKROOT} AND NOT XBE_MACOS_SDK)
+        message(FATAL_ERROR "macOS needs its SDK: set SDKROOT (cmake/zig-macos.cmake)")
+    endif()
+endforeach()
+if(NOT DEFINED APK_BUILDER)
+    set(APK_BUILDER ON)
+endif()
 if(NOT JOBS)
     cmake_host_system_information(RESULT JOBS QUERY NUMBER_OF_LOGICAL_CORES)
 endif()
@@ -155,29 +184,41 @@ function(package_setup)
     if(NOT CMAKE_HOST_WIN32)
         # first: its xbe_recomp is the zig-windows build's codegen tool here; on Windows that build runs its own
         xbe_configure(zig-glibc)
-        build(zig-glibc Game_kit setup)
+        if("linux" IN_LIST PLATFORMS)
+            build(zig-glibc Game_kit setup)
+        else()
+            build(zig-glibc xbe_recomp)
+        endif()
     endif()
-    xbe_configure(zig-windows)
-    build(zig-windows Game_kit)
+    if("windows" IN_LIST PLATFORMS)
+        xbe_configure(zig-windows)
+        build(zig-windows Game_kit)
+    endif()
     # macOS (Apple Silicon): built here too, with a macOS SDK ($SDKROOT: cmake/zig-macos.cmake) and the recompiler above; without
     # one, the release has no macOS half. The Mac's own recompiler, host library and Setup come from this build
     set(MACOS OFF)
-    if(NOT CMAKE_HOST_WIN32 AND (DEFINED ENV{SDKROOT} OR XBE_MACOS_SDK))
+    if("macos" IN_LIST PLATFORMS)
         set(MACOS ON)
         xbe_configure(zig-macos)
         build(zig-macos Game_kit setup)
-    else()
-        message(STATUS "      no macOS SDK (SDKROOT): the release has no macOS Setup")
     endif()
 
     set(DEST ${OUT}/${NAME})
     message(STATUS "[3/5] staging ${DEST}")
     file(REMOVE_RECURSE ${DEST})
-    file(COPY ${XBE_BUILDS}/zig-windows/obj/package/Game/ DESTINATION ${DEST})
+    # the files every release has, and the kit's common half, are the same in every build's
+    if("windows" IN_LIST PLATFORMS)
+        set(base zig-windows)
+    elseif("linux" IN_LIST PLATFORMS)
+        set(base zig-glibc)
+    else()
+        set(base zig-macos)
+    endif()
+    file(COPY ${XBE_BUILDS}/${base}/obj/package/Game/ DESTINATION ${DEST})
     file(COPY ${XBE_ROOT}/LICENSE DESTINATION ${DEST})
     # Windows opens a file by its extension, so that archive carries the licence as LICENSE.txt
     file(COPY_FILE ${XBE_ROOT}/LICENSE ${DEST}/LICENSE.txt ONLY_IF_DIFFERENT)
-    if(NOT CMAKE_HOST_WIN32)
+    if("linux" IN_LIST PLATFORMS)
         # the Linux half beside it: kit.toml and the rest are the same in both
         file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/linux.toml DESTINATION ${DEST}/kit)
         file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/lib/linux DESTINATION ${DEST}/kit/lib)
@@ -185,8 +226,6 @@ function(package_setup)
             file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/files/linux DESTINATION ${DEST}/kit/files)
         endif()
         file(COPY ${XBE_BUILDS}/zig-glibc/obj/package/Game/kit/bin/xbe_recomp DESTINATION ${DEST}/kit/bin)
-    endif()
-    if(NOT CMAKE_HOST_WIN32)
         # dynamic against glibc 2.31 like the game: its window needs X11, which a static musl program cannot load
         file(COPY ${XBE_BUILDS}/zig-glibc/bin/setup-linux DESTINATION ${DEST})
     endif()
@@ -210,9 +249,11 @@ function(package_setup)
         file(APPEND ${from}/${os}.toml "${toml}")
         set(KIT_TOOLCHAIN_${os} ${archive} PARENT_SCOPE)
     endfunction()
-    kit_toolchain(windows windows)
-    message(STATUS "      setup-windows.exe carries Zig ${ZIG_VERSION} for Game.exe")
-    if(EXISTS ${DEST}/kit/linux.toml)
+    if("windows" IN_LIST PLATFORMS)
+        kit_toolchain(windows windows)
+        message(STATUS "      setup-windows.exe carries Zig ${ZIG_VERSION} for Game.exe")
+    endif()
+    if("linux" IN_LIST PLATFORMS)
         kit_toolchain(linux linux)
         message(STATUS "      setup-linux carries Zig ${ZIG_VERSION} for the native Game")
     endif()
@@ -270,8 +311,10 @@ function(package_setup)
             ${files} ${font})
     endfunction()
     message(STATUS "      the kit inside each Setup")
-    embed_kit(windows setup-windows.exe xbe_recomp.exe)
-    if(EXISTS ${DEST}/kit/linux.toml)
+    if("windows" IN_LIST PLATFORMS)
+        embed_kit(windows setup-windows.exe xbe_recomp.exe)
+    endif()
+    if("linux" IN_LIST PLATFORMS)
         embed_kit(linux setup-linux xbe_recomp)
     endif()
     if(MACOS)
@@ -285,7 +328,7 @@ function(package_setup)
     file(REMOVE_RECURSE ${DEST}/kit)
 
     message(STATUS "[4/5] test")
-    if(TEST)
+    if(TEST AND HOST IN_LIST PLATFORMS)
         # a player's steps on this host: the release's Setup with its recompiler and compiler, and the game's default.xbe
         string(RANDOM LENGTH 6 tag)
         set(scratch ${OUT}/.test-${tag})
@@ -329,8 +372,10 @@ function(package_setup)
         write_archive(${NAME}-${version}-${os}-${arch}.${ext} ${OUT}
             ${NAME}/${setup} ${NAME}/${license} ${NAME}/THIRD_PARTY.txt ${nvidia})
     endfunction()
-    archive(windows setup-windows.exe LICENSE.txt zip)
-    if(EXISTS ${DEST}/setup-linux)
+    if("windows" IN_LIST PLATFORMS)
+        archive(windows setup-windows.exe LICENSE.txt zip)
+    endif()
+    if("linux" IN_LIST PLATFORMS)
         archive(linux setup-linux LICENSE tar.gz)
     endif()
     if(MACOS)
@@ -350,15 +395,7 @@ function(package_android)
             message(FATAL_ERROR "on Windows -DBUILDERS takes windows alone")
         endif()
     else()
-        set(BUILDERS windows)
-        if(NOT CMAKE_HOST_WIN32)
-            list(APPEND BUILDERS linux)
-            if(DEFINED ENV{SDKROOT} OR XBE_MACOS_SDK)
-                list(APPEND BUILDERS macos)
-            else()
-                message(STATUS "      no macOS SDK (SDKROOT): the release has no macOS APK builder")
-            endif()
-        endif()
+        set(BUILDERS ${PLATFORMS})
         set(ARCHIVE ON)
     endif()
     # the app's version code, which must grow from one release to the next for Android to install it as an update
@@ -469,7 +506,9 @@ function(package_android)
         endif()
         append_kit("${builder}" ${stage} XBEAPK01 kit.toml android.toml ${dirs} bin)
     endfunction()
-    embed_kit(apk-builder-windows.exe xbe_recomp.exe)
+    if("windows" IN_LIST BUILDERS)
+        embed_kit(apk-builder-windows.exe xbe_recomp.exe)
+    endif()
     if(EXISTS ${DEST}/apk-builder-linux)
         embed_kit(apk-builder-linux xbe_recomp)
     endif()
@@ -482,7 +521,7 @@ function(package_android)
     file(REMOVE_RECURSE ${DEST}/kit)
 
     message(STATUS "[5/6] test")
-    if(TEST)
+    if(TEST AND HOST IN_LIST BUILDERS)
         # a player's steps on this host: the release's builder, the game's default.xbe, this host's compiler from
         # toolchain/ (or, with TEST_DOWNLOAD, the one the builder downloads), and a key of the test's own
         string(RANDOM LENGTH 6 tag)
@@ -556,7 +595,9 @@ function(package_android)
         write_archive(${NAME}-${version}-android-builder-${os}.${ext} ${OUT}/.archive ${NAME})
         file(REMOVE_RECURSE ${OUT}/.archive)
     endfunction()
-    archive(windows apk-builder-windows.exe zip)
+    if("windows" IN_LIST BUILDERS)
+        archive(windows apk-builder-windows.exe zip)
+    endif()
     if(MACOS)
         archive(macos-arm64 "Live & Recompiled APK Builder.app" zip)
     endif()
@@ -565,8 +606,11 @@ function(package_android)
     endif()
 endfunction()
 
-if(ANDROID)
+if(BUILDERS)
     package_android()
 else()
     package_setup()
+    if(APK_BUILDER)
+        package_android()
+    endif()
 endif()

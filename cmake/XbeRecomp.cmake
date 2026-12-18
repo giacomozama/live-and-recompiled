@@ -135,7 +135,7 @@ set(XBE_CODEGEN_TOOL "xbe_recomp" CACHE FILEPATH "xbe_recomp used for codegen (a
 # targets, not the compile flags, so a player kit's compile line (XBE_KIT_CXX_FLAGS) stays without it.
 option(XBE_PDB "Windows builds: write <target>.pdb (slower builds, bigger objects)" OFF)
 # the debug features (src/runtime/core/diag.h): the XBE_* environment variables, the F3 to F8 keys and the settings
-# menu's Debug tab. On, the game links <target>_host_debug instead of <target>_host; run-linux.sh and run-proton.sh turn
+# menu's Debug tab. On, the game links <target>_host_debug instead of <target>_host; tools/run.sh turns
 # it on. A player kit carries both hosts, and Setup links the debug one when asked (--debug-features)
 option(XBE_HOST_CHECK "Without the game in assets/: compile the host anyway (<target>_host_check)" OFF)
 option(XBE_DEBUG_FEATURES "Build the game with the debug features (XBE_* variables, F3-F8 keys, the Debug tab)" OFF)

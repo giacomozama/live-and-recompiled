@@ -222,7 +222,7 @@ echo       %AND_BIN%\app-debug.apk (adb install -r it)
 
 if not defined APK goto apk_done
 echo [+] APK builder
-cmake -DANDROID=ON -DBUILDERS=windows -DJOBS=%JOBS% -P "%ROOT%\tools\package.cmake" || goto fail
+cmake -DBUILDERS=windows -DJOBS=%JOBS% -P "%ROOT%\tools\package.cmake" || goto fail
 :apk_done
 
 echo.

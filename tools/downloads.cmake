@@ -18,7 +18,7 @@
 #   cmake -DHOSTS="linux;windows" -P tools/downloads.cmake  for the hosts named (Setup carries its own; this is for
 #                                                           trying a kit by hand)
 #   cmake -DMOLTENVK=ON -P tools/downloads.cmake            and MoltenVK, for a macOS build (tools/build.sh)
-#   cmake -DTREBUC=ON -P tools/downloads.cmake              and the Trebuchet MS installer (tools/build.sh, run-linux.sh)
+#   cmake -DTREBUC=ON -P tools/downloads.cmake              and the Trebuchet MS installer (tools/build.sh, tools/run.sh)
 
 set(ZIG_VERSION 0.17.0)
 set(ZIG_URL https://ziglang.org/download/${ZIG_VERSION})

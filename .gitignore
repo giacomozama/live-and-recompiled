@@ -1,5 +1,4 @@
-xemu/
-clr_unpack/
+tools/reference/
 
 iso/
 *.iso
@@ -38,20 +37,13 @@ settings.toml
 .claude/
 
 # Local temporary folder
-.local
+.local/
 
-# run log
+# proton run log
 /proton-run.log
 
 docs/
-run-proton.sh
-run-linux.sh
 
-# the digital release's package, before unpacking into assets/
-/packed/
-/windows_store_pack/
-
-mods/
 # redrawn HUD art: rasters are built from the SVGs (tools/graphics/hud_art.py)
 /src/conker/common/hud_art/art.inc
 /src/conker/common/hud_art/**/*.png

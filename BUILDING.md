@@ -34,17 +34,33 @@ How to build the port from a checkout and how to package a release. For playing,
   SVGs (`tools/graphics/hud_art.py`, into the build folder; only the SVGs are in the repository). A release has them built in.
 - **Windows:** CMake (3.25 or newer), Ninja and Git. `tools\build.bat` offers to install whichever is missing with
   `winget`. No Visual Studio: the compiler is the pinned Zig, as on Linux and in releases.
+- **macOS:** Xcode's command line tools and [Homebrew](https://brew.sh), see [On macOS](#on-macos).
 
 ### On Linux
 
 ```bash
-tools/build.sh --windows --iso path/to/disc.iso    # first build, from a disc image: extracts it into assets/
-tools/build.sh --windows --store path/to/package   # or from the digital release's DefaultPackage (or its folder): unpacks into assets/
-tools/build.sh --windows --game path/to/files      # or from files you already extracted: copies them into assets/
-tools/build.sh --windows                           # after a change: incremental
-umu-run out/build/zig-windows/bin/Game.exe
-tools/build.sh --linux                             # the native Linux port
+tools/build.sh --linux --iso path/to/disc.iso    # first build, from a disc image: extracts it into assets/
+tools/build.sh --linux --store path/to/package   # or from the digital release's DefaultPackage (or its folder): unpacks into assets/
+tools/build.sh --linux --game path/to/files      # or from files you already extracted: copies them into assets/
+tools/build.sh --linux                           # after a change: incremental
 out/build/zig-glibc/bin/Game
+```
+
+To compile and run in one step, use `tools/run.sh`, from the repository root, once the game is in `assets/`:
+
+```bash
+tools/run.sh              # incremental build of the native port, then launch it
+tools/run.sh --proton     # the same for the Windows port, under GE-Proton (needs umu-launcher)
+```
+
+It runs the game from `run/linrun/` (`run/winrun/` with `--proton`), where its settings, saves and logs stay.
+`tools/run.sh --help` lists the other options.
+
+The Windows port can be built on Linux too, and run under Wine or Proton:
+
+```bash
+tools/build.sh --windows
+umu-run out/build/zig-windows/bin/Game.exe
 ```
 
 `--iso`, `--store` and `--game` put the game in `assets/`. You only need them once; to switch to another copy, empty
@@ -78,10 +94,39 @@ It's the same build as on Linux and in releases, with the same compiler and flag
 `Game.pdb`, for debugging in Visual Studio or WinDbg; it makes builds slower, and
 `cmake -DXBE_PDB=OFF out\build\zig-windows\obj` turns it off again. (`tools/build.sh --windows --pdb` does the same on Linux.)
 The debug features (the `XBE_*` environment variables, the F3 to F8 keys and the settings menu's Debug tab) are in
-every build of `tools/build.sh`, `tools\build.bat`, `run-linux.sh` and `run-proton.sh`, which take
+every build of `tools/build.sh`, `tools\build.bat` and `tools/run.sh`, which take
 `--no-debug-features`. A release's Setup has an "Include debug features" box (`--debug-features`).
 IDEs that read `CMakePresets.json` get the same build as the `zig-windows` preset, once `tools\build.bat` has fetched
 the compiler.
+
+### On macOS
+
+A Mac (Apple Silicon or Intel) builds the macOS port from a checkout. Install the tools first:
+
+```bash
+xcode-select --install
+brew install cmake ninja resvg python
+python3 -m pip install numpy Pillow
+brew install molten-vk    # optional: the Vulkan renderer
+```
+
+The build needs a clang with `#embed`: Apple's from Xcode 26 on, or else Homebrew's (`brew install llvm`), which is
+used when it's there.
+
+```bash
+tools/build.sh --macos --iso path/to/disc.iso    # first build; --store and --game work as on Linux
+tools/build.sh --macos                           # after a change: incremental
+open "out/build/macos/Live & Recompiled.app"
+tools/build.sh --macos --check                   # without the game: compiles the tools, the runtime and the hooks
+```
+
+It makes `out/build/macos/Game` and `Live & Recompiled.app` beside it, which finds `assets/` through a link, so run it
+where it is. With `molten-vk` installed, its library is copied into the app and Vulkan can be picked under Graphics,
+Display. A Mac builds with Apple's or Homebrew's clang, not the pinned Zig that releases use. It can't build the other
+platforms or package releases.
+
+Linux can also cross-compile the macOS port for Apple Silicon, with the pinned Zig: set `SDKROOT` to a macOS SDK and
+run `tools/build.sh --macos`. The app is in `out/build/zig-macos/bin/`; copy it to the Mac and put `assets/` beside it.
 
 ### Android
 
@@ -94,10 +139,22 @@ You need the [Android NDK](https://developer.android.com/ndk) (found at `$ANDROI
 `~/Android/Sdk`) and a JDK 21 or newer for Gradle (`$JAVA_HOME`).
 
 ```bash
-tools/build.sh --linux --apk-builder   # the APK builder for players, its kit inside: out/build/zig-glibc/bin/
-tools/build.sh --android     # out/build/zig-android/bin/libmain.so, and the app with it in, signed with Gradle's debug key:
+The game has to be in `assets/`, as for the other builds (`--iso`, `--store` and `--game` work here too). On Linux:
+
+```bash
+tools/build.sh --android     # out/build/zig-android/bin/libmain.so, and the app with it in, signed with Gradle's debug key
 adb install -r out/build/zig-android/bin/app-debug.apk
+tools/build.sh --linux --apk-builder   # the APK builder for players, its kit inside: out/build/zig-glibc/bin/
 ```
+
+On Windows the Android SDK defaults to `%LOCALAPPDATA%\Android\Sdk` and the JDK to Android Studio's own:
+
+```bat
+tools\build.bat --android
+adb install -r out\build\zig-android\bin\app-debug.apk
+```
+
+Android can't be built on a Mac from a checkout; players there use the released APK builder.
 
 The renderer needs Vulkan 1.3 with push descriptors. Phones' GPUs without geometry shaders draw no point lists, and
 without BC textures the DXT ones are decoded when they are uploaded. The app keeps the game's files in its own storage
@@ -116,7 +173,7 @@ the generated code includes, and the pinned compiler's address and SHA-256. It c
 Put a supported release in `assets/` (any `tools/build.sh` above does that), then:
 
 ```bash
-tools/package.sh                         # writes out/release/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
+tools/package.sh --all                   # writes out/release/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
 ```
 
 It downloads the pinned Zig if it's missing (the pin is in `tools/downloads.cmake`). Zig builds both halves of the kit: the Windows one (`out/build/zig-windows`: Setup,
@@ -127,8 +184,12 @@ Setup's window is FLTK built twice, for Wayland alone (Cairo and Pango) and for 
 X11, Xft, Wayland, xkbcommon, Cairo, Pango, ALSA, PulseAudio and PipeWire headers (SDL loads its libraries at run time). A player's Zig links the game code with the same
 libc++ into a `Game` that needs only glibc, or a `Game.exe` that needs only system DLLs. Then it tests the release as
 a Linux player would: the packaged `setup-linux` builds the native `Game` from the game in
-`assets/`, and the test fails unless it comes out. `--no-test` skips the test. The Zig archive for each host goes inside its
+`assets/`, and the test fails unless it comes out. `--no-test` skips the test. Only the platforms named are packaged: `--windows`, `--linux`, `--macos`, or `--all`. Each gets
+its [APK builder](#the-android-release) too unless `--no-apk-builder` is given. The Zig archive for each host goes inside its
 Setup (downloaded once into `toolchain/archives/`), so players download nothing.
+
+The macOS halves (`Live & Recompiled Setup.app` and the Mac's APK builder) are packaged on Linux alone, with a macOS SDK
+in `SDKROOT`; `--all` leaves them out without one.
 
 The kit accepts the XBE it was packaged from and those of the supported releases (`XBE_ALSO_SHA1` in `CMakeLists.txt`),
 so package from a supported release.
@@ -140,7 +201,7 @@ builds with the pinned Zig, which it downloads into `toolchain\`. Put a supporte
 `assets\`, then:
 
 ```bat
-tools\package.bat
+tools\package.bat --windows
 ```
 
 It writes `out\release\LiveAndRecompiled-<version>-windows-x86_64.zip` and takes the same `--no-test` and
@@ -150,12 +211,12 @@ It writes `out\release\LiveAndRecompiled-<version>-windows-x86_64.zip` and takes
 alone, which builds `Game.exe`.
 
 Both scripts run `tools/package.cmake`, which can also be run directly: `cmake -P tools/package.cmake`, with
-`-DTEST=OFF` or `-DJOBS=N` before `-P`.
+`-DPLATFORMS=...`, `-DAPK_BUILDER=OFF`, `-DTEST=OFF` or `-DJOBS=N` before `-P`.
 
 ### The Android release
 
 ```bash
-tools/package.sh --android           # writes out/release/LiveAndRecompiled-<version>-android-builder-windows.zip and -linux.tar.gz
+tools/package.sh --linux --windows   # writes out/release/LiveAndRecompiled-<version>-android-builder-windows.zip and -linux.tar.gz
 ```
 
 It needs what [Android](#android) above does. It builds the APK builder for both hosts, the Android kit
@@ -163,7 +224,7 @@ It needs what [Android](#android) above does. It builds the APK builder for both
 NDK's sysroot) and the base APK with Gradle (the app without `libmain.so`), puts the kit with each host's recompiler
 inside each builder, and tests the result as a player would: the packaged builder makes the APK from the game in
 `assets/`, and `apksigner verify` (when the SDK has it) checks its signature. `--no-test` and `--test-download` work as
-for the desktop release; on Windows it is `tools\package.bat --android`. See [docs/distribution.md](docs/distribution.md).
+for the Setups; on Windows it is `tools\package.bat --windows`. See [docs/distribution.md](docs/distribution.md).
 
 ## The digital release's package
 

@@ -4,7 +4,7 @@
 
 // The debug features: the XBE_* environment variables, the F3 to F8 keys (captures, thread dumps, the profiler, frame
 // freeze) and the settings menu's Debug tab. Built in when XBE_DEBUG_FEATURES is 1: the CMake option of the same name
-// (on in run-linux.sh and run-proton.sh), the headless harness, or Setup's "Include debug features" (the kit's second
+// (on in tools/run.sh), the headless harness, or Setup's "Include debug features" (the kit's second
 // host library). Left out, every XBE_* variable reads as unset and the code behind it is dropped.
 #ifndef XBE_DEBUG_FEATURES
 #define XBE_DEBUG_FEATURES 0
