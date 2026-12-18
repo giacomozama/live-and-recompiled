@@ -40,6 +40,7 @@ bool g_southpaw = false;
 #include "core/input.h"
 #include "gpu/shaders.h"
 #include "kernel/kernel.h"
+#include "kernel/memory.h"
 
 namespace touch {
 
@@ -158,52 +159,58 @@ constexpr uint64_t kTapMs = 500, kClickMs = 150, kHoldMs = 700, kClickGapMs = 40
 constexpr ImU32 kFill = IM_COL32(255, 255, 255, 40), kPressed = IM_COL32(255, 255, 255, 110),
                 kLine = IM_COL32(255, 255, 255, 90), kText = IM_COL32(255, 255, 255, 170);
 
+// The game's hooks read its memory, which is not there yet on the welcome screen (before boot): none until it is.
+template <class F>
+F Ready(F hook) {
+    return mem::Base() ? hook : nullptr;
+}
+
 // over a movie or a load: nothing drawn, taps only
-int CoverKind() { return g_cover_query ? g_cover_query() : 0; }
+int CoverKind() { return Ready(g_cover_query) ? g_cover_query() : 0; }
 bool Covered() { return CoverKind() == 1 || CoverKind() == 2; }
 // a cutscene: only Pause drawn, and any other finger held is a button held, which skips it (Y, as A would buffer into a jump)
 bool Cutscene() { return CoverKind() == 3 || CoverKind() == 4; }  // 4: the frontend's, where the game ignores Pause
 
 // in a tank the Combat button is the aim button (the right stick's click, held), shown as a crosshair, and a pinch does nothing
-bool InTank() { return g_tank_query && g_tank_query(); }
+bool InTank() { return Ready(g_tank_query) && g_tank_query(); }
 
 // the alien fight: Combat is a shield that holds LT (Conker's parry), so the pinch's LT is off
-bool InAlien() { return g_alien_query && g_alien_query(); }
+bool InAlien() { return Ready(g_alien_query) && g_alien_query(); }
 
 // the lava race, a level of its own, and the barrel roll: no Duck and no Combat
-bool InRace() { return (g_race_query && g_race_query()) || (g_barrel_query && g_barrel_query()); }
-bool NoCombat() { return g_nocombat_query && g_nocombat_query(); }
+bool InRace() { return (Ready(g_race_query) && g_race_query()) || (Ready(g_barrel_query) && g_barrel_query()); }
+bool NoCombat() { return Ready(g_nocombat_query) && g_nocombat_query(); }
 
 // swimming: 1 on the surface, where Combat (B) dives, 2 under it, where B swims up and A down, 3 on a surface he cannot dive from
 // (no Combat)
-int Swim() { return g_swim_query ? g_swim_query() : 0; }
+int Swim() { return Ready(g_swim_query) ? g_swim_query() : 0; }
 // in the air on land: the game's own test for standing on the ground gives no Duck and no Combat (not in the water, which has its
 // own buttons, nor in a tank or the alien fight, where Combat is aim and parry)
-bool Air() { return g_air_query && Swim() == 0 && !InTank() && !InAlien() && g_air_query(); }
+bool Air() { return Ready(g_air_query) && Swim() == 0 && !InTank() && !InAlien() && g_air_query(); }
 
 // a match's controls, as the player's profile scheme has them
 MatchControls Controls() {
     MatchControls c;
-    if (g_controls_query) g_controls_query(c);
+    if (Ready(g_controls_query)) g_controls_query(c);
     return c;
 }
 
-bool InMatch() { return g_match_query && g_match_query(); }
+bool InMatch() { return Ready(g_match_query) && g_match_query(); }
 
 // a match's X, LT and Y squares are wheel buttons: held, they put a column up instead of pressing the button (the game's own
 // wheel, which a held button opens, is left shut); a short touch is a tap on it
 int WheelKind(int control) {
-    if (!InMatch() || (g_vehicle_query && g_vehicle_query() == 3)) return -1;
+    if (!InMatch() || (Ready(g_vehicle_query) && g_vehicle_query() == 3)) return -1;
     return control == kX ? 0 : control == kLt ? 1 : control == kY ? 2 : -1;
 }
 constexpr int kWheelControl[3] = {kX, kLt, kY};
 
 // the camera thumb is a right stick, centred where it landed, by the touch_analog_look setting (single player and a match alike;
 // it drags the camera by default); a match's scope always drags it, the game's zoomed aim turning slowly by a stick
-bool AnalogLook() { return g_analog_look && !(InMatch() && g_scope_query && g_scope_query()); }
+bool AnalogLook() { return g_analog_look && !(InMatch() && Ready(g_scope_query) && g_scope_query()); }
 
 // a frontend screen: swipes and taps, and only the menu button drawn
-bool MenuScreen() { return Covered() || (g_menu_query && g_menu_query()); }
+bool MenuScreen() { return Covered() || (Ready(g_menu_query) && g_menu_query()); }
 
 // the unit everything is measured in, a tenth of the short side
 float Unit(float w, float h) { return std::min(w, h) / 10; }
@@ -211,8 +218,8 @@ float Unit(float w, float h) { return std::min(w, h) / 10; }
 // the crouch corner is there in single player's play with no weapon fired by RT or swung by it out (a match's posture is B), and not
 // in the water, on its surface or under it (in_water: as if it were out of it, for the corner shrinking away)
 bool CrouchCorner(bool in_water = false) {
-    return !MenuScreen() && !Cutscene() && !InTank() && !InRace() && (in_water || (Swim() == 0 && !Air())) && !(g_match_query && g_match_query()) && !(g_melee_combat_query && g_melee_combat_query()) &&
-           !(g_ranged_query && g_ranged_query());
+    return !MenuScreen() && !Cutscene() && !InTank() && !InRace() && (in_water || (Swim() == 0 && !Air())) && !(Ready(g_match_query) && g_match_query()) && !(Ready(g_melee_combat_query) && g_melee_combat_query()) &&
+           !(Ready(g_ranged_query) && g_ranged_query());
 }
 
 // a finger that ducks: one that began on the corner, on it or on its way to the stick
@@ -336,27 +343,27 @@ std::vector<Button> LayoutRight(float w, float h, int under, int duck, int comba
         // Reload beside it and Zoom below; Crouch (a toggle: B) is a small circle on the movement side; the weapon cycle (Y), the
         // ability (X) and the vote (black) are small ones. The scheme says which buttons jump, reload and zoom
         const MatchControls mc = Controls();
-        const int vehicle = g_vehicle_query ? g_vehicle_query() : 0;  // 0 on foot, 1 the steed, 2 another vehicle, 3 the dropship
+        const int vehicle = Ready(g_vehicle_query) ? g_vehicle_query() : 0;  // 0 on foot, 1 the steed, 2 another vehicle, 3 the dropship
         const float jx = w - 2.0f * u, jy = h - 1.9f * u, gap = 0.2f * u, in = 0.95f * u + gap, out = in + 0.9f * u;
         // in the dropship Jump is a crosshair for LT, the weapon mode (the keyboard's Z)
         if (vehicle == 3) buttons.push_back({kLt, "Weapon", jx, jy, 0.95f * u});
         // in a tank, jeep, quadbike or turret there is nothing to jump: the button stays, bare and inert
-        else buttons.push_back({vehicle == 2 || vehicle == 4 || (g_chute_query && g_chute_query() == 2) ? int(kInert) : mc.jump, "Jump", jx, jy, 0.95f * u});
+        else buttons.push_back({vehicle == 2 || vehicle == 4 || (Ready(g_chute_query) && g_chute_query() == 2) ? int(kInert) : mc.jump, "Jump", jx, jy, 0.95f * u});
         if (vehicle != 4) buttons.push_back(Segment(kTrigger, "Fire", jx, jy, in, out, 232.5f, 307.5f, 0, 0, u));  // the quadbike has no gun
-        if (g_gun_query && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
+        if (Ready(g_gun_query) && g_gun_query()) buttons.push_back(Segment(mc.reload, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
         // (no zoom in the tank, jeeps, quadbike and turrets; the steed and the dropship keep it)
-        if (vehicle != 2 && vehicle != 4 && (!g_zoom_query || g_zoom_query())) buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
+        if (vehicle != 2 && vehicle != 4 && (!Ready(g_zoom_query) || g_zoom_query())) buttons.push_back({mc.zoom, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
         // the interact action (open a panel or board, leave a vehicle) is A on the pad in every scheme; where A is not Jump it
         // gets a small circle of its own, below Reload's segment (Reload may be gone, and it is A in some schemes only)
         // (an aircraft can be ejected from at any time, B held: Eject sits beside Use, which lands or leaves it, and Use is drawn then in every scheme)
-        const bool eject = g_eject_query && g_eject_query();
+        const bool eject = Ready(g_eject_query) && g_eject_query();
         if (eject || mc.jump != kA || vehicle >= 2) buttons.push_back({kA, "Use", jx - 0.76f * u, jy + 1.31f * u, 0.4f * u});
         // (Eject is above Use, on the same ring about Jump, with the same gap between its edge and Use's as between Use's and Jump's:
         // Use's centre is 1.514 from Jump's, a gap of 0.164 between the edges, so Eject's centre is 1.514 from Jump's and 0.964 from
         // Use's, which is 2 asin(0.482 / 1.514) = 37.1 degrees further round, 157.1 from Jump's right)
         if (eject) buttons.push_back({kB, "Eject", jx - 1.395f * u, jy + 0.588f * u, 0.4f * u});
         // (posture means nothing in a vehicle, nor for the classes that cannot change it: only the grunt, demolisher and long ranger can)
-        if (!vehicle && (!g_posture_query || g_posture_query())) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
+        if (!vehicle && (!Ready(g_posture_query) || g_posture_query())) buttons.push_back({kB, "Crouch", 1.2f * u, h - 1.2f * u, 0.5f * u});  // below and left of the resting left stick
         // the ability (X), the weapon mode (LT) and the weapon cycle (Y), side by side at the bottom middle as the HUD's panel has them:
         // rounded squares
         // (the game's pictures of them, its weapon panel's, are carried into the squares: gpu::kHudSlot)
@@ -387,7 +394,7 @@ std::vector<Button> LayoutRight(float w, float h, int under, int duck, int comba
             buttons.push_back(Segment(InTank() ? kRs : InAlien() ? kLt : kB, "Combat", jx, jy, in, out, 225, 300, gap / 2, 0, u));
         // the camera's far and near (the right stick's click, the middle mouse button's): a small circle below and right of Jump
         if (!InTank() && !InAlien()) buttons.push_back({kRs, "Zoom", jx + 1.15f * u, jy + 1.15f * u, 0.45f * u});
-        if (g_gun_query && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
+        if (Ready(g_gun_query) && g_gun_query()) buttons.push_back(Segment(kX, "Reload", jx, jy, in, out, 150, 225, 0, gap / 2, u));
     }
     // single player ducks on RT, which a melee weapon in hand swings: the corner under the left thumb ducks with it
     // (a wedge straight below the resting stick, 0.15 units short of the screen's bottom; the wide picture sits in it,
@@ -449,7 +456,7 @@ int StickAt(float x, float y, float w, float h) {
 // shown while no controller drives the first player (or a finger landed since it was last used) and the menu is shut
 std::atomic<bool> g_touched{false};  // a finger landed since a connected controller was last used
 std::atomic<bool> g_other{false};    // a real keyboard or mouse was used since a finger last landed
-bool Shown() { return !g_other && (g_touched || !input::Has(0, input::Kind::Controller)) && !kernel::Held() && !(g_host_menu_query && g_host_menu_query()); }
+bool Shown() { return !app::Welcoming() && !g_other && (g_touched || !input::Has(0, input::Kind::Controller)) && !kernel::Held() && !(Ready(g_host_menu_query) && g_host_menu_query()); }
 
 
 // the two fingers on a frontend screen, null when there are not two
@@ -767,12 +774,12 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
         // a wheel's column is up: a touch on one of its buttons chooses it, a touch anywhere else puts the column away; either way the
         // touch is that and nothing more
         int selected = -1;
-        const int n = g_wheel_count ? g_wheel_count(g_column, selected) : 0;
+        const int n = Ready(g_wheel_count) ? g_wheel_count(g_column, selected) : 0;
         std::vector<ImVec2> cells;
         float half = 0;
         if (ColumnCells(g_column, n, g_w, g_h, cells, half))
             for (int i = 0; i < n; i++)
-                if (std::fabs(x - cells[size_t(i)].x) <= half * 1.15f && std::fabs(y - cells[size_t(i)].y) <= half * 1.15f && g_wheel_select) {
+                if (std::fabs(x - cells[size_t(i)].x) <= half * 1.15f && std::fabs(y - cells[size_t(i)].y) <= half * 1.15f && Ready(g_wheel_select)) {
                     g_wheel_select(g_column, i);
                     break;
                 }
@@ -812,12 +819,12 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             g_pinch_d0 = Apart(*a, *b), g_pinch_done = false;
         }
         // a match's Fire wedge with a weapon mode a tap fires once (g_aim_query, as the camera side's tap): the touch is the shot, no drag
-        if (f->control == kTrigger && InMatch() && g_aim_query && g_aim_query()) QueueFire();
+        if (f->control == kTrigger && InMatch() && Ready(g_aim_query) && g_aim_query()) QueueFire();
         if (f->control == kRightStick) {  // the aim thumb is down already: this finger fires
             for (const Finger& g : g_fingers)
                 if (&g != f && g.control == kRightStick) f->control = kFire, QueueFire();
             // tap, then touch again and stay: this thumb aims and holds RT, for a bat swing or an uzi
-            if (f->control == kRightStick && !InTank() && !(InMatch() && g_aim_query && g_aim_query()) && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
+            if (f->control == kRightStick && !InTank() && !(InMatch() && Ready(g_aim_query) && g_aim_query()) && g_tap_up_ms && SDL_GetTicks() - g_tap_up_ms < kDoubleMs) f->fire = true;
             g_tap_up_ms = 0;
         }
         if (const Finger *a, *b; PlayFinger(*f) && PlayPair(a, b)) g_zoom_d0 = Apart(*a, *b), g_zoom_done = false;
@@ -856,7 +863,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
     }
     // the camera thumb: how far it moved since its last step, as mouse counts (the whole ones go on, the rest waits)
     // (the Fire wedge's finger is a camera thumb too: it holds RT and drags the view)
-    if ((f->control == kRightStick || f->control == kTrigger) && e.type == SDL_EVENT_FINGER_MOTION && g_look_sink && !Cutscene()) {
+    if ((f->control == kRightStick || f->control == kTrigger) && e.type == SDL_EVENT_FINGER_MOTION && Ready(g_look_sink) && !Cutscene()) {
         if (!AnalogLook() || f->control == kTrigger) {
             SpinTrack(*f, x, y);
             const float k = kCountsPerUnit / Unit(g_w, g_h);
@@ -917,7 +924,7 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             g_tap_up_ms = SDL_GetTicks();
             // with a melee weapon in hand, in the alien fight, or in a tank (a shot is a click, not a hold), the tap itself is the swing, on the lift: a look drag starts as a touch too
             // (a single-shot weapon fires on a tap that stayed put: a brief turn of the camera is not a shot)
-            if ((g_melee_combat_query && g_melee_combat_query()) || InTank() || InAlien() || (g_aim_query && g_aim_query() && !f->moved)) QueueFire();
+            if ((Ready(g_melee_combat_query) && g_melee_combat_query()) || InTank() || InAlien() || (Ready(g_aim_query) && g_aim_query() && !f->moved)) QueueFire();
         }
     }
     // a held shot lifting leaves the same short window: the next touch resumes it, so an odd tap count still fires
@@ -947,7 +954,7 @@ void Merge(int port, input::Pad& pad) {
         const uint64_t now = SDL_GetTicksNS() / 1000;
         const float dt = std::min(float(now - g_pool_us) * 1e-6f, 0.1f);
         g_pool_us = now;
-        if (!Shown() || Cutscene() || !g_look_sink) {
+        if (!Shown() || Cutscene() || !Ready(g_look_sink)) {
             g_pool_x = g_pool_y = g_rest_x = g_rest_y = 0;
         } else {
             // a fling turns the camera on its own: the rate ramps up from where the spin began
@@ -979,7 +986,7 @@ void Merge(int port, input::Pad& pad) {
     if (g_zoom) pad.analog[kLt - kA] = 0xFF;
     // Back (the arrow or a pinch): B, or the pad's Back where it asks to quit
     auto back = [&] {
-        if (g_back_query && g_back_query()) pad.buttons |= 1 << kBack;
+        if (Ready(g_back_query) && g_back_query()) pad.buttons |= 1 << kBack;
         else pad.analog[kB - kA] = 0xFF;
     };
     // a tap over a movie is A, which skips it
@@ -1006,9 +1013,9 @@ void Merge(int port, input::Pad& pad) {
         if (const int wk = WheelKind(f.control); wk >= 0) {
             // held: never the button (the game's wheel would open); past a moment, the column of its items
             // (not in a vehicle: the steed's mode button only cycles, its wheel is not the player's)
-            if (g_column < 0 && SDL_GetTicks() - f.down_ms >= kWheelMs && !(g_vehicle_query && g_vehicle_query())) {
+            if (g_column < 0 && SDL_GetTicks() - f.down_ms >= kWheelMs && !(Ready(g_vehicle_query) && g_vehicle_query())) {
                 int selected = -1;
-                if (g_wheel_count && g_wheel_count(wk, selected) >= 2) g_column = wk;
+                if (Ready(g_wheel_count) && g_wheel_count(wk, selected) >= 2) g_column = wk;
             }
             continue;
         }
@@ -1023,7 +1030,7 @@ void Merge(int port, input::Pad& pad) {
         } else if (f.control < kMenu) {
             pad.analog[f.control - kA] = 0xFF;
         } else if (f.control == kTrigger) {  // a match's Fire wedge: RT while held (a tap-fired weapon's shot is the landing's pulse)
-            if (!(InMatch() && g_aim_query && g_aim_query())) pad.analog[kRt - kA] = 0xFF;
+            if (!(InMatch() && Ready(g_aim_query) && g_aim_query())) pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kFire) {
             pad.analog[kRt - kA] = 0xFF;
         } else if (f.control == kRightStick) {  // the camera thumb moves no stick: Handle sends its drag as mouse motion
@@ -1088,8 +1095,8 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     int icon;
     if (b.control == kInert) return true;  // nothing to show
     // the steed's Jump is its thrust; the sky jockey's, where a press opens the parachute, is a parachute
-    if (name == "Jump") icon = InMatch() && g_vehicle_query && g_vehicle_query() == 1 ? kIconThrust : InMatch() && g_chute_query && g_chute_query() == 1 ? kIconParachute : kIconJump;
-    else if (name == "Use") icon = g_vehicle_query && g_vehicle_query() ? kIconArrowUp : kIconLightbulb;  // in a vehicle it leaves it
+    if (name == "Jump") icon = InMatch() && Ready(g_vehicle_query) && g_vehicle_query() == 1 ? kIconThrust : InMatch() && Ready(g_chute_query) && g_chute_query() == 1 ? kIconParachute : kIconJump;
+    else if (name == "Use") icon = Ready(g_vehicle_query) && g_vehicle_query() ? kIconArrowUp : kIconLightbulb;  // in a vehicle it leaves it
     else if (name == "Eject") icon = kIconEject;
     else if (name == "Weapon") icon = kIconCrosshair;
     else if (name == "Duck") icon = kIconCrouch;
@@ -1099,7 +1106,7 @@ bool DrawIcon(ImDrawList* dl, const Button& b, ImVec2 c) {
     else if (name == "Zoom") icon = kIconZoom;
     else if (name == "Crouch") icon = kIconStance;
     else if (name == "Fire") icon = kIconCrosshair;
-    else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : !InTank() && g_toggle_query && g_toggle_query() ? kIconLightbulbOff : g_pad_query && g_pad_query() ? kIconLightbulb : !InTank() && g_melee_combat_query && g_melee_combat_query() ? kIconSwordOff : !InTank() && g_ranged_query && g_ranged_query() ? kIconCrosshairOff : g_melee_query && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
+    else if (name == "Combat") icon = InAlien() ? kIconShield : Swim() == 1 || Swim() == 3 ? kIconArrowDown : !InTank() && Ready(g_toggle_query) && g_toggle_query() ? kIconLightbulbOff : Ready(g_pad_query) && g_pad_query() ? kIconLightbulb : !InTank() && Ready(g_melee_combat_query) && g_melee_combat_query() ? kIconSwordOff : !InTank() && Ready(g_ranged_query) && g_ranged_query() ? kIconCrosshairOff : Ready(g_melee_query) && g_melee_query() && !InTank() ? kIconSword : kIconCrosshair;
     else return false;
     // a button whose picture changes: the old one shrinks away, then the new one grows in
     struct Swap { int cur = -1, prev = -1; float t = 1; };
@@ -1242,7 +1249,7 @@ void Draw() {
             continue;
         }
         if (b.control == kB && !*b.label) {  // the back arrow, a door where Back asks to quit
-            if (g_back_query && g_back_query()) DrawAtlasIcon(dl, kIconDoor, c, b.r * 1.2f);
+            if (Ready(g_back_query) && g_back_query()) DrawAtlasIcon(dl, kIconDoor, c, b.r * 1.2f);
             else DrawAtlasIcon(dl, kIconBack, c, b.r * 1.4f);
             continue;
         }
@@ -1260,14 +1267,14 @@ void Draw() {
     for (int slot = 0; slot < gpu::kHudSlots; slot++)
         if (!placed[slot])
             for (int k = 0; k < 4; k++) gpu::g_hud_slot_dest[slot][k].store(0);
-    gpu::g_hud_slot_steed.store(slots_on && placed[1] && InMatch() && g_vehicle_query && g_vehicle_query() == 1);
+    gpu::g_hud_slot_steed.store(slots_on && placed[1] && InMatch() && Ready(g_vehicle_query) && g_vehicle_query() == 1);
     gpu::g_hud_slots.store(slots_on);
     // a wheel's column of buttons: the game draws the wheel it is asked for, and its items' pictures go into the buttons
     {
         int selected = -1, n = 0;
         std::vector<ImVec2> cells;
         float half = 0;
-        if (g_column >= 0 && g_wheel_count) n = std::min(g_wheel_count(g_column, selected), gpu::kHudColumnMax);
+        if (g_column >= 0 && Ready(g_wheel_count)) n = std::min(g_wheel_count(g_column, selected), gpu::kHudColumnMax);
         if (n >= 2 && ColumnCells(g_column, n, size.x, size.y, cells, half)) {
             const float aspect = app::FrameAspect(), fw = std::min(size.x, size.y * aspect), fh = fw / aspect;
             const float ox = (size.x - fw) / 2, oy = (size.y - fh) / 2, inset = 0.2f * half;
