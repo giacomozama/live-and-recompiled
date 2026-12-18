@@ -221,7 +221,7 @@ void StartWatchdog() {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             const uint64_t now = g_heartbeat.load();
-            if (now != last || SurfacePaused()) {
+            if (now != last || SurfacePaused() || kernel::Held()) {
                 last = now;
                 still = 0;
                 told = false;

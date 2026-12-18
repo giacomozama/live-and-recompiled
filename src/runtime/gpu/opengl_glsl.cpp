@@ -134,6 +134,13 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
             for (const char* word : {"#extension GL_NV_shader_noperspective_interpolation : require\n", "noperspective "})
                 for (size_t at; (at = glsl.find(word)) != std::string::npos;) glsl.erase(at, std::strlen(word));
         }
+        // ES converts no int to uint by itself: SPIRV-Cross's tessellation control shader takes its point's number
+        // (gl_InvocationID, an int) into a uint, which Mali refuses
+        if (o.es && stage == EShLangTessControl) {
+            const std::string from = "= gl_InvocationID;", to = "= uint(gl_InvocationID);";
+            for (size_t at = 0; (at = glsl.find(from, at)) != std::string::npos; at += to.size())
+                glsl.replace(at, from.size(), to);
+        }
         // a pixel shader that discards every pixel (its alpha test folded to false) ends its value function in
         // discard alone; NVIDIA's compiler wants a return there
         if (stage == EShLangFragment) {
