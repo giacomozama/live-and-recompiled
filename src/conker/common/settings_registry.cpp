@@ -24,7 +24,6 @@
 #include "common/menus.h"
 #include "common/presets.h"
 #include "common/prompts.h"
-#include "common/explosions.h"
 #include "common/lasers.h"
 #include "common/reflection.h"
 #include "common/rope.h"
@@ -690,12 +689,6 @@ std::span<const app::Setting> Registry() {
                 .ultra = true,
                 .android = true,
             },
-        },
-        // blasts drawn by the runtime (explosions.cpp)
-        {
-            .key = "modern_explosions",
-            .storage = &explosions::g_on,
-            .def = false,
         },
         // laser sights drawn as solid beams (lasers.cpp)
         {
