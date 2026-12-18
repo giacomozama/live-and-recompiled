@@ -14,11 +14,12 @@ struct Options {
                                       // a folder holding one of these. Only its default.xbe is read here
     std::filesystem::path work;       // the kit, the compiler and, while building, the generated code and objects
     std::filesystem::path out_dir;    // where the APK is written
-    std::filesystem::path key;        // the signing key, made there the first time
+    std::filesystem::path key;        // another signing key; empty for the one in the user's settings
     std::filesystem::path toolchain;  // another copy of the compiler (testing)
     unsigned jobs = 1;
     bool keep = false;                // leave the generated code, the objects and the unpacked kit in the work folder
     bool keep_compiler = true;        // leave the downloaded compiler there too, for the next build
+    bool sign = true;                 // off: the APK is left for the player to sign
 };
 
 // the kit's own facts: what the window shows before anything is chosen
@@ -29,11 +30,12 @@ struct KitInfo {
 
 KitInfo ReadKit();
 
-// the default of every choice but the game: work and the APK beside the builder, the key in the user's settings
+// the default of every choice but the game: work and the APK beside the builder
 Options Defaults(const std::filesystem::path& root);
 
 // the APK's file name in the output folder
 inline constexpr const char* kApkName = "LiveAndRecompiled.apk";
+inline constexpr const char* kUnsignedApkName = "LiveAndRecompiled-unsigned.apk";
 
 // what is at opt.source, for the window to show: ok when the build can use it
 struct Probe {

@@ -122,10 +122,9 @@ entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to
 
 You need a 64-bit ARM device with Android 9 or newer, about 6 GB free, and a GPU driver with one of these:
 
-- **Vulkan** (used when the device can): Vulkan 1.1 or newer with push descriptors, dynamic rendering, extended dynamic state,
-  timeline semaphores and host query reset (Vulkan 1.3 includes all of these but push descriptors).
-- **OpenGL ES 3.2**, used on its own where Vulkan can't be. It can also be picked under Graphics, Display, followed
-  by a restart.
+- **Vulkan 1.1** or newer with push descriptors, dynamic rendering, extended dynamic state,
+  timeline semaphores and host query reset.
+- **OpenGL ES 3.2**
 
 A controller is recommended; without one, controls are drawn on the screen. The app is built on your computer and the
 game's files are copied to the device separately.
@@ -134,14 +133,16 @@ game's files are copied to the device separately.
    **Live & Recompiled APK Builder.app** (on macOS, open it as [Setup](#macos)). Pick your copy
    and press Build APK. It writes `LiveAndRecompiled.apk` beside itself on Windows, or in
    `~/Games/LiveAndRecompiled/android` on Linux and macOS. `--cli` runs it in a terminal.
-2. **Install it:** copy the APK to the device and open it, or `adb install LiveAndRecompiled.apk`.
+2. **Install it:** copy the APK to the device and install it, or `adb install LiveAndRecompiled.apk`.
+  [Android developer verification](https://support.google.com/android/answer/17065026) may cause your phone to refuse to install the APK.
+  If you haven't already done so, you can turn on the [Allow apps from unverified developers](https://support.google.com/android/answer/17588095) setting,
+  which allows you to get around the restriction. Installing via `adb` doesn't require this step.
 3. **Copy your copy of the game** to the device.
-4. **Open the app** and choose the disc image or the folder. It unpacks the game's files (a few minutes), after which
-   you can delete the copy.
+4. **Open the app** and pick the disc image or folder you just copied. You can delete the copy after the game is done unpacking it.
 
-Keep the builder's signing key, `android-signing.toml` in `%APPDATA%\LiveAndRecompiled`,
-`~/.config/LiveAndRecompiled` or `~/Library/Application Support/LiveAndRecompiled`: Android only installs a new build
-over the old one if the same key signed both.
+The builder signs with a default key that is the same everywhere, so a new build installs over the old one, whichever
+computer made it. That key is public, so only install APKs you built yourself. To use your own key, tick **Don't sign
+the APK** (`--unsigned`) and sign `LiveAndRecompiled-unsigned.apk` with the Android SDK's `apksigner`.
 
 The back button opens the menu. Logs are in `Android/data/io.github.giacomozama.liveandrecompiled/files/logs`. To use another copy
 of the game, clear the app's storage in Android's settings, which deletes the saves too.

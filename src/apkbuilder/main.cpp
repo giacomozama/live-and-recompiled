@@ -7,16 +7,17 @@
 // The builder reads only default.xbe from the player's copy (its files, a disc image or the digital release's
 // package), checks it is the release the kit was made for, downloads the compiler the kit's android.toml pins for this
 // PC into work/toolchain/android-<host> (once), recompiles the game, compiles the result for 64-bit ARM Android and
-// links libmain.so, then puts it in the base APK and signs that with the player's own key (apk.cpp), made the first
-// time. The game's files go onto the device separately: the app asks for them the first time it runs.
+// links libmain.so, then puts it in the base APK and signs that (apk.cpp). The game's files go onto the device
+// separately: the app asks for them the first time it runs.
 //
 //   apk-builder-windows.exe, apk-builder-linux        a window: pick the game, the working folder and where the APK
 //                                                     goes (the last two start as the defaults)
 //   apk-builder-windows.exe, apk-builder-linux --cli --source PATH [--work DIR] [--out DIR] [--key FILE]
-//                                  [--jobs N] [--keep] [--delete-compiler] [--toolchain DIR] [--root DIR]
+//                                  [--unsigned] [--jobs N] [--keep] [--delete-compiler] [--toolchain DIR] [--root DIR]
 //
-// --key is the signing key (android-signing.toml in the settings folder, %APPDATA%\LiveAndRecompiled or
-// ~/.config/LiveAndRecompiled): Android installs a new build over an old one only when one key signed both.
+// --key is another signing key (a .toml like the settings folder's). Without it, android-signing.toml there
+// (%APPDATA%\LiveAndRecompiled or ~/.config/LiveAndRecompiled) is used, written with the default key (apk.cpp) when
+// there is none. --unsigned leaves the APK unsigned, to be signed with apksigner.
 #include <miniz.h>
 #include <toml++/toml.hpp>
 
@@ -889,7 +890,6 @@ Options Defaults(const fs::path& root) {
     o.jobs = std::max(1u, std::thread::hardware_concurrency());
     o.work = TempWork("apk-builder", root / "work");
     o.out_dir = root;
-    o.key = SettingsDir(root) / "android-signing.toml";
     return o;
 }
 
@@ -1112,24 +1112,29 @@ bool Build(const Options& opt) {
     Progress(0.92);
     if (!Run("Linking", k.cxx, link, logs / "link.log")) return fail();
 
-    // 5. the APK, signed with the player's key
-    Say("Step 4 of 4: making the APK and signing it ...\n");
+    // 5. the APK, signed unless the player does that
+    Say("Step 4 of 4: making the APK%s ...\n", opt.sign ? " and signing it" : "");
     std::vector<apk::Extra> extras = TextFont(k.trebuc, work);
     apk::Key key;
-    fs::path key_path = opt.key.empty() ? SettingsDir(opt.root) / "android-signing.toml" : opt.key;
-    bool new_key = !fs::exists(key_path, ec);
-    fs::path apk_path = out_dir / apkbuilder::kApkName;
-    if (!apk::LoadOrMakeKey(key_path, key, error) || !apk::Build(k.base_apk, so, apk_path, key, extras, error)) {
+    fs::path apk_path = out_dir / (opt.sign ? apkbuilder::kApkName : apkbuilder::kUnsignedApkName);
+    if (opt.sign) {
+        fs::path key_path = opt.key.empty() ? SettingsDir(opt.root) / "android-signing.toml" : opt.key;
+        if (!apk::LoadKey(key_path, opt.key.empty(), key, error)) {
+            Say("%s\n", error.c_str());
+            return fail();
+        }
+    }
+    if (!apk::Build(k.base_apk, so, apk_path, opt.sign ? &key : nullptr, extras, error)) {
         Say("%s\n", error.c_str());
         return fail();
     }
-    if (new_key) Say("  A signing key was made for this PC: %s\n  Keep it to install later builds over this one.\n",
-                     key_path.string().c_str());
 
     // the generated code and objects are the title's code: only kept when asked for
     finish();
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     Progress(1);
+    if (!opt.sign)
+        Say("\nThe APK is not signed: sign it with your key before installing it (the Android SDK's `apksigner sign`).\n");
     Say("\nDone in %.0f seconds. The app is ready:\n  %s\n\n"
         "Install it on your device (copy it there and open it, or `adb install`), then copy your game (the disc image, "
         "or the folder with the extracted files or the Xbox Store package) to the device. The app asks for it the "
@@ -1156,13 +1161,14 @@ int main(int argc, char** argv) {
     apkbuilder::Options opt = apkbuilder::Defaults(root);
     bool cli = argc > 1, gui = false;
     const char* usage = "usage: apk-builder [--cli] [--source GAME] [--work DIR] [--out DIR] [--key FILE] [--jobs N] "
-                        "[--keep] [--delete-compiler] [--toolchain DIR] [--root DIR]\n";
+                        "[--unsigned] [--keep] [--delete-compiler] [--toolchain DIR] [--root DIR]\n";
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         bool more = i + 1 < argc;
         if (a == "--jobs" && more) opt.jobs = unsigned(std::max(1, std::atoi(argv[++i])));
         else if (a == "--keep") opt.keep = true;
         else if (a == "--delete-compiler") opt.keep_compiler = false;
+        else if (a == "--unsigned") opt.sign = false;
         else if (a == "--cli") cli = true;
         else if (a == "--gui") gui = true;
         else if (a == "--source" && more) opt.source = fs::absolute(argv[++i]);

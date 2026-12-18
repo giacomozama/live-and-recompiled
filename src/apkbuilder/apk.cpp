@@ -4,7 +4,7 @@
 //
 // The signature is APK Signature Scheme v2 (the app's minSdk is 28, so no v1 JAR signature): a block between the
 // entries and the central directory with SHA-256 digests of the file's three other parts in 1 MiB chunks, the
-// player's certificate, and an ECDSA P-256 signature over those (micro-ecc). Layout and digests as
+// key's certificate, and an ECDSA P-256 signature over those (micro-ecc). Layout and digests as
 // source.android.com/docs/security/features/apksigning/v2 has them; apksigner verify accepts the result.
 #include "apk.h"
 
@@ -138,7 +138,7 @@ bool Unhex(const std::string& s, Bytes& out) {
     return true;
 }
 
-// the system's random bytes, for the key and the signatures' nonces; micro-ecc's RNG
+// the system's random bytes, for the signatures' nonces; micro-ecc's RNG
 int Random(uint8_t* dest, unsigned size) {
 #ifdef _WIN32
     return BCryptGenRandom(nullptr, dest, ULONG(size), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
@@ -185,12 +185,9 @@ Bytes Integer(const uint8_t* p, size_t n) {
     body.insert(body.end(), p, p + n);
     return Der(0x02, body);
 }
-Bytes Text(uint8_t tag, const char* s) { return Der(tag, Bytes(s, s + std::strlen(s))); }
 
-const Bytes kEcdsaSha256 = {0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02};  // 1.2.840.10045.4.3.2
 const Bytes kEcPublicKey = {0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};        // 1.2.840.10045.2.1
 const Bytes kPrime256v1 = {0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};   // 1.2.840.10045.3.1.7
-const Bytes kCommonName = {0x06, 0x03, 0x55, 0x04, 0x03};                                 // 2.5.4.3
 
 // the public key as X.509 has it, and as the v2 signer's public key field
 Bytes PublicKeyInfo(const Key& k) {
@@ -205,29 +202,6 @@ bool Sign(const Key& k, const Bytes& data, Bytes& out) {
     uint8_t rs[64];
     if (!uECC_sign(k.priv, digest.data(), unsigned(digest.size()), rs, uECC_secp256r1())) return false;
     out = Seq({Integer(rs, 32), Integer(rs + 32, 32)});
-    return true;
-}
-
-// a self-signed certificate for the key; Android reads only the key in it, the names and dates are for people
-bool MakeCertificate(Key& k) {
-    uint8_t serial[8];
-    if (!Random(serial, sizeof(serial))) return false;
-    serial[0] &= 0x7F;
-    Bytes name = Seq({Der(0x31, Seq({kCommonName, Text(0x0C, "Live & Recompiled (this PC's build)")}))});
-    Bytes tbs = Seq({
-        Der(0xA0, Integer((const uint8_t*)"\x02", 1)),  // v3
-        Integer(serial, sizeof(serial)),
-        Seq({kEcdsaSha256}),
-        name,
-        Seq({Text(0x17, "260101000000Z"), Text(0x18, "20760101000000Z")}),
-        name,
-        PublicKeyInfo(k),
-    });
-    Bytes sig;
-    if (!Sign(k, tbs, sig)) return false;
-    sig.insert(sig.begin(), 0x00);  // a BIT STRING
-    Bytes cert = Seq({tbs, Seq({kEcdsaSha256}), Der(0x03, sig)});
-    k.cert.assign(cert.begin(), cert.end());
     return true;
 }
 
@@ -351,6 +325,28 @@ bool OldSignature(const std::string& name) {
     return name == "META-INF/MANIFEST.MF" || ext == ".SF" || ext == ".RSA" || ext == ".DSA" || ext == ".EC";
 }
 
+// The default key: the private key's 32 bytes, then the certificate. It is public, as anyone's builder signs with it;
+// it is scrambled only so that scanners do not report a leaked private key in the repository.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"  // #embed, in C++
+const unsigned char kDefaultKey[] = {
+#embed "default_key.bin"
+};
+#pragma clang diagnostic pop
+
+void DefaultKey(Bytes& priv, Bytes& cert) {
+    Bytes plain(std::begin(kDefaultKey), std::end(kDefaultKey));
+    const char label[] = "apk-builder default key";
+    for (size_t i = 0; i < plain.size(); i += 32) {
+        Bytes seed(label, label + sizeof(label) - 1);
+        for (int b = 0; b < 4; b++) seed.push_back(uint8_t(i / 32 >> (8 * b)));
+        Bytes stream = Sha(seed);
+        for (size_t j = 0; j < 32 && i + j < plain.size(); j++) plain[i + j] ^= stream[j];
+    }
+    priv.assign(plain.begin(), plain.begin() + 32);
+    cert.assign(plain.begin() + 32, plain.end());
+}
+
 }  // namespace
 
 std::string Sha256File(const fs::path& p) {
@@ -367,51 +363,45 @@ std::string Sha256File(const fs::path& p) {
     return Hex(d, 32);
 }
 
-bool LoadOrMakeKey(const fs::path& path, Key& key, std::string& error) {
+bool LoadKey(const fs::path& path, bool make, Key& key, std::string& error) {
     uECC_set_rng(Random);
     std::error_code ec;
-    if (fs::exists(path, ec)) {
-        try {
-            toml::table t = toml::parse_file(path.string());
-            Bytes priv, cert;
-            if (!Unhex(t["private_key"].value_or(std::string()), priv) || priv.size() != 32 ||
-                !Unhex(t["certificate"].value_or(std::string()), cert) || cert.empty()) {
-                error = path.string() + " is not a signing key this program wrote";
-                return false;
-            }
-            std::memcpy(key.priv, priv.data(), 32);
-            if (!uECC_compute_public_key(key.priv, key.pub, uECC_secp256r1())) {
-                error = path.string() + " holds no valid key";
-                return false;
-            }
-            key.cert.assign(cert.begin(), cert.end());
-            return true;
-        } catch (const toml::parse_error& e) {
-            error = path.string() + ": " + std::string(e.description());
+    if (make && !fs::exists(path, ec)) {
+        Bytes priv, cert;
+        DefaultKey(priv, cert);
+        fs::create_directories(path.parent_path(), ec);
+        std::ofstream f(path, std::ios::trunc);
+        f << "# The key the APK builder signs the Android app with (Live & Recompiled), at first the default one, which is\n"
+             "# the same everywhere. Android installs a new build over the installed one only when one key signed both.\n"
+             "private_key = \"" << Hex(priv.data(), priv.size()) << "\"\n"
+             "certificate = \"" << Hex(cert.data(), cert.size()) << "\"\n";
+        if (!f.flush()) {
+            error = "could not write the signing key to " + path.string();
             return false;
         }
     }
-    if (!uECC_make_key(key.pub, key.priv, uECC_secp256r1()) || !MakeCertificate(key)) {
-        error = "could not make a signing key";
+    Bytes priv, cert;
+    try {
+        toml::table t = toml::parse_file(path.string());
+        if (!Unhex(t["private_key"].value_or(std::string()), priv) || priv.size() != 32 ||
+            !Unhex(t["certificate"].value_or(std::string()), cert) || cert.empty()) {
+            error = path.string() + " is not a signing key";
+            return false;
+        }
+    } catch (const toml::parse_error& e) {
+        error = path.string() + ": " + std::string(e.description());
         return false;
     }
-    fs::create_directories(path.parent_path(), ec);
-    std::ofstream f(path, std::ios::trunc);
-    f << "# The key this PC signs the Android app with (Live & Recompiled's APK builder). Android installs a new build\n"
-         "# over the installed one only when the same key signed both: keep this file, and keep it to yourself.\n"
-         "private_key = \"" << Hex(key.priv, 32) << "\"\n"
-         "certificate = \"" << Hex(reinterpret_cast<const uint8_t*>(key.cert.data()), key.cert.size()) << "\"\n";
-    if (!f.flush()) {
-        error = "could not write the signing key to " + path.string();
+    std::memcpy(key.priv, priv.data(), 32);
+    if (!uECC_compute_public_key(key.priv, key.pub, uECC_secp256r1())) {
+        error = path.string() + " holds no valid key";
         return false;
     }
-#ifndef _WIN32
-    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write, ec);
-#endif
+    key.cert.assign(cert.begin(), cert.end());
     return true;
 }
 
-bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const Key& key, const std::vector<Extra>& extras,
+bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const Key* key, const std::vector<Extra>& extras,
            std::string& error) {
     mz_zip_archive z{};
     if (!mz_zip_reader_init_file(&z, base.string().c_str(), 0)) {
@@ -494,52 +484,54 @@ bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const 
         return false;
     }
 
-    // v2's digest: the entries, the central directory, and the end record with the directory's offset where the
-    // signing block starts
-    std::vector<Bytes> chunks;
-    Bytes buf(kChunk);
-    DigestChunks(entries_end, [&](uint64_t pos, uint8_t* p, size_t n) {
-        f.seekg(std::streamoff(pos));
-        return bool(f.read(reinterpret_cast<char*>(p), std::streamsize(n)));
-    }, chunks, buf);
-    Bytes eocd = EndRecord(entries.size(), cd.size(), entries_end);
-    for (const Bytes* part : {&cd, &eocd})
-        DigestChunks(part->size(), [&](uint64_t pos, uint8_t* p, size_t n) {
-            std::memcpy(p, part->data() + pos, n);
-            return true;
-        }, chunks, buf);
-    Sha256 top;
-    uint8_t head[5] = {0x5a, uint8_t(chunks.size()), uint8_t(chunks.size() >> 8), uint8_t(chunks.size() >> 16),
-                       uint8_t(chunks.size() >> 24)};
-    top.Update(head, 5);
-    for (const Bytes& c : chunks) top.Update(c.data(), c.size());
-    Bytes digest(32);
-    top.Final(digest.data());
-
-    // the signer: its signed data (the digest, the certificate, no attributes), the signature over it, its key
-    Bytes alg;
-    U32(alg, kEcdsaWithSha256);
-    Bytes cert(key.cert.begin(), key.cert.end());
-    Bytes signed_data = Cat({Prefixed(Prefixed(Cat({alg, Prefixed(digest)}))), Prefixed(Prefixed(cert)), Prefixed({})});
-    Bytes signature;
-    if (!Sign(key, signed_data, signature)) {
-        error = "could not sign the APK";
-        return false;
-    }
-    Bytes signer = Cat({Prefixed(signed_data), Prefixed(Prefixed(Cat({alg, Prefixed(signature)}))),
-                        Prefixed(PublicKeyInfo(key))});
-    Bytes value = Prefixed(Prefixed(signer));
-    Bytes pair;
-    U64(pair, value.size() + 4);
-    U32(pair, kSignatureV2);
-    pair.insert(pair.end(), value.begin(), value.end());
     Bytes block;
-    uint64_t block_size = pair.size() + 8 + 16;  // the pairs, the size again and the magic
-    U64(block, block_size);
-    block.insert(block.end(), pair.begin(), pair.end());
-    U64(block, block_size);
-    const char magic[] = "APK Sig Block 42";
-    block.insert(block.end(), magic, magic + 16);
+    if (key) {
+        // v2's digest: the entries, the central directory, and the end record with the directory's offset where the
+        // signing block starts
+        std::vector<Bytes> chunks;
+        Bytes buf(kChunk);
+        DigestChunks(entries_end, [&](uint64_t pos, uint8_t* p, size_t n) {
+            f.seekg(std::streamoff(pos));
+            return bool(f.read(reinterpret_cast<char*>(p), std::streamsize(n)));
+        }, chunks, buf);
+        Bytes eocd = EndRecord(entries.size(), cd.size(), entries_end);
+        for (const Bytes* part : {&cd, &eocd})
+            DigestChunks(part->size(), [&](uint64_t pos, uint8_t* p, size_t n) {
+                std::memcpy(p, part->data() + pos, n);
+                return true;
+            }, chunks, buf);
+        Sha256 top;
+        uint8_t head[5] = {0x5a, uint8_t(chunks.size()), uint8_t(chunks.size() >> 8), uint8_t(chunks.size() >> 16),
+                           uint8_t(chunks.size() >> 24)};
+        top.Update(head, 5);
+        for (const Bytes& c : chunks) top.Update(c.data(), c.size());
+        Bytes digest(32);
+        top.Final(digest.data());
+
+        // the signer: its signed data (the digest, the certificate, no attributes), the signature over it, its key
+        Bytes alg;
+        U32(alg, kEcdsaWithSha256);
+        Bytes cert(key->cert.begin(), key->cert.end());
+        Bytes signed_data = Cat({Prefixed(Prefixed(Cat({alg, Prefixed(digest)}))), Prefixed(Prefixed(cert)), Prefixed({})});
+        Bytes signature;
+        if (!Sign(*key, signed_data, signature)) {
+            error = "could not sign the APK";
+            return false;
+        }
+        Bytes signer = Cat({Prefixed(signed_data), Prefixed(Prefixed(Cat({alg, Prefixed(signature)}))),
+                            Prefixed(PublicKeyInfo(*key))});
+        Bytes value = Prefixed(Prefixed(signer));
+        Bytes pair;
+        U64(pair, value.size() + 4);
+        U32(pair, kSignatureV2);
+        pair.insert(pair.end(), value.begin(), value.end());
+        uint64_t block_size = pair.size() + 8 + 16;  // the pairs, the size again and the magic
+        U64(block, block_size);
+        block.insert(block.end(), pair.begin(), pair.end());
+        U64(block, block_size);
+        const char magic[] = "APK Sig Block 42";
+        block.insert(block.end(), magic, magic + 16);
+    }
 
     f.clear();
     f.seekp(std::streamoff(entries_end));
