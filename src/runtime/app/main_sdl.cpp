@@ -403,6 +403,17 @@ void FeedUi(const SDL_Event& e) {
 }
 
 // false once the window is to close
+// The game's names and chat lines. On Android the keyboard is asked not to correct or suggest: a "visible password"
+// field, which keyboards honour where some ignore the no-suggestions flag alone. Ignored elsewhere.
+void StartTextInput() {
+    constexpr Sint64 kTypeClassText = 0x1, kVariationVisiblePassword = 0x90, kFlagNoSuggestions = 0x80000;
+    SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_ANDROID_INPUTTYPE_NUMBER,
+                          kTypeClassText | kVariationVisiblePassword | kFlagNoSuggestions);
+    SDL_StartTextInputWithProperties(g_window, props);
+    SDL_DestroyProperties(props);
+}
+
 bool Handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP)
         g_touch_mouse = e.button.which == SDL_TOUCH_MOUSEID || e.button.which == SDL_PEN_MOUSEID;
@@ -539,7 +550,7 @@ bool Handle(const SDL_Event& e) {
             } else if (e.user.code == kUserApply) {
                 ApplyNow();
             } else if (e.user.code == kUserText) {
-                if (e.user.data1) SDL_StartTextInput(g_window);
+                if (e.user.data1) StartTextInput();
                 else SDL_StopTextInput(g_window);
             } else if (e.user.code == kUserOpen) {
                 if (e.user.data1) ApplyNow();
