@@ -53,7 +53,10 @@ else()
 endif()
 # miniz for Setup, which unpacks the compiler it downloads
 FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git GIT_TAG 3.1.2 GIT_SHALLOW TRUE)
-# micro-ecc for the APK builder, which signs the APK with ECDSA P-256 (its one C file, compiled into the builder)
+# XZ Embedded for Setup, which unpacks its kit with it (a few C files, compiled below)
+FetchContent_Declare(xz_embedded GIT_REPOSITORY https://github.com/tukaani-project/xz-embedded.git GIT_TAG v20240322
+    GIT_SHALLOW TRUE SOURCE_SUBDIR none)
+# micro-ecc for Setup, which signs the Android APK with ECDSA P-256 (its one C file, compiled into Setup)
 FetchContent_Declare(uecc GIT_REPOSITORY https://github.com/kmackay/micro-ecc.git GIT_TAG v2.1 GIT_SHALLOW TRUE
     SOURCE_SUBDIR none)
 # The Vulkan renderer: the API's headers, volk (loads the Vulkan loader at run time, nothing to link), VMA for memory,
@@ -97,7 +100,7 @@ set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
 if(ANDROID)
     FetchContent_MakeAvailable(tomlplusplus imgui roboto SDL3 vulkan_headers volk vma glslang spirv_cross stb)
 else()
-    FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz uecc vulkan_headers volk vma glslang spirv_cross fltk stb)
+    FetchContent_MakeAvailable(zydis tomlplusplus imgui roboto SDL3 miniz uecc vulkan_headers volk vma glslang spirv_cross fltk stb xz_embedded)
 endif()
 unset(CMAKE_POLICY_VERSION_MINIMUM)
 if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
@@ -109,8 +112,7 @@ if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
 endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_glslang.cmake ${glslang_SOURCE_DIR})
-# where what is run or shipped goes: the game, Setup and what the game loads beside it (the APK builder only gets there with
-# its kit inside, tools/package.cmake). tools/configure.cmake gives out/build/<folder>/bin, the build folder
+# where what is run or shipped goes: the game, Setup and what the game loads beside it. tools/configure.cmake gives out/build/<folder>/bin, the build folder
 # being out/build/<folder>/obj; unset, it is the build folder
 set(XBE_OUTPUT_DIR "" CACHE PATH "Folder for the built programs (default: the build folder)")
 set(XBE_BIN_DIR ${CMAKE_BINARY_DIR})
@@ -201,12 +203,20 @@ endif()
 
 # Setup, the player-side build: finds the game, recompiles it and links it with a prebuilt host (add_xbe_player_kit),
 # from a window or the command line
+set(xz ${xz_embedded_SOURCE_DIR})
+add_library(xzdec STATIC ${xz}/linux/lib/xz/xz_crc32.c ${xz}/linux/lib/xz/xz_crc64.c ${xz}/linux/lib/xz/xz_dec_stream.c
+    ${xz}/linux/lib/xz/xz_dec_lzma2.c)
+target_include_directories(xzdec PUBLIC ${xz}/linux/include/linux PRIVATE ${xz}/userspace ${xz}/linux/lib/xz)
+target_compile_definitions(xzdec PRIVATE XZ_USE_CRC64)
 add_executable(setup ${XBE_ROOT_DIR}/src/setup/main.cpp
+    ${XBE_ROOT_DIR}/src/setup/kit_archive.cpp
     ${XBE_ROOT_DIR}/src/setup/store.cpp
     ${XBE_ROOT_DIR}/src/setup/shortcut.cpp
+    ${XBE_ROOT_DIR}/src/setup/apk.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp
     ${XBE_ROOT_DIR}/src/runtime/gpu/disc_programs.cpp
-    ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp)
+    ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp
+    ${uecc_SOURCE_DIR}/uECC.c)
 # built under its final name: setup-windows.exe, setup-macos, setup-linux
 if(WIN32)
     set_target_properties(setup PROPERTIES OUTPUT_NAME setup-windows)
@@ -216,10 +226,10 @@ else()
     set_target_properties(setup PROPERTIES OUTPUT_NAME setup-linux)
 endif()
 xbe_output(setup)
-target_include_directories(setup PRIVATE ${XBE_ROOT_DIR}/src/runtime ${CMAKE_BINARY_DIR}/generated)
+target_include_directories(setup PRIVATE ${XBE_ROOT_DIR}/src/runtime ${CMAKE_BINARY_DIR}/generated ${uecc_SOURCE_DIR})
 add_dependencies(setup version_header)
 target_compile_definitions(setup PRIVATE _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(setup PRIVATE tomlplusplus::tomlplusplus miniz)
+target_link_libraries(setup PRIVATE tomlplusplus::tomlplusplus miniz xzdec $<$<PLATFORM_ID:Windows>:bcrypt>)
 if(WIN32)
     target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui.cpp)
     target_link_libraries(setup PRIVATE fltk ole32 shell32 uuid)  # ole32 and on: shortcut.cpp
@@ -230,6 +240,8 @@ elseif(APPLE)
     target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui.cpp)
     target_include_directories(setup PRIVATE ${fltk_SOURCE_DIR} ${fltk_BINARY_DIR})
     target_link_libraries(setup PRIVATE fltk)
+    # the part of libmspack that takes the font out of the kit's trebuc32.exe (src/setup/mspack/README.md)
+    target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/mspack/mspack.c)
 else()
     # setup_gui_module(<x11|wayland> <FLTK options>...): FLTK built for that backend alone (PIC, static), and gui.cpp
     # linked with it into setup-gui-<backend>.so, which exports setup_gui_run alone (gui.map) and must resolve against
@@ -307,47 +319,6 @@ else()
         OBJECT_DEPENDS "${gui_x11};${gui_wayland}")
     add_dependencies(setup setup_gui_x11 setup_gui_wayland)
     target_link_libraries(setup PRIVATE ${CMAKE_DL_LIBS})
-endif()
-
-# The APK builder, Setup's sibling for Android: recompiles the game on the PC, links libmain.so with the Android kit
-# (add_xbe_android_kit) and puts it in the release's base APK, signed with the player's key
-add_executable(apkbuilder ${XBE_ROOT_DIR}/src/apkbuilder/main.cpp ${XBE_ROOT_DIR}/src/apkbuilder/gui.cpp
-    ${XBE_ROOT_DIR}/src/apkbuilder/apk.cpp ${XBE_ROOT_DIR}/src/setup/mspack/mspack.c
-    ${XBE_ROOT_DIR}/src/setup/store.cpp
-    ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp
-    ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp
-    ${uecc_SOURCE_DIR}/uECC.c)
-if(WIN32)
-    set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-windows)
-elseif(APPLE)
-    set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-macos)
-else()
-    set_target_properties(apkbuilder PROPERTIES OUTPUT_NAME apk-builder-linux)
-endif()
-target_include_directories(apkbuilder PRIVATE ${XBE_ROOT_DIR}/src/runtime ${XBE_ROOT_DIR}/src ${uecc_SOURCE_DIR})
-target_compile_definitions(apkbuilder PRIVATE _CRT_SECURE_NO_WARNINGS)
-target_link_libraries(apkbuilder PRIVATE tomlplusplus::tomlplusplus miniz
-    $<$<PLATFORM_ID:Windows>:winhttp> $<$<PLATFORM_ID:Windows>:bcrypt>)
-if(WIN32)
-    target_link_libraries(apkbuilder PRIVATE fltk)
-elseif(APPLE)
-    # FLTK on Cocoa, linked in; the kit is a file beside the executable (kit.payload), as Setup's is
-    target_include_directories(apkbuilder PRIVATE ${fltk_SOURCE_DIR} ${fltk_BINARY_DIR})
-    target_link_libraries(apkbuilder PRIVATE fltk)
-else()
-    # linked with FLTK for Wayland and X11 both (it picks at run time; Cairo and Pango draw on Wayland), not Setup's
-    # window modules. FLTK's hybrid build turns Xinerama, Xfixes and Xcursor on whatever XBE_FLTK_OFF says
-    xbe_fltk(apkbuilder FLTK_BACKEND_WAYLAND=ON FLTK_BACKEND_X11=ON FLTK_USE_PANGO=ON)
-    add_dependencies(apkbuilder fltk_apkbuilder)
-    target_include_directories(apkbuilder PRIVATE ${fltk_SOURCE_DIR} ${CMAKE_BINARY_DIR}/fltk-apkbuilder)
-    pkg_check_modules(APKBUILDER_GUI REQUIRED x11 xext xft xrender xinerama xfixes xcursor fontconfig wayland-client
-        wayland-cursor xkbcommon cairo pangocairo pangoxft pango gobject-2.0 glib-2.0)
-    target_link_libraries(apkbuilder PRIVATE ${CMAKE_BINARY_DIR}/fltk-apkbuilder/lib/libfltk.a
-        ${APKBUILDER_GUI_LINK_LIBRARIES} ${CMAKE_DL_LIBS} m pthread)
-endif()
-if(XBE_ZIG_TARGET AND NOT WIN32 AND NOT APPLE)
-    target_compile_options(apkbuilder PRIVATE -idirafter /usr/include)
-    target_link_options(apkbuilder PRIVATE -Wl,--allow-shlib-undefined)
 endif()
 endif()  # NOT ANDROID
 
@@ -874,15 +845,16 @@ function(add_xbe_player_kit target title)
         VERBATIM)
 endfunction()
 
-# The Android kit for an image (cmake/zig-android.cmake), the APK builder's (src/apkbuilder): everything a player's PC
+# The Android kit for an image (cmake/zig-android.cmake), Setup's Android half: everything a player's PC
 # needs to build libmain.so from their own copy, and none of the title's code. Staged in <build>/package/<target>-android;
-# tools/package.cmake adds the host's recompiler (bin/) and the base APK (apk/base.apk), and puts it inside each
-# APK builder.
+# tools/package.cmake adds the base APK (apk/base.apk) and puts what
+# Setup does not already carry inside each Setup.
 #   kit/kit.toml       as a player kit's (add_xbe_player_kit)
 #   kit/android.toml   how to build libmain.so: the compiler, its flags and the libraries. {kit} in a flag is the
 #                      folder the kit is unpacked in; a library not starting with - is a path in it
 #   kit/config, xdk/, include/  as a player kit's
-#   kit/lib/android/   the prebuilt host (runtime, game hooks, ImGui, the JNI calls of the app), glslang and SDL
+#   kit/lib/android/   the prebuilt host (runtime, game hooks, ImGui, the JNI calls of the app), with and without the
+#                      debug features, glslang and SDL
 #   kit/sysroot/       the NDK's sysroot, its headers and the link stubs of the system libraries the game uses
 function(add_xbe_android_kit target title)
     get_target_property(xbe ${target} XBE_FILE)
@@ -914,13 +886,13 @@ function(add_xbe_android_kit target title)
     foreach(l ${system_libs})
         list(APPEND libs -l${l})
     endforeach()
-    set(toml "# written by add_xbe_android_kit; the APK builder reads it\n")
+    set(toml "# written by add_xbe_android_kit; Setup reads it\n")
     string(APPEND toml "title = \"${title}\"\nexe = \"${target}\"\nxbe = \"${xbe}\"\nsha1 = \"@XBE_SHA1@\"\nalso_sha1 = [@XBE_ALSO_SHA1@]\n")
     get_filename_component(config_name ${config} NAME)
     string(APPEND toml "config = \"config/${config_name}\"\nxdk = \"xdk\"\nrecomp = \"bin/xbe_recomp\"\n")
     string(APPEND toml "include = [\"include\"]\n")
     file(GENERATE OUTPUT ${CMAKE_BINARY_DIR}/${target}_android_kit.toml.in CONTENT "${toml}")
-    set(toml "# written by add_xbe_android_kit: building libmain.so for Android (API ${XBE_ANDROID_API}); the APK builder reads it\n")
+    set(toml "# written by add_xbe_android_kit: building libmain.so for Android (API ${XBE_ANDROID_API}); Setup reads it\n")
     string(APPEND toml "cxx = \"zig\"\nsysroot = \"sysroot\"\napi = ${XBE_ANDROID_API}\n")
     set(driver c++)
     foreach(key driver cxxflags ldflags libs)
@@ -931,6 +903,8 @@ function(add_xbe_android_kit target title)
         list(JOIN items ", " items)
         string(APPEND toml "${key} = [${items}]\n")
     endforeach()
+    # the host in libs, and the one Setup links in its place with the debug features
+    string(APPEND toml "host = \"${lib}/lib${target}_host.a\"\nhost_debug = \"${lib}/lib${target}_host_debug.a\"\n")
     file(GENERATE OUTPUT ${kit}/android.toml CONTENT "${toml}")
 
     set(glslang_libs)
@@ -955,12 +929,13 @@ function(add_xbe_android_kit target title)
         COMMAND ${CMAKE_COMMAND} -E copy ${XBE_ROOT_DIR}/src/runtime/cpu/x86_ops.h ${XBE_ROOT_DIR}/src/runtime/cpu/x86_context.h
             ${kit}/include/cpu/
         COMMAND ${CMAKE_COMMAND} -E copy ${gen}/image_symbols.h ${kit}/include/
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${target}_host> $<TARGET_FILE:SDL3::SDL3-static> ${kit}/${lib}/
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${target}_host> $<TARGET_FILE:${target}_host_debug>
+            $<TARGET_FILE:SDL3::SDL3-static> ${kit}/${lib}/
         COMMAND ${CMAKE_COMMAND} -E copy ${glslang_libs} ${kit}/${lib}/
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${XBE_ANDROID_SYSROOT}/usr/include ${kit}/sysroot/usr/include
         COMMAND ${CMAKE_COMMAND} -E copy ${stubs} ${kit}/sysroot/${crt}/
         COMMAND ${CMAKE_COMMAND} -E copy ${XBE_ROOT_DIR}/THIRD_PARTY.txt ${pkg}/
-        DEPENDS ${target}_host SDL3::SDL3-static ${XBE_GLSLANG_LIBS} ${sha1_file}
+        DEPENDS ${target}_host ${target}_host_debug SDL3::SDL3-static ${XBE_GLSLANG_LIBS} ${sha1_file}
         COMMENT "Staging the Android kit for ${target} in ${pkg}"
         VERBATIM)
 endfunction()

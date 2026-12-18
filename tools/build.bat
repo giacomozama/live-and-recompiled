@@ -17,8 +17,6 @@ rem    tools\build.bat --iso FILE      first extract the disc image into assets\
 rem    tools\build.bat --store PATH    first unpack the digital release's DefaultPackage (or its folder) into assets\
 rem    tools\build.bat --game DIR      first copy extracted files into assets\ (default.xbe, dvddata\, media\)
 rem    tools\build.bat -j N            parallel jobs (default: every core)
-rem    tools\build.bat --apk-builder   with --windows or --all: also the APK builder for Windows, its kit inside, into
-rem                                    out\build\zig-windows\bin\ (needs what --android does)
 rem    tools\build.bat --pdb           with --windows: also write Game.pdb, for Visual Studio or WinDbg (off again with
 rem                                    cmake -DXBE_PDB=OFF out\build\zig-windows\obj)
 rem
@@ -38,7 +36,6 @@ set "STORE="
 set "FROM="
 set "WINDOWS="
 set "ANDROID="
-set "APK="
 set "PDB="
 set "FEATURES=ON"
 set "JOBS=%NUMBER_OF_PROCESSORS%"
@@ -49,7 +46,6 @@ if "%~1"=="" goto args_done
 if "%~1"=="--windows" goto opt_windows
 if "%~1"=="--android" goto opt_android
 if "%~1"=="--all" goto opt_all
-if "%~1"=="--apk-builder" goto opt_apk
 if "%~1"=="--pdb" goto opt_pdb
 if "%~1"=="--no-debug-features" goto opt_nodebug
 if "%~1"=="--iso" goto opt_iso
@@ -69,9 +65,6 @@ goto next
 :opt_all
 set "WINDOWS=1"
 set "ANDROID=1"
-goto next
-:opt_apk
-set "APK=1"
 goto next
 :opt_pdb
 set "PDB=1"
@@ -110,7 +103,6 @@ exit /b 0
 
 :args_done
 if not defined WINDOWS if not defined ANDROID echo nothing to build: pass --windows, --android or --all (-h for help)& exit /b 2
-if defined APK if not defined WINDOWS echo --apk-builder goes with --windows or --all: the system it runs on& exit /b 2
 if defined PDB if not defined WINDOWS echo --pdb goes with --windows& exit /b 2
 
 rem the repository root, where assets\ and out\ are
@@ -139,7 +131,6 @@ if not defined TOOLS_OK goto byhand
 for /f "tokens=*" %%v in ('cmake --version ^| findstr /i version') do echo       %%v
 rem looked for before anything is built
 if defined ANDROID call :androidtools || goto fail
-if defined APK call :androidtools || goto fail
 
 echo [+] Game
 if defined ISO goto from_iso
@@ -220,10 +211,6 @@ copy /y "%ROOT%\out\build\android\app\outputs\apk\debug\app-debug.apk" "%AND_BIN
 echo       %AND_BIN%\app-debug.apk (adb install -r it)
 :android_done
 
-if not defined APK goto apk_done
-echo [+] APK builder
-cmake -DBUILDERS=windows -DJOBS=%JOBS% -P "%ROOT%\tools\package.cmake" || goto fail
-:apk_done
 
 echo.
 echo   Built.

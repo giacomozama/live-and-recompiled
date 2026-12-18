@@ -9,7 +9,7 @@
 namespace apk {
 
 // the signing key: a P-256 key and its certificate. Android installs a new build over the old one only when both are
-// signed by the same key, so every builder starts from the same default one.
+// signed by the same key, so every Setup starts from the same default one.
 struct Key {
     uint8_t priv[32] = {};
     uint8_t pub[64] = {};  // x and y

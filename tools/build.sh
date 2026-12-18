@@ -28,8 +28,6 @@
 #   tools/build.sh -j N            parallel jobs (default: every core)
 #
 # Linux:
-#   tools/build.sh --apk-builder   with --windows, --linux, --macos or --all: also the APK builder for those systems, its
-#                                  kit inside, into their out/build/zig-*/bin/ (needs what --android does)
 #   tools/build.sh --harness       the Linux headless harness, out/harness/conker (alone, or beside the platforms)
 #   tools/build.sh --pdb           with --windows: also write Game.pdb (off again: cmake -DXBE_PDB=OFF out/build/zig-windows/obj)
 #
@@ -63,7 +61,6 @@ BUILD_ALL=0
 WRITE_PDB=0
 HOST_CHECK=0
 DEBUG_FEATURES=ON
-BUILD_APK_BUILDER=0
 ANDROID_RELEASE=0
 
 [ "$(uname -s)" = Darwin ] && ON_MACOS=1
@@ -134,10 +131,6 @@ while [ $# -gt 0 ]; do
 		only_on "$1" 0
 		ANDROID_RELEASE=1
 		;;
-	--apk-builder)
-		only_on "$1" 0
-		BUILD_APK_BUILDER=1
-		;;
 	--pdb)
 		only_on "$1" 0
 		WRITE_PDB=1
@@ -185,10 +178,6 @@ if [ "$BUILD_WINDOWS$BUILD_LINUX$BUILD_ANDROID$BUILD_MACOS$BUILD_HARNESS" = 0000
 fi
 if [ "$BUILD_MACOS" = 1 ] && [ "$ON_MACOS" = 0 ] && [ -z "${SDKROOT:-}" ]; then
 	echo "--macos needs a macOS SDK: set SDKROOT to the .sdk folder (cmake/zig-macos.cmake)" >&2
-	exit 2
-fi
-if [ "$BUILD_APK_BUILDER" = 1 ] && [ "$BUILD_WINDOWS$BUILD_LINUX$BUILD_MACOS" = 000 ]; then
-	echo "--apk-builder goes with --windows, --linux, --macos or --all: the systems it runs on" >&2
 	exit 2
 fi
 if [ "$WRITE_PDB" = 1 ] && [ "$BUILD_WINDOWS" = 0 ]; then
@@ -502,18 +491,6 @@ if [ "$BUILD_ANDROID" = 1 ]; then
 		${apk_args[@]+"${apk_args[@]}"} ${FONT_ASSETS:+-PfontAssets="$FONT_ASSETS"})
 	cp "$ROOT/out/build/android/app/outputs/apk/$apk_type/app-$apk_type.apk" "$ANDROID_BIN/"
 	echo "      $ANDROID_BIN/app-$apk_type.apk (adb install -r it)"
-fi
-
-if [ "$BUILD_APK_BUILDER" = 1 ]; then
-	echo "[+] APK builder"
-	apk_hosts=()
-	[ "$BUILD_WINDOWS" = 0 ] || apk_hosts+=(windows)
-	[ "$BUILD_LINUX" = 0 ] || apk_hosts+=(linux)
-	[ "$BUILD_MACOS" = 0 ] || apk_hosts+=(macos)
-	cmake "-DBUILDERS=$(
-		IFS=';'
-		echo "${apk_hosts[*]}"
-	)" "-DJOBS=$JOBS" -P "$ROOT/tools/package.cmake"
 fi
 
 if [ "$BUILD_HARNESS" = 1 ]; then

@@ -81,11 +81,12 @@ On non-Windows systems, you'll have to copy that folder from a Windows installat
 | [Windows](#windows) | `LiveAndRecompiled-<version>-windows-x86_64.zip` | `setup-windows.exe` |
 | [Linux and Steam Deck](#linux-and-steam-deck) | `LiveAndRecompiled-<version>-linux-x86_64.tar.gz` | `./setup-linux` |
 | [macOS](#macos) (Apple Silicon, 13+) | `LiveAndRecompiled-<version>-macos-arm64.zip` | `Live & Recompiled Setup.app` |
-| [Android](#android) | `LiveAndRecompiled-<version>-android-builder-*` | the APK builder |
+| [Android](#android) | the download for your computer | its Setup, with **Android** chosen |
 
 ### Setup
 
-On Windows, Linux and macOS, unpack the download and run Setup. It asks for:
+On Windows, Linux and macOS, unpack the download and run Setup. It builds for that computer, or for [Android](#android).
+For the computer, it asks for:
 - **The game:** your copy, in any of the forms above.
 - **Working folder:** in your system's temporary folder by default. The compiler inside Setup is unpacked here and
   the game is built in it; both are removed afterwards.
@@ -130,10 +131,9 @@ You need a 64-bit ARM device with Android 9 or newer, about 6 GB free, and a GPU
 A controller is recommended; without one, controls are drawn on the screen. The app is built on your computer and the
 game's files are copied to the device separately.
 
-1. **Build the app** with the APK builder for your computer: `apk-builder-windows.exe`, `./apk-builder-linux` or
-   **Live & Recompiled APK Builder.app** (on macOS, open it as [Setup](#macos)). Pick your copy
-   and press Build APK. It writes `LiveAndRecompiled.apk` beside itself on Windows, or in
-   `~/Games/LiveAndRecompiled/android` on Linux and macOS. `--cli` runs it in a terminal.
+1. **Build the app** with [Setup](#setup) on your computer: choose **Android** at the top, pick your copy and press
+   Build APK. It writes `LiveAndRecompiled.apk` in the output folder: `android` beside Setup on Windows, or
+   `~/Games/LiveAndRecompiled/android` on Linux and macOS. In a terminal: `--cli --android --source <your copy>`.
 2. **Install it:** copy the APK to the device and install it, or `adb install LiveAndRecompiled.apk`.
   [Android developer verification](https://support.google.com/android/answer/17065026) may cause your phone to refuse to install the APK.
   If you haven't already done so, you can turn on the [Allow apps from unverified developers](https://support.google.com/android/answer/17588095) setting,
@@ -141,7 +141,7 @@ game's files are copied to the device separately.
 3. **Copy your copy of the game** to the device.
 4. **Open the app** and pick the disc image or folder you just copied. You can delete the copy after the game is done unpacking it.
 
-The builder signs with a default key that is the same everywhere, so a new build installs over the old one, whichever
+Setup signs with a default key that is the same everywhere, so a new build installs over the old one, whichever
 computer made it. That key is public, so only install APKs you built yourself. To use your own key, tick **Don't sign
 the APK** (`--unsigned`) and sign `LiveAndRecompiled-unsigned.apk` with the Android SDK's `apksigner`.
 

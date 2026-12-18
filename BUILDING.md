@@ -10,8 +10,7 @@ How to build the port from a checkout and how to package a release. For playing,
 | `src/runtime/` | The Xbox kernel, the XDK libraries (`xdk/`, with the XDK 1.0.5849 tables in `xdk/5849/`), the Vulkan renderer, audio and the host app |
 | `src/conker/` | The game: `game.toml` (the recompiler's config), `common/` and `game/` (hooks, patches, input, the Esc menu) |
 | `src/recomp/`, `src/symbols/` | `xbe_recomp`, the x86 to C++ recompiler, and `xbe_symbols`, which writes a new title's config |
-| `src/setup/` | Setup, the player's build: unpacks the game, recompiles it and links it |
-| `src/apkbuilder/` | The APK builder, Setup's sibling for Android: recompiles the game on the PC and makes the signed APK |
+| `src/setup/` | Setup, the player's build: unpacks the game, recompiles it and links it, or makes the signed Android APK |
 | `src/android/` | The Android app (Gradle, Kotlin): SDL's activity for the game and the first screen that unpacks the game on the device |
 | `src/harness/` | A headless Linux build for testing, with no window or GPU |
 | `cmake/` | `XbeRecomp.cmake` (the build of all of the above) and the Zig toolchain files |
@@ -144,7 +143,6 @@ The game has to be in `assets/`, as for the other builds (`--iso`, `--store` and
 ```bash
 tools/build.sh --android     # out/build/zig-android/bin/libmain.so, and the app with it in, signed with Gradle's debug key
 adb install -r out/build/zig-android/bin/app-debug.apk
-tools/build.sh --linux --apk-builder   # the APK builder for players, its kit inside: out/build/zig-glibc/bin/
 ```
 
 On Windows the Android SDK defaults to `%LOCALAPPDATA%\Android\Sdk` and the JDK to Android Studio's own:
@@ -154,7 +152,7 @@ tools\build.bat --android
 adb install -r out\build\zig-android\bin\app-debug.apk
 ```
 
-Android can't be built on a Mac from a checkout; players there use the released APK builder.
+Android can't be built on a Mac from a checkout; players there use the released Setup.
 
 The renderer needs Vulkan 1.3 with push descriptors. Phones' GPUs without geometry shaders draw no point lists, and
 without BC textures the DXT ones are decoded when they are uploaded. The app keeps the game's files in its own storage
@@ -173,7 +171,7 @@ the generated code includes, and the pinned compiler's address and SHA-256. It c
 Put a supported release in `assets/` (any `tools/build.sh` above does that), then:
 
 ```bash
-tools/package.sh --all                   # writes out/release/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
+tools/package.sh --all                   # writes out/release/<version>/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
 ```
 
 It downloads the pinned Zig if it's missing (the pin is in `tools/downloads.cmake`). Zig builds both halves of the kit: the Windows one (`out/build/zig-windows`: Setup,
@@ -185,10 +183,10 @@ X11, Xft, Wayland, xkbcommon, Cairo, Pango, ALSA, PulseAudio and PipeWire header
 libc++ into a `Game` that needs only glibc, or a `Game.exe` that needs only system DLLs. Then it tests the release as
 a Linux player would: the packaged `setup-linux` builds the native `Game` from the game in
 `assets/`, and the test fails unless it comes out. `--no-test` skips the test. Only the platforms named are packaged: `--windows`, `--linux`, `--macos`, or `--all`. Each gets
-its [APK builder](#the-android-release) too unless `--no-apk-builder` is given. The Zig archive for each host goes inside its
+a Setup that builds [for Android](#the-android-half) too unless `--no-android` is given. The Zig archive for each host goes inside its
 Setup (downloaded once into `toolchain/archives/`), so players download nothing.
 
-The macOS halves (`Live & Recompiled Setup.app` and the Mac's APK builder) are packaged on Linux alone, with a macOS SDK
+The macOS halves (`Live & Recompiled Setup.app`) are packaged on Linux alone, with a macOS SDK
 in `SDKROOT`; `--all` leaves them out without one.
 
 The kit accepts the XBE it was packaged from and those of the supported releases (`XBE_ALSO_SHA1` in `CMakeLists.txt`),
@@ -204,27 +202,22 @@ builds with the pinned Zig, which it downloads into `toolchain\`. Put a supporte
 tools\package.bat --windows
 ```
 
-It writes `out\release\LiveAndRecompiled-<version>-windows-x86_64.zip` and takes the same `--no-test` and
+It writes `out\release\<version>\LiveAndRecompiled-<version>-windows-x86_64.zip` and takes the same `--no-test` and
 `-j N` options. Here the test runs the packaged `setup-windows.exe`.
 
 `setup-linux` and the kit's Linux half need Linux's headers: a release packaged on Windows has `setup-windows.exe`
 alone, which builds `Game.exe`.
 
 Both scripts run `tools/package.cmake`, which can also be run directly: `cmake -P tools/package.cmake`, with
-`-DPLATFORMS=...`, `-DAPK_BUILDER=OFF`, `-DTEST=OFF` or `-DJOBS=N` before `-P`.
+`-DPLATFORMS=...`, `-DANDROID=OFF`, `-DTEST=OFF` or `-DJOBS=N` before `-P`.
 
-### The Android release
+### The Android half
 
-```bash
-tools/package.sh --linux --windows   # writes out/release/LiveAndRecompiled-<version>-android-builder-windows.zip and -linux.tar.gz
-```
-
-It needs what [Android](#android) above does. It builds the APK builder for both hosts, the Android kit
-(`out/build/zig-android`: the prebuilt runtime, SDL and glslang for Android, the headers and a trimmed copy of the
-NDK's sysroot) and the base APK with Gradle (the app without `libmain.so`), puts the kit with each host's recompiler
-inside each builder, and tests the result as a player would: the packaged builder makes the APK from the game in
-`assets/`, and `apksigner verify` (when the SDK has it) checks its signature. `--no-test` and `--test-download` work as
-for the Setups; on Windows it is `tools\package.bat --windows`. See [docs/distribution.md](docs/distribution.md).
+It needs what [Android](#android) above does. Packaging builds the Android kit (`out/build/zig-android`: the prebuilt
+runtime with and without the debug features, SDL and glslang for Android, the headers and a trimmed copy of the NDK's
+sysroot) and the base APK with Gradle (the app without `libmain.so`), and puts both inside each Setup. The test then
+runs the packaged Setup with `--android` on the game in `assets/`, and `apksigner verify` (when the SDK has it) checks
+the APK's signature. See [docs/distribution.md](docs/distribution.md#android).
 
 ## The digital release's package
 

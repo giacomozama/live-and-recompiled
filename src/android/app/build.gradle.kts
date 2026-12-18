@@ -4,10 +4,10 @@
 //   nativeLibs   a folder with arm64-v8a/libmain.so to put in the APK (a developer build); without it the APK has no
 //                native code, the base APK the release ships
 //   fontAssets   a folder with fonts/Trebucbd.ttf (Trebuchet MS Bold, the game's text font) to add to the APK's assets
-//                (a developer build: the release's APK builder puts the font in itself)
+//                (a developer build: the release's Setup puts the font in itself)
 //   versionName, versionCode
 //   signWithDebugKey  sign the release APK with Gradle's debug key, so it installs (tools/build.sh --release); without
-//                it the release APK is unsigned, as the APK builder takes it
+//                it the release APK is unsigned, as Setup takes it
 plugins {
     id("com.android.application")
 }

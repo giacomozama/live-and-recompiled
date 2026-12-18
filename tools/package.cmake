@@ -1,43 +1,35 @@
 # package.cmake - build the player releases, on Linux or Windows: setup-windows.exe and setup-linux, each with the kit
 # (everything but the game's code) inside it, and with a macOS SDK ($SDKROOT) the Mac's Setup too: an app bundle with the
-# kit beside its executable. Then the Android release (-DAPK_BUILDER=OFF leaves it out): the APK builders for the same
-# platforms (apk-builder-windows.exe, apk-builder-linux and the Mac's app bundle), each with the Android kit inside.
+# kit beside its executable. Each Setup also builds the Android app, from the Android kit inside it (-DANDROID=OFF leaves
+# that out).
 #
 # Players build the game on their own machine from their own copy: Setup takes the game from where it is pointed, unpacks
 # the pinned Zig it carries for its host, recompiles the game, compiles the result and links it: Game.exe on Windows, the
-# native Game on Linux (against glibc). The APK builder takes the game's default.xbe, downloads the pinned Zig for its host,
-# recompiles the game, compiles the result for 64-bit ARM Android, links libmain.so and puts it in the base APK this script
-# builds with Gradle, signed with the player's own key; the game's files go onto the device separately, and the app unpacks
-# them there the first time it runs. Nothing in a release is the title's code.
+# native Game on Linux (against glibc). For Android it takes the game's default.xbe, compiles for 64-bit ARM, links
+# libmain.so and puts it in the base APK this script builds with Gradle, signed with the player's own key; the game's
+# files go onto the device separately, and the app unpacks them there the first time it runs. Nothing in a release is the
+# title's code.
 #
 #   cmake -P tools/package.cmake                    every Setup this host can build: tested against the game in assets/, zipped
 #   cmake "-DPLATFORMS=windows;linux;macos" -P tools/package.cmake      only the named platforms'
-#   cmake -DAPK_BUILDER=OFF -P tools/package.cmake  the Setups alone
+#   cmake -DANDROID=OFF -P tools/package.cmake      Setups that build for their own system alone
 #   cmake -DTEST=OFF ... -P tools/package.cmake     skip the tests
 #   cmake -DJOBS=N ... -P tools/package.cmake       parallel jobs (default: every core)
-#   cmake -DTEST_DOWNLOAD=ON -P tools/package.cmake    test with the compiler the APK builder downloads
-#   cmake "-DBUILDERS=linux;windows;macos" -P tools/package.cmake
-#       only the named hosts' APK builders, with the kit inside, into out/build/zig-*/bin/: no test, no archives,
-#       out/release left alone (--apk-builder of tools/build.sh and tools\build.bat)
 # tools/package.sh and tools/package.bat run it, the platforms named by their flags.
 #
-# Output in out/release/:
+# Output in out/release/<version>/ (the version is git describe's):
 #   LiveAndRecompiled/, LiveAndRecompiled-<version>-windows-x86_64.zip and, packaged on Linux,
 #   LiveAndRecompiled-<version>-linux-x86_64.tar.gz and, with a macOS SDK, -macos-arm64.zip
-#   for the APK builders: LiveAndRecompiled-android/, LiveAndRecompiled-<version>-android-builder-windows.zip and, packaged on
-#   Linux, -android-builder-linux.tar.gz and, with a macOS SDK, -android-builder-macos-arm64.zip
 # Everything is built with the pinned Zig: Game.exe and setup-windows.exe for Windows, on either host, and on Linux
 # setup-linux and the native game's prebuilt host against glibc 2.31 (the X11, Wayland, Pango, Cairo and audio headers
-# SDL and FLTK need are Linux's): a release packaged on Windows has setup-windows.exe (or apk-builder-windows.exe) alone.
-# A test runs this host's Setup or APK builder, so it is skipped when this host is not among the platforms.
+# SDL and FLTK need are Linux's): a release packaged on Windows has setup-windows.exe alone.
+# A test runs this host's Setup, so it is skipped when this host is not among the platforms.
 #
-# The APK builders need, besides what the Setups do: an Android NDK (for its sysroot, cmake/zig-android.cmake
-# finds it), the Android SDK with platform 37 ($ANDROID_HOME, default ~/Android/Sdk) and a JDK 21 or newer for Gradle
-# ($JAVA_HOME).
+# For Android it needs besides: an Android NDK (for its sysroot, cmake/zig-android.cmake finds it), the Android SDK with
+# platform 37 ($ANDROID_HOME, default ~/Android/Sdk) and a JDK 21 or newer for Gradle ($JAVA_HOME).
 cmake_minimum_required(VERSION 3.25)
 include(${CMAKE_CURRENT_LIST_DIR}/configure.cmake)
 
-set(OUT ${XBE_ROOT}/out/release)
 set(NAME LiveAndRecompiled)
 if(CMAKE_HOST_WIN32)
     set(HOST windows)
@@ -64,8 +56,8 @@ foreach(p ${PLATFORMS})
         message(FATAL_ERROR "macOS needs its SDK: set SDKROOT (cmake/zig-macos.cmake)")
     endif()
 endforeach()
-if(NOT DEFINED APK_BUILDER)
-    set(APK_BUILDER ON)
+if(NOT DEFINED ANDROID)
+    set(ANDROID ON)
 endif()
 if(NOT JOBS)
     cmake_host_system_information(RESULT JOBS QUERY NUMBER_OF_LOGICAL_CORES)
@@ -75,6 +67,7 @@ execute_process(COMMAND git -C ${XBE_ROOT} describe --tags --always --dirty OUTP
 if(code OR NOT version)
     set(version dev)
 endif()
+set(OUT ${XBE_ROOT}/out/release/${version})
 
 function(build dir)
     execute_process(COMMAND ${CMAKE_COMMAND} --build ${XBE_BUILDS}/${dir}/obj --target ${ARGN} -j ${JOBS}
@@ -87,7 +80,7 @@ function(require_game)
     endif()
 endfunction()
 
-# the kit goes inside each Setup and APK builder: a zip of the files of stage, appended to the executable and then a
+# the kit goes inside each Setup: a zip of the files of stage, appended to the executable and then a
 # footer of magic and the zip's size in 16 decimal digits (the program unpacks it into its working folder on the first
 # run). program is in DEST; an app bundle keeps the kit apart. stage is removed
 function(append_kit program stage magic)
@@ -170,7 +163,43 @@ function(write_archive file dir)
     message(STATUS "      ${path} (${mb} MB)")
 endfunction()
 
-# the desktop release: the Setups
+# the Android kit and the base APK into dir, for each Setup to carry
+function(stage_android dir)
+    # this host's recompiler is the Android build's codegen tool: zig-glibc's, or on Windows zig-windows' own
+    xbe_configure(zig-android)
+    build(zig-android Game_android_kit)
+
+    # the app without libmain.so, which Setup adds; Gradle with the SDK and JDK the environment names
+    if(CMAKE_HOST_WIN32)
+        set(gradlew ${XBE_ROOT}/src/android/gradlew.bat)
+    else()
+        set(gradlew ${XBE_ROOT}/src/android/gradlew)
+    endif()
+    if(NOT DEFINED ENV{ANDROID_HOME} AND NOT DEFINED ENV{ANDROID_SDK_ROOT} AND EXISTS "$ENV{HOME}/Android/Sdk")
+        set(ENV{ANDROID_HOME} "$ENV{HOME}/Android/Sdk")
+    endif()
+    # the app's version code, which must grow from one release to the next for Android to install it as an update
+    execute_process(COMMAND git -C ${XBE_ROOT} rev-list --count HEAD OUTPUT_VARIABLE version_code
+        OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE code ERROR_QUIET)
+    if(code OR NOT version_code)
+        set(version_code 1)
+    endif()
+    set(sdl_java ${XBE_BUILDS}/zig-android/obj/_deps/sdl3-src/android-project/app/src/main/java)
+    execute_process(COMMAND ${gradlew} --no-daemon -q assembleRelease -PsdlJava=${sdl_java} -PversionName=${version}
+            -PversionCode=${version_code}
+        WORKING_DIRECTORY ${XBE_ROOT}/src/android COMMAND_ERROR_IS_FATAL ANY)
+    set(base_apk ${XBE_BUILDS}/android/app/outputs/apk/release/app-release-unsigned.apk)
+    if(NOT EXISTS ${base_apk})
+        message(FATAL_ERROR "Gradle made no ${base_apk}")
+    endif()
+
+    file(REMOVE_RECURSE ${dir})
+    file(COPY ${XBE_BUILDS}/zig-android/obj/package/Game-android/kit/ DESTINATION ${dir})
+    file(MAKE_DIRECTORY ${dir}/apk)
+    file(COPY_FILE ${base_apk} ${dir}/apk/base.apk)
+endfunction()
+
+# the release: the Setups
 function(package_setup)
     if(NOT DEFINED TEST)
         set(TEST ON)
@@ -193,6 +222,9 @@ function(package_setup)
     if("windows" IN_LIST PLATFORMS)
         xbe_configure(zig-windows)
         build(zig-windows Game_kit)
+    elseif(CMAKE_HOST_WIN32)
+        xbe_configure(zig-windows)
+        build(zig-windows xbe_recomp)
     endif()
     # macOS (Apple Silicon): built here too, with a macOS SDK ($SDKROOT: cmake/zig-macos.cmake) and the recompiler above; without
     # one, the release has no macOS half. The Mac's own recompiler, host library and Setup come from this build
@@ -201,6 +233,11 @@ function(package_setup)
         set(MACOS ON)
         xbe_configure(zig-macos)
         build(zig-macos Game_kit setup)
+    endif()
+    set(android_kit ${OUT}/.kit-android-src)
+    if(ANDROID)
+        message(STATUS "      the Android kit and the base APK")
+        stage_android(${android_kit})
     endif()
 
     set(DEST ${OUT}/${NAME})
@@ -229,8 +266,8 @@ function(package_setup)
         # dynamic against glibc 2.31 like the game: its window needs X11, which a static musl program cannot load
         file(COPY ${XBE_BUILDS}/zig-glibc/bin/setup-linux DESTINATION ${DEST})
     endif()
-    # the compiler goes inside each Setup with the kit: the pinned Zig's own archive for the host Setup runs on, which Setup
-    # unpacks into its working folder on the player's machine (for Game.exe on Windows, the native Game on Linux)
+    # the compiler goes inside each Setup with the kit: the pinned Zig for the host Setup runs on, its files unpacked
+    # from its own archive (for Game.exe on Windows, the native Game on Linux)
     # the kit of an OS is in ${DEST}/kit, but for macOS: its own recompiler is in the bin of that folder too (KIT_FROM_macos)
     function(kit_dir_of os var)
         if(DEFINED KIT_FROM_${os})
@@ -241,12 +278,6 @@ function(package_setup)
     endfunction()
     function(kit_toolchain os host)
         toolchain_archive(ZIG ${host} archive)
-        file(SHA256 ${archive} sha)
-        set(toml "\n# the compiler (Zig ${ZIG_VERSION}) for the host Setup runs on: the archive inside Setup, unpacked into ")
-        string(APPEND toml "work/toolchain/${os}-<host> once\n")
-        string(APPEND toml "[toolchain.${host}]\narchive = \"${ZIG_${host}_ARCHIVE}\"\nsha256 = \"${sha}\"\n")
-        kit_dir_of(${os} from)
-        file(APPEND ${from}/${os}.toml "${toml}")
         set(KIT_TOOLCHAIN_${os} ${archive} PARENT_SCOPE)
     endfunction()
     if("windows" IN_LIST PLATFORMS)
@@ -297,7 +328,11 @@ function(package_setup)
         endforeach()
         file(COPY ${from}/lib/${os} DESTINATION ${stage}/lib)
         file(COPY ${from}/bin/${recomp} DESTINATION ${stage}/bin)
-        file(COPY ${KIT_TOOLCHAIN_${os}} DESTINATION ${stage}/toolchain)
+        # the compiler's files, without the folder its archive has around them
+        file(ARCHIVE_EXTRACT INPUT ${KIT_TOOLCHAIN_${os}} DESTINATION ${stage}/.zig)
+        file(GLOB zig ${stage}/.zig/*)
+        file(RENAME ${zig} ${stage}/toolchain)
+        file(REMOVE_RECURSE ${stage}/.zig)
         # what Setup puts beside the game (the DLSS module and NVIDIA's library), when the build made it
         set(files)
         if(EXISTS ${from}/files/${os})
@@ -308,14 +343,46 @@ function(package_setup)
         # passing it on that way and never for profit. It is not in the repository: downloaded into toolchain/archives/
         # once, and checked
         set(font)
-        if(os STREQUAL "linux")
+        # for Android: what the kit does not already hold (its kit.toml, config, xdk and include are the same)
+        if(ANDROID)
+            file(COPY ${android_kit}/android.toml DESTINATION ${stage})
+            file(COPY ${android_kit}/lib/android DESTINATION ${stage}/lib)
+            file(COPY ${android_kit}/sysroot ${android_kit}/apk DESTINATION ${stage})
+        endif()
+        # Linux's game installs the font; the Android app carries it, and only Windows has one of its own to copy
+        if(os STREQUAL "linux" OR (ANDROID AND os STREQUAL "macos"))
             trebuc_fetch(trebuc_exe)
             # THIRD_PARTY.txt has the licence in full
             file(COPY ${trebuc_exe} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${stage}/trebuc)
             set(font trebuc)
         endif()
-        append_kit("${setup}" ${stage} XBEKIT01 kit.toml ${os}.toml config xdk include lib bin toolchain
-            ${files} ${font})
+        # everything but the tomls in one .xz, which is smaller by far than file by file
+        set(tomls kit.toml ${os}.toml)
+        set(packed config xdk include lib bin toolchain ${files} ${font})
+        if(ANDROID)
+            list(APPEND tomls android.toml)
+            list(APPEND packed sysroot apk)
+        endif()
+        # on every core, in blocks of xz's own size for the level, which costs next to nothing. xz itself shows how far it
+        # is; without it (Windows) CMake compresses, silently, and on one core before CMake 4.3
+        message(STATUS "      compressing the ${os} kit (a few minutes)")
+        find_program(XZ xz)
+        set(format "COMPRESSION XZ COMPRESSION_LEVEL 9")
+        set(tar kit.tar.xz)
+        if(XZ)
+            set(format "")
+            set(tar kit.tar)
+        elseif(CMAKE_VERSION VERSION_GREATER_EQUAL 4.3)
+            string(APPEND format " THREADS 0")
+        endif()
+        file(WRITE ${stage}/.pack.cmake "file(ARCHIVE_CREATE OUTPUT ${tar} PATHS ${packed} FORMAT gnutar ${format})\n")
+        execute_process(COMMAND ${CMAKE_COMMAND} -P .pack.cmake WORKING_DIRECTORY ${stage} COMMAND_ERROR_IS_FATAL ANY)
+        if(XZ)
+            # xz shows its progress only on a terminal, which CMake's pipes are not: its messages go to /dev/tty, if any
+            execute_process(COMMAND sh -c "if (: >/dev/tty) 2>/dev/null; then exec 2>/dev/tty; fi; exec \"$0\" -9 -T0 -v kit.tar"
+                ${XZ} WORKING_DIRECTORY ${stage} COMMAND_ERROR_IS_FATAL ANY)
+        endif()
+        append_kit("${setup}" ${stage} XBEKIT01 ${tomls} kit.tar.xz)
     endfunction()
     message(STATUS "      the kit inside each Setup")
     if("windows" IN_LIST PLATFORMS)
@@ -332,10 +399,10 @@ function(package_setup)
         embed_kit(macos "${APP}" xbe_recomp)
         file(REMOVE_RECURSE ${KIT_FROM_macos})
     endif()
-    file(REMOVE_RECURSE ${DEST}/kit)
+    file(REMOVE_RECURSE ${DEST}/kit ${android_kit})
 
     message(STATUS "[4/5] test")
-    if(TEST AND HOST IN_LIST PLATFORMS)
+    if("${TEST}" AND HOST IN_LIST PLATFORMS)
         # a player's steps on this host: the release's Setup with its recompiler and compiler, and the game's default.xbe
         string(RANDOM LENGTH 6 tag)
         set(scratch ${OUT}/.test-${tag})
@@ -359,6 +426,37 @@ function(package_setup)
             message(FATAL_ERROR "Setup left its generated code behind in ${scratch}/work")
         endif()
         message(STATUS "      the kit builds ${game}")
+        if(ANDROID)
+            # the same for Android, with a settings folder of the test's own, where Setup makes its signing key
+            set(args --android --source ${scratch}/assets --work ${scratch}/work --out ${scratch} --jobs ${JOBS})
+            execute_process(COMMAND ${CMAKE_COMMAND} -E env XDG_CONFIG_HOME=${scratch}/config APPDATA=${scratch}/config
+                ${setup} ${args} RESULT_VARIABLE code)
+            if(code OR NOT EXISTS ${scratch}/LiveAndRecompiled.apk)
+                message(FATAL_ERROR "the test build made no LiveAndRecompiled.apk (exit ${code})")
+            endif()
+            if(EXISTS ${scratch}/work/generated)
+                message(FATAL_ERROR "Setup left its generated code behind in ${scratch}/work")
+            endif()
+            # the SDK's own check of the signature, when it is there
+            set(sdk "$ENV{ANDROID_HOME}")
+            if(NOT sdk)
+                set(sdk "$ENV{ANDROID_SDK_ROOT}")
+            endif()
+            if(NOT sdk)
+                set(sdk "$ENV{HOME}/Android/Sdk")
+            endif()
+            file(GLOB apksigners "${sdk}/build-tools/*/apksigner" "${sdk}/build-tools/*/apksigner.bat")
+            if(apksigners)
+                list(SORT apksigners COMPARE NATURAL ORDER DESCENDING)
+                list(GET apksigners 0 apksigner)
+                execute_process(COMMAND ${apksigner} verify ${scratch}/LiveAndRecompiled.apk RESULT_VARIABLE code)
+                if(code)
+                    message(FATAL_ERROR "apksigner does not take the test build's signature (${scratch}/LiveAndRecompiled.apk)")
+                endif()
+                message(STATUS "      apksigner verifies the APK's signature")
+            endif()
+            message(STATUS "      the kit builds LiveAndRecompiled.apk")
+        endif()
         file(REMOVE_RECURSE ${scratch})
     else()
         message(STATUS "      skipped")
@@ -390,234 +488,4 @@ function(package_setup)
     endif()
 endfunction()
 
-# the Android release: the APK builders
-function(package_android)
-    if(NOT DEFINED TEST)
-        set(TEST ON)
-    endif()
-    if(BUILDERS)
-        set(OUT ${XBE_ROOT}/out/build/apk-builder)  # staging
-        set(TEST OFF)
-        if(CMAKE_HOST_WIN32 AND NOT BUILDERS STREQUAL "windows")
-            message(FATAL_ERROR "on Windows -DBUILDERS takes windows alone")
-        endif()
-    else()
-        set(BUILDERS ${PLATFORMS})
-        set(ARCHIVE ON)
-    endif()
-    # the app's version code, which must grow from one release to the next for Android to install it as an update
-    execute_process(COMMAND git -C ${XBE_ROOT} rev-list --count HEAD OUTPUT_VARIABLE version_code
-        OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE code ERROR_QUIET)
-    if(code OR NOT version_code)
-        set(version_code 1)
-    endif()
-
-    message(STATUS "[1/6] toolchain")
-    toolchain_fetch(ZIG ${TOOLCHAIN_HOST})
-    require_game()
-
-    message(STATUS "[2/6] the builders and the kit")
-    # the recompilers and the builders for the hosts; the codegen tool first (zig-glibc's on Linux, zig-windows' on
-    # Windows), then the Android build that uses it
-    if(NOT CMAKE_HOST_WIN32)
-        xbe_configure(zig-glibc)
-        build(zig-glibc xbe_recomp)
-        if("linux" IN_LIST BUILDERS)
-            build(zig-glibc apkbuilder)
-        endif()
-    endif()
-    if("windows" IN_LIST BUILDERS)
-        xbe_configure(zig-windows)
-        build(zig-windows xbe_recomp apkbuilder)
-    endif()
-    # macOS (Apple Silicon): built here too, with a macOS SDK ($SDKROOT: cmake/zig-macos.cmake)
-    set(MACOS OFF)
-    if("macos" IN_LIST BUILDERS)
-        set(MACOS ON)
-        xbe_configure(zig-macos)
-        build(zig-macos xbe_recomp apkbuilder)
-    endif()
-    xbe_configure(zig-android)
-    build(zig-android Game_android_kit)
-
-    message(STATUS "[3/6] the base APK")
-    # the app without libmain.so, which the builder adds; Gradle with the SDK and JDK the environment names
-    if(CMAKE_HOST_WIN32)
-        set(gradlew ${XBE_ROOT}/src/android/gradlew.bat)
-    else()
-        set(gradlew ${XBE_ROOT}/src/android/gradlew)
-    endif()
-    if(NOT DEFINED ENV{ANDROID_HOME} AND NOT DEFINED ENV{ANDROID_SDK_ROOT} AND EXISTS "$ENV{HOME}/Android/Sdk")
-        set(ENV{ANDROID_HOME} "$ENV{HOME}/Android/Sdk")
-    endif()
-    set(sdl_java ${XBE_BUILDS}/zig-android/obj/_deps/sdl3-src/android-project/app/src/main/java)
-    execute_process(COMMAND ${gradlew} --no-daemon -q assembleRelease -PsdlJava=${sdl_java} -PversionName=${version}
-            -PversionCode=${version_code}
-        WORKING_DIRECTORY ${XBE_ROOT}/src/android COMMAND_ERROR_IS_FATAL ANY)
-    set(base_apk ${XBE_BUILDS}/android/app/outputs/apk/release/app-release-unsigned.apk)
-    if(NOT EXISTS ${base_apk})
-        message(FATAL_ERROR "Gradle made no ${base_apk}")
-    endif()
-
-    set(DEST ${OUT}/${NAME}-android)
-    message(STATUS "[4/6] staging ${DEST}")
-    file(REMOVE_RECURSE ${DEST})
-    file(COPY ${XBE_BUILDS}/zig-android/obj/package/Game-android/ DESTINATION ${DEST})
-    file(COPY ${XBE_ROOT}/LICENSE DESTINATION ${DEST})
-    file(MAKE_DIRECTORY ${DEST}/kit/apk)
-    file(COPY_FILE ${base_apk} ${DEST}/kit/apk/base.apk)
-    # the text font. Windows has Trebuchet MS Bold of its own, which that builder copies. The Linux builder carries
-    # Microsoft's installer of it, whole and unaltered, with its licence, which allows passing it on that way and never for
-    # profit, and takes the font out of it for the APK it makes
-    trebuc_fetch(trebuc_exe)
-    file(COPY ${trebuc_exe} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${DEST}/kit/trebuc)
-    file(MAKE_DIRECTORY ${DEST}/kit/bin)
-    if("windows" IN_LIST BUILDERS)
-        file(COPY ${XBE_BUILDS}/zig-windows/obj/xbe_recomp.exe DESTINATION ${DEST}/kit/bin)
-        file(COPY ${XBE_BUILDS}/zig-windows/obj/apk-builder-windows.exe DESTINATION ${DEST})
-    endif()
-    if("linux" IN_LIST BUILDERS)
-        file(COPY ${XBE_BUILDS}/zig-glibc/obj/xbe_recomp DESTINATION ${DEST}/kit/bin)
-        file(COPY ${XBE_BUILDS}/zig-glibc/obj/apk-builder-linux DESTINATION ${DEST})
-    endif()
-    # no compiler in the release: the builder downloads the Zig of the same release for its host
-    set(toml "\n# the compiler (Zig ${ZIG_VERSION}) for the host the builder runs on, downloaded into work/toolchain/android-<host> once\n")
-    set(hosts linux windows)
-    if(MACOS)
-        list(APPEND hosts macos)
-    endif()
-    foreach(host ${hosts})
-        string(APPEND toml "[toolchain.${host}]\nurl = \"${ZIG_URL}/${ZIG_${host}_ARCHIVE}\"\nsha256 = \"${ZIG_${host}_SHA256}\"\n")
-    endforeach()
-    file(APPEND ${DEST}/kit/android.toml "${toml}")
-
-    # the kit inside a builder: its files with that host's recompiler
-    function(embed_kit builder recomp)
-        set(stage ${OUT}/.apk-kit)
-        file(REMOVE_RECURSE ${stage})
-        file(MAKE_DIRECTORY ${stage}/bin)
-        foreach(f kit.toml android.toml)
-            file(COPY ${DEST}/kit/${f} DESTINATION ${stage})
-        endforeach()
-        set(dirs config xdk include lib sysroot apk)
-        if(builder STREQUAL "apk-builder-linux" OR builder MATCHES "\\.app$")
-            list(APPEND dirs trebuc)
-        endif()
-        foreach(d ${dirs})
-            file(COPY ${DEST}/kit/${d} DESTINATION ${stage})
-        endforeach()
-        if(IS_ABSOLUTE ${recomp})
-            file(COPY ${recomp} DESTINATION ${stage}/bin)
-        else()
-            file(COPY ${DEST}/kit/bin/${recomp} DESTINATION ${stage}/bin)
-        endif()
-        append_kit("${builder}" ${stage} XBEAPK01 kit.toml android.toml ${dirs} bin)
-    endfunction()
-    if("windows" IN_LIST BUILDERS)
-        embed_kit(apk-builder-windows.exe xbe_recomp.exe)
-    endif()
-    if(EXISTS ${DEST}/apk-builder-linux)
-        embed_kit(apk-builder-linux xbe_recomp)
-    endif()
-    if(MACOS)
-        set(APP "Live & Recompiled APK Builder.app")
-        mac_app("Live & Recompiled APK Builder" io.github.giacomozama.liveandrecompiled.apkbuilder
-            ${XBE_BUILDS}/zig-macos/obj/apk-builder-macos)
-        embed_kit("${APP}" ${XBE_BUILDS}/zig-macos/obj/xbe_recomp)
-    endif()
-    file(REMOVE_RECURSE ${DEST}/kit)
-
-    message(STATUS "[5/6] test")
-    if(TEST AND HOST IN_LIST BUILDERS)
-        # a player's steps on this host: the release's builder, the game's default.xbe, this host's compiler from
-        # toolchain/ (or, with TEST_DOWNLOAD, the one the builder downloads), and a key of the test's own
-        string(RANDOM LENGTH 6 tag)
-        set(scratch ${OUT}/.test-android-${tag})
-        file(MAKE_DIRECTORY ${scratch}/assets)
-        file(COPY_FILE ${XBE_ROOT}/assets/default.xbe ${scratch}/assets/default.xbe)
-        if(CMAKE_HOST_WIN32)
-            set(builder apk-builder-windows.exe)
-        else()
-            set(builder apk-builder-linux)
-        endif()
-        file(COPY ${DEST}/${builder} DESTINATION ${scratch})
-        set(args --cli --source ${scratch}/assets --jobs ${JOBS} --key ${scratch}/key.toml --out ${scratch})
-        if(NOT TEST_DOWNLOAD)
-            list(APPEND args --toolchain ${ZIG_HOST_DIR})
-        endif()
-        execute_process(COMMAND ${scratch}/${builder} ${args} RESULT_VARIABLE code)
-        if(code OR NOT EXISTS ${scratch}/LiveAndRecompiled.apk)
-            message(FATAL_ERROR "the test build made no LiveAndRecompiled.apk (exit ${code})")
-        endif()
-        if(EXISTS ${scratch}/work/generated)
-            message(FATAL_ERROR "the builder left its generated code behind in ${scratch}/work")
-        endif()
-        # the SDK's own check of the signature, when it is there
-        set(sdk "$ENV{ANDROID_HOME}")
-        if(NOT sdk)
-            set(sdk "$ENV{ANDROID_SDK_ROOT}")
-        endif()
-        file(GLOB apksigners "${sdk}/build-tools/*/apksigner" "${sdk}/build-tools/*/apksigner.bat")
-        if(apksigners)
-            list(SORT apksigners COMPARE NATURAL ORDER DESCENDING)
-            list(GET apksigners 0 apksigner)
-            execute_process(COMMAND ${apksigner} verify ${scratch}/LiveAndRecompiled.apk RESULT_VARIABLE code)
-            if(code)
-                message(FATAL_ERROR "apksigner does not take the test build's signature (${scratch}/LiveAndRecompiled.apk)")
-            endif()
-            message(STATUS "      apksigner verifies the APK's signature")
-        endif()
-        message(STATUS "      the kit builds LiveAndRecompiled.apk")
-        file(REMOVE_RECURSE ${scratch})
-    else()
-        message(STATUS "      skipped")
-    endif()
-
-    if(NOT ARCHIVE)
-        message(STATUS "[6/6] the builders")
-        function(install_builder folder builder)
-            set(bin ${XBE_BUILDS}/${folder}/bin)
-            file(REMOVE_RECURSE "${bin}/${builder}")
-            file(COPY "${DEST}/${builder}" DESTINATION ${bin})
-            message(STATUS "      ${bin}/${builder}")
-        endfunction()
-        if("windows" IN_LIST BUILDERS)
-            install_builder(zig-windows apk-builder-windows.exe)
-        endif()
-        if("linux" IN_LIST BUILDERS)
-            install_builder(zig-glibc apk-builder-linux)
-        endif()
-        if(MACOS)
-            install_builder(zig-macos "Live & Recompiled APK Builder.app")
-        endif()
-        file(REMOVE_RECURSE ${OUT})
-        return()
-    endif()
-    message(STATUS "[6/6] archives")
-    # one archive per platform, each a LiveAndRecompiled/ folder with that platform's builder
-    function(archive os builder ext)
-        file(REMOVE_RECURSE ${OUT}/.archive)
-        file(MAKE_DIRECTORY ${OUT}/.archive/${NAME})
-        file(COPY ${DEST}/${builder} ${DEST}/LICENSE ${DEST}/THIRD_PARTY.txt DESTINATION ${OUT}/.archive/${NAME})
-        write_archive(${NAME}-${version}-android-builder-${os}.${ext} ${OUT}/.archive ${NAME})
-        file(REMOVE_RECURSE ${OUT}/.archive)
-    endfunction()
-    if("windows" IN_LIST BUILDERS)
-        archive(windows apk-builder-windows.exe zip)
-    endif()
-    if(MACOS)
-        archive(macos-arm64 "Live & Recompiled APK Builder.app" zip)
-    endif()
-    if(EXISTS ${DEST}/apk-builder-linux)
-        archive(linux apk-builder-linux tar.gz)
-    endif()
-endfunction()
-
-if(BUILDERS)
-    package_android()
-else()
-    package_setup()
-    if(APK_BUILDER)
-        package_android()
-    endif()
-endif()
+package_setup()

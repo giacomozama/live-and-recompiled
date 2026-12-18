@@ -1,5 +1,5 @@
 #pragma once
-// Where Setup and the APK builder put their folders by default
+// Where Setup puts its folders by default
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -20,9 +20,9 @@ inline std::filesystem::path DefaultsRoot(const std::filesystem::path& exe_dir) 
     return exe_dir;
 }
 
-// The working folder of name ("setup", "apk-builder"), in the system's temporary folder; fallback when there is none.
+// The working folder of name ("setup"), in the system's temporary folder; fallback when there is none.
 // On Linux that is TMPDIR or /var/tmp, not /tmp: /tmp is often held in memory, which the compiler needs, and is emptied
-// at every boot, with the compiler the APK builder downloaded. A temporary folder is every user's, and the compiler is
+// at every boot, with the unpacked compiler. A temporary folder is every user's, and the compiler is
 // run from here: the folder is one's own, and closed to the others
 inline std::filesystem::path TempWork(const char* name, const std::filesystem::path& fallback) {
     std::error_code ec;

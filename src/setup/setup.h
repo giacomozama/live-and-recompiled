@@ -14,7 +14,11 @@ struct Options {
                                       // folder holding one of these
     std::filesystem::path work;       // the kit, the compiler and, while building, the generated code and objects
     std::filesystem::path game_dir;   // where the game is made: its executable, and the game's files in its assets folder
+    std::filesystem::path out_dir;    // Android: where the APK is written
+    std::filesystem::path key;        // Android: another signing key; empty for the one in the user's settings
     unsigned jobs = 1;
+    bool android = false;             // build the Android app, not the game for this computer
+    bool sign = true;                 // Android; off: the APK is left for the player to sign
     bool source_found = false;        // Setup found source by itself: the window may put another in its place
     bool portable = false;            // put portable.txt in the game folder: settings and saves stay beside the game
     bool keep = false;                // leave the generated code, the objects and the unpacked kit in the work folder
@@ -28,11 +32,16 @@ struct KitInfo {
     std::string title;
     std::string game;                     // the executable's file name, in the game folder
     std::string error;                    // set when the kit cannot be read
+    bool android = false;                 // the kit can build the Android app
 };
+
+// the APK's file name in the output folder
+inline constexpr const char* kApkName = "LiveAndRecompiled.apk";
+inline constexpr const char* kUnsignedApkName = "LiveAndRecompiled-unsigned.apk";
 
 KitInfo ReadKit();
 
-// the default of every choice but the game: the working folder (work) and the game folder (game), both beside Setup
+// the default of every choice but the game: the working folder, the game folder (game) and the APK's (android)
 Options Defaults(const std::filesystem::path& root);
 
 // the game Setup made in the game folder, when it is there and was made from this kit with the same debug features;

@@ -4,17 +4,23 @@
 // folder on the first run) and an empty assets folder.
 // Setup takes the game from where the player points it (its files, a disc image or the digital release's package, which
 // it unpacks), checks it is the release the kit was made for,
-// unpacks the compiler the kit carries for this host into work/toolchain/<os>-<host> (once), recompiles the game,
+// unpacks the kit with the compiler for this host (into work/toolchain/<os>-<host>), recompiles the game,
 // compiles the result with that compiler and links the game beside itself. It runs on Windows, on Linux and on macOS
 // (Apple Silicon), and builds for the system it runs on: <exe>.exe on Windows (Zig's mingw-w64), the native <exe> on
 // Linux (Zig, against glibc) and on macOS (Zig, linked against the kit's stubs of the system libraries), all with the Zig the kit pins. On macOS the kit is the kit.payload file beside the executable (in the app's
 // Resources), not appended to it.
+//
+// It builds the Android app too, on any of the three: only default.xbe is read from the player's copy, the code is
+// compiled with the same Zig for 64-bit ARM against the kit's copy of the NDK's sysroot into libmain.so, and that goes
+// into the release's base APK, signed (apk.cpp). The game's files go onto the device separately: the app asks for them
+// the first time it runs.
 //
 //   setup-windows.exe, setup-linux, setup-macos         a window: pick the game, the working folder and the folder
 //                                                       the game is made in (the last two start as the defaults)
 //   setup-windows.exe, setup-linux, setup-macos --cli --source PATH [--work DIR] [--game-dir DIR]
 //                                  [--jobs N] [--keep] [--portable] [--debug-features] [--shortcut]
 //                                  [--launcher] [--root DIR]
+//   setup-windows.exe, setup-linux, setup-macos --cli --android --source PATH [--out DIR] [--key FILE] [--unsigned]
 //
 // Run with no arguments, Setup opens the window (when there is a display), with any it runs on the console. --source
 // is the game: its DefaultPackage (the digital release's package, unpacked for you), a disc image (.iso), a folder
@@ -29,8 +35,11 @@
 // in place of the one without. --keep leaves the generated code and the unpacked kit in the work folder (the unpacked compiler is always removed
 // when done); --launcher starts the game, building it first when it is missing or was made by another kit (on the
 // console); --root is the folder Setup would be in. --help lists them all with their defaults.
+// With --android, --out is where the APK is written; --key is another signing key (a .toml like the settings folder's).
+// Without it, android-signing.toml there (%APPDATA%\LiveAndRecompiled or ~/.config/LiveAndRecompiled) is used, written
+// with the default key (apk.cpp) when there is none. --unsigned leaves the APK unsigned, to be signed with apksigner.
 #include <miniz.h>
-#if !defined(_WIN32) && !defined(__APPLE__)
+#ifndef _WIN32
 #include "mspack/mspack.h"
 #include <strings.h>
 #endif
@@ -72,10 +81,12 @@
 extern char** environ;
 #endif
 
+#include "apk.h"
 #include "gpu/disc_programs.h"
 #include "default_folders.h"
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
+#include "kit_archive.h"
 #include "setup.h"
 #include "shortcut.h"
 #include "store.h"
@@ -94,7 +105,9 @@ constexpr const char* kHost = "linux";
 #endif
 
 // the kit's per-OS tomls, which an unpacked kit is cleared of
-constexpr const char* kKitTomls[] = {"kit.toml", "windows.toml", "linux.toml", "macos.toml", ".payload"};
+constexpr const char* kKitTomls[] = {"kit.toml", "windows.toml", "linux.toml", "macos.toml", "android.toml", ".payload"};
+// and its folders
+constexpr const char* kKitDirs[] = {"bin", "config", "xdk", "include", "lib", "files", "trebuc", "sysroot", "apk"};
 
 void (*g_sink)(const char*) = nullptr;  // the window's, when there is one
 std::atomic<bool> g_cancel{false};
@@ -124,7 +137,7 @@ void Say(const char* fmt, ...) {
     va_end(a);
 }
 
-// what the kit says, kit.toml and <os>.toml for the target
+// what the kit says, kit.toml and, for the target, <os>.toml or android.toml
 struct Kit {
     std::string title, exe, xbe, sha1;
     std::vector<std::string> also_sha1;  // releases with the same code and another header
@@ -136,15 +149,22 @@ struct Kit {
     std::string host, host_debug;                 // the host in libs, and the one with the debug features
     std::vector<fs::path> files;                  // put beside the game as it is (the DLSS module and NVIDIA's library)
     fs::path toolchain;                           // work/toolchain/<os>-<host>, cxx is in it
-    std::string toolchain_archive, toolchain_sha256;  // [toolchain.<host>]: the compiler's archive inside the kit, and its checksum
+    fs::path sysroot, base_apk;                   // Android
+    int api = 0;                                  // Android's API level
     std::string Game() const { return target == "windows" ? exe + ".exe" : exe; }
 };
 
-std::vector<std::string> Strings(const toml::node_view<toml::node>& n) {
+// a list of strings, {kit} in each the folder the kit is unpacked in
+std::vector<std::string> Strings(const toml::node_view<toml::node>& n, const fs::path& kit_dir) {
     std::vector<std::string> out;
+    std::string kit = kit_dir.generic_string();
     if (auto* a = n.as_array())
         for (auto& e : *a)
-            if (auto s = e.value<std::string>()) out.push_back(*s);
+            if (auto s = e.value<std::string>()) {
+                std::string v = *s;
+                for (size_t at; (at = v.find("{kit}")) != std::string::npos;) v.replace(at, 5, kit);
+                out.push_back(v);
+            }
     return out;
 }
 
@@ -179,11 +199,12 @@ void SetEnv(const char* name, const fs::path& value) {
 #endif
 }
 
-// A release carries its kit inside Setup: a zip of the kit's files for this host (kit.toml, <os>.toml, config, xdk,
-// include, lib/<os>, bin) appended to the executable, then a footer of kMagic and the zip's size as 16 decimal digits
-// (tools/package.cmake). Setup reads the tomls from it as they are, and unpacks the rest into the working folder
-// when it builds, again only when the folder does not hold this kit already.
+// A release carries its kit inside Setup: a zip appended to the executable, then a footer of kMagic and the zip's size
+// as 16 decimal digits (tools/package.cmake). The zip holds the tomls (kit.toml, <os>.toml, android.toml), which Setup
+// reads as they are, and kKitArchive, everything else: the kit's files for this host (config, xdk, include, lib, bin,
+// ...) and, in toolchain/, the compiler. That one is unpacked into the working folder when Setup builds.
 constexpr char kMagic[] = "XBEKIT01";
+constexpr const char* kKitArchive = "kit.tar.xz";
 constexpr size_t kMagicSize = 8, kFooterSize = kMagicSize + 16;
 
 std::vector<uint8_t> g_kit_zip;
@@ -254,67 +275,6 @@ bool KitFile(const std::string& name, std::string& out, std::string& error) {
     return true;
 }
 
-// the kit's files into dir, the working folder: one that holds this kit already is left as it is, one that holds
-// another version of it is cleared of the kit's own parts first (never of anything else, it may be a folder the
-// player chose)
-bool UnpackKit(const fs::path& dir, std::string& error) {
-    if (g_kit_zip.empty()) {
-        error = kNoKit;
-        return false;
-    }
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    std::string line;
-    bool ours = false;
-    {
-        std::ifstream have(dir / ".payload");
-        ours = have && std::getline(have, line);
-    }
-    if (ours && line == g_kit_stamp && fs::exists(dir / "kit.toml", ec)) return true;
-    if (ours) {
-        for (const char* d : {"bin", "config", "xdk", "include", "lib", "files", "trebuc"}) fs::remove_all(dir / d, ec);
-        for (const char* f : kKitTomls) fs::remove(dir / f, ec);
-    }
-
-    mz_zip_archive z{};
-    if (!mz_zip_reader_init_mem(&z, g_kit_zip.data(), g_kit_zip.size(), 0)) {
-        error = "cannot read the kit inside Setup";
-        return false;
-    }
-    bool ok = true;
-    for (mz_uint i = 0, count = mz_zip_reader_get_num_files(&z); ok && i < count; i++) {
-        mz_zip_archive_file_stat st;
-        ok = mz_zip_reader_file_stat(&z, i, &st);
-        if (!ok || st.m_is_directory) continue;
-        fs::path rel = fs::path(st.m_filename).lexically_normal();
-        if (rel.is_absolute() || std::find(rel.begin(), rel.end(), "..") != rel.end()) continue;  // not below dir
-        if (*rel.begin() == "toolchain") continue;  // the compiler's archive, unpacked by EnsureToolchain when needed
-        fs::path out = dir / rel;
-        fs::create_directories(out.parent_path(), ec);
-        {
-            std::ofstream f(out, std::ios::binary | std::ios::trunc);
-            auto write = [](void* o, mz_uint64, const void* buf, size_t n) -> size_t {
-                return static_cast<std::ofstream*>(o)->write(static_cast<const char*>(buf), std::streamsize(n)) ? n : 0;
-            };
-            ok = f && mz_zip_reader_extract_to_callback(&z, i, write, &f, 0) && f.flush();
-        }
-        if (!ok) {
-            error = "cannot unpack " + out.string();
-            break;
-        }
-#ifndef _WIN32
-        fs::permissions(out, *rel.begin() == "bin" ? fs::perms(0755) : fs::perms(0644), ec);
-#endif
-    }
-    mz_zip_reader_end(&z);
-    if (!ok) {
-        if (error.empty()) error = "cannot read the kit inside Setup";
-        return false;
-    }
-    std::ofstream(dir / ".payload") << g_kit_stamp << "\n";
-    return true;
-}
-
 // a toml of the kit
 bool ParseToml(const std::string& name, toml::table& t, std::string& error) {
     std::string text;
@@ -328,38 +288,45 @@ bool ParseToml(const std::string& name, toml::table& t, std::string& error) {
     return true;
 }
 
-// the kit for this host: it builds the game for the system Setup runs on. kit_dir is where its files are unpacked
-bool LoadKit(const fs::path& kit_dir, Kit& k, std::string& error) {
-    std::string target = kHost;
-    toml::table t, o;
-    if (!ParseToml("kit.toml", t, error) || !ParseToml(target + ".toml", o, error)) return false;
+// the kit for a target: the system Setup runs on, or Android. The compiler is this host's either way. kit_dir is where
+// its files are unpacked
+bool LoadKit(const fs::path& kit_dir, bool android, Kit& k, std::string& error) {
+    std::string target = android ? "android" : kHost;
+    toml::table t, o, host;
+    if (!ParseToml("kit.toml", t, error) || !ParseToml(std::string(kHost) + ".toml", host, error) ||
+        !ParseToml(target + ".toml", o, error))
+        return false;
     k.target = target;
     k.title = t["title"].value_or(std::string("the game"));
     k.exe = t["exe"].value_or(std::string());
     k.xbe = t["xbe"].value_or(std::string());
     k.sha1 = t["sha1"].value_or(std::string());
-    k.also_sha1 = Strings(t["also_sha1"]);
+    k.also_sha1 = Strings(t["also_sha1"], kit_dir);
     k.config = kit_dir / t["config"].value_or(std::string());
     k.xdk = kit_dir / t["xdk"].value_or(std::string());
     k.recomp = kit_dir / t["recomp"].value_or(std::string());
-    k.toolchain = kit_dir / "toolchain" / (target + "-" + kHost);
-    k.cxx = k.toolchain / o["cxx"].value_or(std::string());
-    for (auto& s : Strings(t["include"])) k.include.push_back(kit_dir / s);
-    k.driver = Strings(o["driver"]);
-    k.cxxflags = Strings(o["cxxflags"]);
-    k.ldflags = Strings(o["ldflags"]);
-    for (auto& s : Strings(o["libs"])) k.libs.push_back(s.rfind("-", 0) == 0 || s.find('/') == std::string::npos ? s : (kit_dir / s).generic_string());
-    for (auto& s : Strings(o["files"])) k.files.push_back(kit_dir / s);
+    k.toolchain = kit_dir / "toolchain" / (std::string(kHost) + "-" + kHost);
+    k.cxx = k.toolchain / host["cxx"].value_or(std::string());
+    for (auto& s : Strings(t["include"], kit_dir)) k.include.push_back(kit_dir / s);
+    k.driver = Strings(o["driver"], kit_dir);
+    k.cxxflags = Strings(o["cxxflags"], kit_dir);
+    k.ldflags = Strings(o["ldflags"], kit_dir);
+    for (auto& s : Strings(o["libs"], kit_dir))
+        k.libs.push_back(s.rfind("-", 0) == 0 || s.find('/') == std::string::npos ? s : (kit_dir / s).generic_string());
+    for (auto& s : Strings(o["files"], kit_dir)) k.files.push_back(kit_dir / s);
     if (auto s = o["host"].value<std::string>()) k.host = (kit_dir / *s).generic_string();
     if (auto s = o["host_debug"].value<std::string>()) k.host_debug = (kit_dir / *s).generic_string();
-    k.toolchain_archive = o["toolchain"][kHost]["archive"].value_or(std::string());
-    k.toolchain_sha256 = o["toolchain"][kHost]["sha256"].value_or(std::string());
+    if (android) {
+        k.sysroot = kit_dir / o["sysroot"].value_or(std::string("sysroot"));
+        k.api = o["api"].value_or(0);
+        k.base_apk = kit_dir / "apk" / "base.apk";
+        if (!k.api) {
+            error = "android.toml: api must be set";
+            return false;
+        }
+    }
     if (k.exe.empty() || k.xbe.empty() || k.sha1.size() != 40) {
         error = "exe, xbe and sha1 must be set";
-        return false;
-    }
-    if (k.toolchain_archive.empty() || k.toolchain_sha256.size() != 64) {
-        error = target + ".toml: [toolchain." + kHost + "] needs its archive and the archive's sha256";
         return false;
     }
 #ifdef _WIN32
@@ -621,186 +588,70 @@ bool Run(const char* what, const fs::path& exe, const std::vector<std::string>& 
     return true;
 }
 
-// the toolchain: the kit carries the compiler's archive (toolchain/<name>, named and checksummed in its <os>.toml), Setup
-// unpacks it into work/toolchain once
-
-std::string Sha256File(const fs::path& p) {
-    static const uint32_t K[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
-    auto block = [&](const uint8_t* b) {
-        uint32_t w[64];
-        for (int i = 0; i < 16; i++)
-            w[i] = uint32_t(b[4 * i]) << 24 | uint32_t(b[4 * i + 1]) << 16 | uint32_t(b[4 * i + 2]) << 8 | b[4 * i + 3];
-        for (int i = 16; i < 64; i++) {
-            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h[0], c1 = h[1], c2 = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (int i = 0; i < 64; i++) {
-            uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
-            uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & c1) ^ (a & c2) ^ (c1 & c2));
-            hh = g, g = f, f = e, e = d + t1, d = c2, c2 = c1, c1 = a, a = t1 + t2;
-        }
-        h[0] += a, h[1] += c1, h[2] += c2, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += hh;
-    };
-    std::ifstream in(p, std::ios::binary);
-    if (!in) return {};
-    std::vector<uint8_t> buf(1 << 20), tail;  // a multiple of 64: only the last read leaves a partial block
-    uint64_t total = 0;
-    for (;;) {
-        in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size()));
-        size_t n = size_t(in.gcount()), whole = n / 64 * 64;
-        total += n;
-        for (size_t i = 0; i < whole; i += 64) block(buf.data() + i);
-        if (whole < n || !n) {
-            tail.assign(buf.begin() + std::ptrdiff_t(whole), buf.begin() + std::ptrdiff_t(n));
-            break;
-        }
-    }
-    tail.push_back(0x80);
-    while (tail.size() % 64 != 56) tail.push_back(0);
-    for (int i = 7; i >= 0; i--) tail.push_back(uint8_t((total * 8) >> (i * 8)));
-    for (size_t i = 0; i < tail.size(); i += 64) block(tail.data() + i);
-    std::string hex;
-    for (uint32_t v : h)
-        for (int i = 28; i >= 0; i -= 4) hex += "0123456789abcdef"[(v >> i) & 15];
-    return hex;
-}
-
-// the zip's files below its top folder into dest
-bool Unzip(const fs::path& zip, const fs::path& dest) {
-    std::ifstream in(zip, std::ios::binary);
-    std::error_code ec;
-    uint64_t size = fs::file_size(zip, ec);
-    mz_zip_archive z{};
-    z.m_pIO_opaque = &in;
-    z.m_pRead = [](void* io, mz_uint64 ofs, void* buf, size_t n) -> size_t {
-        auto& s = *static_cast<std::ifstream*>(io);
-        s.clear();
-        s.seekg(std::streamoff(ofs));
-        s.read(static_cast<char*>(buf), std::streamsize(n));
-        return size_t(s.gcount());
-    };
-    if (!in || ec || !mz_zip_reader_init(&z, size, 0)) {
-        Say("Cannot read %s as a zip.\n", zip.string().c_str());
-        return false;
-    }
-    bool ok = true;
-    size_t files = 0;
-    for (mz_uint i = 0, count = mz_zip_reader_get_num_files(&z); ok && i < count; i++) {
-        mz_zip_archive_file_stat st;
-        if (!mz_zip_reader_file_stat(&z, i, &st)) {
-            ok = false;
-            break;
-        }
-        std::string name = st.m_filename;
-        size_t slash = name.find('/');
-        if (slash == std::string::npos) continue;
-        name.erase(0, slash + 1);
-        fs::path rel = fs::path(name).lexically_normal();
-        if (rel.is_absolute() || std::find(rel.begin(), rel.end(), "..") != rel.end()) continue;  // not below dest
-        fs::path out = dest / rel;
-        if (st.m_is_directory) {
-            fs::create_directories(out, ec);
-            continue;
-        }
-        fs::create_directories(out.parent_path(), ec);
-        std::ofstream f(out, std::ios::binary | std::ios::trunc);
-        auto write = [](void* o, mz_uint64, const void* buf, size_t n) -> size_t {
-            return static_cast<std::ofstream*>(o)->write(static_cast<const char*>(buf), std::streamsize(n)) ? n : 0;
-        };
-        ok = f && mz_zip_reader_extract_to_callback(&z, i, write, &f, 0) && f.flush();
-        if (!ok) Say("\nCannot unpack %s\n", out.string().c_str());
-        if (++files % 100 == 0) Say("\r  %zu files", files);
-    }
-    Say("\r  %zu files\n", files);
-    mz_zip_reader_end(&z);
-    return ok;
-}
-
-// a .zip (the Windows-hosted builds) with miniz; a .tar.xz (the Linux-hosted ones) with the system tar
-bool Unpack(const fs::path& archive, const std::string& url, const fs::path& dest, [[maybe_unused]] const fs::path& log) {
-    if (url.size() > 4 && url.compare(url.size() - 4, 4, ".zip") == 0) return Unzip(archive, dest);
-#ifdef _WIN32
-    Say("Cannot unpack %s: Setup on Windows reads only .zip\n", url.c_str());
-    return false;
-#else
-    std::error_code ec;
-    fs::create_directories(dest, ec);
-    if (!Run("Unpacking", "/usr/bin/env",
-             {"tar", "-xJf", archive.string(), "-C", dest.string(), "--strip-components=1"}, log))
-        return false;
-    return true;
-#endif
-}
-
-// the compiler's archive out of the kit inside Setup into a file
-bool ExtractToolchain(const std::string& name, const fs::path& to) {
-    mz_zip_archive z{};
-    if (g_kit_zip.empty() || !mz_zip_reader_init_mem(&z, g_kit_zip.data(), g_kit_zip.size(), 0)) {
+// The kit's files into dir, the working folder, and the compiler into its place there. A folder that holds them already
+// is left as it is, one that holds another version of the kit is cleared of the kit's own parts first (never of
+// anything else, it may be a folder the player chose). from and to are the progress bar's span for it
+bool UnpackKit(const fs::path& dir, const Kit& k, double from, double to) {
+    if (g_kit_zip.empty()) {
         Say("%s\n", kNoKit);
         return false;
     }
-    int i = mz_zip_reader_locate_file(&z, ("toolchain/" + name).c_str(), nullptr, 0);
-    bool ok = i >= 0;
-    if (ok) {
-        std::ofstream f(to, std::ios::binary | std::ios::trunc);
-        auto write = [](void* o, mz_uint64, const void* buf, size_t n) -> size_t {
-            return static_cast<std::ofstream*>(o)->write(static_cast<const char*>(buf), std::streamsize(n)) ? n : 0;
-        };
-        ok = f && mz_zip_reader_extract_to_callback(&z, mz_uint(i), write, &f, 0) && f.flush();
-    }
-    mz_zip_reader_end(&z);
-    if (!ok) Say("Cannot read the compiler (%s) inside Setup.\n", name.c_str());
-    return ok;
-}
-
-// work/toolchain/<os>-<host> holds the compiler from the kit once it is unpacked; sha256.txt in it says which
-bool EnsureToolchain(const fs::path& kit_dir, const Kit& k) {
-    fs::path tc = k.toolchain, stamp = tc / "sha256.txt";
     std::error_code ec;
-    std::vector<uint8_t> have;
-    if (fs::exists(k.cxx, ec) && ReadFile(stamp, have) && std::string(have.begin(), have.end()) == k.toolchain_sha256)
-        return true;
-    fs::path archive = tc.string() + ".archive", fresh = tc.string() + ".new";
-    fs::create_directories(tc.parent_path(), ec);
-    fs::remove(archive, ec);
+    auto stamped = [&](const fs::path& file) {
+        std::ifstream have(file);
+        std::string line;
+        return have && std::getline(have, line) && line == g_kit_stamp;
+    };
+    const fs::path tc_stamp = k.toolchain / "kit.txt";
+    const bool need_kit = !stamped(dir / ".payload") || !fs::is_directory(dir / "config", ec);
+    const bool need_tc = !stamped(tc_stamp) || !fs::exists(k.cxx, ec);
+    if (!need_kit && !need_tc) return true;
+
+    if (need_kit && fs::exists(dir / ".payload", ec)) {
+        for (const char* d : kKitDirs) fs::remove_all(dir / d, ec);
+        for (const char* f : kKitTomls) fs::remove(dir / f, ec);
+    }
+    const fs::path fresh = k.toolchain.string() + ".new";
     fs::remove_all(fresh, ec);
+    fs::create_directories(dir, ec);
     Say("Unpacking the tools needed to build the game...\n");
-    if (!ExtractToolchain(k.toolchain_archive, archive)) {
-        fs::remove(archive, ec);
+
+    mz_zip_archive z{};
+    size_t size = 0;
+    void* archive = nullptr;
+    if (mz_zip_reader_init_mem(&z, g_kit_zip.data(), g_kit_zip.size(), 0)) {
+        archive = mz_zip_reader_extract_file_to_heap(&z, kKitArchive, &size, 0);
+        mz_zip_reader_end(&z);
+    }
+    if (!archive) {
+        Say("Cannot read the kit inside Setup.\n");
         return false;
     }
-    std::string sha = Sha256File(archive);
-    if (sha != k.toolchain_sha256) {
-        Say("The compiler inside Setup is not the one it expects (checksum %s, expected %s).\n"
-            "Download the release again; if this keeps happening, please report it.\n",
-            sha.c_str(), k.toolchain_sha256.c_str());
-        fs::remove(archive, ec);
-        return false;
-    }
-    bool ok = Unpack(archive, k.toolchain_archive, fresh, kit_dir / "unpack.log") &&
-              WriteFile(fresh / "sha256.txt", sha.data(), sha.size());
-    fs::remove(archive, ec);
-    if (ok) {
-        fs::remove_all(tc, ec);
-        fs::rename(fresh, tc, ec);
-        ok = !ec;
-    }
-    if (!ok || !fs::exists(k.cxx, ec)) {
-        Say("Could not unpack the tools into %s\n", tc.string().c_str());
+    std::string error;
+    auto dest = [&](const std::string& name) -> fs::path {
+        if (name.rfind("toolchain/", 0) == 0) return need_tc ? fresh / name.substr(10) : fs::path();
+        return need_kit ? dir / name : fs::path();
+    };
+    bool ok = UnpackTarXz(static_cast<const uint8_t*>(archive), size, dest, [&](double fraction) {
+        Progress(from + (to - from) * fraction);
+        return !g_cancel;
+    }, error);
+    mz_free(archive);
+    if (!ok) {
+        if (!error.empty()) Say("Could not unpack the tools into %s: %s\n", dir.string().c_str(), error.c_str());
         fs::remove_all(fresh, ec);
         return false;
+    }
+    if (need_kit) std::ofstream(dir / ".payload") << g_kit_stamp << "\n";
+    if (need_tc) {
+        std::ofstream(fresh / "kit.txt") << g_kit_stamp << "\n";
+        fs::remove_all(k.toolchain, ec);
+        fs::rename(fresh, k.toolchain, ec);
+        if (ec || !fs::exists(k.cxx, ec)) {
+            Say("Could not unpack the tools into %s\n", k.toolchain.string().c_str());
+            fs::remove_all(fresh, ec);
+            return false;
+        }
     }
     return true;
 }
@@ -869,25 +720,35 @@ void FindDiscPrograms(const Source& src, const fs::path& assets, const fs::path&
     else Say("  none found; the game looks for them itself on its first run\n");
 }
 
+#ifndef _WIN32
+// Trebuchet MS Bold out of the kit's trebuc32.exe (Microsoft's installer of it, a CAB inside, which Setup carries
+// whole) into the file font
+bool ExtractFont(const fs::path& trebuc, const fs::path& font) {
+    // libmspack keeps the names' pointers while the cabinet is open
+    const std::string exe = (trebuc / "trebuc32.exe").string(), to = font.string();
+    bool ok = false;
+    if (mscab_decompressor* cab = mspack_create_cab_decompressor(nullptr)) {
+        if (mscabd_cabinet* found = cab->search(cab, exe.c_str())) {
+            for (mscabd_file* f = found->files; f && !ok; f = f->next)
+                if (strcasecmp(f->filename, "Trebucbd.ttf") == 0) ok = cab->extract(cab, f, to.c_str()) == MSPACK_ERR_OK;
+            cab->close(cab, found);
+        }
+        mspack_destroy_cab_decompressor(cab);
+    }
+    return ok;
+}
+#endif
+
 #if !defined(_WIN32) && !defined(__APPLE__)
-// the game's text font on Linux: Trebuchet MS Bold, out of the kit's trebuc32.exe (Microsoft's installer, a CAB
-// inside) into fonts/ beside the game, with THIRD_PARTY.txt for its licence. Without it the game draws its own font
+// the game's text font on Linux, into fonts/ beside the game, with THIRD_PARTY.txt for its licence. Without it the game
+// draws its own font
 void InstallFont(const fs::path& kit_dir, const fs::path& game_dir) {
     std::error_code ec;
     const fs::path from = kit_dir / "trebuc", to = game_dir / "fonts";
     if (!fs::exists(from / "trebuc32.exe", ec)) return;
     fs::create_directories(to, ec);
-    // libmspack keeps the names' pointers while the cabinet is open
-    const std::string exe = (from / "trebuc32.exe").string(), font = (to / "Trebucbd.ttf").string();
-    bool ok = false;
-    if (mscab_decompressor* cab = mspack_create_cab_decompressor(nullptr)) {
-        if (mscabd_cabinet* found = cab->search(cab, exe.c_str())) {
-            for (mscabd_file* f = found->files; f && !ok; f = f->next)
-                if (strcasecmp(f->filename, "Trebucbd.ttf") == 0) ok = cab->extract(cab, f, font.c_str()) == MSPACK_ERR_OK;
-            cab->close(cab, found);
-        }
-        mspack_destroy_cab_decompressor(cab);
-    }
+    const fs::path font = to / "Trebucbd.ttf";
+    bool ok = ExtractFont(from, font);
     if (ok) ok = fs::copy_file(from / "THIRD_PARTY.txt", to / "THIRD_PARTY.txt", fs::copy_options::overwrite_existing, ec);
     if (ok) {
         Say("Installed the Trebuchet MS font, under Microsoft's licence in %s\n", (to / "THIRD_PARTY.txt").string().c_str());
@@ -897,6 +758,60 @@ void InstallFont(const fs::path& kit_dir, const fs::path& game_dir) {
     }
 }
 #endif
+
+// the same font for the APK's assets. Windows has it: the system's copy. Elsewhere it comes out of the kit's installer,
+// with THIRD_PARTY.txt, its licence, beside it: never one without the other. Without it the app draws its own font
+std::vector<apk::Extra> ApkFont([[maybe_unused]] const fs::path& kit_dir, [[maybe_unused]] const fs::path& work) {
+    auto read = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), {});
+    };
+#ifdef _WIN32
+    const char* windir = std::getenv("WINDIR");
+    std::vector<uint8_t> ttf = read(fs::path(windir && *windir ? windir : "C:\\Windows") / "Fonts" / "trebucbd.ttf");
+    if (ttf.empty()) {
+        Say("  (this PC has no Trebuchet MS font; the game uses its own)\n");
+        return {};
+    }
+    return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}};
+#else
+    std::error_code ec;
+    const fs::path from = kit_dir / "trebuc", font = work / "Trebucbd.ttf";
+    if (!fs::exists(from / "trebuc32.exe", ec)) return {};
+    bool ok = ExtractFont(from, font);
+    std::vector<uint8_t> ttf = ok ? read(font) : std::vector<uint8_t>(), licence = read(from / "THIRD_PARTY.txt");
+    fs::remove(font, ec);
+    if (ttf.empty() || licence.empty()) {
+        Say("  (could not take the Trebuchet MS font out of its installer; the game uses its own)\n");
+        return {};
+    }
+    Say("  The Trebuchet MS font goes in under Microsoft's licence (assets/fonts/THIRD_PARTY.txt in the APK)\n");
+    return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}, {"assets/fonts/THIRD_PARTY.txt", std::move(licence)}};
+#endif
+}
+
+// Zig takes where Android's C library is from a file: the kit's sysroot, the API level's link stubs
+bool WriteLibc(const fs::path& file, const Kit& k) {
+    std::string inc = (k.sysroot / "usr" / "include").generic_string();
+    std::string crt = (k.sysroot / "usr" / "lib" / "aarch64-linux-android" / std::to_string(k.api)).generic_string();
+    std::string text = "include_dir=" + inc + "\nsys_include_dir=" + inc + "/aarch64-linux-android\ncrt_dir=" + crt +
+                       "\nmsvc_lib_dir=\nkernel32_lib_dir=\ncc_dir=" + crt + "\ndarwin_sdk_dir=\n";
+    return WriteFile(file, text.data(), text.size());
+}
+
+// the user's settings folder: %APPDATA% or $XDG_CONFIG_HOME (~/.config), each with LiveAndRecompiled, as the game has it
+fs::path SettingsDir(const fs::path& fallback) {
+#ifdef _WIN32
+    if (const wchar_t* a = _wgetenv(L"APPDATA"); a && *a) return fs::path(a) / "LiveAndRecompiled";
+#elif defined(__APPLE__)
+    if (const char* h = std::getenv("HOME"); h && *h)
+        return fs::path(h) / "Library" / "Application Support" / "LiveAndRecompiled";
+#else
+    if (const char* x = std::getenv("XDG_CONFIG_HOME"); x && *x == '/') return fs::path(x) / "LiveAndRecompiled";
+    if (const char* h = std::getenv("HOME"); h && *h) return fs::path(h) / ".config" / "LiveAndRecompiled";
+#endif
+    return fallback;
+}
 
 // the player's way to the game (shortcut.h); the game is made all the same without it
 void AddShortcut(const fs::path& game) {
@@ -938,6 +853,9 @@ KitInfo ReadKit() {
     toml::table t, o;
     if (!ParseToml("kit.toml", t, info.error)) return info;
     info.title = t["title"].value_or(std::string("the game"));
+    std::string ignored;
+    toml::table android;
+    info.android = ParseToml("android.toml", android, ignored);
     info.game = t["exe"].value_or(std::string());
     if (std::string(kHost) == "windows" && !info.game.empty()) info.game += ".exe";
     ParseToml(std::string(kHost) + ".toml", o, info.error);
@@ -954,7 +872,7 @@ fs::path BuiltGame(const Options& opt) {
     Kit k;
     std::string error;
     fs::path work = opt.work.empty() ? TempWork("setup", opt.root / "work") : opt.work;
-    if (!LoadKit(work, k, error)) return {};
+    if (!LoadKit(work, false, k, error)) return {};
     fs::path game_dir = opt.game_dir.empty() ? opt.root / "game" : opt.game_dir, game = game_dir / k.Game();
     std::error_code ec;
     std::ifstream f(game_dir / kStampName, std::ios::binary);
@@ -1000,6 +918,7 @@ Options Defaults(const fs::path& root) {
     o.root = root;
     o.jobs = std::max(1u, std::thread::hardware_concurrency());
     o.game_dir = root / "game";
+    o.out_dir = root / "android";
     o.work = TempWork("setup", root / "work");
     return o;
 }
@@ -1020,7 +939,7 @@ Existing FindExisting(const Options& opt) {
     Existing e;
     Kit k;
     std::string error;
-    if (opt.game_dir.empty() || !LoadKit(opt.work, k, error)) return e;
+    if (opt.game_dir.empty() || !LoadKit(opt.work, false, k, error)) return e;
     std::error_code ec;
     e.game = fs::is_regular_file(opt.game_dir / k.Game(), ec);
     std::ifstream f(opt.game_dir / kStampName, std::ios::binary);
@@ -1035,7 +954,7 @@ Probe CheckSource(const Options& opt) {
     Probe p;
     Kit k;
     std::string error;
-    if (!LoadKit(opt.work, k, error)) {
+    if (!LoadKit(opt.work, opt.android, k, error)) {
         p.text = error;
         return p;
     }
@@ -1052,7 +971,20 @@ Probe CheckSource(const Options& opt) {
     switch (s.kind) {
         case Kind::Files: p.text = "Found the game's files. This is the right version."; break;
         case Kind::Iso: p.text = "Found a disc image. This is the right version."; break;
-        case Kind::Package: p.text = "Found the digital release. Setup will unpack it, which needs about 5 GB of free space."; break;
+        case Kind::Package: {
+            if (!opt.android) {
+                p.text = "Found the digital release. Setup will unpack it, which needs about 5 GB of free space.";
+                break;
+            }
+            // only default.xbe is read for Android, so its version can be told now
+            std::vector<uint8_t> data;
+            if (!store::LoadFile(s.path, k.xbe, data, error) || !MatchXbe(data, k, s.path, s)) {
+                p.text = "This package is not a version of the game this Setup supports.";
+                return p;
+            }
+            p.text = "Found the digital release. This is the right version.";
+            break;
+        }
         default:
             if (s.other.empty()) p.text = "This isn't the game. Choose the DefaultPackage file, a disc image (.iso) or the folder with " + k.xbe + " in it.";
             else p.text = "This is a different version of the game than this Setup supports (" + s.other[0] + ").";
@@ -1068,6 +1000,8 @@ bool Build(const Options& opt) {
     Progress(0);
     auto start = std::chrono::steady_clock::now();
     const fs::path& root = opt.root;
+    const bool android = opt.android;
+    const int steps = android ? 4 : 3;
     unsigned jobs = opt.jobs;
 #ifdef _WIN32
     jobs = std::min(jobs, unsigned(MAXIMUM_WAIT_OBJECTS));
@@ -1075,7 +1009,7 @@ bool Build(const Options& opt) {
     std::error_code ec;
     fs::create_directories(root, ec);
     auto fail = [&]() {
-        Say("\nSetup could not finish.\n");
+        Say(android ? "\nThe APK could not be built.\n" : "\nSetup could not finish.\n");
         return false;
     };
 
@@ -1083,17 +1017,26 @@ bool Build(const Options& opt) {
     fs::path work = opt.work.empty() ? TempWork("setup", root / "work") : opt.work;
     Kit k;
     std::string error;
-    if (!LoadKit(work, k, error) || !UnpackKit(work, error)) {
+    if (!LoadKit(work, android, k, error)) {
         Say("%s\n", error.c_str());
         return fail();
     }
     fs::path game_dir = opt.game_dir.empty() ? root / "game" : opt.game_dir;
-    fs::create_directories(game_dir, ec);
+    fs::path out_dir = opt.out_dir.empty() ? root / "android" : opt.out_dir;
+    fs::create_directories(android ? out_dir : game_dir, ec);
     // Zig's caches: the C++ library it builds for the target once beside the unpacked compiler
     SetEnv("ZIG_GLOBAL_CACHE_DIR", k.toolchain / "cache");
     SetEnv("ZIG_LOCAL_CACHE_DIR", work / "zig-cache");
-    Say("Recompiling %s for %s. This takes a few minutes and only needs doing once.\n\n", k.title.c_str(),
-        k.target == "windows" ? "Windows" : k.target == "macos" ? "macOS" : "Linux");
+    // the window builds one target after another in one process
+#ifdef _WIN32
+    SetEnvironmentVariableW(L"ZIG_LIBC", nullptr);
+#else
+    unsetenv("ZIG_LIBC");
+#endif
+    if (android) Say("Building %s for Android. This takes a few minutes.\n\n", k.title.c_str());
+    else
+        Say("Recompiling %s for %s. This takes a few minutes and only needs doing once.\n\n", k.title.c_str(),
+            k.target == "windows" ? "Windows" : k.target == "macos" ? "macOS" : "Linux");
 
     // 1. the game
     Source src = Resolve(opt.source, k);
@@ -1113,25 +1056,38 @@ bool Build(const Options& opt) {
     }
     Say("Using your game at: %s\n", src.path.string().c_str());
     Progress(0.02);
-    Options staged = opt;
-    staged.game_dir = game_dir;
-    fs::path assets;
-    if (!Stage(staged, k, src, assets)) return fail();
-    Progress(0.10);
-    if (SayCancelled()) return false;
-    FindDiscPrograms(src, assets, game_dir);
+    if (!android) {
+        Options staged = opt;
+        staged.game_dir = game_dir;
+        fs::path assets;
+        if (!Stage(staged, k, src, assets)) return fail();
+        Progress(0.10);
+        if (SayCancelled()) return false;
+        FindDiscPrograms(src, assets, game_dir);
+    } else if (src.kind == Kind::Package) {
+        std::vector<uint8_t> data;
+        Source found;
+        if (!store::LoadFile(src.path, k.xbe, data, error) || !MatchXbe(data, k, src.path, found)) {
+            Say("Could not read a supported %s from the package %s\n", k.xbe.c_str(), src.path.string().c_str());
+            for (auto& o : found.other) Say("  %s\n", o.c_str());
+            return fail();
+        }
+        src.xbe = std::move(found.xbe);
+    }
     Progress(0.12);
     if (SayCancelled()) return false;
-    if (!EnsureToolchain(work, k)) return fail();
+    if (!UnpackKit(work, k, 0.12, 0.25)) {
+        if (SayCancelled()) return false;
+        return fail();
+    }
     Progress(0.25);
     if (SayCancelled()) return false;
 
     // the work folder's own parts only: it may be a folder the player chose
-    fs::path gen = work / "generated", obj = work / "obj", logs = work / "logs";
+    fs::path gen = work / "generated", obj = work / "obj", logs = work / "logs", so = work / "libmain.so";
     auto clear = [&]() {
         for (const char* d : {"generated", "obj", "logs", "zig-cache"}) fs::remove_all(work / d, ec);
-        fs::remove(work / "link.rsp", ec);
-        fs::remove(work / k.xbe, ec);
+        for (const fs::path& f : {work / "link.rsp", work / "libc.txt", so, work / k.xbe}) fs::remove(f, ec);
         fs::remove(work, ec);  // only when it is empty now
     };
     clear();
@@ -1140,9 +1096,8 @@ bool Build(const Options& opt) {
     auto finish = [&]() {
         if (!opt.keep) {
             clear();
-            for (const char* d : {"bin", "config", "xdk", "include", "lib", "files", "trebuc"}) fs::remove_all(work / d, ec);
+            for (const char* d : kKitDirs) fs::remove_all(work / d, ec);
             for (const char* f : kKitTomls) fs::remove(work / f, ec);
-            fs::remove(work / "unpack.log", ec);
         }
         fs::remove_all(work / "toolchain", ec);
         fs::remove(work, ec);  // only when it is empty now
@@ -1160,8 +1115,16 @@ bool Build(const Options& opt) {
         return fail();
     }
 
+    if (android) {
+        if (!WriteLibc(work / "libc.txt", k)) {
+            Say("Could not write into %s\n", work.string().c_str());
+            return fail();
+        }
+        SetEnv("ZIG_LIBC", work / "libc.txt");
+    }
+
     // 2. recompile
-    Say("Step 1 of 3: converting the game's code ...\n");
+    Say("Step 1 of %d: converting the game's code ...\n", steps);
     if (!Run("Recompiling", k.recomp,
              {k.config.string(), xbe_path.string(), gen.string(), "--xdk", k.xdk.string()}, logs / "recompile.log"))
         return fail();
@@ -1182,7 +1145,7 @@ bool Build(const Options& opt) {
         return fs::file_size(a) > fs::file_size(b);  // the big ones first, so the last to finish is short
     });
     Progress(0.30);
-    Say("Step 2 of 3: building the game (%zu parts, %u at a time) ...\n", sources.size(), jobs);
+    Say("Step 2 of %d: building the game%s (%zu parts) ...\n", steps, android ? " for Android" : "", sources.size());
     std::vector<std::string> base = k.cxxflags;
     for (auto& inc : k.include) base.push_back("-I" + inc.generic_string());
     base.push_back("-I" + gen.generic_string());
@@ -1232,14 +1195,15 @@ bool Build(const Options& opt) {
     }
     if (failed) return fail();
 
-    // 4. link in the game folder; a response file keeps the command line short
+    // 4. link, in the game folder (Android: libmain.so, in the work folder); a response file keeps the command line short
     if (opt.debug_features && (k.host_debug.empty() || !fs::exists(k.host_debug, ec))) {
         Say("This Setup's kit has no host with the debug features. Build without them, or use a newer release.\n");
         return fail();
     }
-    Say("Step 3 of 3: putting %s together%s ...\n", k.Game().c_str(), opt.debug_features ? " with the debug features" : "");
-    fs::create_directories(game_dir, ec);
-    fs::path rsp = work / "link.rsp", out = game_dir / k.Game(), tmp = game_dir / (k.exe + ".new");
+    Say("Step 3 of %d: putting %s together%s ...\n", steps, android ? "libmain.so" : k.Game().c_str(),
+        opt.debug_features ? " with the debug features" : "");
+    if (!android) fs::create_directories(game_dir, ec);
+    fs::path rsp = work / "link.rsp", out = game_dir / k.Game(), tmp = android ? so : game_dir / (k.exe + ".new");
     {
         std::ofstream f(rsp);
         auto put = [&](const std::string& s) { f << '"' << s << "\"\n"; };
@@ -1255,9 +1219,11 @@ bool Build(const Options& opt) {
         for (auto& o : order) put(o.generic_string());
 #ifdef __APPLE__
         // the system libraries' stubs, the kit's own (tools/macos_stubs.py): the Mac needs none of Apple's tools
-        const std::string stubs = (work / "lib/macos/sdk").generic_string();
-        put("-F" + stubs + "/System/Library/Frameworks");
-        put("-L" + stubs + "/usr/lib");
+        if (!android) {
+            const std::string stubs = (work / "lib/macos/sdk").generic_string();
+            put("-F" + stubs + "/System/Library/Frameworks");
+            put("-L" + stubs + "/usr/lib");
+        }
 #endif
         for (auto& s : k.ldflags) put(s);
         // with the debug features, their host in place of the other
@@ -1269,6 +1235,36 @@ bool Build(const Options& opt) {
     link.push_back("@" + rsp.generic_string());
     Progress(0.95);
     if (!Run("Linking", k.cxx, link, logs / "link.log")) return fail();
+
+    if (android) {
+        // the APK, signed unless the player does that
+        Say("Step 4 of 4: making the APK%s ...\n", opt.sign ? " and signing it" : "");
+        std::vector<apk::Extra> extras = ApkFont(work, work);
+        apk::Key key;
+        fs::path apk_path = out_dir / (opt.sign ? kApkName : kUnsignedApkName);
+        if (opt.sign) {
+            fs::path key_path = opt.key.empty() ? SettingsDir(root) / "android-signing.toml" : opt.key;
+            if (!apk::LoadKey(key_path, opt.key.empty(), key, error)) {
+                Say("%s\n", error.c_str());
+                return fail();
+            }
+        }
+        if (!apk::Build(k.base_apk, so, apk_path, opt.sign ? &key : nullptr, extras, error)) {
+            Say("%s\n", error.c_str());
+            return fail();
+        }
+        finish();
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        Progress(1);
+        if (!opt.sign)
+            Say("\nThe APK is not signed: sign it with your key before installing it (the Android SDK's `apksigner sign`).\n");
+        Say("\nDone in %.0f seconds. The app is ready:\n  %s\n\n"
+            "Install it on your device (copy it there and open it, or `adb install`), then copy your game (the disc image, "
+            "or the folder with the extracted files or the Xbox Store package) to the device. The app asks for it the "
+            "first time it starts.\n",
+            secs, apk_path.string().c_str());
+        return true;
+    }
     // Zig puts .exe after the name it is given for a Windows program
     if (!fs::exists(tmp, ec)) {
         fs::path with_ext = tmp;
@@ -1313,6 +1309,8 @@ namespace {
 const char kUsage[] =
     "usage: setup [--cli] [--gui] [--source GAME] [--work DIR] [--game-dir DIR] [--jobs N] [--keep] [--portable]\n"
     "             [--debug-features] [--shortcut] [--launcher] [--root DIR]\n"
+    "       setup --android [--cli] [--gui] [--source GAME] [--work DIR] [--out DIR] [--key FILE] [--unsigned]\n"
+    "             [--jobs N] [--keep] [--debug-features] [--root DIR]\n"
     "       setup --unpack PACKAGE OUTDIR\n";
 
 const char kOptions[] =
@@ -1337,6 +1335,11 @@ const char kOptions[] =
     "  --launcher         start the game; when it is not built yet, or was built by another version of Setup or\n"
     "                     with other --debug-features, build it first (on the console, as --cli) and then start\n"
     "                     it. For game launchers: point one at Setup with this flag\n"
+    "  --android          build the Android app (an APK) instead of the game for this computer\n"
+    "  --out DIR          with --android: where the APK is written (default: android, in the --root folder)\n"
+    "  --key FILE         with --android: another signing key (default: android-signing.toml in the settings folder,\n"
+    "                     made with the default key when there is none)\n"
+    "  --unsigned         with --android: leave the APK unsigned, to sign with apksigner\n"
     "  --root DIR         the folder the game folder is in by default\n"
 #ifdef _WIN32
     "                     (default: Setup's own folder)\n"
@@ -1371,6 +1374,10 @@ int main(int argc, char** argv) {
         else if (a == "--debug-features") opt.debug_features = true;
         else if (a == "--shortcut") opt.shortcut = true;
         else if (a == "--launcher") opt.launcher = true;
+        else if (a == "--android") opt.android = true;
+        else if (a == "--unsigned") opt.sign = false;
+        else if (a == "--out" && more) opt.out_dir = fs::absolute(argv[++i]);
+        else if (a == "--key" && more) opt.key = fs::absolute(argv[++i]);
         else if (a == "--cli") cli = true;
         else if (a == "--gui") gui = true;
         else if (a == "--unpack" && i + 2 < argc) {
@@ -1391,6 +1398,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "setup: unknown option, or one missing its value: %s\n%s(setup --help explains them)\n", a.c_str(), kUsage);
             return 2;
         }
+    }
+    if (opt.android && opt.launcher) {
+        std::fprintf(stderr, "setup: --launcher starts the game on this computer, so it does not go with --android\n");
+        return 2;
     }
     if (opt.launcher) {
         // on the console, whatever else was asked: the game when it is current, else built first

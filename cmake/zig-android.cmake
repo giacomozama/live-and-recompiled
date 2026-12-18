@@ -1,7 +1,7 @@
 # Build the Android port with the pinned Zig (tools/downloads.cmake): `zig c++` for aarch64 Android against the NDK's
 # sysroot (Bionic's headers and the system libraries' link stubs), with Zig's own libc++ static, as the other builds
 # have it. The game is a shared library, libmain.so, that SDL's Java side loads; the player kit's Android half is built
-# here (add_xbe_android_kit), and the APK builder on the player's PC links the game code with the same Zig against the
+# here (add_xbe_android_kit), and Setup on the player's PC links the game code with the same Zig against the
 # sysroot the kit carries.
 #
 # CMake's own Android support drives the NDK's compiler and adds its flags, so this is a Linux build with ANDROID set,

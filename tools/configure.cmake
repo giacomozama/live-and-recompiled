@@ -8,7 +8,7 @@
 #               cmake/zig-macos.cmake): the Mac's xbe_recomp, host library and setup-macos
 #   profile     zig-glibc with frame pointers, for perf (docs/performance.md); its own folder, never packaged
 #   zig-android the Android port with the pinned Zig against the NDK's sysroot (cmake/zig-android.cmake): libmain.so
-#               and the APK builder's kit. Its codegen is this host's recompiler (zig-glibc's, or zig-windows' on
+#               and Setup's Android kit. Its codegen is this host's recompiler (zig-glibc's, or zig-windows' on
 #               Windows)
 #
 # Every build is the pinned Zig (fetched first if missing), so what is measured in one holds for the others: no system

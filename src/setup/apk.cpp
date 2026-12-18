@@ -371,7 +371,7 @@ bool LoadKey(const fs::path& path, bool make, Key& key, std::string& error) {
         DefaultKey(priv, cert);
         fs::create_directories(path.parent_path(), ec);
         std::ofstream f(path, std::ios::trunc);
-        f << "# The key the APK builder signs the Android app with (Live & Recompiled), at first the default one, which is\n"
+        f << "# The key Setup signs the Android app with (Live & Recompiled), at first the default one, which is\n"
              "# the same everywhere. Android installs a new build over the installed one only when one key signed both.\n"
              "private_key = \"" << Hex(priv.data(), priv.size()) << "\"\n"
              "certificate = \"" << Hex(cert.data(), cert.size()) << "\"\n";

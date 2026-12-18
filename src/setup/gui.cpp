@@ -1,4 +1,5 @@
-// Setup's window (FLTK, linked statically; on Linux into the X11 and the Wayland window modules, gui_linux.cpp): the game, the working folder and the game folder, each starting at its
+// Setup's window (FLTK, linked statically; on Linux into the X11 and the Wayland window modules, gui_linux.cpp): what to
+// build for (this computer or Android), the game, the working folder and the game or APK folder, each starting at its
 // default, and the build's progress below them. The build is main.cpp's, run on its own thread.
 #include <FL/Fl.H>
 #include <FL/Fl_Box.H>
@@ -51,6 +52,7 @@ std::string ToUtf8(const fs::path& p) {
 }
 
 struct Row {
+    Fl_Box* label = nullptr;
     Fl_Input* input = nullptr;
     Fl_Button* browse = nullptr;
     Fl_Button* browse_file = nullptr;  // the game: a file (package, image) or a folder
@@ -60,12 +62,16 @@ struct Window {
     Options opt;
     KitInfo kit;
     Fl_Double_Window* win = nullptr;
-    Row source, work, game;
+    Row source, work, game, out;  // game and out share a place: the one for the target is shown
     Fl_Box* status = nullptr;
     Fl_Check_Button* portable = nullptr;
     Fl_Check_Button* keep = nullptr;
     Fl_Check_Button* debug = nullptr;
     Fl_Check_Button* shortcut = nullptr;
+    Fl_Check_Button* unsigned_apk = nullptr;
+    Fl_Button* for_here = nullptr;
+    Fl_Button* for_android = nullptr;
+    int checks_y = 0;  // where the check boxes start
     Fl_Button* install = nullptr;
     Fl_Button* close = nullptr;
     Fl_Progress* bar = nullptr;
@@ -161,6 +167,29 @@ public:
         fl_color(labelcolor());
         fl_font(labelfont(), labelsize());
         fl_draw(label(), x() + s + 10, y(), w() - s - 10, h(), FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    }
+};
+
+// one of a set of choices: a circle, filled when it is the one chosen
+class RadioButton : public Fl_Button {
+public:
+    RadioButton(int x, int y, int w, int h, const char* label) : Fl_Button(x, y, w, h, label) { type(FL_RADIO_BUTTON); }
+
+    void draw() override {
+        const int s = 20, bx = x(), by = y() + (h() - s) / 2;
+        fl_color(kBackground);
+        fl_rectf(x(), y(), w(), h());
+        fl_color(value() ? kAccent : kMuted);
+        fl_pie(bx, by, s, s, 0, 360);
+        fl_color(kField);
+        fl_pie(bx + 2, by + 2, s - 4, s - 4, 0, 360);
+        if (value()) {
+            fl_color(kAccent);
+            fl_pie(bx + 5, by + 5, s - 10, s - 10, 0, 360);
+        }
+        fl_color(active() ? labelcolor() : fl_color_average(kMuted, kBackground, 0.5f));
+        fl_font(labelfont(), labelsize());
+        fl_draw(label(), x() + s + 8, y(), w() - s - 8, h(), FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
     }
 };
 
@@ -302,10 +331,13 @@ Options Read(Window& u) {
     o.source = ToPath(u.source.input->value());
     o.work = ToPath(u.work.input->value());
     o.game_dir = ToPath(u.game.input->value());
+    o.out_dir = ToPath(u.out.input->value());
+    o.android = u.for_android->value();
+    o.sign = !u.unsigned_apk->value();
     o.portable = u.portable->value();
     o.keep = u.keep->value();
     o.debug_features = u.debug->value();
-    o.shortcut = u.shortcut->value();
+    o.shortcut = !o.android && u.shortcut->value();
     return o;
 }
 
@@ -317,14 +349,16 @@ void Target(Window& u) {
 }
 
 void Refresh(Window& u) {
+    const bool android = u.for_android->value();
     const char* action = !u.existing.game ? "Start" : u.existing.current ? "Repair" : "Update";
-    if (!u.running) u.install->label(u.built ? "Play" : action);
+    if (!u.running) u.install->label(android ? u.built ? "Built" : "Build APK" : u.built ? "Play" : action);
     Probe p = CheckSource(Read(u));
     u.status->copy_label(p.text.c_str());
     u.status->labelcolor(p.ok ? kOk : kBad);
     u.status->redraw();
     u.install->activate();
-    if ((!p.ok && !u.built) || u.running) u.install->deactivate();
+    // once built, the button plays the game; there is nothing to do with an APK here
+    if ((!p.ok && !u.built) || u.running || (android && u.built)) u.install->deactivate();
 }
 
 void Lock(Window& u, bool busy) {
@@ -333,10 +367,14 @@ void Lock(Window& u, bool busy) {
                          static_cast<Fl_Widget*>(u.work.browse), static_cast<Fl_Widget*>(u.game.input),
                          static_cast<Fl_Widget*>(u.game.browse),
                          static_cast<Fl_Widget*>(u.portable), static_cast<Fl_Widget*>(u.keep),
-                         static_cast<Fl_Widget*>(u.debug), static_cast<Fl_Widget*>(u.shortcut)}) {
+                         static_cast<Fl_Widget*>(u.debug), static_cast<Fl_Widget*>(u.shortcut),
+                         static_cast<Fl_Widget*>(u.out.input), static_cast<Fl_Widget*>(u.out.browse),
+                         static_cast<Fl_Widget*>(u.unsigned_apk), static_cast<Fl_Widget*>(u.for_here),
+                         static_cast<Fl_Widget*>(u.for_android)}) {
         if (busy) w->deactivate();
         else w->activate();
     }
+    if (!u.kit.android) u.for_android->deactivate();
 }
 
 void Finished(void*) {
@@ -344,7 +382,7 @@ void Finished(void*) {
     if (u.worker.joinable()) u.worker.join();
     u.running = false;
     u.built = u.build_ok;
-    if (u.built) u.exe = Read(u).game_dir / u.kit.game;
+    if (u.built && !u.for_android->value()) u.exe = Read(u).game_dir / u.kit.game;
     Lock(u, false);
     u.existing = FindExisting(Read(u));
     u.close->label("Close");
@@ -379,7 +417,7 @@ void Launch(const fs::path& exe) {
 void Start(Fl_Widget*, void*) {
     Window& u = *g_ui;
     if (u.running) return;
-    if (u.built) {
+    if (u.built && !u.for_android->value()) {
         Launch(u.exe);
         u.win->hide();
         return;
@@ -419,6 +457,41 @@ void Changed(Fl_Widget* w, void*) {
     Refresh(u);
 }
 
+// the folder row and the check boxes of the target chosen
+void Layout(Window& u) {
+    const bool android = u.for_android->value();
+    auto show = [](Fl_Widget* w, bool on) {
+        if (on) w->show();
+        else w->hide();
+    };
+    for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.game.label), static_cast<Fl_Widget*>(u.game.input),
+                         static_cast<Fl_Widget*>(u.game.browse)})
+        show(w, !android);
+    for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.out.label), static_cast<Fl_Widget*>(u.out.input),
+                         static_cast<Fl_Widget*>(u.out.browse)})
+        show(w, android);
+    show(u.shortcut, !android);
+    show(u.portable, !android);
+    show(u.unsigned_apk, android);
+    int y = u.checks_y;
+    for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.shortcut), static_cast<Fl_Widget*>(u.portable),
+                         static_cast<Fl_Widget*>(u.keep), static_cast<Fl_Widget*>(u.debug),
+                         static_cast<Fl_Widget*>(u.unsigned_apk)}) {
+        if (!w->visible()) continue;
+        w->position(w->x(), y);
+        y += w->h();
+    }
+    u.win->redraw();
+}
+
+void Retarget(Fl_Widget*, void*) {
+    Window& u = *g_ui;
+    if (u.running) return;
+    u.built = false;
+    Layout(u);
+    Refresh(u);
+}
+
 void OnClose(Fl_Widget*, void*) {
     Window& u = *g_ui;
     if (!u.running) {
@@ -446,7 +519,7 @@ int RunWindow(const Options& defaults) {
     Fl::set_color(FL_SELECTION_COLOR, 0x4c, 0x8d, 0xff);
     Fl::set_boxtype(kInsetBox, DrawInset, 8, 4, 16, 8);
 
-    const int W = 780, H = 806, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int W = 680, H = 806, M = 22, label_h = 22, row_h = 32, browse_w = 100;
     static const char* const kTitle = "Live & Recompiled Setup";
     u.win = new Fl_Double_Window(W, H, kTitle);
     u.win->color(kBackground);
@@ -480,8 +553,32 @@ int RunWindow(const Options& defaults) {
     version->labelsize(13);
     y += 48;
 
+    // what to build for, this computer by default
+#ifdef _WIN32
+    const char* here_label = "Windows";
+#elif defined(__APPLE__)
+    const char* here_label = "macOS";
+#else
+    const char* here_label = "Linux";
+#endif
+    auto* target = new Fl_Box(M - 3, y, 80, row_h, "Build for:");
+    target->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    target->labelcolor(kMuted);
+    target->labelsize(13);
+    u.for_here = new RadioButton(M + 80, y, 110, row_h, here_label);
+    u.for_android = new RadioButton(M + 206, y, 120, row_h, "Android");
+    for (Fl_Button* b : {u.for_here, u.for_android}) {
+        b->labelcolor(kText);
+        b->labelsize(13);
+        b->callback(Retarget);
+    }
+    (defaults.android ? u.for_android : u.for_here)->value(1);
+    if (!u.kit.android) u.for_android->deactivate();
+    y += row_h + 12;
+
     auto row = [&](Row& r, const char* name, const fs::path& value, bool two) {
         auto* l = new Fl_Box(M - 3, y, W - 2 * M, label_h, name);
+        r.label = l;
         l->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
         l->labelcolor(kMuted);
         l->labelsize(13);
@@ -519,9 +616,14 @@ int RunWindow(const Options& defaults) {
     row(u.work, "Working folder: where Setup unpacks its compiler (about 400 MB) and its temporary files", defaults.work, false);
     u.work.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->work, false); });
     y += 18;
+    const int target_y = y;
     row(u.game, "Game folder: where Setup puts the finished game and its data files", defaults.game_dir, false);
     u.game.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->game, false); });
+    y = target_y;
+    row(u.out, "Output folder: where Setup puts the app, LiveAndRecompiled.apk, to install on your device", defaults.out_dir, false);
+    u.out.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->out, false); });
     y += 20;
+    u.checks_y = y;
 
 #ifdef _WIN32
     const char* shortcut_label = "Add a desktop icon";
@@ -553,7 +655,14 @@ int RunWindow(const Options& defaults) {
     u.debug->value(defaults.debug_features);
     u.debug->labelcolor(kMuted);
     u.debug->labelsize(13);
-    y += row_h + 12;
+    y += row_h;
+
+    u.unsigned_apk = new CheckBox(M, y, W - 2 * M, row_h, "Don't sign the APK");
+    u.unsigned_apk->value(!defaults.sign);
+    u.unsigned_apk->labelcolor(kMuted);
+    u.unsigned_apk->labelsize(13);
+    u.unsigned_apk->callback(Changed);
+    y = u.checks_y + 4 * row_h + 12;  // room for the most boxes a target shows: four
 
     u.install = new FlatButton(W - M - browse_w - 8 - 150, y, 150, row_h, "Start");
     u.install->callback(Start);
@@ -586,6 +695,7 @@ int RunWindow(const Options& defaults) {
     u.win->size_range(W, H, W, H);
     u.win->xclass("conker-setup");
     u.win->end();
+    Layout(u);
 
     if (!u.kit.error.empty()) {
         u.text->text((u.kit.error + "\n").c_str());
