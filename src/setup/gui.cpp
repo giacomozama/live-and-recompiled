@@ -151,10 +151,17 @@ class Backdrop : public Fl_Widget {
 public:
     Backdrop(int w, int h, int sheet_y) : Fl_Widget(0, 0, w, h), sheet_h_(h - sheet_y) {
         int iw = 0, ih = 0, n = 0;
-        pixels_.reset(stbi_load_from_memory(kHeroPng, int(sizeof kHeroPng), &iw, &ih, &n, 4));
+        // the art is opaque, and on Windows loaded without alpha: FLTK scales a picture with it through AlphaBlend,
+        // which takes the nearest pixel
+#ifdef _WIN32
+        const int channels = 3;
+#else
+        const int channels = 4;
+#endif
+        pixels_.reset(stbi_load_from_memory(kHeroPng, int(sizeof kHeroPng), &iw, &ih, &n, channels));
         Fl_Image::scaling_algorithm(FL_RGB_SCALING_BILINEAR);
         if (pixels_) {
-            art_ = std::make_unique<Fl_RGB_Image>(pixels_.get(), iw, ih, 4);
+            art_ = std::make_unique<Fl_RGB_Image>(pixels_.get(), iw, ih, channels);
             art_->scale(w, ih * w / iw, 0, 1);
         }
     }
@@ -172,7 +179,7 @@ public:
     }
 
 private:
-    std::unique_ptr<uchar, void (*)(void*)> pixels_{nullptr, stbi_image_free};  // RGBA
+    std::unique_ptr<uchar, void (*)(void*)> pixels_{nullptr, stbi_image_free};
     std::unique_ptr<Fl_RGB_Image> art_;
     int sheet_h_;
 };
