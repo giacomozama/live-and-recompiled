@@ -226,7 +226,8 @@ else()
     set_target_properties(setup PROPERTIES OUTPUT_NAME setup-linux)
 endif()
 xbe_output(setup)
-target_include_directories(setup PRIVATE ${XBE_ROOT_DIR}/src/runtime ${CMAKE_BINARY_DIR}/generated ${uecc_SOURCE_DIR})
+target_include_directories(setup PRIVATE ${XBE_ROOT_DIR}/src/runtime ${CMAKE_BINARY_DIR}/generated ${uecc_SOURCE_DIR}
+    ${stb_SOURCE_DIR})
 add_dependencies(setup version_header)
 target_compile_definitions(setup PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(setup PRIVATE tomlplusplus::tomlplusplus miniz xzdec $<$<PLATFORM_ID:Windows>:bcrypt>)
@@ -289,7 +290,7 @@ else()
         set_target_properties(setup_gui_${backend} PROPERTIES PREFIX "" OUTPUT_NAME setup-gui-${backend}
             LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/setup-gui CXX_VISIBILITY_PRESET hidden)
         target_include_directories(setup_gui_${backend} PRIVATE ${fltk_SOURCE_DIR} ${dir} ${XBE_ROOT_DIR}/src/runtime
-            ${CMAKE_BINARY_DIR}/generated)
+            ${CMAKE_BINARY_DIR}/generated ${stb_SOURCE_DIR} ${dir}/src)  # src: Wayland's protocol headers
         add_dependencies(setup_gui_${backend} version_header)
         target_compile_options(setup_gui_${backend} PRIVATE -idirafter /usr/include)
         target_link_libraries(setup_gui_${backend} PRIVATE ${dir}/lib/libfltk.a ${gui_libs_${backend}} ${CMAKE_DL_LIBS} m pthread)

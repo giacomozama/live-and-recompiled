@@ -15,8 +15,16 @@
 #include <FL/Fl_Text_Buffer.H>
 #include <FL/Fl_Text_Display.H>
 
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#include <stb_image.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,9 +32,24 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <FL/platform.H>
 #else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+
+#include <FL/fl_config.h>
+#ifdef __APPLE__
+#include <objc/message.h>
+#include <objc/runtime.h>
+class FLWindow;
+extern FLWindow* fl_mac_xid(const Fl_Window* win);  // FL/mac.H
+#elif defined(FLTK_USE_WAYLAND)
+#include <FL/platform.H>
+#include <cairo/cairo.h>
+#include <wayland-client.h>
+#include "xdg-decoration-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
 #endif
 
 #include "app/icon.h"
@@ -114,6 +137,380 @@ void OutlineRounded(int x, int y, int w, int h, int, Fl_Color c) {
     fl_rect(x, y, w, h);
 }
 
+// tools/art/setup_hero.png, the art behind the top of the window: twice as many pixels each way as it covers, for
+// denser screens
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+const uchar kHeroPng[] = {
+#embed "../../tools/art/setup_hero.png"
+};
+#pragma clang diagnostic pop
+
+// the art, from the window's top down, and over it the window's gray as a flat sheet
+class Backdrop : public Fl_Widget {
+public:
+    Backdrop(int w, int h, int sheet_y) : Fl_Widget(0, 0, w, h), sheet_h_(h - sheet_y) {
+        int iw = 0, ih = 0, n = 0;
+        pixels_.reset(stbi_load_from_memory(kHeroPng, int(sizeof kHeroPng), &iw, &ih, &n, 4));
+        Fl_Image::scaling_algorithm(FL_RGB_SCALING_BILINEAR);
+        if (pixels_) {
+            art_ = std::make_unique<Fl_RGB_Image>(pixels_.get(), iw, ih, 4);
+            art_->scale(w, ih * w / iw, 0, 1);
+        }
+    }
+
+    void draw() override {
+        Paint(x(), y(), w(), h());
+    }
+
+    // the part of the picture under a widget with no background of its own, before it draws itself again
+    void Paint(int cx, int cy, int cw, int ch) {
+        fl_push_clip(cx, cy, cw, ch);
+        if (art_) art_->draw(x(), y());
+        fl_rectf(x(), y() + h() - sheet_h_, w(), sheet_h_, kBackground);  // at the foot, over more or less of the art
+        fl_pop_clip();
+    }
+
+private:
+    std::unique_ptr<uchar, void (*)(void*)> pixels_{nullptr, stbi_image_free};  // RGBA
+    std::unique_ptr<Fl_RGB_Image> art_;
+    int sheet_h_;
+};
+
+Backdrop* g_backdrop = nullptr;
+
+// The window goes without a title bar, with its own minimize and close buttons over the art, where the system lets a
+// program decorate itself: Windows, macOS, X11 window managers and most Wayland compositors. The others (Hyprland)
+// decide for themselves, and get an ordinary window.
+#if defined(FLTK_USE_WAYLAND)
+struct Decorations {
+    wl_compositor* compositor = nullptr;
+    xdg_wm_base* wm = nullptr;
+    zxdg_decoration_manager_v1* manager = nullptr;
+    uint32_t mode = 0;
+};
+
+// asks the compositor for client-side decorations on a window that is never mapped, and takes its answer
+bool OwnTitleBar() {
+    fl_open_display();
+    wl_display* display = fl_wl_display();
+    if (!display) return false;
+    // a queue of its own, so that none of FLTK's events are dispatched from here
+    wl_event_queue* queue = wl_display_create_queue(display);
+    auto* wrapper = static_cast<wl_display*>(wl_proxy_create_wrapper(display));
+    wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(wrapper), queue);
+    wl_registry* registry = wl_display_get_registry(wrapper);
+    wl_proxy_wrapper_destroy(wrapper);
+    Decorations d;
+    static const wl_registry_listener globals = {
+        [](void* data, wl_registry* r, uint32_t name, const char* interface, uint32_t) {
+            auto* d = static_cast<Decorations*>(data);
+            auto bind = [&](const wl_interface& i) { return wl_registry_bind(r, name, &i, 1); };
+            if (!strcmp(interface, wl_compositor_interface.name))
+                d->compositor = static_cast<wl_compositor*>(bind(wl_compositor_interface));
+            else if (!strcmp(interface, xdg_wm_base_interface.name))
+                d->wm = static_cast<xdg_wm_base*>(bind(xdg_wm_base_interface));
+            else if (!strcmp(interface, zxdg_decoration_manager_v1_interface.name))
+                d->manager = static_cast<zxdg_decoration_manager_v1*>(bind(zxdg_decoration_manager_v1_interface));
+        },
+        [](void*, wl_registry*, uint32_t) {}};
+    wl_registry_add_listener(registry, &globals, &d);
+    wl_display_roundtrip_queue(display, queue);
+    if (d.manager && d.compositor && d.wm) {
+        wl_surface* surface = wl_compositor_create_surface(d.compositor);
+        xdg_surface* shell = xdg_wm_base_get_xdg_surface(d.wm, surface);
+        xdg_toplevel* toplevel = xdg_surface_get_toplevel(shell);
+        zxdg_toplevel_decoration_v1* decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(d.manager, toplevel);
+        static const zxdg_toplevel_decoration_v1_listener answer = {
+            [](void* data, zxdg_toplevel_decoration_v1*, uint32_t mode) { static_cast<Decorations*>(data)->mode = mode; }};
+        zxdg_toplevel_decoration_v1_add_listener(decoration, &answer, &d);
+        zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        wl_surface_commit(surface);
+        wl_display_roundtrip_queue(display, queue);
+        zxdg_toplevel_decoration_v1_destroy(decoration);
+        xdg_toplevel_destroy(toplevel);
+        xdg_surface_destroy(shell);
+        wl_surface_destroy(surface);
+    }
+    // without the protocol (GNOME), every program decorates itself
+    const bool own = !d.manager || d.mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+    if (d.manager) zxdg_decoration_manager_v1_destroy(d.manager);
+    if (d.wm) xdg_wm_base_destroy(d.wm);
+    if (d.compositor) wl_compositor_destroy(d.compositor);
+    wl_registry_destroy(registry);
+    wl_event_queue_destroy(queue);
+    return own;
+}
+#else
+bool OwnTitleBar() {
+    return true;
+}
+#endif
+
+#ifdef __APPLE__
+template <class R = void, class... A>
+R Send(void* to, const char* message, A... args) {
+    return reinterpret_cast<R (*)(void*, SEL, A...)>(objc_msgSend)(to, sel_registerName(message), args...);
+}
+#endif
+
+// A window without a title bar gets no frame either on Linux or Windows 10: it is drawn here, as macOS draws it, a
+// dark line around a light one. (macOS and Windows 11 frame it themselves.)
+bool g_frame = false;
+
+// what the system's title bar would have done, or given the window
+void HideTitleBar(Fl_Window* win, int min_h) {
+#ifdef __APPLE__
+    // the window stays a titled one, which keeps its corners, its shadow and minimizing: its bar is made clear, the
+    // contents reach under it and its buttons are hidden
+    void* w = fl_mac_xid(win);
+    Send(w, "setStyleMask:", (unsigned long)(1 | 2 | 4 | 8 | 1 << 15));  // titled, closable, miniaturizable, resizable, full size
+    Send(w, "setTitlebarAppearsTransparent:", (signed char)1);
+    Send(w, "setTitleVisibility:", (long)1);  // hidden
+    for (long button = 0; button < 3; ++button)
+        Send(Send<void*>(w, "standardWindowButton:", button), "setHidden:", (signed char)1);
+    struct Size {
+        double w, h;
+    };
+    Send(w, "setContentSize:", Size{double(win->w()), double(win->h())});
+    // FLTK's limits allow for a title bar, which the contents now reach under
+    Send(w, "setContentMinSize:", Size{double(win->w()), double(min_h)});
+    Send(w, "setContentMaxSize:", Size{double(win->w()), double(win->h())});
+#elif defined(_WIN32)
+    // Windows 11 rounds a bordered window's corners and shades around it, and a borderless one's when asked
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+        if (auto set = reinterpret_cast<SetAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
+            const int round = 2;
+            // Windows 10 refuses, and keeps the frame drawn here
+            if (SUCCEEDED(set(fl_win32_xid(win), 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &round, sizeof round)))
+                g_frame = false;
+        }
+    }
+#elif defined(FLTK_USE_WAYLAND)
+    // FLTK declares a rectangular window opaque, and the compositor would show the cleared corners black
+    wl_surface_set_opaque_region(fl_wl_surface(fl_wl_xid(win)), nullptr);  // takes effect with the first picture
+#else
+    (void)win;
+#endif
+#ifndef __APPLE__
+    (void)min_h;
+#endif
+}
+
+
+#if defined(FLTK_USE_WAYLAND)
+const int kCorner = 12;
+
+void RoundedRect(cairo_t* c, double x, double y, double w, double h, double r) {
+    const double quarter = 3.14159265358979 / 2;
+    cairo_new_sub_path(c);
+    cairo_arc(c, x + w - r, y + r, r, -quarter, 0);
+    cairo_arc(c, x + w - r, y + h - r, r, 0, quarter);
+    cairo_arc(c, x + r, y + h - r, r, quarter, 2 * quarter);
+    cairo_arc(c, x + r, y + r, r, 2 * quarter, 3 * quarter);
+    cairo_close_path(c);
+}
+
+// Wayland also leaves the corners to the program (GNOME rounds only its own windows'): outside the frame is cleared to
+// transparent. In the buffer's own pixels, w by h of them, scale to a unit.
+void CairoFrame(cairo_t* c, double w, double h, double scale) {
+    const double r = std::round(kCorner * scale), line = std::max(1.0, std::round(scale));
+    cairo_set_antialias(c, CAIRO_ANTIALIAS_DEFAULT);
+    cairo_set_fill_rule(c, CAIRO_FILL_RULE_EVEN_ODD);
+    cairo_new_path(c);
+    cairo_rectangle(c, 0, 0, w, h);
+    RoundedRect(c, 0, 0, w, h, r);
+    cairo_set_operator(c, CAIRO_OPERATOR_DEST_OUT);
+    cairo_set_source_rgba(c, 0, 0, 0, 1);
+    cairo_fill(c);
+    cairo_set_operator(c, CAIRO_OPERATOR_OVER);
+    cairo_set_line_width(c, line);
+    RoundedRect(c, line / 2, line / 2, w - line, h - line, r - line / 2);
+    cairo_set_source_rgba(c, 0, 0, 0, 0.55);
+    cairo_stroke(c);
+    RoundedRect(c, 1.5 * line, 1.5 * line, w - 3 * line, h - 3 * line, r - 1.5 * line);
+    cairo_set_source_rgba(c, 1, 1, 1, 0.22);
+    cairo_stroke(c);
+}
+#endif
+
+// the frame where it crosses a part of the window, after anything that paints there; once each time, as the lines are
+// translucent
+void PaintFrame(const Fl_Window* win, int x, int y, int w, int h) {
+    if (!g_frame) return;
+    fl_push_clip(x, y, w, h);
+#if defined(FLTK_USE_WAYLAND)
+    cairo_t* c = fl_wl_gc();
+    cairo_matrix_t m;
+    cairo_get_matrix(c, &m);
+    cairo_save(c);
+    cairo_identity_matrix(c);  // FLTK draws half a pixel in
+    CairoFrame(c, std::floor(win->w() * m.xx), std::floor(win->h() * m.xx), m.xx);
+    cairo_restore(c);
+#else
+    // square: two lines along each side, as pictures, which FLTK blends
+    static const uchar kDark[4] = {0, 0, 0, 140}, kLight[4] = {255, 255, 255, 56};
+    auto line = [](const uchar* color, int x, int y, int w, int h) {
+        std::vector<uchar> pixels;
+        for (int i = 0; i < w * h; ++i) pixels.insert(pixels.end(), color, color + 4);
+        Fl_RGB_Image(pixels.data(), w, h, 4).draw(x, y);
+    };
+    const int W = win->w(), H = win->h();
+    for (int i = 0; i < 2; ++i) {
+        const uchar* color = i ? kLight : kDark;
+        line(color, i, i, W - 2 * i, 1);
+        line(color, i, H - 1 - i, W - 2 * i, 1);
+        line(color, i, i + 1, 1, H - 2 * i - 2);
+        line(color, W - 1 - i, i + 1, 1, H - 2 * i - 2);
+    }
+#endif
+    fl_pop_clip();
+}
+
+// the strip along the foot of a window without a title bar that resizes it
+constexpr int kGrip = 8;
+
+class SetupWindow : public Fl_Double_Window {
+public:
+    using Fl_Double_Window::Fl_Double_Window;
+    bool grip = false;
+
+    // the pointer over the strip; asked of the window, as the group of controls takes the movement before the art
+    int handle(int event) override {
+        const int done = Fl_Double_Window::handle(event);
+        if (grip && (event == FL_ENTER || event == FL_MOVE || event == FL_LEAVE)) {
+            const bool over = event != FL_LEAVE && Fl::event_y() >= h() - kGrip;
+            if (over != over_) cursor((over_ = over) ? FL_CURSOR_NS : FL_CURSOR_DEFAULT);
+            return 1;
+        }
+        return done;
+    }
+
+    // the sheet and what is on it keep to the foot; the art and the caption buttons stay at the top
+    void resize(int X, int Y, int W, int H) override {
+        const int dy = H - h();
+        Fl_Double_Window::resize(X, Y, W, H);
+        if (!dy) return;
+        for (int i = 0; i < children(); ++i) {
+            Fl_Widget* c = child(i);
+            if (c == g_backdrop)
+                c->size(W, H);
+            else if (c->y() > 0)
+                c->position(c->x(), c->y() + dy);
+        }
+        redraw();
+    }
+
+    void draw() override {
+        Fl_Double_Window::draw();
+        // a redraw of single widgets leaves the frame as it is; those on the edge draw their part of it again
+        if (damage() & ~FL_DAMAGE_CHILD) PaintFrame(this, 0, 0, w(), h());
+    }
+
+private:
+    bool over_ = false;
+};
+
+// the art behind the window, which also moves it when it has no title bar: a drag on anything that isn't a control
+class DragArea : public Backdrop {
+public:
+    using Backdrop::Backdrop;
+    bool drags = false;
+    int min_h = 0, max_h = 0;  // the window's heights, which its foot drags between
+
+    int handle(int event) override {
+#ifndef __APPLE__
+        // a window without a frame has no edge to take hold of: a strip along its foot resizes it. Its top stays where
+        // it is, so the pointer's place in the window says the height, on every system
+        if (drags && Fl::event_button() == FL_LEFT_MOUSE) {
+            if (event == FL_PUSH) {
+                sizing_ = Fl::event_y() >= window()->h() - kGrip;
+                if (sizing_) {
+                    from_y_ = window()->h() - Fl::event_y();
+                    return 1;
+                }
+            } else if (event == FL_DRAG && sizing_) {
+                window()->size(window()->w(), std::clamp(Fl::event_y() + from_y_, min_h, max_h));
+                return 1;
+            }
+        }
+#endif
+        if (!drags || (event != FL_PUSH && event != FL_DRAG) || Fl::event_button() != FL_LEFT_MOUSE)
+            return Backdrop::handle(event);
+#ifdef __APPLE__
+        if (event == FL_PUSH) {
+            void* app = Send<void*>(objc_getClass("NSApplication"), "sharedApplication");
+            Send(fl_mac_xid(window()), "performWindowDragWithEvent:", Send<void*>(app, "currentEvent"));
+        }
+#else
+        if (event == FL_PUSH) {
+            from_x_ = Fl::event_x(), from_y_ = Fl::event_y();
+        } else {
+            // on Wayland, where a program can't place its window, FLTK hands the drag to the compositor
+            const int dx = Fl::event_x() - from_x_, dy = Fl::event_y() - from_y_;
+            if (dx || dy) window()->position(window()->x() + dx, window()->y() + dy);
+        }
+#endif
+        return 1;
+    }
+
+private:
+    bool sizing_ = false;
+    int from_x_ = 0, from_y_ = 0;
+};
+
+// the window's minimize and close buttons, on the art: only the glyph, until the pointer is over one
+class CaptionButton : public Fl_Button {
+public:
+    CaptionButton(int x, int y, int w, int h, bool close) : Fl_Button(x, y, w, h), close_(close) {
+        clear_visible_focus();
+    }
+
+    int handle(int event) override {
+        if (event == FL_ENTER || event == FL_LEAVE) {
+            hover_ = event == FL_ENTER;
+            redraw();
+        }
+        return Fl_Button::handle(event);
+    }
+
+    void draw() override {
+        g_backdrop->Paint(x(), y(), w(), h());
+        if (hover_) {
+            fl_color(close_ ? fl_rgb_color(0xc4, 0x2b, 0x1c) : FL_WHITE);
+            fl_rectf(x(), y(), w(), h());
+        }
+        const int cx = x() + w() / 2, cy = y() + h() / 2;
+        fl_color(close_ && hover_ ? FL_WHITE : kBackground);
+        fl_line_style(FL_SOLID, 2);
+        if (close_) {
+            fl_line(cx - 6, cy - 6, cx + 6, cy + 6);
+            fl_line(cx - 6, cy + 6, cx + 6, cy - 6);
+        } else {
+            fl_line(cx - 6, cy, cx + 6, cy);
+        }
+        fl_line_style(0);
+        // (a redraw of the whole window frames it all afterwards)
+        if (!(window()->damage() & ~FL_DAMAGE_CHILD)) PaintFrame(window(), x(), y(), w(), h());
+    }
+
+private:
+    bool close_;
+    bool hover_ = false;
+};
+
+// text straight on the picture that changes while the window is up
+class ArtText : public Fl_Box {
+public:
+    using Fl_Box::Fl_Box;
+
+    void draw() override {
+        g_backdrop->Paint(x(), y(), w(), h());
+        Fl_Box::draw();
+    }
+};
+
 const int kRadius = 6;
 
 // a flat button with rounded corners that lightens under the pointer and darkens when pressed; grayed out when it
@@ -154,6 +551,7 @@ public:
 
     void draw() override {
         const int s = 20, bx = x(), by = y() + (h() - s) / 2;
+        g_backdrop->Paint(x(), y(), w(), h());
         if (value()) {
             FillRounded(bx, by, s, s, 5, kAccent);
             fl_color(FL_WHITE);
@@ -181,8 +579,7 @@ public:
 
     void draw() override {
         const int s = 20, bx = x(), by = y() + (h() - s) / 2;
-        fl_color(kBackground);
-        fl_rectf(x(), y(), w(), h());
+        g_backdrop->Paint(x(), y(), w(), h());
         fl_color(value() ? kAccent : kMuted);
         fl_pie(bx, by, s, s, 0, 360);
         fl_color(kField);
@@ -638,9 +1035,14 @@ int RunWindow(const Options& defaults) {
     Fl::set_color(FL_SELECTION_COLOR, 0x4c, 0x8d, 0xff);
     Fl::set_boxtype(kInsetBox, DrawInset, 8, 4, 16, 8);
 
-    const int W = 600, H = 592, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int W = 600, H = 927, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int art_h = 335;  // where the sheet starts, over the art
+    const int caption_w = 46, caption_h = 32;
+    // the window shrinks until the sheet has covered all the art but the caption buttons' strip
+    const int min_h = H - (art_h - caption_h);
     static const char* const kTitle = "Live & Recompiled Setup";
-    u.win = new Fl_Double_Window(W, H, kTitle);
+    auto* win = new SetupWindow(W, H, kTitle);
+    u.win = win;
     u.win->color(kBackground);
     u.win->callback(OnClose);
     // the exe's own icon on Windows (app/icon/icon.rc), at the system's two sizes; the embedded picture elsewhere
@@ -658,7 +1060,27 @@ int RunWindow(const Options& defaults) {
     Fl_RGB_Image icon(app::kIcon, app::kIconSize, app::kIconSize, 4);
     u.win->icon(&icon);  // copied
 #endif
-    int y = M;
+    auto* backdrop = new DragArea(W, H, art_h);
+    g_backdrop = backdrop;
+    const bool own_title_bar = OwnTitleBar();
+    if (own_title_bar) {
+        backdrop->drags = true;
+#ifndef __APPLE__
+        u.win->border(0);
+#endif
+#ifndef __APPLE__
+        g_frame = true;
+#endif
+        backdrop->min_h = min_h, backdrop->max_h = H;
+#ifndef __APPLE__
+        win->grip = true;
+#endif
+        auto* minimize = new CaptionButton(W - 2 * caption_w, 0, caption_w, caption_h, false);
+        minimize->callback([](Fl_Widget* w, void*) { w->window()->iconize(); });
+        auto* close = new CaptionButton(W - caption_w, 0, caption_w, caption_h, true);
+        close->callback(OnClose);
+    }
+    int y = art_h + M;
     auto* title = new Fl_Box(M - 3, y, W - 2 * M, 34, nullptr);
     title->label(kTitle);
     title->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
@@ -732,7 +1154,7 @@ int RunWindow(const Options& defaults) {
 
     row(u.source, "Your copy of the game: DefaultPackage, disc image (.iso) or extracted folder", defaults.source, true);
     u.source.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->source, false); });
-    u.status = new Fl_Box(M - 3, y + 2, W - 2 * M, label_h, "");
+    u.status = new ArtText(M - 3, y + 2, W - 2 * M, label_h, "");
     u.status->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
     u.status->labelsize(13);
     y += label_h + 18;
@@ -849,7 +1271,7 @@ int RunWindow(const Options& defaults) {
     u.licenses->hide();
     // a fixed size and its own app id: tiling window managers and compositors float such a window, and a rule can match
     // the id (WM_CLASS on X11, app_id on Wayland)
-    u.win->size_range(W, H, W, H);
+    u.win->size_range(W, min_h, W, H);
     u.win->xclass("conker-setup");
     u.win->end();
     Layout(u);
@@ -866,7 +1288,16 @@ int RunWindow(const Options& defaults) {
     if (defaults.source_found) u.found_source = defaults.source;
     Target(u);
     Refresh(u);
+#ifndef __APPLE__
+    // a window without a frame is not placed by every system: centred (Wayland places it itself)
+    if (own_title_bar) {
+        int sx, sy, sw, sh;
+        Fl::screen_work_area(sx, sy, sw, sh);
+        u.win->position(sx + std::max(0, (sw - W) / 2), sy + std::max(0, (sh - H) / 2));
+    }
+#endif
     u.win->show();
+    if (own_title_bar) HideTitleBar(u.win, min_h);
     int code = Fl::run();
     if (u.worker.joinable()) u.worker.join();
     SetSink(nullptr);
