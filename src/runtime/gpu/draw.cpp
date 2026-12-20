@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
@@ -617,9 +618,16 @@ struct Combiners {
 
 }  // namespace
 
+static bool DepthOfFieldComposite(const PixelKey& k, uint32_t dst_blend) {
+    return k.programmable && dst_blend == 0x303 && (k.tex[0].flags & kTexDepthBytes) && (k.tex_modes & 0x1F) == 1;
+}
+
+bool SkipDepthOfField(const PixelKey& k, uint32_t dst_blend) {
+    return !app::Get().depth_of_field && DepthOfFieldComposite(k, dst_blend);
+}
+
 bool NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend) {
-    if (!k.programmable || dst_blend != 0x303 || !(k.tex[0].flags & kTexDepthBytes) || (k.tex_modes & 0x1F) != 1)
-        return false;
+    if (!DepthOfFieldComposite(k, dst_blend)) return false;
     g_dof_idle = 0;
     // the table worked out again only for a composite of other combiners or constants than the last: each is 4608
     // runs of the combiners on the CPU, 2.2 ms a frame in the bloodbath's intro, whose composite stays the same.

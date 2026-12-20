@@ -354,6 +354,12 @@ std::span<const app::Setting> Registry() {
             .max = 100,
         },
         {
+            .key = "depth_of_field",  // the game's out-of-focus blur
+            .storage = &s.depth_of_field,
+            .def = true,
+            .presets = app::Presets::Same(true),
+        },
+        {
             .key = "smooth_depth_of_field",
             .storage = &s.smooth_depth_of_field,
             .def = true,
