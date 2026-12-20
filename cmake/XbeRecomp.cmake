@@ -765,6 +765,9 @@ function(add_xbe_player_kit target title)
         set(cxx zig)
         set(driver c++)  # zig's own first argument, before every compile and link
     endif()
+    # stripped: what Setup links is for playing, Zig's own libc++ and unwinder come with their debug info otherwise (a
+    # build from source is the one to debug)
+    list(APPEND ldflags -s)
     foreach(l ${sdl_libs} ${XBE_HOST_SYSTEM_LIBS})
         list(APPEND libs -l${l})
     endforeach()
@@ -881,6 +884,7 @@ function(add_xbe_android_kit target title)
     # the link line: a shared library, the host whole, glslang, SDL and the system libraries SDL and the host link
     separate_arguments(ldflags NATIVE_COMMAND "${XBE_KIT_CXX_FLAGS}")
     list(APPEND ldflags -shared -fuse-ld=lld -pthread ${XBE_ANDROID_LINK_OPTIONS} "-L{kit}/sysroot/${crt}")
+    list(APPEND ldflags -s)  # stripped, as the desktop kits
     set(libs -Wl,--whole-archive ${lib}/lib${target}_host.a -Wl,--no-whole-archive)
     foreach(l ${XBE_GLSLANG_LIBS})
         list(APPEND libs ${lib}/$<TARGET_FILE_NAME:${l}>)
