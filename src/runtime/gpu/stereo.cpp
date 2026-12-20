@@ -2,12 +2,25 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <utility>
+#include <vector>
 
 #include "app/app.h"
+#include "core/diag.h"
+#include "core/log.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
 
 namespace gpu::stereo {
+
+namespace {
+constexpr float kLeast = 20, kMost = 2000;  // the convergence's, as the setting's own (stereo_convergence)
+
+// Cameras::shift by the setting's depth: at 100 % what is infinitely far is 8 % of the picture's width apart: a 27"
+// display's 60 cm then has 4.8 cm, short of the 6 cm between the eyes, past which they would have to turn outwards
+float Shift() { return 0.08f * float(app::Get().stereo_depth) / 100.0f; }
+}  // namespace
 
 Output Parse(const std::string& key) {
     for (const auto& o : kOutputs)
@@ -20,22 +33,94 @@ Output Wanted() { return g_supported.load(std::memory_order_relaxed) ? Parse(app
 float EyeShareX(Output o) { return o == Output::kSideBySideFull ? 0.5f : 1.0f; }
 float EyeShareY(Output o) { return o == Output::kOverUnderFull ? 0.5f : 1.0f; }
 
-Cameras FromSettings(float nearest) {
+Cameras FromSettings(float nearest, float automatic) {
     const app::Settings& set = app::Get();
     Cameras c;
     c.on = Wanted() != Output::kOff;
     if (!c.on) return c;
-    // at 100 % what is infinitely far is 8 % of the picture's width apart: a 27" display's 60 cm then has 4.8 cm, short
-    // of the 6 cm between the eyes, past which they would have to turn outwards
-    constexpr float kMostShift = 0.08f;
-    c.shift = kMostShift * float(set.stereo_depth) / 100.0f;
+    c.shift = Shift();
     c.converge = float(std::max(set.stereo_convergence, 1u));
     // what comes nearest the camera stays within a quarter of the depth behind the screen in front of it:
     // shift * (converge / nearest - 1) is how far it comes out
     constexpr float kOut = 1.25f;
-    if (set.stereo_auto_convergence && nearest > 0) c.converge = std::min(c.converge, nearest * kOut);
+    if (set.stereo_dynamic_convergence && automatic > 0) c.converge = automatic;
+    else if (set.stereo_auto_convergence && nearest > 0) c.converge = std::min(c.converge, nearest * kOut);
     if (set.stereo_swap_eyes) c.shift = -c.shift;
     return c;
+}
+
+bool Cut(const View& before, const View& now, float reach) {
+    constexpr float kTurn = 0.94f;  // the cosine of 20 degrees
+    for (size_t r = 0; r < 3; r++) {
+        const auto &a = before[r], &b = now[r];
+        if (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < kTurn) return true;
+    }
+    // each camera's place: the point its rows take to 0
+    float moved = 0;
+    for (size_t i = 0; i < 3; i++) {
+        float d = 0;
+        for (size_t r = 0; r < 3; r++) d += now[r][i] * now[r][3] - before[r][i] * before[r][3];
+        moved += d * d;
+    }
+    return std::sqrt(moved) > std::max(reach * 0.35f, 20.0f);
+}
+
+void AutoConvergence::Read(const float* cells, uint32_t w, uint32_t h, float seconds, bool cut) {
+    const size_t n = size_t(w) * h;
+    if (!n) return;
+    // what the picture is of: the distance a third of its middle is nearer than, the characters there and what they
+    // stand on, by a weight that falls off towards the edges
+    std::vector<std::pair<float, float>> by(n);
+    float all = 0;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const float dx = ((float(x) + 0.5f) / float(w) - 0.5f) / 0.18f, dy = ((float(y) + 0.5f) / float(h) - 0.52f) / 0.22f;
+            const float weight = std::exp(-0.5f * (dx * dx + dy * dy));
+            by[size_t(y) * w + x] = {cells[size_t(y) * w + x], weight};
+            all += weight;
+        }
+    std::sort(by.begin(), by.end());
+    auto share = [&](float part) {
+        float sum = 0;
+        for (const auto& [d, weight] : by)
+            if ((sum += weight) >= part * all) return d;
+        return by.back().first;
+    };
+    const float subject = share(0.33f);
+    const float nearest = std::clamp(by[n / 32].first, 1.0f, 1e6f);  // as FromSettings': a few cells may come nearer
+    // the nearest comes out of the screen by 3 % of the picture's width at most, what eyes take without strain: it is
+    // shift * (converge / nearest - 1) there. With little depth still no more than 4 times as near as the screen
+    const float out = std::min(1.0f + 0.03f / std::max(Shift(), 1e-4f), 4.0f);
+    const bool anew = at_ <= 0 || cut || seconds > 0.5f;
+    if (anew || near_ <= 0) near_ = nearest;
+    else near_ *= std::pow(nearest / near_, 1.0f - std::exp(-seconds * (nearest < near_ ? 1.0f : 6.0f)));
+    const float to = std::clamp(std::min(subject, near_ * out), kLeast, kMost);
+    const float was = at_;
+    if (anew) {
+        at_ = to;
+        moving_ = false;
+        settle_ = 0.3f;
+    } else {
+        // small changes are left alone, an animation's or the ground's passing by: it sets off past the first ratio and
+        // stops within the second
+        const float off = std::fabs(std::log(to / at_));
+        if (off > 0.1f) moving_ = true;
+        else if (off < 0.02f) moving_ = false;
+        const float rate = settle_ > 0 ? 12.0f : to < at_ ? 5.0f : 2.5f;  // faster in than out
+        if (moving_) at_ *= std::pow(to / at_, 1.0f - std::exp(-seconds * rate));
+        settle_ = std::max(settle_ - seconds, 0.0f);
+    }
+    // XBE_STEREO_TRACE=1: what it reads and where it goes, at each cut and twice a second; 2: at each frame
+    static const int trace = [] {
+        const char* e = diag::Env("XBE_STEREO_TRACE");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (!trace) return;
+    static float since = 0;
+    if ((since += seconds) < 0.5f && !cut && trace < 2) return;
+    since = 0;
+    LOGR("stereo: %s nearest %.0f middle %.0f %.0f %.0f %.0f, to %.0f: %.0f, was %.0f", cut ? "cut," : "shot,", nearest,
+         share(0.1f), share(0.2f), subject, share(0.5f), to, at_, was);
 }
 
 namespace {

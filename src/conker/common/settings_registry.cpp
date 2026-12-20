@@ -122,6 +122,11 @@ std::span<const app::Setting> Registry() {
             .def = true,
         },
         {
+            .key = "stereo_dynamic_convergence",
+            .storage = &s.stereo_dynamic_convergence,
+            .def = false,
+        },
+        {
             .key = "stereo_swap_eyes",
             .storage = &s.stereo_swap_eyes,
             .def = false,
