@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 
+#include "core/simd.h"
 #include "app/app.h"
 #include "core/log.h"
 #include "image_symbols.h"
@@ -101,6 +102,9 @@ void LogSystem() {
     LOGR("Path: %s", ExeDir().c_str());
     LOGR("OS: %s", OsVersion().c_str());
     LOGR("CPU: %s (%u threads)", CpuName().c_str(), std::thread::hardware_concurrency());
+#if defined(__x86_64__) || defined(_M_X64)
+    LOGR("CPU vectors: %s (copies, fills and compares, core/simd.h)", simd::Name(simd::Get()));
+#endif
     LOGR("RAM: %.1f GB", double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGE_SIZE)) / 1073741824.0);
     Mode desk = Desktop();
     LOGR("Desktop: %ux%u", desk.width, desk.height);

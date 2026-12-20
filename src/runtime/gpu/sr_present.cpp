@@ -12,9 +12,14 @@
 #include <dxgi1_5.h>
 #include <wrl/client.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -130,6 +135,15 @@ const Runtime* Load() {
 class Presenter final : public SrPresenter {
 public:
     ~Presenter() override {
+        // the pictures still waiting are let go: the swap chain they were for is going
+        if (thread_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                stop_ = true;
+            }
+            wake_.notify_all();
+            thread_.join();
+        }
         if (d3d_) {
             d3d_->ClearState();
             d3d_->Flush();
@@ -159,28 +173,93 @@ public:
         // where the eyes will be when a picture is seen: the one on its way and the one on screen
         Try("setting the latency", [&] { rt_->set_latency(weaver_, kBuffers); });
         LOGR("leiasr: started, eyes of %ux%u", w, h);
+        // from here on the Direct3D device and the weaver are this thread's alone
+        thread_ = std::thread([this] { Run(); });
         return true;
     }
 
     void* Image(uint32_t i) override { return i < slots_.size() ? slots_[i].handle : nullptr; }
 
+    // Weaving and the swap chain's Present are a thread's of their own. Present waits for the GPU to finish the
+    // picture (the texture's keyed mutex) and, with V-Sync, for a refresh: on the render thread each of a frame's
+    // pictures held it for a refresh (three a frame at 165 Hz: 18 ms of every frame, the game at half its rate with
+    // both the GPU and the render thread idle most of it). Here the render thread only queues the picture
     bool Present(uint32_t i, bool vsync) override {
-        if (i >= slots_.size() || lost_) return false;
+        if (i >= slots_.size() || lost_.load(std::memory_order_relaxed)) return false;
+        std::unique_lock<std::mutex> lock(m_);
+        // no more waiting than a frame's worth: past that the display is what holds the pictures up, and the render
+        // thread waits here as it would on a swap chain with no image free, the pictures no later for it
+        room_.wait(lock, [&] { return queue_.size() < kMostQueued || lost_.load(std::memory_order_relaxed); });
+        if (lost_.load(std::memory_order_relaxed)) return false;
+        queue_.push_back({i, vsync});
+        slots_[i].queued++;
+        lock.unlock();
+        wake_.notify_one();
+        return true;
+    }
+
+    void WaitFree(uint32_t i) override {
+        if (i >= slots_.size()) return;
+        std::unique_lock<std::mutex> lock(m_);
+        room_.wait(lock, [&] { return !slots_[i].queued || lost_.load(std::memory_order_relaxed); });
+    }
+
+private:
+    static constexpr UINT kBuffers = 2;
+    static constexpr size_t kMostQueued = 4;
+    struct Slot {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11ShaderResourceView> view;
+        ComPtr<IDXGIKeyedMutex> mutex;
+        HANDLE handle = nullptr;
+        uint32_t queued = 0;  // times in queue_ or being woven (m_)
+    };
+    struct Job {
+        uint32_t i;
+        bool vsync;
+    };
+
+    void Run() {
+        // named for debuggers and the sampler, where the system can (Windows 10 1607)
+        using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+        if (auto set = reinterpret_cast<Fn>(reinterpret_cast<void*>(
+                GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
+            set(GetCurrentThread(), L"leiasr present");
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                wake_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (stop_) return;
+                job = queue_.front();
+            }
+            if (!lost_.load(std::memory_order_relaxed) && !Weave(job.i, job.vsync)) lost_.store(true);
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                queue_.pop_front();
+                slots_[job.i].queued--;
+            }
+            room_.notify_all();
+        }
+    }
+
+    // on the presenting thread: image i woven onto the swap chain's back buffer and shown
+    bool Weave(uint32_t i, bool vsync) {
         Slot& s = slots_[i];
         // the renderer's submission for this picture went to the GPU before this: the wait for it is the GPU's
         if (const HRESULT got = s.mutex->AcquireSync(kWeaveKey, 2000); got != S_OK) {
             LOGR("leiasr: picture %u never came (%08lX)", i, (unsigned long)got);
-            lost_ = true;
             return false;
         }
         bool can = false;
-        ComPtr<ID3D11Texture2D> back;
-        ComPtr<ID3D11RenderTargetView> rtv;
-        bool ok = Try("asking for the display", [&] { can = rt_->can_weave(weaver_); }) &&
-                  SUCCEEDED(chain_->GetBuffer(0, IID_PPV_ARGS(&back))) &&
-                  SUCCEEDED(device_->CreateRenderTargetView(back.Get(), nullptr, &rtv));
+        // the swap chain's one back buffer (flip model: buffer 0 is always the one to draw), its view kept
+        bool ok = Try("asking for the display", [&] { can = rt_->can_weave(weaver_); });
+        if (ok && !back_view_) {
+            ok = SUCCEEDED(chain_->GetBuffer(0, IID_PPV_ARGS(&back_))) &&
+                 SUCCEEDED(device_->CreateRenderTargetView(back_.Get(), nullptr, &back_view_));
+        }
         if (ok && can) {
-            ID3D11RenderTargetView* to = rtv.Get();
+            ID3D11RenderTargetView* to = back_view_.Get();
             d3d_->OMSetRenderTargets(1, &to, nullptr);
             const D3D11_VIEWPORT vp{0, 0, float(w_), float(h_), 0, 1};
             d3d_->RSSetViewports(1, &vp);
@@ -190,32 +269,20 @@ public:
             });
         } else if (ok) {
             const D3D11_BOX left{0, 0, 0, w_, h_, 1};
-            d3d_->CopySubresourceRegion(back.Get(), 0, 0, 0, 0, s.texture.Get(), 0, &left);
+            d3d_->CopySubresourceRegion(back_.Get(), 0, 0, 0, 0, s.texture.Get(), 0, &left);
         }
         s.mutex->ReleaseSync(kRenderKey);
-        if (!ok) {
-            lost_ = true;
-            return false;
-        }
+        if (!ok) return false;
         const int state = can ? 1 : 2;
         if (stereo::g_sr_state.exchange(state) != state)
             LOGR("leiasr: %s", can ? "weaving for the 3D display" : "no 3D display answers the runtime, the picture is shown flat");
         const HRESULT r = chain_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
         if (FAILED(r)) {
             LOGR("leiasr: present failed (%08lX)", (unsigned long)r);
-            lost_ = true;
+            return false;
         }
-        return !lost_;
+        return true;
     }
-
-private:
-    static constexpr UINT kBuffers = 2;
-    struct Slot {
-        ComPtr<ID3D11Texture2D> texture;
-        ComPtr<ID3D11ShaderResourceView> view;
-        ComPtr<IDXGIKeyedMutex> mutex;
-        HANDLE handle = nullptr;
-    };
 
     bool Device(HWND hwnd, const uint8_t* luid) {
         ComPtr<IDXGIFactory5> factory;
@@ -294,8 +361,17 @@ private:
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> d3d_;
     ComPtr<IDXGISwapChain1> chain_;
-    bool tearing_ = false, lost_ = false;
+    ComPtr<ID3D11Texture2D> back_;
+    ComPtr<ID3D11RenderTargetView> back_view_;
+    bool tearing_ = false;
+    std::atomic<bool> lost_{false};
     std::vector<Slot> slots_;
+    // the pictures to weave, in order, and the thread that does (m_ guards queue_, Slot::queued and stop_)
+    std::mutex m_;
+    std::condition_variable wake_, room_;
+    std::deque<Job> queue_;
+    bool stop_ = false;
+    std::thread thread_;
     void* sr_ = nullptr;
     bool made_ = false;
     alignas(16) uint8_t weaver_[kWeaverRoom] = {};
