@@ -2087,12 +2087,16 @@ private:
     struct NearRead {
         BufferRef buf;
         bool ready = false;
+        bool cut = false;  // another shot than the frame's before
     };
     std::array<NearRead, kFrames> near_reads_;
     ImageRef near_img_;
     float nearest_ = 0;
     std::chrono::steady_clock::time_point near_at_{};
     float NearestSeen() const { return nearest_; }
+    stereo::AutoConvergence convergence_;  // app::Settings::stereo_dynamic_convergence's, from the same reading
+    stereo::View near_view_{};             // the camera of the last frame read
+    bool near_view_seen_ = false;
     void ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr, Image* mask, Image* right_mask);
     ImageRef shown_;  // the picture Present showed last, for Redisplay
     // Redisplay blurs it more the longer the title is held, from kBlurSeconds after the first; the half size targets
@@ -7679,7 +7683,7 @@ bool VulkanBackend::PostWanted() const {
     return set.smaa || set.film_grain || set.chromatic_aberration ||
            (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
            (set.motion_blur && g_view_constants.camera >= 0) || Keep3d() ||
-           (StereoOn() && set.stereo_auto_convergence) ||  // ReadNearest
+           (StereoOn() && (set.stereo_auto_convergence || set.stereo_dynamic_convergence)) ||  // ReadNearest
            g_outlines.load(std::memory_order_relaxed) || MotionOn() || pause_keep_ ||
            (g_world_effect.on && *g_world_effect.on && g_view_constants.camera >= 0);
 }
@@ -8001,8 +8005,12 @@ void main() {
 }  // namespace
 
 void VulkanBackend::ReadNearest() {
-    if (!StereoOn() || !app::Get().stereo_auto_convergence) {
+    const bool dynamic = app::Get().stereo_dynamic_convergence;
+    if (!dynamic) convergence_.Reset();
+    if (!StereoOn() || (!app::Get().stereo_auto_convergence && !dynamic)) {
         nearest_ = 0;
+        convergence_.Reset();
+        near_view_seen_ = false;
         for (NearRead& r : near_reads_) r.ready = false;
         return;
     }
@@ -8016,13 +8024,15 @@ void VulkanBackend::ReadNearest() {
         std::memcpy(w.data(), rd.buf->map, sizeof(w));
         for (float& v : w)
             if (!(v > 0)) v = 1e9f;
+        const auto now = std::chrono::steady_clock::now();
+        const float passed = std::chrono::duration<float>(now - near_at_).count();
+        near_at_ = now;
+        if (dynamic) convergence_.Read(w.data(), kNearW, kNearH, passed, rd.cut);
         // a few cells may come nearer than what counts: a blade of grass, a wall's edge sliding past
         auto at = w.begin() + w.size() / 32;
         std::nth_element(w.begin(), at, w.end());
         const float seen = std::clamp(*at, 1.0f, 1e6f);
-        const auto now = std::chrono::steady_clock::now();
-        const float dt = std::clamp(std::chrono::duration<float>(now - near_at_).count(), 0.0f, 0.1f);
-        near_at_ = now;
+        const float dt = std::clamp(passed, 0.0f, 0.1f);
         // in log distance, faster in than out
         if (nearest_ <= 0) nearest_ = seen;
         else nearest_ *= std::pow(seen / nearest_, 1.0f - std::exp(-dt * (seen < nearest_ ? 8.0f : 3.0f)));
@@ -8048,6 +8058,12 @@ void VulkanBackend::ReadNearest() {
     vkCmdCopyImageToBuffer(cmd_, near_img_->image, kSrc, rd.buf->buf, 1, &r);
     HostBarrier();
     rd.ready = true;
+    // a split screen's cameras take turns
+    const stereo::View view = {cam_[0], cam_[1], cam_[2]};
+    const bool one = cam_seen_ && !many_views_;
+    rd.cut = one && near_view_seen_ && stereo::Cut(near_view_, view, convergence_.At());
+    near_view_ = view;
+    near_view_seen_ = one;
 }
 
 // the occlusion's passes over the frame, by the depth buffer its last 3D draw with a view tested
@@ -11886,7 +11902,7 @@ void VulkanBackend::BetweenRight(const Surface& front, uint32_t slot) {
 // the frame to come's cameras
 stereo::Cameras VulkanBackend::Stereo() {
     if (!StereoOn()) return {};
-    return stereo::FromSettings(NearestSeen());
+    return stereo::FromSettings(NearestSeen(), convergence_.At());
 }
 
 void VulkanBackend::RecordPictures(const std::vector<Image*>& sources, const std::vector<std::string>& notes,

@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -56,8 +57,33 @@ struct Cameras {
     float shift = 0, converge = 1;
 };
 // the settings' cameras, converge brought in to nearest (the distance of what is nearest in the picture, 0 not known)
-// with the automatic convergence on
-Cameras FromSettings(float nearest);
+// with stereo_auto_convergence on; automatic (AutoConvergence's, 0 not known) is converge as it is with
+// stereo_dynamic_convergence on
+Cameras FromSettings(float nearest, float automatic);
+
+// A frame's camera: its view, rows of view space's axes with the offset in w
+using View = std::array<std::array<float, 4>, 3>;
+// now shows another shot than before: turned or moved farther than a camera that moves does in a frame, reach being how
+// far what it looks at is
+bool Cut(const View& before, const View& now, float reach);
+
+// The convergence worked out from the picture alone (app::Settings::stereo_dynamic_convergence): what the picture is of
+// goes to the screen's depth, so the world lies behind it and little comes out. It glides while a shot goes on, and
+// jumps with a cut, which hides it
+class AutoConvergence {
+public:
+    // a frame's distances from the camera along the view, row by row, w x h cells of the picture, the nearest in each
+    // (the sky far off); seconds since the last; cut: another shot than the last's
+    void Read(const float* cells, uint32_t w, uint32_t h, float seconds, bool cut);
+    void Reset() { *this = {}; }
+    float At() const { return at_; }  // 0 until something was read
+
+private:
+    float at_ = 0;
+    float near_ = 0;  // the nearest's distance, followed slowly inwards: what flies past the camera comes out of the screen
+    float settle_ = 0;  // seconds left after a cut in which it moves fast: a shot's first frames may not be all there
+    bool moving_ = false;
+};
 
 // the draw's projection in s moved to the eye (0 left, 1 right): its vertex program's x row (pos_w: the program's
 // PositionWSource), or the fixed function's projection. What it was goes into undo. False, s untouched, for a draw that
