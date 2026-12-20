@@ -45,6 +45,11 @@ if(WIN32 OR APPLE)
     # (Pango would be looked for in the mingw sysroot and fail the configure)
     set(FLTK_BACKEND_WAYLAND OFF CACHE BOOL "" FORCE)
     set(FLTK_USE_PANGO OFF CACHE BOOL "" FORCE)
+    if(APPLE)
+        # FLTK links libdl if it finds one. macOS's is another name for libSystem, which Zig links anyway, and dyld
+        # does not launch a program that lists a library twice
+        set(LIB_dl "" CACHE FILEPATH "" FORCE)
+    endif()
     FetchContent_Declare(fltk GIT_REPOSITORY https://github.com/fltk/fltk.git GIT_TAG release-1.4.5 GIT_SHALLOW TRUE)
 else()
     # fetched only: the two builds are their own projects (a SOURCE_SUBDIR that isn't there)
