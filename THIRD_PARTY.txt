@@ -75,6 +75,11 @@ Roboto Regular v2.138 (https://github.com/googlefonts/roboto-2), the overlay's f
 Copyright 2015 Google Inc. Licensed under the Apache License, Version 2.0; its text is with glslang's below.
 
 
+LeiaSR SDK 1.39.2 (https://github.com/LeiaInc/LeiaSR-Runtime), its loader in the Linux game, for LeiaSR displays
+
+Copyright (c) 2026 Leia Inc. Licensed under the Apache License, Version 2.0; its text is with glslang's below.
+
+
 Noto Sans CJK JP (https://github.com/notofonts/noto-cjk), the overlay's Japanese characters, a subset
 
 Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'. Licensed under the SIL Open Font

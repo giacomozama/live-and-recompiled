@@ -30,4 +30,34 @@ public:
 };
 
 }  // namespace gpu
+#elif defined(__linux__) && !defined(__ANDROID__)
+#include <cstdint>
+#include <memory>
+
+// Linux: LeiaSR's runtime (Leia's leiasr-runtime package) has a Vulkan weaver, called through Leia's v2 C SDK, whose
+// loader is built in (cmake/LeiaSR.cmake) and finds the runtime at run time, so a PC without it runs the same
+// executable. The renderer keeps its own swap chain: each picture's two eyes are drawn side by side into one image,
+// which the weaver weaves into the swap chain image in the renderer's own command buffer, before the image is shown.
+// Vulkan's handles go as pointers and 64 bit numbers, as Leia's header has them, so this header needs none of Vulkan's.
+namespace gpu {
+
+class LeiaWeaver {
+public:
+    // on the renderer's device, its graphics queue and a command pool of that queue's family, for the window (an X11
+    // window's id, or a Wayland surface as a key). Waits for the queue to go idle: made while the device is. Null when
+    // the runtime isn't installed or any of it fails, and why is in the log
+    static std::unique_ptr<LeiaWeaver> Make(void* device, void* phys, void* queue, void* pool, uint64_t window, bool wayland);
+    virtual ~LeiaWeaver() = default;
+
+    // a 3D display answers the runtime: weave. Otherwise the renderer shows the left eye flat. Asked every picture,
+    // answered from a check every two seconds
+    virtual bool Display() = 0;
+    // records the weave of input (a VkImageView, both eyes side by side, w x h, in layout SHADER_READ_ONLY_OPTIMAL)
+    // into framebuffer (out_w x out_h, its one color attachment in COLOR_ATTACHMENT_OPTIMAL, left so) in cmd. The
+    // formats are VkFormat values. False when the weaver refused: nothing recorded
+    virtual bool Weave(void* cmd, uint64_t input, int32_t w, int32_t h, int32_t format, uint64_t framebuffer,
+                       int32_t out_w, int32_t out_h, int32_t out_format) = 0;
+};
+
+}  // namespace gpu
 #endif

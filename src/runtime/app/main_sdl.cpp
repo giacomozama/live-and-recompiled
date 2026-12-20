@@ -871,6 +871,20 @@ void* NativeWindow() {
     return nullptr;
 }
 
+uint64_t LinuxWindow(bool* wayland) {
+    *wayland = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!g_window) return 0;
+    const SDL_PropertiesID p = SDL_GetWindowProperties(g_window);
+    if (const Sint64 x = SDL_GetNumberProperty(p, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0)) return uint64_t(x);
+    if (void* s = SDL_GetPointerProperty(p, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr)) {
+        *wayland = true;
+        return uint64_t(uintptr_t(s));
+    }
+#endif
+    return 0;
+}
+
 std::recursive_mutex& UiLock() {
     static std::recursive_mutex m;
     return m;

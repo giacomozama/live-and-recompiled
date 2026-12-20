@@ -130,9 +130,10 @@ function(xbe_output target)
         LIBRARY_OUTPUT_DIRECTORY ${XBE_BIN_DIR})
 endfunction()
 
-# the DLSS module, a library of its own beside the game (Zig builds for the PC)
+# the DLSS module, a library of its own beside the game, and on Linux LeiaSR's SDK (Zig builds for the PC)
 if(XBE_ZIG_TARGET AND NOT ANDROID)
     include(${CMAKE_CURRENT_LIST_DIR}/Dlss.cmake)
+    include(${CMAKE_CURRENT_LIST_DIR}/LeiaSR.cmake)
 endif()
 
 # Codegen runs on the host. By default it is this build's own xbe_recomp, which works when the target runs here
@@ -434,6 +435,14 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan_win32.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_OPTIONS -Wno-nullability-completeness)
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/sr_present.cpp PROPERTIES COMPILE_OPTIONS -fms-extensions)
+# LeiaSR's Vulkan weaver on Linux: Leia's headers to the one file that calls it, its loader's object in the host
+# (cmake/LeiaSR.cmake); without them that file says so in the log and the setting shows the picture flat
+if(XBE_LEIASR_OBJECT)
+    set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/sr_present_linux.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${XBE_LEIASR_INCLUDE}" COMPILE_DEFINITIONS XBE_LEIASR=1)
+    set_source_files_properties(${XBE_LEIASR_OBJECT} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    list(APPEND XBE_RUNTIME_SOURCES ${XBE_LEIASR_OBJECT})
+endif()
 set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK)
 # texture packs: SDL's PNG loader and stb_dxt
