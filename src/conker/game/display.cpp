@@ -221,7 +221,8 @@ void Init() { SetFrameRate(g_frame_rate); }
 // rows 0..2 the level's x y z and row 3 the offset
 void SendCamera() {
     constexpr uint32_t kCamera = 0x84B868, kCameraView = 0x10;
-    if (!app::Get().motion_blur && !explosions::g_on) return;  // the motion blur's and the explosions' (explosions.cpp)
+    // the motion blur's, the explosions' (explosions.cpp) and stereoscopic 3D's (gpu/stereo.h)
+    if (!app::Get().motion_blur && !explosions::g_on && app::Get().stereo_output == "off") return;
     const uint32_t camera = kernel::R32(kCamera);
     if (!camera) return;
     std::array<std::array<float, 4>, 3> rows;

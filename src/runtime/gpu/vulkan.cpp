@@ -7679,6 +7679,7 @@ bool VulkanBackend::PostWanted() const {
     return set.smaa || set.film_grain || set.chromatic_aberration ||
            (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
            (set.motion_blur && g_view_constants.camera >= 0) || Keep3d() ||
+           (StereoOn() && set.stereo_auto_convergence) ||  // ReadNearest
            g_outlines.load(std::memory_order_relaxed) || MotionOn() || pause_keep_ ||
            (g_world_effect.on && *g_world_effect.on && g_view_constants.camera >= 0);
 }
