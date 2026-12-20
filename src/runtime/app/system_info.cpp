@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "core/simd.h"
 #include "app/app.h"
 #include "core/log.h"
 #include "image_symbols.h"
@@ -105,6 +106,9 @@ void LogSystem() {
     SYSTEM_INFO si{};
     GetNativeSystemInfo(&si);
     LOGR("CPU: %s (%lu threads)", CpuName().c_str(), si.dwNumberOfProcessors);
+#if defined(__x86_64__) || defined(_M_X64)
+    LOGR("CPU vectors: %s (copies, fills and compares, core/simd.h)", simd::Name(simd::Get()));
+#endif
     MEMORYSTATUSEX mem{sizeof(mem)};
     GlobalMemoryStatusEx(&mem);
     LOGR("RAM: %.1f GB", mem.ullTotalPhys / 1073741824.0);

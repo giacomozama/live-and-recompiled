@@ -46,6 +46,7 @@ static inline uint64_t __rdtsc() {
 #include "app/app.h"
 #include "core/diag.h"
 #include "core/log.h"
+#include "core/simd.h"
 #include "gpu/backend.h"
 #include "gpu/draw.h"
 #include "gpu/interp.h"
@@ -121,20 +122,15 @@ const size_t kVscAt = [] {
 }();
 constexpr size_t kVscBytes = sizeof(State{}.vsc.v), kVscBlockBytes = decltype(State::vsc)::kBlock * sizeof(State{}.vsc.v[0]);
 
-// equal bytes, 16 at a time: most of the state is compared on every draw
+// equal bytes, 16 to 64 at a time as the CPU has it (core/simd.h): most of the state is compared on every draw
 bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return simd::Equal(a, b, n);
+#else
     size_t i = 0;
-#if !(defined(__x86_64__) || defined(_M_X64))
     uint8x16_t acc = vdupq_n_u8(0);
     for (; i + 16 <= n; i += 16) acc = vorrq_u8(acc, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
     if (vmaxvq_u8(acc)) return false;
-    return i == n || !std::memcmp(a + i, b + i, n - i);
-#else
-    __m128i diff = _mm_setzero_si128();
-    for (; i + 16 <= n; i += 16)
-        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)),
-                                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i))));
-    if (!_mm_testz_si128(diff, diff)) return false;
     return i == n || !std::memcmp(a + i, b + i, n - i);
 #endif
 }
@@ -426,7 +422,7 @@ private:
     uint32_t Put(const void* p, size_t n) {
         size_t at = (cur_->bytes.size() + 3) & ~size_t(3);
         cur_->bytes.resize(at + n);
-        std::memcpy(cur_->bytes.data() + at, p, n);
+        simd::Copy(cur_->bytes.data() + at, p, n);
         return uint32_t(at);
     }
 

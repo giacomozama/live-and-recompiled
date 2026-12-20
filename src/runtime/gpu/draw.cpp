@@ -1476,6 +1476,8 @@ void LogPerf() {
              p.sig_bytes / n / 1048576.0, p.texups / n, p.texup_bytes / n / 1048576.0, p.newtex / n,
              p.targets / n, p.rtups / n, p.shrinks / n, p.syncs / n, p.lates / n, p.shell_shared / n,
              (unsigned long long)p.shaders, (unsigned long long)p.psos);
+        if (p.eye_shared) LOGR("perf: stereoscopic 3D: %.0f draws a frame left out of the right eye's passes", p.eye_shared / n);
+        if (p.wide_copies) LOGR("perf: %.1f smaller copies of targets a frame for passes averaging them", p.wide_copies / n);
         LOGR("perf: frame's draws again (ReuseDraw) per frame: %.0f drawn, %.2f ms (%.2f us each): find and targets "
              "%.2f, textures %.2f, constants %.2f, recording %.2f, keeping %.2f",
              p.reuse_n / n, (p.reuse_ms[0] + p.reuse_ms[1] + p.reuse_ms[2] + p.reuse_ms[3] + p.reuse_ms[4]) / n,

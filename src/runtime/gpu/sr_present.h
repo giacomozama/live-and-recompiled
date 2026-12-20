@@ -25,8 +25,11 @@ public:
     // the NT handle of image i's texture, R8G8B8A8, 2w x h: the renderer imports it, the handle stays this object's
     virtual void* Image(uint32_t i) = 0;
     // image i, drawn and released to kWeaveKey, woven onto the window; the left eye alone while no 3D display answers
-    // the runtime. False when the device or the runtime is gone: make another
+    // the runtime. Queued for the presenter's own thread, which waits for the GPU and the display: it returns at once
+    // unless a frame's worth of pictures already wait. False when the device or the runtime is gone: make another
     virtual bool Present(uint32_t i, bool vsync) = 0;
+    // returns once image i is no longer waiting to be woven: before the renderer draws into it again
+    virtual void WaitFree(uint32_t i) = 0;
 };
 
 }  // namespace gpu

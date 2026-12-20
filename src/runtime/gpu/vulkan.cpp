@@ -76,6 +76,7 @@
 #include "gpu/hud_split.h"
 #include "gpu/step_times.h"
 #include "gpu/interp.h"
+#include "core/simd.h"
 #include "gpu/sr_present.h"
 #include "gpu/stereo.h"
 #include "gpu/vulkan_win32.h"
@@ -467,6 +468,9 @@ struct Image : std::enable_shared_from_this<Image> {
     uint32_t layers = 1;  // an array's: rendered to all at once (EnsureRendering), a shader picking the layer
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // the last time it was made writable (Transition), no two images' alike: a copy made of it since is still its
+    // picture while this hasn't moved, as reading it takes it out of the layouts it is written in
+    uint64_t wrote = 0;
     ~Image() {
         for (VkImageView v : {view, depth_view, stencil_view}) {
             if (v) vkDestroyImageView(g_vk.dev, v, nullptr);
@@ -534,6 +538,17 @@ struct Target {
     ImageRef ms;
     bool ms_ahead = false;   // ms drawn since res last took it
     bool res_ahead = false;  // res written since ms last took it
+    // res at 1 / wide_d of its size, each texel the mean of that many across and down, for a pass that averages it
+    // over many texels a tap (WideSource); wide_of: res's Image::wrote when it was made
+    ImageRef wide;
+    uint64_t wide_of = 0;
+    uint32_t wide_d = 0;
+    // stereoscopic 3D (VulkanBackend::EyeShare): the right eye's pass it is the same in as in the left's, its draws
+    // and clears left out there; and the working out of that, over the left pass's writes and reads
+    uint64_t eye_shared = 0;
+    uint64_t eye_stamp = 0;  // the left pass it was written in
+    bool eye_cand = false, eye_dep = false, eye_read = false;
+    const char* eye_why = "";  // XBE_EYE_TRACE: why it isn't shared
 };
 
 struct Tex {
@@ -997,7 +1012,11 @@ public:
     void Keep(const Surface& front, bool own) override;
     void Between(const Surface& front, uint32_t i) override;
     stereo::Cameras Stereo() override;
-    void Eye(int eye) override { eye_ = eye; }
+    void Eye(int eye) override {
+        FlushRun();
+        eye_ = eye;
+        if (eye) EyeShare();
+    }
     void BetweenRight(const Surface& front, uint32_t slot) override;
     void Replaying(bool on) override {
         FlushRun();
@@ -1007,6 +1026,7 @@ public:
         }
         if (!on && replay_) replay_draws_ = pass_serial_;  // the picture's draws, for its FinishFront (HudAt::total)
         replay_ = on;
+        if (on) EyeBegin();
         pass_serial_ = skip_to_ = 0;
         kept_run_next_ = kept_draw_next_ = 0;
         as_drawn_ = false;
@@ -1137,6 +1157,8 @@ private:
     void DrawFullScreen(VkPipeline pso, const Alloc& cb, std::array<VkImageView, 4> views, VkSampler smp3 = VK_NULL_HANDLE,
                         uint64_t cb_bytes = kPassCbBytes);
     Image* Feedback(Target& t);
+    Image* WideSource(Target& t, DrawTextures& stages, int stage);
+    uint64_t write_clock_ = 0;  // Image::wrote
     Image* DepthBytes(Target& z, uint32_t format, Target* furred);
     void Pass(const char* glsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
               const VkImageView src[3], const float* p, float blend, uint32_t floats = 8,
@@ -2062,6 +2084,41 @@ private:
     ImageRef shown_right_, shown_right_mask_;
     std::array<ImageRef, 2> eye_pics_;
     bool StereoOn() const { return stereo_out_ != stereo::Output::kOff; }
+    // What both eyes see alike is drawn once. A draw's projection moves to an eye only onto a target of the frame's
+    // shape (stereo::ToEye); the rest, shadow silhouettes and their blurs, light and environment maps, came out the
+    // same picture in each eye's pass, drawn twice a picture: in Conker's levels most of the GPU's time for an eye.
+    // The left eye's pass notes each state's targets and the targets it reads (EyeNote), and before the right eye's
+    // (Eye(1)) EyeShare works out which targets end that pass with what the right eye's pass would draw into them at
+    // every point it reads them: not of the frame's shape, drawn from nothing that differs by eye, and not written
+    // again once a draw that stays has read them. The right eye's pass leaves their draws and clears out
+    struct EyeEvent {
+        Target *rt = nullptr, *ds = nullptr;
+        std::array<Target*, 6> reads{};
+        uint8_t n = 0;
+        bool other = false;  // written some other way than by a draw or a clear: never shared
+    };
+    std::vector<EyeEvent> eye_log_;
+    bool eye_log_ok_ = false;   // the log holds the whole pass so far, its targets all still there
+    uint64_t eye_stamp_ = 1;    // the pass being noted
+    uint64_t eye_share_ = 1;    // the right eye's pass Target::eye_shared is for
+    std::array<Target*, 6> eye_reads_{};  // the draw's being bound
+    uint8_t eye_reads_n_ = 0;
+    struct {
+        uint64_t share = 0;
+        uint32_t rt = 0, rt_header = 0, zs = 0, zs_header = 0;
+        bool z = false, shared = false;
+    } eye_last_;  // EyeShared's last answer
+    bool EyeNoting() const { return eye_ == 0 && eye_log_ok_ && !hud_replay_ && !cap_ && StereoOn(); }
+    void EyeBegin();
+    void EyeForget();
+    void EyeRead(Target& t) {
+        if (eye_reads_n_ < eye_reads_.size()) eye_reads_[eye_reads_n_++] = &t;
+        else eye_log_ok_ = false;
+    }
+    void EyeNote(Target* rt, Target* ds, bool other = false);
+    void EyeShare();
+    bool EyeShared(const State& s);
+    bool EyeSharedTarget(const Target& t) const { return eye_ && replay_ && t.eye_shared == eye_share_; }
     // the frame's draws are drawn again: for the pictures between two frames, or for the other eye
     bool DrawnAgain() { return Pictures() > 1 || StereoOn(); }
     bool HaveChain() const {
@@ -3958,6 +4015,7 @@ void VulkanBackend::Transition(Image& im, VkImageLayout want) {
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                          nullptr, 1, &b);
     im.layout = want;
+    if (want != kRead && want != kSrc && want != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) im.wrote = ++write_clock_;
 }
 
 // everything recorded before done before anything after: between passes on the same image, and around copies
@@ -4270,7 +4328,8 @@ void VulkanBackend::PushRaw(const Bindings& b) {
 // a resized target gives back its resources once the GPU is past them
 void VulkanBackend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it) {
     if (bound_rt_ == &it->second || bound_ds_ == &it->second) bound_rt_ = bound_ds_ = nullptr;
-    for (ImageRef* r : {&it->second.res, &it->second.fb, &it->second.zb, &it->second.ms}) {
+    EyeForget();
+    for (ImageRef* r : {&it->second.res, &it->second.fb, &it->second.zb, &it->second.ms, &it->second.wide}) {
         if (*r) Retire(*r);
     }
     targets_.erase(it);
@@ -4532,6 +4591,132 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     return &ref;
 }
 
+// a pass to note starts: the frame's own draws, or a picture's drawn again
+void VulkanBackend::EyeBegin() {
+    eye_log_.clear();
+    eye_log_ok_ = true;
+    eye_stamp_++;
+}
+
+// a target went: the log points at it, and what was worked out for this pass no longer holds
+void VulkanBackend::EyeForget() {
+    eye_log_.clear();
+    eye_log_ok_ = false;
+    eye_share_++;
+}
+
+// the left eye's pass writes rt and ds, reading eye_reads_
+void VulkanBackend::EyeNote(Target* rt, Target* ds, bool other) {
+    if (!EyeNoting() || (!rt && !ds)) return;
+    EyeEvent e;
+    e.rt = rt;
+    e.ds = ds;
+    e.other = other;
+    if (!other) {
+        e.n = eye_reads_n_;
+        std::copy(eye_reads_.begin(), eye_reads_.begin() + e.n, e.reads.begin());
+    }
+    if (!eye_log_.empty()) {  // a run of draws in one state's targets and textures: once
+        const EyeEvent& b = eye_log_.back();
+        if (b.rt == e.rt && b.ds == e.ds && b.other == e.other && b.n == e.n && b.reads == e.reads) return;
+    }
+    if (eye_log_.size() >= 16384) {
+        eye_log_ok_ = false;
+        return;
+    }
+    eye_log_.push_back(e);
+}
+
+// before the right eye's pass: the targets its draws and clears are left out for, marked with the pass (eye_share_)
+void VulkanBackend::EyeShare() {
+    eye_share_++;
+    static const bool off = [] {
+        const char* e = diag::Env("XBE_EYE_SHARE");
+        return e && *e == '0';
+    }();
+    if (off || !eye_log_ok_ || !StereoOn() || cap_ || eye_log_.empty()) return;
+    auto frame_shaped = [&](const Target& t) { return t.gw == guest_w_ && t.gh == guest_h_; };
+    auto written = [&](const Target& t) { return t.eye_stamp == eye_stamp_; };
+    for (const EyeEvent& e : eye_log_)
+        for (Target* t : {e.rt, e.ds})
+            if (t && !written(*t)) {
+                t->eye_stamp = eye_stamp_;
+                t->eye_dep = frame_shaped(*t);
+                t->eye_cand = !t->eye_dep;
+                t->eye_why = t->eye_dep ? "of the frame's shape" : "";
+            }
+    // what differs by eye: a target of the frame's shape, or one drawn from one that differs or tested against one
+    auto differs = [&](const Target& t) { return written(t) ? t.eye_dep : frame_shaped(t); };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const EyeEvent& e : eye_log_)
+            for (Target* t : {e.rt, e.ds})
+                if (t) t->eye_read = false;
+        for (const EyeEvent& e : eye_log_) {
+            const char* why = e.other ? "copied or uploaded into" : nullptr;
+            bool dep = e.other;
+            for (Target* t : {e.rt, e.ds})
+                if (!dep && t && t->eye_dep) dep = true, why = "drawn with a target that differs by eye";
+            for (uint8_t i = 0; i < e.n && !dep; i++)
+                if (differs(*e.reads[i])) dep = true, why = "drawn from a target that differs by eye";
+            // the draw stays in the right eye's pass unless every target of its is shared
+            bool stays = dep;
+            for (Target* t : {e.rt, e.ds}) {
+                if (!t || (t->eye_cand && !t->eye_read)) continue;
+                stays = true;
+                if (!why) why = t->eye_cand ? "written after a draw that stays read it" : "drawn with a target that stays";
+            }
+            if (!stays) continue;
+            for (Target* t : {e.rt, e.ds}) {
+                if (!t) continue;
+                if (dep && !t->eye_dep) t->eye_dep = true, changed = true;
+                if (t->eye_cand) t->eye_cand = false, t->eye_why = why, changed = true;
+            }
+            // what it reads has to be, by then, what the left eye's pass had there
+            for (uint8_t i = 0; i < e.n; i++)
+                if (written(*e.reads[i])) e.reads[i]->eye_read = true;
+        }
+    }
+    for (const EyeEvent& e : eye_log_)
+        for (Target* t : {e.rt, e.ds})
+            if (t && t->eye_cand) t->eye_shared = eye_share_;
+    // XBE_EYE_TRACE=1: each target the pass wrote and whether the right eye's pass shares it, every few seconds
+    static const bool trace = diag::Env("XBE_EYE_TRACE") != nullptr;
+    if (!trace) return;
+    static auto last = std::chrono::steady_clock::now();
+    if (std::chrono::steady_clock::now() - last < std::chrono::seconds(3)) return;
+    last = std::chrono::steady_clock::now();
+    LOGR("eye share: %zu states in the left eye's pass", eye_log_.size());
+    for (const EyeEvent& e : eye_log_)
+        for (Target* t : {e.rt, e.ds})
+            if (t) t->eye_read = false;
+    for (const EyeEvent& e : eye_log_)
+        for (Target* t : {e.rt, e.ds}) {
+            if (!t || t->eye_read) continue;
+            t->eye_read = true;  // once each; the flag is the working out's, done with
+            LOGR("eye share: %s %08X %ux%u (%ux%u) %s%s", t->depth ? "depth" : "color", t->data, t->gw, t->gh, t->w, t->h,
+                 t->eye_cand ? "shared" : "not shared: ", t->eye_cand ? "" : t->eye_why);
+        }
+}
+
+// the draw's targets are all shared (EyeShare): it is left out of the right eye's pass
+bool VulkanBackend::EyeShared(const State& s) {
+    const bool z = s.rs[kRsZEnable] || s.rs[kRsStencilEnable];
+    auto& l = eye_last_;
+    if (l.share == eye_share_ && l.rt == s.rt.data && l.rt_header == s.rt.header && l.zs == s.zs.data &&
+        l.zs_header == s.zs.header && l.z == z)
+        return l.shared;
+    Target* rt = FindTarget(s.rt, false);
+    Target* ds = z ? FindTarget(s.zs, true) : nullptr;
+    // a surface with no target yet is made by the draw: not left out
+    const bool missing = (s.rt.header && !rt) || (z && s.zs.header && !ds);
+    if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;  // as BindTargets
+    l.share = eye_share_;
+    l.rt = s.rt.data, l.rt_header = s.rt.header, l.zs = s.zs.data, l.zs_header = s.zs.header, l.z = z;
+    l.shared = !missing && (rt || ds) && (!rt || rt->eye_shared == eye_share_) && (!ds || ds->eye_shared == eye_share_);
+    return l.shared;
+}
+
 bool VulkanBackend::BindTargets(const State& s) {
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
@@ -4581,6 +4766,7 @@ VkPipeline VulkanBackend::EnsureDepthCopyPipeline() {
 // src's depth drawn into dst's depth buffer
 void VulkanBackend::DrawDepthCopy(Target& src, Target& dst, VkPipeline pso) {
     if (cap_) fprintf(cap_, "%04u depth copy %08X to %08X\n", cap_i_++, src.data, dst.data);
+    EyeNote(dst.depth ? nullptr : &dst, dst.depth ? &dst : nullptr, true);
     ResolveSamples(src);
     WriteRes(dst, true);
     Transition(*src.res, kRead);
@@ -4681,6 +4867,7 @@ ImageRef VulkanBackend::CreatePixelTexture(const std::vector<uint8_t>& px, uint3
 void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
     if (hud_copies_) HudLost("the CPU wrote a target after the copy");
     if (!hud_replay_) hud_unsafe_ = true;
+    EyeNote(t.depth ? nullptr : &t, t.depth ? &t : nullptr, true);
     g_perf.rtups++;
     writes_++;
     TextureDesc d;
@@ -5449,6 +5636,7 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
 Image* VulkanBackend::BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t,
                                         DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
+    if (EyeNoting()) EyeRead(t);
     if (&t == draw_ds_) return nullptr;
     bool feedback = &t == draw_rt_;
     if (!t.depth && LatchCpuWrite(t)) {
@@ -5544,8 +5732,53 @@ Image* VulkanBackend::BindTargetTexture(const State& s, int stage, const Texture
     }
     ResolveSamples(t);
     Transition(*t.res, kRead);
+    if ((info.flags & kTexWide) && !t.depth)
+        if (Image* wide = WideSource(t, stages, stage)) {
+            stages.view[stage] = wide->view;
+            return wide;
+        }
     stages.view[stage] = t.res->Sampled();
     return t.res.get();
+}
+
+// A stage read through spreadtap averages a box of the target's texels a tap: the glow chain's first pass, the frame
+// shrunk into 256x256, takes 18 texels of a 4K frame across each way, 81 linear fetches a tap and four taps a pixel,
+// and with its other passes came to 2 to 3 ms of the GPU for every picture drawn (each eye's, each picture between).
+// The same means are had from a copy of the target made smaller first, each of its texels the mean of 2, 4 or 8
+// across and down, read with the few fetches the box then takes: the copy for the stage's box when it is worth one,
+// stages.wide then the copy's texels a console texel, as FillTexelConstants counts the fetches by; else null
+Image* VulkanBackend::WideSource(Target& t, DrawTextures& stages, int stage) {
+    static const bool off = [] {
+        const char* e = diag::Env("XBE_WIDE_COPY");
+        return e && *e == '0';
+    }();
+    if (off || cap_ || !t.res || t.res->samples != VK_SAMPLE_COUNT_1_BIT) return nullptr;
+    constexpr float kGlowBox = 3.0f;  // FillTexelConstants' kGlowBoxTexels
+    const float across = (stages.box[stage] > 0 ? stages.box[stage] : kGlowBox) * stages.wide[stage];
+    // the box still four texels of the copy across: its edges land within a texel of where they did
+    uint32_t d = 1;
+    while (d < 8 && across / float(d * 2) >= 4.0f) d *= 2;
+    if (d == 1) return nullptr;
+    const uint32_t w = std::max((t.w + d - 1) / d, 1u), h = std::max((t.h + d - 1) / d, 1u);
+    if (t.wide && (t.wide->w != w || t.wide->h != h || t.wide->format != t.fmt)) Retire(std::exchange(t.wide, nullptr));
+    if (!t.wide) {
+        t.wide = NewImage({.fmt = t.fmt, .w = w, .h = h,
+                           .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!t.wide) return nullptr;
+        t.wide_of = 0;
+    }
+    if (!t.wide_of || t.wide_of != t.res->wrote || t.wide_d != d) {
+        // a linear fetch at the middle of 2x2 texels is their mean: d / 2 of them across for a texel of the copy
+        SetBlitTarget(*t.wide, w, h);
+        const float uv[4] = {0, 0, 1, 1};
+        Blit(t.res->view, uv, {.alpha = true, .taps = d / 2, .rtv = t.fmt});
+        t.wide_of = t.res->wrote;
+        t.wide_d = d;
+        g_perf.wide_copies++;
+    }
+    Transition(*t.wide, kRead);
+    stages.wide[stage] /= float(d);
+    return t.wide.get();
 }
 
 // false when the texture could not be made, its entry dropped
@@ -6634,6 +6867,7 @@ Image* VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stage
     if (tit == targets_.end() && !fi.depth && !fi.compressed && fi.bits == 32 && !d.cube && d.depth == 1) {
         auto zit = targets_.find(SizedTargetKey(d.data, true, d.width, d.height));
         if (zit != targets_.end() && zit->second.res) {
+            if (EyeNoting()) EyeRead(zit->second);
             // depth is data, not a picture: half a texel back reads the neighbour's depth, and Conker's depth of
             // field left a sharp line of background along the right edges of what it keeps in focus
             stages.rt[stage] = true;
@@ -6732,6 +6966,7 @@ bool VulkanBackend::BindStageTexturesAndTargets(const State& s, DrawTextures& st
     draw_rt_ = bound_rt_;
     draw_ds_ = bound_ds_;
     stages.sampled = SampledStages(s);
+    eye_reads_n_ = 0;
     for (int i = 0; i < 4; i++) stages.res[i] = BindTexture(s, i, stages);
     // the frame under a ProgramShading::screen draw, the copy a stage reading the target would share
     if (screen && draw_rt_ && !draw_rt_->depth) {
@@ -6746,7 +6981,10 @@ bool VulkanBackend::BindStageTexturesAndTargets(const State& s, DrawTextures& st
     }
     g_perf.bind += PerfMs(perf_t);
     // textures may have recorded copies that unbound the targets
-    return BindTargets(s);
+    if (!BindTargets(s)) return false;
+    EyeNote(bound_rt_, bound_ds_);
+    eye_reads_n_ = 0;
+    return true;
 }
 
 // sets sh.vh, sh.vid and sh.vs_code, compiling the shader on a cache miss
@@ -6844,7 +7082,7 @@ void VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     bool same_vc = !vc || (last_vc_ok_ && sh.reads.Same(s.vsc.data(), last_vsc_.data()));
     if (!same_vc) {
         last_vc_ = Upload(sizeof(s.vsc.v));
-        std::memcpy(last_vc_.cpu, s.vsc.data(), sizeof(s.vsc.v));
+        simd::Copy(last_vc_.cpu, s.vsc.data(), sizeof(s.vsc.v));
         last_vsc_ = s.vsc.v;
         last_vc_ok_ = true;
     }
@@ -6893,7 +7131,7 @@ void VulkanBackend::UploadConstants(const State& s, const DrawShaders& sh, const
     if (sh.shading && g_program_shading[sh.shading - 1].screen) b.view[5] = stages.screen;
     if (!last_dc_ok_ || std::memcmp(&c, &last_c_, sizeof(c)) != 0) {
         last_dc_ = Upload(sizeof(DrawConstants));
-        std::memcpy(last_dc_.cpu, &c, sizeof(c));
+        simd::Copy(last_dc_.cpu, &c, sizeof(c));
         last_c_ = c;
         last_dc_ok_ = true;
     }
@@ -7193,7 +7431,7 @@ void VulkanBackend::UploadVertexBuffers(const Assembled& a) {
         const VertexBuffer& b = a.buffers[i];
         uint64_t bytes = std::max<uint64_t>(b.bytes, 16) + kSlack;  // a binding is never empty
         Alloc vb = Upload(bytes, 16);
-        if (b.bytes) std::memcpy(vb.cpu, b.src, b.bytes);
+        if (b.bytes) simd::Copy(vb.cpu, b.src, b.bytes);
         std::memset(vb.cpu + b.bytes, 0, bytes - b.bytes);
         bufs[i] = vb.buf;
         offs[i] = vb.off;
@@ -7251,7 +7489,7 @@ bool VulkanBackend::GrowRun(const VertexBuffer& b) {
         f.used = run_.vb.off + now;
         g_perf.upload += now - had;
     }
-    if (b.bytes) std::memcpy(run_.vb.cpu + run_.bytes, b.src, b.bytes);
+    if (b.bytes) simd::Copy(run_.vb.cpu + run_.bytes, b.src, b.bytes);
     run_.bytes += b.bytes;
     std::memset(run_.vb.cpu + run_.bytes, 0, now - run_.bytes);
     return true;
@@ -7370,7 +7608,7 @@ void VulkanBackend::FlushRun() {
         const std::vector<uint8_t>& d = run_.data[i];
         uint64_t bytes = std::max<uint64_t>(d.size(), 16) + kRunSlack;
         Alloc vb = Upload(bytes, 16);
-        std::memcpy(vb.cpu, d.data(), d.size());
+        simd::Copy(vb.cpu, d.data(), d.size());
         std::memset(vb.cpu + d.size(), 0, bytes - d.size());
         bufs[i] = vb.buf;
         offs[i] = vb.off;
@@ -7385,7 +7623,7 @@ void VulkanBackend::FlushRun() {
     }
     uint32_t ibytes = uint32_t(run_.indices.size() * 4);
     Alloc ib = Upload(ibytes, 4);
-    std::memcpy(ib.cpu, run_.indices.data(), ibytes);
+    simd::Copy(ib.cpu, run_.indices.data(), ibytes);
     vkCmdBindIndexBuffer(cmd_, ib.buf, ib.off, VK_INDEX_TYPE_UINT32);
     const RunPso* consts = std::exchange(run_.consts, nullptr);
     if (consts) {
@@ -7509,7 +7747,7 @@ void VulkanBackend::BindGeometry(const Assembled& a) {
             g_perf.shell_shared++;
         } else {
             Alloc ib = Upload(ibytes, 4);
-            std::memcpy(ib.cpu, a.index_src, ibytes);
+            simd::Copy(ib.cpu, a.index_src, ibytes);
             vkCmdBindIndexBuffer(cmd_, ib.buf, ib.off, geom_.itype);
             geom_.ib = ib.buf;
             geom_.ioff = ib.off;
@@ -10346,6 +10584,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         return;
     }
     if (replay_ && !uncounted && pass_serial_ <= skip_to_) return;  // drawn with the run it was in
+    // the right eye's pass: onto targets the left eye's left as this pass would (EyeShare)
+    if (eye_ && replay_ && &s != &sprite_ && !hud_replay_ && EyeShared(s)) {
+        g_perf.eye_shared++;
+        FlushRun();
+        kept_.ok = false;  // the next draw takes the whole way, not this one's state
+        return;
+    }
     if (uncounted) same_state_ = false;  // the whole way: no run, no draw of the frame's kept
     hud_.Reset();
     if (&s != &sprite_ && FixedSprite(s, prim)) {
@@ -10995,7 +11240,7 @@ bool VulkanBackend::KeptConstants(const State& s, const Assembled* a) {
         return true;
     }
     last_vc_ = Upload(sizeof(s.vsc.v));
-    std::memcpy(last_vc_.cpu, s.vsc.data(), sizeof(s.vsc.v));
+    simd::Copy(last_vc_.cpu, s.vsc.data(), sizeof(s.vsc.v));
     last_vsc_ = s.vsc.v;
     kept_.b.cb[0] = {last_vc_.buf, last_vc_.off, sizeof(s.vsc.v)};
     g_perf.own_constants++;
@@ -11088,6 +11333,11 @@ void PushScaledRect(const Target& t, int x0, int y0, int x1, int y1, std::vector
 
 // rs: the rects buffer, reused across targets
 void VulkanBackend::ClearTarget(Target& t, const State& s, const ClearArgs& c, std::vector<VkClearRect>& rs) {
+    if (EyeSharedTarget(t)) return;  // as the left eye's pass left it
+    if (EyeNoting()) {
+        eye_reads_n_ = 0;
+        EyeNote(t.depth ? nullptr : &t, t.depth ? &t : nullptr);
+    }
     writes_++;
     rs.clear();
     if (c.count && c.rects) {
@@ -11276,6 +11526,7 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
     ResolveSamples(*src_t);
     Target* dst_t = EnsureTarget(dst, false);
     if (!dst_t || src_t == dst_t) return;
+    EyeNote(dst_t, nullptr, true);
     CopyList l{.count = count, .src_rects = src_rects, .dst_points = dst_points};
     if (src_t->fmt != dst_t->fmt) {
         // formats differ: drawn across
@@ -11435,7 +11686,7 @@ VkImageView VulkanBackend::FieldImageView(FieldImage& fi, const ShadingField& f)
         for (uint32_t l = 0; l < levels; l++) {
             const uint32_t lw = std::max(f.w >> l, 1u), lh = std::max(f.h >> l, 1u);
             const size_t size = size_t(lw) * lh * texel;
-            std::memcpy(a.cpu + at, src, size);
+            simd::Copy(a.cpu + at, src, size);
             src += size;
             r[l].bufferOffset = a.off + at;
             r[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
@@ -11477,8 +11728,18 @@ void VulkanBackend::UploadGammaRamp() {
 bool VulkanBackend::AcquireImage(uint32_t& bi, VkSemaphore acquired) {
     if (!HaveChain() || minimised_) return false;
 #ifdef _WIN32
-    if (sr_) {  // in turn: there are enough that the next is past its Present
+    if (sr_) {  // in turn: there are enough that the next is past its Present, waited for when the display is behind
         bi = sr_next_++ % uint32_t(bb_.size());
+        // one still held for its time (CarryHeld keeps pictures over from the frame before, several when frames come
+        // close together) is shown first, with those before it: a swap chain wouldn't have given it out
+        while (std::any_of(held_.begin(), held_.end(), [&](const Held& h) { return h.bi == bi; })) {
+            TracePlan(held_.front(), true);
+            QueuePresent(held_.front().bi);
+            held_.pop_front();
+            pics_drawn_++;
+            CountShown(1);
+        }
+        sr_->WaitFree(bi);
         bb_[bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         return true;
     }
@@ -12314,7 +12575,7 @@ void VulkanBackend::ReportMemory() {
         idle += t.frame + 600 < presents_;
     }
     VkDeviceSize tgt_b = 0;
-    for (const auto& [k, t] : targets_) tgt_b += size(t.res) + size(t.fb) + size(t.zb) + size(t.ms);
+    for (const auto& [k, t] : targets_) tgt_b += size(t.res) + size(t.fb) + size(t.zb) + size(t.ms) + size(t.wide);
     size_t lates;
     VkDeviceSize late_b = 0;
     {
@@ -12370,6 +12631,7 @@ void VulkanBackend::ResetFrame() {
     BeginCommands(f.cmd);
     Begin();
     GpuStamp(true);
+    EyeBegin();  // the frame to come's own draws
 }
 
 // a timestamp at the start (true) or end of one of the frame's own command buffers; the pools made the first time
@@ -13097,13 +13359,14 @@ void VulkanBackend::RemakeTargets(app::Scale scale, app::Scale aside, uint32_t s
     std::unordered_map<uint64_t, Target> old;
     old.swap(targets_);
     bound_rt_ = bound_ds_ = nullptr;
+    EyeForget();
     for (auto& [key, o] : old) ResolveSamples(o);
     scale_ = scale;
     aside_ = aside;
     msaa_ = samples;
     VkPipeline depth_pso = EnsureDepthCopyPipeline();
     for (auto& [key, o] : old) {
-        for (ImageRef* r : {&o.res, &o.ms, &o.fb, &o.zb}) {
+        for (ImageRef* r : {&o.res, &o.ms, &o.fb, &o.zb, &o.wide}) {
             if (*r) Retire(*r);
         }
         Target t;

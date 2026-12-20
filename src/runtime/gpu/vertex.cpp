@@ -10,6 +10,7 @@
 #include "gpu/dxgi_formats.h"
 
 #include "core/log.h"
+#include "core/simd.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -288,15 +289,11 @@ bool Pretransformed(const State& s) {
     return !(s.vs_handle & 1) && (s.vs_handle & 0xE) == 0x4;
 }
 
+// 8 to 32 indices a step as the CPU has it (core/simd.h): every indexed draw that goes the whole way is scanned
 IndexBounds IndexRange(const uint8_t* ip, uint32_t count) {
     uint16_t lo16 = 0xFFFF;
     uint16_t hi16 = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        uint16_t v;
-        std::memcpy(&v, ip + i * 2, 2);
-        lo16 = std::min(lo16, v);
-        hi16 = std::max(hi16, v);
-    }
+    simd::MinMaxU16(ip, count, lo16, hi16);
     return {lo16, hi16};
 }
 
