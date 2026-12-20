@@ -884,8 +884,10 @@ function(add_xbe_android_kit target title)
     endforeach()
     list(APPEND libs ${lib}/libSDL3.a)
     set(system_libs OpenSLES GLESv2 GLESv1_CM ${XBE_HOST_SYSTEM_LIBS} m)  # ES 2 first, as above
+    # by their paths in the kit, not -l: for a library it found by name, Zig 0.17 gives lld -L/ -l:<its full path>, which
+    # no Windows path survives ("unable to find library -l:C:\...\libGLESv2.so"). Their SONAMEs are what the app needs
     foreach(l ${system_libs})
-        list(APPEND libs -l${l})
+        list(APPEND libs sysroot/${crt}/lib${l}.so)
     endforeach()
     set(toml "# written by add_xbe_android_kit; Setup reads it\n")
     string(APPEND toml "title = \"${title}\"\nexe = \"${target}\"\nxbe = \"${xbe}\"\nsha1 = \"@XBE_SHA1@\"\nalso_sha1 = [@XBE_ALSO_SHA1@]\n")
