@@ -1026,7 +1026,6 @@ bool Build(const Options& opt) {
     jobs = std::min(jobs, unsigned(MAXIMUM_WAIT_OBJECTS));
 #endif
     std::error_code ec;
-    fs::create_directories(root, ec);
     auto fail = [&]() {
         Say(android ? "\nThe APK could not be built.\n" : "\nSetup could not finish.\n");
         return false;
