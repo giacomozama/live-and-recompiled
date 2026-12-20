@@ -2951,10 +2951,14 @@ void Draw(double fps) {
                     if (out != gpu::stereo::Output::kOff && can) {
                         SettingSlider("stereo_depth", &s.stereo_depth);
                         Hint("hint_stereo_depth", true);
+                        Check("stereo_dynamic_convergence", &s.stereo_dynamic_convergence);
+                        Hint("hint_stereo_dynamic_convergence", true);
+                        ImGui::BeginDisabled(s.stereo_dynamic_convergence);
                         SettingSlider("stereo_convergence", &s.stereo_convergence);
                         Hint("hint_stereo_convergence", true);
                         Check("stereo_auto_convergence", &s.stereo_auto_convergence);
                         Hint("hint_stereo_auto_convergence", true);
+                        ImGui::EndDisabled();
                         Check("stereo_swap_eyes", &s.stereo_swap_eyes);
                         Hint("hint_stereo_swap_eyes", true);
                         WarningCard("hint_stereo_goes_without");
