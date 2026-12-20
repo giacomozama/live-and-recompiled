@@ -996,7 +996,8 @@ void Layout(Window& u) {
     show(u.shortcut, !android);
     show(u.portable, !android);
     show(u.unsigned_apk, android);
-    int y = u.checks_y;
+    // from the folder row as it stands: the window moves its widgets when its height changes, a fixed place would not follow
+    int y = u.game.input->y() + u.game.input->h() + 20;
     for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.shortcut), static_cast<Fl_Widget*>(u.portable),
                          static_cast<Fl_Widget*>(u.keep), static_cast<Fl_Widget*>(u.debug),
                          static_cast<Fl_Widget*>(u.unsigned_apk)}) {
