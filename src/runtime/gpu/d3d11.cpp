@@ -1490,6 +1490,7 @@ public:
         }
         step(5);
         DrawConstants c{}; const GuestExtent extent = target.guest;
+        if (LeaveOutDepthOfField(s, sh, pk)) return;
         FillDrawConstants(s,a,sh,pk,t,target,&s==&sprite_,c);
         TraceEffect(s,a,prim,count,vs,ps,pk,c,clamp,sampled_images,is_rt);
         auto constants_start=PerfClock::now();

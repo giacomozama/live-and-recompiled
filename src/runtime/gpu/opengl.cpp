@@ -3787,6 +3787,7 @@ public:
         step(5);
         DrawConstants c{};
         const GuestExtent extent = target.guest;
+        if (LeaveOutDepthOfField(s, sh, pk)) return;
         FillDrawConstants(s, a, sh, pk, t, target, &s == &sprite_, c);
         // the title's depth of field composite, drawn as a lens blur in its place
         if (rt && !sh.shading && SimpleState(s, kMBlendEnable) && (pk.tex[0].flags & kTexDepthBytes) &&

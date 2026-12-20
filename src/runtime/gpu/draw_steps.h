@@ -168,6 +168,13 @@ protected:
     // the target a ProgramShading::glow_capped draw last wrote alpha into, and the frame_ it did (kTexFurGlow)
     const Image* fur_glow_rt_ = nullptr;
     uint64_t fur_glow_frame_ = UINT64_MAX;
+    // the title's depth of field composite with the setting off: the draw left out (SkipDepthOfField)
+    static bool LeaveOutDepthOfField(const State& s, const ShaderChoice& sh, const PixelKey& pk) {
+        if (sh.shading || !SimpleState(s, kMBlendEnable) || !(pk.tex[0].flags & kTexDepthBytes)) return false;
+        PsoKey blend_key{};
+        KeyBlend(s, blend_key);
+        return SkipDepthOfField(pk, blend_key.dst);
+    }
     void FillDrawConstants(const State& s, const Assembled& a, const ShaderChoice& sh, const PixelKey& pk,
                            StageTextures& t, const Image& target, bool sprite, DrawConstants& c) {
         const GuestExtent extent = target.guest;

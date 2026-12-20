@@ -11111,7 +11111,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     Bindings b;
     UploadConstants(s, sh, k, stages, size, c, b);
     g_perf.d_consts += PerfLap(lap);
-    const bool dof = !sh.shading && k.blend && (pk.tex[0].flags & kTexDepthBytes) && NoteDepthOfField(pk, c.pc, k.dst);
+    const bool depth_read = !sh.shading && k.blend && (pk.tex[0].flags & kTexDepthBytes);
+    const bool no_dof = depth_read && SkipDepthOfField(pk, k.dst);
+    const bool dof = depth_read && !no_dof && NoteDepthOfField(pk, c.pc, k.dst);
 
     if (cap_) {
         // XBE_CAPTURE_VERTS=N: each draw's inputs for its first N vertices (2 unless set), to read a whole mesh
@@ -11174,7 +11176,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         lap = PerfClock::now();
     }
 
-    // the title's depth of field composite, drawn as a lens blur in its place
+    // the title's depth of field composite, left out with the setting off, else drawn as a lens blur in its place
+    if (no_dof) return CountedSkip(s, "depth of field off");
     if (dof && app::Get().smooth_depth_of_field && !hud_replay_ && SmoothDepthOfField(s)) return;
 
     // the render pass, the pipeline, texture views and samplers, viewport and scissor, blend factor and stencil
