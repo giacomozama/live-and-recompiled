@@ -382,6 +382,7 @@ class SetupWindow : public Fl_Double_Window {
 public:
     using Fl_Double_Window::Fl_Double_Window;
     bool grip = false;
+    bool follows_foot = false;  // its height can change (its own title bar): the sheet moves with the foot
 
     // the pointer over the strip; asked of the window, as the group of controls takes the movement before the art
     int handle(int event) override {
@@ -398,7 +399,7 @@ public:
     void resize(int X, int Y, int W, int H) override {
         const int dy = H - h();
         Fl_Double_Window::resize(X, Y, W, H);
-        if (!dy) return;
+        if (!dy || !follows_foot) return;
         for (int i = 0; i < children(); ++i) {
             Fl_Widget* c = child(i);
             if (c == g_backdrop)
@@ -1279,7 +1280,11 @@ int RunWindow(const Options& defaults) {
     u.licenses->hide();
     // a fixed size and its own app id: tiling window managers and compositors float such a window, and a rule can match
     // the id (WM_CLASS on X11, app_id on Wayland)
-    u.win->size_range(W, min_h, W, H);
+    // the height only moves with a title bar of its own; a window the system frames keeps the one it was laid out for
+    win->follows_foot = own_title_bar;
+    // a group stretches its children with itself unless told otherwise: nothing moves but what resize() above moves
+    win->resizable(nullptr);
+    u.win->size_range(W, own_title_bar ? min_h : H, W, H);
     u.win->xclass("conker-setup");
     u.win->end();
     Layout(u);
