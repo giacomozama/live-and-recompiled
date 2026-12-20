@@ -2078,6 +2078,23 @@ private:
     bool CreateSrChain(VkExtent2D ext);
     bool sr_sharing_ = false;  // the device has the extensions its textures need
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    // LeiaSR on Linux (gpu/sr_present.h): the runtime's Vulkan weaver beside the swap chain, kept while the setting is
+    // on; each picture's two eyes side by side in srw_in_, woven into the swap chain image through srw_pass_ and a
+    // framebuffer of each image (srw_fbs_, made with the swap chain)
+    std::unique_ptr<LeiaWeaver> srw_;
+    VkCommandPool srw_pool_ = VK_NULL_HANDLE;  // the weaver's own, for its uploads
+    VkRenderPass srw_pass_ = VK_NULL_HANDLE;
+    VkFormat srw_pass_fmt_ = VK_FORMAT_UNDEFINED;
+    std::vector<VkFramebuffer> srw_fbs_;
+    ImageRef srw_in_;
+    bool srw_failed_ = false;  // not tried again until the setting is turned off and on
+    bool StartSrWeaver();
+    void SrFramebuffers();
+    void DropSrFramebuffers();
+    void DropSrWeaver();
+    void WeaveSr(Image& in, Image& bb, uint32_t bi);
+#endif
     void DropSwapChain();
     void SetUiFormat();
     void SubmitPicture(uint32_t bi, VkSemaphore acquired);
@@ -2578,6 +2595,9 @@ VulkanBackend::~VulkanBackend() {
     near_reads_ = {};
 #ifdef _WIN32
     sr_.reset();  // after the images of its textures
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+    DropSrWeaver();
 #endif
     gen_masks_.clear();
     gen_3d_.clear();
@@ -3166,8 +3186,15 @@ bool VulkanBackend::CreateSwapChain() {
 #ifdef _WIN32
     if (stereo_out_ == stereo::Output::kLeiaSr && CreateSrChain(ext)) return true;
     if (sr_) DropSwapChain();  // its swap chain off the window before another is made for it
+    constexpr bool weaving = false;
+#elif defined(__linux__) && !defined(__ANDROID__)
+    // the weaver beside an ordinary swap chain, made while the device is idle (it waits for the queue)
+    if (stereo_out_ != stereo::Output::kLeiaSr) DropSrWeaver();
+    const bool weaving = stereo_out_ == stereo::Output::kLeiaSr && StartSrWeaver();
+#else
+    constexpr bool weaving = false;
 #endif
-    if (stereo_out_ == stereo::Output::kLeiaSr) {  // the runtime isn't there: one picture, the menu says why
+    if (stereo_out_ == stereo::Output::kLeiaSr && !weaving) {  // the runtime isn't there: one picture, the menu says why
         stereo_out_ = stereo::Output::kOff;
         stereo::g_sr_state = 3;
     }
@@ -3219,6 +3246,9 @@ bool VulkanBackend::CreateSwapChain() {
     swap_hdr_want_ = app::Get().hdr;
     swap_hdr_ = swap_hdr_want_ && hdr != formats.end();
     if (!swap_hdr_) swap_scrgb_ = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (srw_) swap_hdr_ = false, swap_scrgb_ = false;  // the weaver takes 8 bit pictures, as on Windows
+#endif
     if (swap_hdr_) app::ReadDisplayHdr();  // an auto HDR compositor may have turned the display's HDR on for it
     if (swap_hdr_) fmt = *hdr;
     if (swap_hdr_want_ && !swap_hdr_) LOG_FIRST(1, "vulkan: HDR is on but the surface offers no HDR10 format, SDR");
@@ -3323,11 +3353,17 @@ bool VulkanBackend::CreateSwapChain() {
         vkCreateSemaphore(dev_, &si, nullptr, &s);
         present_sem_.push_back(s);
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (srw_) SrFramebuffers();
+#endif
     return true;
 }
 
 // the swap chain gone, whichever it is, the device idle
 void VulkanBackend::DropSwapChain() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    DropSrFramebuffers();  // before the images' views they hold
+#endif
     bb_.clear();
     for (VkSemaphore s : present_sem_)
         if (s) vkDestroySemaphore(dev_, s, nullptr);
@@ -3354,6 +3390,132 @@ void VulkanBackend::SetUiFormat() {
         }
     }
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// LeiaSR's weaver for the window (gpu/sr_present.h), made once while the setting stays on and kept across swap chains;
+// false when the runtime or the device can't, why in the log, and not asked again until the setting is turned off
+bool VulkanBackend::StartSrWeaver() {
+    if (srw_) return true;
+    if (srw_failed_) return false;
+    srw_failed_ = true;
+    bool wayland = false;
+    const uint64_t window = app::LinuxWindow(&wayland);
+    // its own pool on the renderer's queue family: it records its uploads in it, on this thread
+    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pi.queueFamilyIndex = qfam_;
+    if (!srw_pool_ && vkCreateCommandPool(dev_, &pi, nullptr, &srw_pool_) != VK_SUCCESS) {
+        srw_pool_ = VK_NULL_HANDLE;
+        LOGR("vulkan: no command pool for LeiaSR's weaver");
+        return false;
+    }
+    srw_ = LeiaWeaver::Make(dev_, phys_, queue_, reinterpret_cast<void*>(srw_pool_), window, wayland);
+    if (!srw_) {
+        vkDestroyCommandPool(dev_, srw_pool_, nullptr);
+        srw_pool_ = VK_NULL_HANDLE;
+        return false;
+    }
+    srw_failed_ = false;
+    LOGR("vulkan: LeiaSR output (%s window)", wayland ? "Wayland" : "X11");
+    return true;
+}
+
+// a framebuffer of each swap chain image for the weaver to draw into, through a pass of one color attachment of the
+// swap chain's format: compatible with the weaver's own pass, as its header asks
+void VulkanBackend::SrFramebuffers() {
+    DropSrFramebuffers();
+    if (srw_pass_ && srw_pass_fmt_ != swap_fmt_) {
+        vkDestroyRenderPass(dev_, srw_pass_, nullptr);
+        srw_pass_ = VK_NULL_HANDLE;
+    }
+    if (!srw_pass_) {
+        VkAttachmentDescription a{};
+        a.format = swap_fmt_;
+        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // every pixel woven
+        a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        ri.attachmentCount = 1;
+        ri.pAttachments = &a;
+        ri.subpassCount = 1;
+        ri.pSubpasses = &sub;
+        if (vkCreateRenderPass(dev_, &ri, nullptr, &srw_pass_) != VK_SUCCESS) {
+            srw_pass_ = VK_NULL_HANDLE;
+            LOGR("vulkan: no render pass for LeiaSR's weaver: the picture is shown flat");
+            return;
+        }
+        srw_pass_fmt_ = swap_fmt_;
+    }
+    for (const ImageRef& im : bb_) {
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = srw_pass_;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &im->view;
+        fi.width = im->w;
+        fi.height = im->h;
+        fi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        if (vkCreateFramebuffer(dev_, &fi, nullptr, &fb) != VK_SUCCESS) fb = VK_NULL_HANDLE;
+        srw_fbs_.push_back(fb);
+    }
+}
+
+// the device idle
+void VulkanBackend::DropSrFramebuffers() {
+    for (VkFramebuffer fb : srw_fbs_)
+        if (fb) vkDestroyFramebuffer(dev_, fb, nullptr);
+    srw_fbs_.clear();
+}
+
+// the weaver and what is its gone, the device idle; the next time the setting is on it is tried again
+void VulkanBackend::DropSrWeaver() {
+    srw_failed_ = false;
+    DropSrFramebuffers();
+    srw_in_.reset();
+    srw_.reset();
+    if (srw_pass_) vkDestroyRenderPass(dev_, srw_pass_, nullptr);
+    srw_pass_ = VK_NULL_HANDLE;
+    srw_pass_fmt_ = VK_FORMAT_UNDEFINED;
+    if (srw_pool_) vkDestroyCommandPool(dev_, srw_pool_, nullptr);
+    srw_pool_ = VK_NULL_HANDLE;
+}
+
+// the picture of both eyes (in, side by side) woven into swap chain image bi for the 3D display, left ready to show;
+// with no 3D display answering the runtime, the left eye alone over the whole image, flat, as on Windows
+void VulkanBackend::WeaveSr(Image& in, Image& bb, uint32_t bi) {
+    const bool display = srw_->Display();
+    const int state = display ? 1 : 2;
+    if (stereo::g_sr_state.exchange(state) != state)
+        LOGR("leiasr: %s", display ? "weaving for the 3D display" : "no 3D display answers the runtime, the picture is shown flat");
+    if (display && bi < srw_fbs_.size() && srw_fbs_[bi]) {
+        Transition(in, kRead);
+        Transition(bb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const bool woven = srw_->Weave(cmd_, uint64_t(reinterpret_cast<uintptr_t>(in.view)), int32_t(in.w), int32_t(in.h),
+                                       int32_t(in.format), uint64_t(reinterpret_cast<uintptr_t>(srw_fbs_[bi])),
+                                       int32_t(bb.w), int32_t(bb.h), int32_t(bb.format));
+        ForgetDrawCmd();  // its pipeline, descriptors, viewport and scissor were its own
+        if (woven) {
+            Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);  // its pass left it as it found it
+            return;
+        }
+    }
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    BeginClearedRendering(bb, kBlack);
+    SetViewport(0, 0, float(bb.w), float(bb.h));
+    SetScissor(0, 0, int32_t(bb.w), int32_t(bb.h));
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(eye_pics_[0]->view, uv, {.rtv = bb.format});
+    Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+}
+#endif
 
 #ifdef _WIN32
 // LeiaSR's in place of a swap chain (gpu/sr_present.h): as many of its shared textures as a swap chain would have
@@ -11664,18 +11826,33 @@ void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr
     }
     DrawFrame(left, *eye_pics_[0], kRead, fsr, mask);
     if (right) DrawFrame(right, *eye_pics_[1], kRead, fsr, right_mask);
+    // the eyes side by side into the swap chain image, or on Linux into the weaver's picture of both
+    Image* out = &bb;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (srw_) {
+        if (!srw_in_ || srw_in_->w != 2 * view_w_ || srw_in_->h != view_h_) {
+            if (srw_in_) Retire(std::exchange(srw_in_, nullptr));
+            srw_in_ = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = 2 * view_w_, .h = view_h_,
+                                .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        }
+        if (srw_in_) out = srw_in_.get();
+    }
+#endif
     const bool over = stereo_out_ == stereo::Output::kOverUnder || stereo_out_ == stereo::Output::kOverUnderFull;
-    const float w = float(bb.w) * (over ? 1.0f : 0.5f), h = float(bb.h) * (over ? 0.5f : 1.0f);
+    const float w = float(out->w) * (over ? 1.0f : 0.5f), h = float(out->h) * (over ? 0.5f : 1.0f);
     static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
-    BeginClearedRendering(bb, kBlack);
+    BeginClearedRendering(*out, kBlack);
     for (int eye = 0; eye < 2; eye++) {
         const float x = over ? 0.0f : w * float(eye), y = over ? h * float(eye) : 0.0f;
         SetViewport(x, y, w, h);
         SetScissor(int32_t(x), int32_t(y), int32_t(x + w), int32_t(y + h));
         // a half of the picture's size: the linear filter's one tap is the mean of the two pixels it covers
         const float uv[4] = {0, 0, 1, 1};
-        Blit(eye_pics_[eye && right ? 1 : 0]->view, uv, {.rtv = bb.format});
+        Blit(eye_pics_[eye && right ? 1 : 0]->view, uv, {.rtv = out->format});
     }
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (out != &bb) return WeaveSr(*out, bb, bi);
+#endif
 #ifdef _WIN32
     if (sr_) {  // to the weaver's device, not a swap chain's
         Transition(bb, VK_IMAGE_LAYOUT_GENERAL);
