@@ -470,17 +470,15 @@ if [ "$BUILD_ANDROID" = 1 ]; then
 	mkdir -p "$ANDROID_OBJ/apk/arm64-v8a"
 	cp "$ANDROID_BIN/libmain.so" "$ANDROID_OBJ/apk/arm64-v8a/"
 	[ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ] || [ ! -d "$HOME/Android/Sdk" ] || export ANDROID_HOME="$HOME/Android/Sdk"
-	# the text font, out of Microsoft's installer (downloaded once) as the release's builder does, with its licence; without
+	# the text font, out of Microsoft's installer (downloaded once) as the release's builder does; without
 	# cabextract the game's own font is shown
 	FONT_ASSETS="$ANDROID_OBJ/font-assets"
 	if [ ! -e "$FONT_ASSETS/fonts/Trebucbd.ttf" ]; then
 		rm -rf "$FONT_ASSETS"
 		if ! command -v cabextract >/dev/null; then
 			echo "      no cabextract: Trebuchet MS not in the app"
-		elif cmake -DTREBUC=ON -P "$ROOT/tools/downloads.cmake" && cabextract -q -F Trebucbd.ttf -d "$FONT_ASSETS/fonts" \
-			"${XBE_TOOLCHAIN_ROOT:-$ROOT/toolchain}/archives/trebuc32.exe"; then
-			cp "$ROOT/THIRD_PARTY.txt" "$FONT_ASSETS/fonts/"
-		else
+		elif ! { cmake -DTREBUC=ON -P "$ROOT/tools/downloads.cmake" && cabextract -q -F Trebucbd.ttf -d "$FONT_ASSETS/fonts" \
+			"${XBE_TOOLCHAIN_ROOT:-$ROOT/toolchain}/archives/trebuc32.exe"; }; then
 			rm -rf "$FONT_ASSETS"
 			echo "      Trebuchet MS not in the app"
 		fi

@@ -2429,8 +2429,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Trebuchet MS (the Linux Setup and the Android app; not covered by the GPL)
-Copyright (C) Microsoft Corporation. The Linux Setup and the Android app (in its assets) carry Microsoft's own installer of the font, trebuc32.exe,
+Trebuchet MS (the Linux Setup; not covered by the GPL)
+Copyright (C) Microsoft Corporation. The Linux Setup carries Microsoft's own installer of the font, trebuc32.exe,
 unaltered, under the "TrueType core fonts for the Web" end-user license agreement below. It may not be distributed
 for profit, on its own or as part of another product.
 
@@ -2490,7 +2490,7 @@ comments to the MST group: how to contact us
 
 End of the Trebuchet MS license agreement.
 
-libmspack (https://github.com/kyz/libmspack), in the Linux Setup and the Android app: its CAB reader and LZX decompressor
+libmspack (https://github.com/kyz/libmspack), in the Linux Setup: its CAB reader and LZX decompressor
 (C) 2003-2023 Stuart Caie
 GNU Lesser General Public License version 2.1. The source of the part used, cut down from upstream's with each file's
 changes noted in it, is in src/setup/mspack of this project's source.

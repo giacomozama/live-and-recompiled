@@ -39,7 +39,7 @@
 // Without it, android-signing.toml there (%APPDATA%\LiveAndRecompiled or ~/.config/LiveAndRecompiled) is used, written
 // with the default key (apk.cpp) when there is none. --unsigned leaves the APK unsigned, to be signed with apksigner.
 #include <miniz.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include "mspack/mspack.h"
 #include <strings.h>
 #endif
@@ -739,7 +739,7 @@ void FindDiscPrograms(const Source& src, const fs::path& assets, const fs::path&
     else Say("  none found; the game looks for them itself on its first run\n");
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 // Trebuchet MS Bold out of the kit's trebuc32.exe (Microsoft's installer of it, a CAB inside, which Setup carries
 // whole) into the file font
 bool ExtractFont(const fs::path& trebuc, const fs::path& font) {
@@ -756,40 +756,39 @@ bool ExtractFont(const fs::path& trebuc, const fs::path& font) {
     }
     return ok;
 }
-#endif
 
-#if !defined(_WIN32) && !defined(__APPLE__)
-// the game's text font on Linux, into fonts/ beside the game, with THIRD_PARTY.txt for its licence. Without it the game
-// draws its own font
+// the game's text font on Linux, into fonts/ beside the game. Without it the game draws its own font
 void InstallFont(const fs::path& kit_dir, const fs::path& game_dir) {
     std::error_code ec;
     const fs::path from = kit_dir / "trebuc", to = game_dir / "fonts";
     if (!fs::exists(from / "trebuc32.exe", ec)) return;
     fs::create_directories(to, ec);
     const fs::path font = to / "Trebucbd.ttf";
-    bool ok = ExtractFont(from, font);
-    if (ok) ok = fs::copy_file(from / "THIRD_PARTY.txt", to / "THIRD_PARTY.txt", fs::copy_options::overwrite_existing, ec);
-    if (ok) {
-        Say("Installed the Trebuchet MS font, under Microsoft's licence in %s\n", (to / "THIRD_PARTY.txt").string().c_str());
-    } else {
-        fs::remove(font, ec);  // never without its licence, nor half written
+    if (!ExtractFont(from, font)) {
+        fs::remove(font, ec);  // not half written
         Say("  (could not install the Trebuchet MS font; the game uses its own)\n");
     }
 }
 #endif
 
-// the same font for the APK's assets. Windows has it: the system's copy. Elsewhere it comes out of the kit's installer,
-// with THIRD_PARTY.txt, its licence, beside it: never one without the other. Without it the app draws its own font
+// the same font for the APK's assets. Windows and macOS have it: the system's copy. Linux takes it out of the kit's
+// installer.
+// Without it the app draws its own font
 std::vector<apk::Extra> ApkFont([[maybe_unused]] const fs::path& kit_dir, [[maybe_unused]] const fs::path& work) {
     auto read = [](const fs::path& p) {
         std::ifstream in(p, std::ios::binary);
         return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), {});
     };
+#if defined(_WIN32) || defined(__APPLE__)
 #ifdef _WIN32
     const char* windir = std::getenv("WINDIR");
-    std::vector<uint8_t> ttf = read(fs::path(windir && *windir ? windir : "C:\\Windows") / "Fonts" / "trebucbd.ttf");
+    const fs::path system = fs::path(windir && *windir ? windir : "C:\\Windows") / "Fonts" / "trebucbd.ttf";
+#else
+    const fs::path system = "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf";
+#endif
+    std::vector<uint8_t> ttf = read(system);
     if (ttf.empty()) {
-        Say("  (this PC has no Trebuchet MS font; the game uses its own)\n");
+        Say("  (this computer has no Trebuchet MS font; the game uses its own)\n");
         return {};
     }
     return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}};
@@ -798,14 +797,13 @@ std::vector<apk::Extra> ApkFont([[maybe_unused]] const fs::path& kit_dir, [[mayb
     const fs::path from = kit_dir / "trebuc", font = work / "Trebucbd.ttf";
     if (!fs::exists(from / "trebuc32.exe", ec)) return {};
     bool ok = ExtractFont(from, font);
-    std::vector<uint8_t> ttf = ok ? read(font) : std::vector<uint8_t>(), licence = read(from / "THIRD_PARTY.txt");
+    std::vector<uint8_t> ttf = ok ? read(font) : std::vector<uint8_t>();
     fs::remove(font, ec);
-    if (ttf.empty() || licence.empty()) {
+    if (ttf.empty()) {
         Say("  (could not take the Trebuchet MS font out of its installer; the game uses its own)\n");
         return {};
     }
-    Say("  The Trebuchet MS font goes in under Microsoft's licence (assets/fonts/THIRD_PARTY.txt in the APK)\n");
-    return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}, {"assets/fonts/THIRD_PARTY.txt", std::move(licence)}};
+    return {{"assets/fonts/Trebucbd.ttf", std::move(ttf)}};
 #endif
 }
 

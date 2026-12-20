@@ -241,8 +241,6 @@ elseif(APPLE)
     target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/gui.cpp)
     target_include_directories(setup PRIVATE ${fltk_SOURCE_DIR} ${fltk_BINARY_DIR})
     target_link_libraries(setup PRIVATE fltk)
-    # the part of libmspack that takes the font out of the kit's trebuc32.exe (src/setup/mspack/README.md)
-    target_sources(setup PRIVATE ${XBE_ROOT_DIR}/src/setup/mspack/mspack.c)
 else()
     # setup_gui_module(<x11|wayland> <FLTK options>...): FLTK built for that backend alone (PIC, static), and gui.cpp
     # linked with it into setup-gui-<backend>.so, which exports setup_gui_run alone (gui.map) and must resolve against

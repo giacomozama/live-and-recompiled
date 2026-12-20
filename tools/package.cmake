@@ -397,9 +397,9 @@ function(package_setup)
             file(COPY ${from}/files/${os} DESTINATION ${stage}/files)
             set(files files)
         endif()
-        # Linux has no Trebuchet MS of its own: Microsoft's installer of it, whole and with its licence, which allows
-        # passing it on that way and never for profit. It is not in the repository: downloaded into toolchain/archives/
-        # once, and checked
+        # Linux has no Trebuchet MS of its own: Microsoft's installer of it, whole, with its licence among Setup's, which
+        # allows passing it on that way and never for profit. It is not in the repository: downloaded into
+        # toolchain/archives/ once, and checked
         set(font)
         # for Android: what the kit does not already hold (its kit.toml, config, xdk and include are the same)
         if(ANDROID)
@@ -407,11 +407,10 @@ function(package_setup)
             file(COPY ${android_kit}/lib/android DESTINATION ${stage}/lib)
             file(COPY ${android_kit}/sysroot ${android_kit}/apk DESTINATION ${stage})
         endif()
-        # Linux's game installs the font; the Android app carries it, and only Windows has one of its own to copy
-        if(os STREQUAL "linux" OR (ANDROID AND os STREQUAL "macos"))
+        # Linux's game installs the font and its Android app carries it: Windows and macOS have one of their own to copy
+        if(os STREQUAL "linux")
             trebuc_fetch(trebuc_exe)
-            # THIRD_PARTY.txt has the licence in full
-            file(COPY ${trebuc_exe} ${XBE_ROOT}/THIRD_PARTY.txt DESTINATION ${stage}/trebuc)
+            file(COPY ${trebuc_exe} DESTINATION ${stage}/trebuc)
             set(font trebuc)
         endif()
         # everything but the tomls and the licences in two .xz files, which are smaller by far than file by file: the
