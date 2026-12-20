@@ -13,8 +13,8 @@
 #                                  needs the NDK, the SDK and a JDK 21 or newer: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
 #   tools/build.sh --macos         the native macOS port and its .app. On Linux, cross-compiled for Apple Silicon into
 #                                  out/build/zig-macos/bin/ against the SDK in SDKROOT
-#   tools/build.sh --all           every platform this system builds: Windows, Linux, Android and, with SDKROOT set,
-#                                  macOS; on macOS, macOS
+#   tools/build.sh --all           every platform this system builds: Windows, Linux, Android and macOS (with SDKROOT);
+#                                  on macOS, macOS
 #
 # Every platform is built with the debug features (XBE_* variables, F3-F8, the Debug tab), optimised all the same.
 #
@@ -164,8 +164,7 @@ if [ "$BUILD_ALL" = 1 ]; then
 	if [ "$ON_MACOS" = 1 ]; then
 		BUILD_MACOS=1
 	else
-		BUILD_WINDOWS=1 BUILD_LINUX=1 BUILD_ANDROID=1
-		if [ -n "${SDKROOT:-}" ]; then BUILD_MACOS=1; else echo "no macOS SDK (SDKROOT): --all leaves macOS out" >&2; fi
+		BUILD_WINDOWS=1 BUILD_LINUX=1 BUILD_ANDROID=1 BUILD_MACOS=1
 	fi
 fi
 if [ "$ANDROID_RELEASE" = 1 ] && [ "$BUILD_ANDROID" = 0 ]; then
@@ -177,7 +176,7 @@ if [ "$BUILD_WINDOWS$BUILD_LINUX$BUILD_ANDROID$BUILD_MACOS$BUILD_HARNESS" = 0000
 	exit 2
 fi
 if [ "$BUILD_MACOS" = 1 ] && [ "$ON_MACOS" = 0 ] && [ -z "${SDKROOT:-}" ]; then
-	echo "--macos needs a macOS SDK: set SDKROOT to the .sdk folder (cmake/zig-macos.cmake)" >&2
+	echo "macOS needs a macOS SDK: set SDKROOT to the .sdk folder (cmake/zig-macos.cmake)" >&2
 	exit 2
 fi
 if [ "$WRITE_PDB" = 1 ] && [ "$BUILD_WINDOWS" = 0 ]; then

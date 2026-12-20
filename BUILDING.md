@@ -171,7 +171,7 @@ the generated code includes, and the pinned compiler's address and SHA-256. It c
 Put a supported release in `assets/` (any `tools/build.sh` above does that), then:
 
 ```bash
-tools/package.sh --all                   # writes out/release/<version>/LiveAndRecompiled-<version>-windows-x86_64.zip and -linux-x86_64.tar.gz
+tools/package.sh --all                   # writes out/release/<version>/LiveAndRecompiled-<version>-windows-x86_64.zip, -linux-x86_64.tar.gz and -macos-arm64.zip
 ```
 
 It downloads the pinned Zig if it's missing (the pin is in `tools/downloads.cmake`). Zig builds both halves of the kit: the Windows one (`out/build/zig-windows`: Setup,
@@ -187,7 +187,7 @@ a Setup that builds [for Android](#the-android-half) too unless `--no-android` i
 Setup (downloaded once into `toolchain/archives/`), so players download nothing.
 
 The macOS halves (`Live & Recompiled Setup.app`) are packaged on Linux alone, with a macOS SDK
-in `SDKROOT`; `--all` leaves them out without one.
+in `SDKROOT`; without one, `--macos` and `--all` stop before anything is built.
 
 The kit accepts the XBE it was packaged from and those of the supported releases (`XBE_ALSO_SHA1` in `CMakeLists.txt`),
 so package from a supported release.

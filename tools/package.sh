@@ -7,7 +7,7 @@
 #   tools/package.sh --windows        setup-windows.exe
 #   tools/package.sh --linux          setup-linux
 #   tools/package.sh --macos          the Mac's Setup: needs the macOS SDK in SDKROOT
-#   tools/package.sh --all            all of them (without SDKROOT, macOS is left out)
+#   tools/package.sh --all            all of them
 #
 # With them:
 #   tools/package.sh --no-android     Setups that can't build the Android app
@@ -36,15 +36,14 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$ALL" = 1 ]; then
-    WINDOWS=1 LINUX=1
-    if [ -n "${SDKROOT:-}" ]; then MAC=1; else echo "no macOS SDK (SDKROOT): --all leaves macOS out" >&2; fi
+    WINDOWS=1 LINUX=1 MAC=1
 fi
 if [ "$WINDOWS$LINUX$MAC" = 000 ]; then
     echo "nothing to package: pass --windows, --linux, --macos or --all (-h for help)" >&2
     exit 2
 fi
 if [ "$MAC" = 1 ] && [ -z "${SDKROOT:-}" ]; then
-    echo "--macos needs a macOS SDK: set SDKROOT to the .sdk folder (cmake/zig-macos.cmake)" >&2
+    echo "macOS needs a macOS SDK: set SDKROOT to the .sdk folder (cmake/zig-macos.cmake)" >&2
     exit 2
 fi
 platforms=()
