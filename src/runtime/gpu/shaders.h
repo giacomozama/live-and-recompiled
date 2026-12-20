@@ -193,6 +193,9 @@ inline std::vector<ProgramShading> g_program_shading;  // filled before the titl
 // host depth (0..1, as the depth buffer holds it), last frame's composite's, 0 throughout once two frames had none.
 // NoteDepthOfField returns true when the table is this composite's
 bool NoteDepthOfField(const PixelKey& k, const float (*pc)[4], uint32_t dst_blend);
+// the draw is that composite and app::Settings::depth_of_field is off: to be left out, the frame under it staying
+// sharp, and not noted, so super fur doesn't fade where the blur would have hidden it
+bool SkipDepthOfField(const PixelKey& k, uint32_t dst_blend);
 ShadingField FocusField();
 // FocusField as super fur reads it (over 0.9 blurred away): scaled up while the renderer draws the composite as a lens
 // blur (NoteSmoothDepthOfField, each frame it does), whose disc loses the strands at a quarter of the table's blur

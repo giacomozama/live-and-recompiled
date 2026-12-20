@@ -21,7 +21,7 @@ trademarks of their respective owners.
 
 - **High frame rates** - 60, 120, 180 or 240 FPS instead of the original 30, through frame interpolation or AMD FSR 3, NVIDIA DLSS or MetalFX frame generation.
 - **Any aspect ratio** - Play the game at any aspect ratio, with an adjustable field of view.
-- **Better graphics** - Vulkan rendering at any resolution (with additional support for D3D11, OpenGL/ES, and Metal for maximum compatibility), anti-aliasing, upscaling with AMD FSR 1.0 or 3.1, NVIDIA DLSS, MetalFX (macOS) or SGSR (Android), per-pixel lighting, ambient occlusion, smooth baked and character shadows, detailed eyes, dynamic water, smooth depth of field, motion blur, HDR output, and toggles for fog, vignette and more.
+- **Better graphics** - Vulkan rendering at any resolution (with additional support for D3D11, OpenGL/ES, and Metal for maximum compatibility), anti-aliasing, upscaling with AMD FSR 1.0 or 3.1, NVIDIA DLSS, MetalFX (macOS) or SGSR (Android), per-pixel lighting, ambient occlusion, smooth baked and character shadows, detailed eyes, dynamic water, smooth depth of field, motion blur, HDR output, and toggles for fog, depth of field, vignette and more.
 - **Redone fur** - Optional strand-based fur with hair lighting, tuned per character.
 - **Conker's colors** - Recolor his hoodie, shorts, shoes, fur and eyes.
 - **Redrawn HUD and text** - Vector-drawn sights, menu and multiplayer HUD art, redrawn speech bubbles or subtitles, and high-quality fonts.
