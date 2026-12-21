@@ -435,6 +435,9 @@ set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp P
 # texture packs: SDL's PNG loader and stb_dxt
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/texture_pack.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include;${stb_SOURCE_DIR}")
+# the shaders' GLSL to SPIR-V (gpu/glsl.cpp): glslang's GLSL front end
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/glsl.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include")
 # the OpenGL renderer: SDL's headers for its GL headers and context, its shaders glslang's and SPIRV-Cross's
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")

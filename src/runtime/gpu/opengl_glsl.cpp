@@ -1,6 +1,7 @@
 // The OpenGL renderer's HLSL to GLSL (opengl_glsl.h): glslang, then SPIRV-Cross
 #include "gpu/opengl_glsl.h"
 
+#include "gpu/glsl.h"
 #include "gpu/post_hlsl.h"
 
 #include <SPIRV/GlslangToSpv.h>
@@ -30,41 +31,49 @@ EShLanguage LanguageOf(char profile) {
 void GlslInit() {
     static std::once_flag once;
     std::call_once(once, [] { glslang::InitializeProcess(); });
+    glsl::Init();
 }
 
 bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
                 std::vector<Bind>& binds, std::string& err, bool flip, bool pack420) {
     const EShLanguage stage = LanguageOf(profile[0]);
-    glslang::TShader sh(stage);
-    const char* text = src.c_str();
-    int len = int(src.size());
-    sh.setStringsWithLengths(&text, &len, 1);
-    sh.setEntryPoint("main");
-    sh.setSourceEntryPoint(entry);
-    sh.setPreamble("#define VK_LOC(n) [[vk::location(n)]]\n");
-    sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
-    sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
-    sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
-    sh.setHlslIoMapping(true);
-    sh.setAutoMapLocations(true);
-    const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
-    if (!sh.parse(GetDefaultResources(), 100, false, msgs)) {
-        err = sh.getInfoLog();
-        return false;
-    }
-    glslang::TProgram prog;
-    prog.addShader(&sh);
-    if (!prog.link(msgs) || !prog.mapIO()) {
-        err = prog.getInfoLog();
-        return false;
-    }
     std::vector<uint32_t> spirv;
-    glslang::SpvOptions opt;
-    opt.disableOptimizer = true;
-    glslang::GlslangToSpv(*prog.getIntermediate(stage), spirv, &opt);
-    if (spirv.empty()) {
-        err = "no SPIR-V";
-        return false;
+    const bool glsl_source = glsl::IsGlsl(src);
+    if (glsl_source) {
+        glsl::Target target;
+        target.cb = glsl::kCrossCb, target.tex = glsl::kCrossTex, target.smp = glsl::kCrossSmp;
+        if (!glsl::Compile(src, entry, profile, target, spirv, err)) return false;
+    } else {
+        glslang::TShader sh(stage);
+        const char* text = src.c_str();
+        int len = int(src.size());
+        sh.setStringsWithLengths(&text, &len, 1);
+        sh.setEntryPoint("main");
+        sh.setSourceEntryPoint(entry);
+        sh.setPreamble("#define VK_LOC(n) [[vk::location(n)]]\n");
+        sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
+        sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
+        sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+        sh.setHlslIoMapping(true);
+        sh.setAutoMapLocations(true);
+        const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
+        if (!sh.parse(GetDefaultResources(), 100, false, msgs)) {
+            err = sh.getInfoLog();
+            return false;
+        }
+        glslang::TProgram prog;
+        prog.addShader(&sh);
+        if (!prog.link(msgs) || !prog.mapIO()) {
+            err = prog.getInfoLog();
+            return false;
+        }
+        glslang::SpvOptions opt;
+        opt.disableOptimizer = true;
+        glslang::GlslangToSpv(*prog.getIntermediate(stage), spirv, &opt);
+        if (spirv.empty()) {
+            err = "no SPIR-V";
+            return false;
+        }
     }
     try {
         spirv_cross::CompilerGLSL c(std::move(spirv));
@@ -110,9 +119,10 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         c.build_combined_image_samplers();
         binds.clear();
         for (const auto& r : c.get_combined_image_samplers()) {
-            const uint32_t t = c.get_decoration(r.image_id, spv::DecorationBinding);
-            const uint32_t s = dummy && r.sampler_id == dummy ? kNoSampler
-                                                              : c.get_decoration(r.sampler_id, spv::DecorationBinding);
+            const uint32_t t = c.get_decoration(r.image_id, spv::DecorationBinding) - (glsl_source ? glsl::kCrossTex : 0);
+            const uint32_t s = dummy && r.sampler_id == dummy
+                                   ? kNoSampler
+                                   : c.get_decoration(r.sampler_id, spv::DecorationBinding) - (glsl_source ? glsl::kCrossSmp : 0);
             const int unit = Unit(t, s);
             if (unit < 0) {
                 err = "texture t" + std::to_string(t) + " with sampler s" + std::to_string(s) + " has no unit";

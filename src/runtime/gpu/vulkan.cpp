@@ -77,6 +77,7 @@
 #include "gpu/interp.h"
 #include "gpu/shader_gen.h"
 #include "gpu/shader_record.h"
+#include "gpu/glsl.h"
 #include "gpu/shaders.h"
 #include "gpu/lightmap_stage.h"
 #include "gpu/post_hlsl.h"
@@ -867,6 +868,17 @@ constexpr uint32_t kSpirvRevision = 1;
 
 bool CompileSpirv(const std::string& src, const char* entry, const char* profile, Spirv& out, std::string& err) {
     EShLanguage stage = StageOf(profile);
+    if (glsl::IsGlsl(src)) {
+        glsl::Target target;  // the bindings Vulkan has: kBindCb, kBindTex, kBindSampler
+        target.vulkan13 = g_spirv_1_6;
+        target.cb = kBindCb, target.tex = kBindTex, target.smp = kBindSampler;
+        // a GPU without geometry shaders: points as the API's own (the vertex shader sizes them, the pixel shader reads
+        // the corner of the sprite from the point coordinate)
+        if (g_point_size) target.defines = "#define XBE_POINT_SIZE\n";
+        if (!glsl::Compile(src, entry, profile, target, out, err)) return false;
+        if (g_invariant_position && (stage == EShLangVertex || stage == EShLangTessEvaluation)) MarkPositionInvariant(out);
+        return true;
+    }
     glslang::TShader sh(stage);
     const char* text = src.c_str();
     int len = int(src.size());
