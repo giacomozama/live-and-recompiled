@@ -4,7 +4,18 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 
+#include <cstring>
 #include <mutex>
+
+namespace gpu::fsr3 {
+struct SourceFile {
+    const char* path;
+    const char* text;
+    size_t size;
+};
+extern const SourceFile kSources[];  // xbe_ffx_sources.cpp, made from src/runtime/gpu/ffx by CMake
+extern const size_t kSourceCount;
+}  // namespace gpu::fsr3
 
 namespace gpu::glsl {
 namespace {
@@ -40,6 +51,22 @@ vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
 #define SAMPLE_LOD(T, S, UV, L) textureLod(sampler2D(T, S), UV, L)
 )";
 
+// #include from the files the executable embeds from ffx/, by their path under it
+class Includer : public glslang::TShader::Includer {
+public:
+    IncludeResult* includeSystem(const char* name, const char*, size_t) override { return Find(name); }
+    IncludeResult* includeLocal(const char* name, const char*, size_t) override { return Find(name); }
+    void releaseInclude(IncludeResult* r) override { delete r; }
+
+private:
+    static IncludeResult* Find(const char* name) {
+        for (size_t i = 0; i < fsr3::kSourceCount; i++)
+            if (std::strcmp(fsr3::kSources[i].path, name) == 0)
+                return new IncludeResult(fsr3::kSources[i].path, fsr3::kSources[i].text, fsr3::kSources[i].size, nullptr);
+        return nullptr;
+    }
+};
+
 }  // namespace
 
 void Init() {
@@ -65,6 +92,7 @@ bool Compile(const std::string& src, const char* entry, const char* profile, con
     }
     std::string text = src.substr(0, eol + 1);
     text += "#extension GL_EXT_samplerless_texture_functions : require\n";
+    text += "#extension GL_GOOGLE_include_directive : require\n";
     text += "#define XBE_CB " + std::to_string(target.cb) + "\n";
     text += "#define XBE_TEX " + std::to_string(target.tex) + "\n";
     text += "#define XBE_SMP " + std::to_string(target.smp) + "\n";
@@ -88,7 +116,8 @@ bool Compile(const std::string& src, const char* entry, const char* profile, con
     sh.setEnvClient(glslang::EShClientVulkan, target.vulkan13 ? glslang::EShTargetVulkan_1_3 : glslang::EShTargetVulkan_1_1);
     sh.setEnvTarget(glslang::EShTargetSpv, target.vulkan13 ? glslang::EShTargetSpv_1_6 : glslang::EShTargetSpv_1_3);
     const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
-    if (!sh.parse(GetDefaultResources(), 450, false, msgs)) {
+    Includer includer;
+    if (!sh.parse(GetDefaultResources(), 450, false, msgs, includer)) {
         err = sh.getInfoLog();
         return false;
     }

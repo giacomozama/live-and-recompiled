@@ -16,3 +16,7 @@ reconstructed depth place a pixel at `1 - factor` of its vector from the current
 disocclusion mask sample the previous picture at `2 * factor` and the current at `2 * (1 - factor)` of the stored half
 vector, and the blend starts at `factor`. Bit 31 of the dispatch flags (set for the second picture and later made from
 the same two) keeps the setup pass from counting the frame again.
+
+FSR 1.0's `ffx_a.h` and `ffx_fsr1.h` (`ffx/fsr1/`, MIT, github.com/GPUOpen-Effects/FidelityFX-FSR at 6bde8c2) are as released, used in their
+GLSL mode by gpu/fsr_glsl.h (EASU and RCAS; the fur mark, SGSR 1 and the display settings are written around them there).
+glsl::Compile resolves their `#include` from the same embedded files.

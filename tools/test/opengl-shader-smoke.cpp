@@ -6,7 +6,7 @@
 //   D=out/build/zig-glibc/obj/_deps; X=$D/spirv_cross-src
 //   toolchain/zig-*-linux/zig c++ -target x86_64-linux-gnu.2.31 -std=gnu++20 -O1 \
 //     -Isrc/runtime -I$D/glslang-src -I$D/glslang-build/include -I$X -I$D/sdl3-src/include \
-//     tools/test/opengl-shader-smoke.cpp src/runtime/gpu/opengl_glsl.cpp src/runtime/gpu/glsl.cpp src/runtime/gpu/shaders.cpp \
+//     tools/test/opengl-shader-smoke.cpp src/runtime/gpu/opengl_glsl.cpp src/runtime/gpu/glsl.cpp src/runtime/gpu/shaders.cpp out/build/zig-glibc/obj/xbe_ffx_sources.cpp \
 //     $X/spirv_cross.cpp $X/spirv_glsl.cpp $X/spirv_cfg.cpp $X/spirv_parser.cpp $X/spirv_cross_parsed_ir.cpp \
 //     $D/glslang-build/glslang/libglslang.a $D/glslang-build/glslang/libglslang-default-resource-limits.a \
 //     $D/sdl3-build/libSDL3.a -ldl -lpthread -lm -o opengl-shader-smoke

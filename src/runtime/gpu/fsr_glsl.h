@@ -5,8 +5,8 @@
 
 // AMD FidelityFX Super Resolution 1.0 (FSR 1.0)
 // EASU (Edge-Adaptive Spatial Upsampling) & RCAS (Robust Contrast-Adaptive Sharpening)
-// Adapted for GLSL (gpu/glsl.h), with the fur mark, SGSR 1 and the display settings added
-// Based on ffx_fsr1.h from https://github.com/GPUOpen-Effects/FidelityFX-FSR
+// AMD's own ffx_a.h and ffx_fsr1.h (ffx/fsr1, as released) in their GLSL mode, with the fur mark, SGSR 1 and the display
+// settings added around them (https://github.com/GPUOpen-Effects/FidelityFX-FSR)
 // Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
 // MIT License; full text in THIRD_PARTY.txt
 
@@ -29,117 +29,26 @@ layout(SMPB(1)) uniform sampler ps;
 vec4 TapAt(vec2 uv) { return SAMPLE_LOD(img, ls, uv, 0.0); }
 
 // -----------------------------------------------------------------------------
-// EASU (Edge-Adaptive Spatial Upsampling)
+// EASU (Edge-Adaptive Spatial Upsampling): AMD's FsrEasuF (ffx/fsr1/ffx_fsr1.h, as released), its gathers the callbacks
 // -----------------------------------------------------------------------------
-
-void FsrEasuTap(
-    inout vec3 aC, inout float aW,
-    vec2 off,
-    vec2 dir, vec2 len,
-    float lob, float clp,
-    vec3 c)
-{
-    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len;
-    float d2 = min(dot(v, v), clp);
-    float wB = 0.4 * d2 - 1.0;
-    float wA = lob * d2 - 1.0;
-    wB *= wB;
-    wA *= wA;
-    wB = 1.5625 * wB - 0.5625;
-    float w = wB * wA;
-    aC += c * w;
-    aW += w;
-}
-
-void FsrEasuSet(
-    inout vec2 dir, inout float len,
-    float w,
-    float lA, float lB, float lC, float lD, float lE)
-{
-    float lenX = max(abs(lD - lC), abs(lC - lB));
-    float dirX = lD - lB;
-    dir.x += dirX * w;
-    lenX = clamp(abs(dirX) / (lenX + 1e-5), 0.0, 1.0);
-    lenX *= lenX;
-    len += lenX * w;
-
-    float lenY = max(abs(lE - lC), abs(lC - lA));
-    float dirY = lE - lA;
-    dir.y += dirY * w;
-    lenY = clamp(abs(dirY) / (lenY + 1e-5), 0.0, 1.0);
-    lenY *= lenY;
-    len += lenY * w;
-}
+#define A_GPU 1
+#define A_GLSL 1
+#include "fsr1/ffx_a.h"
+#define FSR_EASU_F 1
+#define FSR_RCAS_F 1
+AF4 FsrEasuRF(AF2 p) { return textureGather(sampler2D(img, ls), p, 0); }
+AF4 FsrEasuGF(AF2 p) { return textureGather(sampler2D(img, ls), p, 1); }
+AF4 FsrEasuBF(AF2 p) { return textureGather(sampler2D(img, ls), p, 2); }
+// RCAS reads the picture's texels as they lie, the edge's repeated
+AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(img, clamp(p, ivec2(0), textureSize(img, 0) - 1), 0); }
+void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
+#include "fsr1/ffx_fsr1.h"
 
 vec4 easu() {
-    vec2 ip = uv * con3.zw - 0.5;
-
-    vec2 pp = ip * con0.xy + con0.zw;
-    vec2 fp = floor(pp);
-    pp -= fp;
-
-    vec2 p0 = fp * con1.xy + con1.zw;
-    vec2 p1 = p0 + con2.xy;
-    vec2 p2 = p0 + con2.zw;
-    vec2 p3 = p0 + con3.xy;
-
-    vec4 off = vec4(-0.5, 0.5, -0.5, 0.5) * con1.xxyy;
-
-    vec3 bC = TapAt(p0 + off.xw).rgb; float bL = bC.g + 0.5 * (bC.r + bC.b);
-    vec3 cC = TapAt(p0 + off.yw).rgb; float cL = cC.g + 0.5 * (cC.r + cC.b);
-    vec3 iC = TapAt(p1 + off.xw).rgb; float iL = iC.g + 0.5 * (iC.r + iC.b);
-    vec3 jC = TapAt(p1 + off.yw).rgb; float jL = jC.g + 0.5 * (jC.r + jC.b);
-    vec3 fC = TapAt(p1 + off.yz).rgb; float fL = fC.g + 0.5 * (fC.r + fC.b);
-    vec3 eC = TapAt(p1 + off.xz).rgb; float eL = eC.g + 0.5 * (eC.r + eC.b);
-    vec3 kC = TapAt(p2 + off.xw).rgb; float kL = kC.g + 0.5 * (kC.r + kC.b);
-    vec3 lC = TapAt(p2 + off.yw).rgb; float lL = lC.g + 0.5 * (lC.r + lC.b);
-    vec3 hC = TapAt(p2 + off.yz).rgb; float hL = hC.g + 0.5 * (hC.r + hC.b);
-    vec3 gC = TapAt(p2 + off.xz).rgb; float gL = gC.g + 0.5 * (gC.r + gC.b);
-    vec3 oC = TapAt(p3 + off.yz).rgb; float oL = oC.g + 0.5 * (oC.r + oC.b);
-    vec3 nC = TapAt(p3 + off.xz).rgb; float nL = nC.g + 0.5 * (nC.r + nC.b);
-
-    vec2 dir = vec2(0.0, 0.0);
-    float len = 0.0;
-
-    FsrEasuSet(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
-    FsrEasuSet(dir, len,         pp.x  * (1.0 - pp.y), cL, fL, gL, hL, kL);
-    FsrEasuSet(dir, len, (1.0 - pp.x) *        pp.y , fL, iL, jL, kL, nL);
-    FsrEasuSet(dir, len,         pp.x  *        pp.y , gL, jL, kL, lL, oL);
-
-    vec2 dir2 = dir * dir;
-    float dirR = dir2.x + dir2.y;
-    bool zro = dirR < (1.0 / 32768.0);
-    dirR = inversesqrt(max(dirR, 1.0 / 32768.0));
-    dir = zro ? vec2(1.0, 0.0) : (dir * dirR);
-
-    len = len * 0.5;
-    len *= len;
-
-    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
-    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
-
-    float lob = 0.5 - 0.29 * len;
-    float clp = 1.0 / lob;
-
-    vec3 aC = vec3(0.0, 0.0, 0.0);
-    float aW = 0.0;
-
-    FsrEasuTap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, bC);
-    FsrEasuTap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, cC);
-    FsrEasuTap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, iC);
-    FsrEasuTap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, jC);
-    FsrEasuTap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, fC);
-    FsrEasuTap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, eC);
-    FsrEasuTap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, kC);
-    FsrEasuTap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, lC);
-    FsrEasuTap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, hC);
-    FsrEasuTap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, gC);
-    FsrEasuTap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, oC);
-    FsrEasuTap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, nC);
-
-    vec3 min4 = min(min(fC, gC), min(jC, kC));
-    vec3 max4 = max(max(fC, gC), max(jC, kC));
-    vec3 rgb = min(max4, max(min4, aC / max(aW, 1e-5)));
+    // AMD's FsrEasuCon in con0 to con2, con3.zw the output's size: the pixel's index
+    vec3 rgb;
+    FsrEasuF(rgb, uvec2(floor(uv * con3.zw)), floatBitsToUint(con0), floatBitsToUint(con1), floatBitsToUint(con2),
+             floatBitsToUint(vec4(con3.xy, 0.0, 0.0)));
     // alpha marks what is soft by design (fur): upscaled plainly there, the mark carried on for RCAS
     vec4 plain = TapAt(uv);
     return vec4(mix(rgb, plain.rgb, plain.a * (1.0 - con4.x)), plain.a);
@@ -268,7 +177,6 @@ vec4 rcas() {
     vec4 e4 = TapAt(uv);
     vec4 f4 = TapAt(uv + vec2( 1.0,  0.0) * texel);
     vec4 h4 = TapAt(uv + vec2( 0.0,  1.0) * texel);
-    vec3 b = b4.rgb, d = d4.rgb, e = e4.rgb, f = f4.rgb, h = h4.rgb;
     if (con2.x > 0.0) {
         b4.a = SAMPLE_LOD(mark, ls, uv + vec2( 0.0, -1.0) * texel, 0.0).a;
         d4.a = SAMPLE_LOD(mark, ls, uv + vec2(-1.0,  0.0) * texel, 0.0).a;
@@ -280,19 +188,9 @@ vec4 rcas() {
     // (con1.x the share of it fur takes)
     sharpness *= 1.0 - saturate(max(max(max(b4.a, d4.a), max(f4.a, h4.a)), e4.a)) * (1.0 - con1.x);
 
-    vec3 mn4 = min(min(b, d), min(f, h));
-    vec3 mx4 = max(max(b, d), max(f, h));
-
-    vec2 peakC = vec2(1.0, -4.0);
-    vec3 hitMin = min(mn4, e) / (4.0 * mx4 + 1e-5);
-    vec3 hitMax = (peakC.x - max(mx4, e)) / (4.0 * mn4 + peakC.y);
-
-    vec3 lobeRGB = max(-hitMin, hitMax);
-    // RCAS maximum negative lobe limit: 0.25 - 1/16 = 0.1875
-    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharpness;
-
-    float rcpL = 1.0 / (4.0 * lobe + 1.0);
-    vec3 rgb = (lobe * (b + d + f + h) + e) * rcpL;
+    // AMD's FsrRcasF with the sharpness as the fur mark leaves it (its constant is the linear scale's bits)
+    vec3 rgb;
+    FsrRcasF(rgb.r, rgb.g, rgb.b, uvec2(uv / texel), uvec4(floatBitsToUint(sharpness), 0u, 0u, 0u));
 
     if (gamma_on > 0.0) {
         rgb = vec3(SAMPLE_LOD(lut, ps, vec2(rgb.r, 0.5), 0.0).r,
