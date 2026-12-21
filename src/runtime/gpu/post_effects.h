@@ -367,8 +367,7 @@ protected:
                                    g_fade.load(),
                                    0.0f,
                                    0.0f};
-        static const std::string rcas_source = std::string("#define FSR_PRESENTATION_FADE\n") + kFsrGlsl;
-        return self.FullScreenPass(rcas_source.c_str(), "rcas", screen, viewport, {self.In(*source)}, constants);
+        return self.FullScreenPass(kFsrGlsl, "rcas", screen, viewport, {self.In(*source)}, constants);
     }
 
 private:
