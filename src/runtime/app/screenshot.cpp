@@ -8,11 +8,13 @@
 #endif
 
 #include <atomic>
+#include <cstdlib>
 #include <ctime>
 #include <string>
 #include <thread>
 #include <utility>
 
+#include "core/diag.h"
 #include "core/log.h"
 
 namespace screenshot {
@@ -79,7 +81,20 @@ bool Write(SDL_Surface* picture) {
 }  // namespace
 
 void Request() { g_asked.store(true); }
-bool Take() { return g_asked.load(std::memory_order_relaxed) && g_asked.exchange(false); }
+// XBE_SHOT_AT=N: the Nth look of the renderer at a picture asks for one, for frames before a key can be pressed (the boot
+// logo); the log says where it went
+static bool ShotDue() {
+    static const long at = [] {
+        const char* e = diag::Env("XBE_SHOT_AT");
+        return e ? std::strtol(e, nullptr, 10) : 0l;
+    }();
+    static std::atomic<long> looks{0};
+    return at > 0 && looks.fetch_add(1) + 1 == at;
+}
+bool Take() {
+    if (ShotDue()) g_asked.store(true);
+    return g_asked.load(std::memory_order_relaxed) && g_asked.exchange(false);
+}
 void Fail() {
     LOGR("screenshot: the picture could not be read back");
     g_failed.fetch_add(1);
