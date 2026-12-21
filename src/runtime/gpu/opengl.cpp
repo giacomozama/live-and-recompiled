@@ -844,8 +844,41 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     }
     // Current, and a render size SetGuestSize changed worked out before anything is drawn at it
     bool rescale_ = false;
+    bool first_frame_ = true;  // no picture shown yet
+    // The window takes the display mode asked for after the context is made, the compositor animating its size: the
+    // first frame (the boot logo, drawn once) is made at the size the window has when it settles (the desktop's, or
+    // the size it holds for 150 ms, 2 s at most), or it is stretched to that size when the frame is shown
+    void SettleWindow() {
+        const auto start = std::chrono::steady_clock::now();
+        // a Wayland window gets its fullscreen size once it has shown a picture: a black one, to wait for the size after
+        SetDrawFbo(0);
+        const float black[4] = {0, 0, 0, 1};
+        gl::ClearBufferfv(GL_COLOR, 0, black);
+        SDL_GL_SwapWindow(window_);
+        const app::Mode desk = app::Desktop();
+        uint32_t w = 0, h = 0, last_w = 0, last_h = 0;
+        auto changed = std::chrono::steady_clock::now();
+        while (SinceMs(start) < 2000) {
+            app::PixelSize(w, h);
+            if (w != last_w || h != last_h) {
+                last_w = w, last_h = h;
+                changed = std::chrono::steady_clock::now();
+            }
+            if (w && h && ((w == desk.width && h == desk.height) || SinceMs(changed) > 150)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (w && h && (w != ww_ || h != wh_) && Resize()) {
+            requested_frame_ = {};
+            rescale_ = true;
+        }
+        LOGR("opengl: the window settled at %ux%u after %.0f ms", w, h, SinceMs(start));
+    }
     void Begin() {
         Current();
+        if (first_frame_ && context_ && !app::Welcoming()) {
+            first_frame_ = false;
+            SettleWindow();
+        }
         if (std::exchange(rescale_, false)) ApplyRenderScale();
     }
     void Release() {
