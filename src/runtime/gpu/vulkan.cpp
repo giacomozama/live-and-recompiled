@@ -1438,6 +1438,7 @@ private:
     void DrawUi();
     void QueuePresent(uint32_t bi);
     void ShowHeld();
+    void CarryHeld();
     void ReleaseOldTextures();
     void ReportMemory();  // XBE_TRACE_MEM: g_mem_report's lines
     void ResetFrame();
@@ -1539,6 +1540,11 @@ private:
     uint32_t qfam_ = 0;
     VkDevice dev_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+    // the pictures' presents, on a second queue of the drawing family where there is one (else queue_): on queue_ a
+    // picture queued after the next frame's work was submitted waited for that work to finish. XBE_PRESENT_QUEUE=0:
+    // queue_
+    VkQueue present_queue_ = VK_NULL_HANDLE;
+    bool present_apart_ = false;
     VmaAllocator vma_ = nullptr;
     // device features past the required ones
     bool aniso_ = false;
@@ -2424,7 +2430,12 @@ private:
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkSemaphore wait = VK_NULL_HANDLE;
         uint32_t slot = 0;
+        // XBE_PRESENT_TRACE: its own timeline value, when it was submitted, and when the GPU was seen done with the
+        // one it is timed from (none: not timed from the GPU, or not seen yet)
+        uint64_t value = 0;
+        std::chrono::steady_clock::time_point made{}, timed{};
     };
+    void TracePlan(const Held& h, bool flushed);
     // submit: held pictures not yet submitted go once their frame is done (SubmitHeld); not from Due, which runs under
     // the render thread's lock (MoltenVK's submit may wait for a drawable)
     void TimeHeld(bool submit = true);
@@ -2852,6 +2863,8 @@ bool VulkanBackend::CreateDevice() {
     qi.queueCount = 1;
     qi.pQueuePriorities = priorities;
     uint32_t queue_infos = 1;
+    present_apart_ = false;
+    static const float both[2] = {1, 1};
     {
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qn, nullptr);
@@ -2883,6 +2896,19 @@ bool VulkanBackend::CreateDevice() {
                 queue_infos = 2;
                 lms_.index = 0;
             }
+        }
+    }
+    {
+        const char* e = diag::Env("XBE_PRESENT_QUEUE");
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> qs(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys_, &qn, qs.data());
+        // not where the lightmap smoother has the family's second queue
+        if (!(e && *e == '0') && qfam_ < qn && qs[qfam_].queueCount >= 2 && lms_.family != int(qfam_)) {
+            qi.queueCount = 2;
+            qi.pQueuePriorities = both;
+            present_apart_ = true;
         }
     }
     VkPhysicalDeviceCustomBorderColorFeaturesEXT border_have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
@@ -3025,6 +3051,9 @@ bool VulkanBackend::CreateDevice() {
         }
     }
     vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
+    present_queue_ = queue_;
+    if (present_apart_) vkGetDeviceQueue(dev_, qfam_, 1, &present_queue_);
+    LOGR("vulkan: presents on %s", present_apart_ ? "a queue of their own" : "the drawing queue");
     if (lms_.family >= 0) vkGetDeviceQueue(dev_, uint32_t(lms_.family), lms_.index, &lms_.queue);
     if (custom_border_) {
         VkPhysicalDeviceCustomBorderColorPropertiesEXT bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
@@ -3139,6 +3168,19 @@ bool VulkanBackend::CreateSwapChain() {
     // without vsync the frame tears in as soon as it is done, as D3D12's tearing does
     if (!swap_vsync_) mode = has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
                              : has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : mode;
+    {
+        auto name = [](VkPresentModeKHR m) {
+            return m == VK_PRESENT_MODE_IMMEDIATE_KHR      ? "immediate"
+                   : m == VK_PRESENT_MODE_MAILBOX_KHR      ? "mailbox"
+                   : m == VK_PRESENT_MODE_FIFO_KHR         ? "fifo"
+                   : m == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "fifo relaxed"
+                                                           : "other";
+        };
+        std::string offered;
+        for (VkPresentModeKHR m : modes) offered += std::string(offered.empty() ? "" : ", ") + name(m);
+        LOGR("vulkan: present mode %s (V-Sync %s; the surface offers %s)", name(mode), swap_vsync_ ? "on" : "off",
+             offered.c_str());
+    }
     // a frame's pictures past the first are held acquired while the next is drawn: an image more for each. And the
     // next frame acquires all of its own at its Present while the last ones before are still held, queued or on screen
     // (the compositor gives one back once the one after it was shown): without room for a whole frame's more, the
@@ -10890,6 +10932,7 @@ void VulkanBackend::ResizeSwap() {
                     : app::Get().hdr != swap_hdr_want_          ? "HDR setting"
                                                                 : "vsync or frame generation";
     }
+    if (swap_) ShowHeld();  // the old swap chain's pictures still held
     Flush();
     vkDeviceWaitIdle(dev_);
     if (!CreateSwapChain()) LOG_FIRST(4, "vulkan: the swap chain could not be made again");
@@ -11607,7 +11650,8 @@ void VulkanBackend::SaveRecorded() {
 
 // the held pictures due by now, in order
 void VulkanBackend::TimeHeld(bool submit) {
-    if (held_.empty() || !held_.front().after) return;
+    // any of them: a picture carried over from the frame before (CarryHeld) is ahead of this frame's
+    if (std::none_of(held_.begin(), held_.end(), [](const Held& h) { return h.after != 0; })) return;
     uint64_t done = Completed();
     for (const Held& h : held_)
         if (h.cmd) {
@@ -11622,6 +11666,7 @@ void VulkanBackend::TimeHeld(bool submit) {
         if (!h.cmd && h.after && done >= h.after) {
             h.at = now + h.offset;
             h.after = 0;
+            h.timed = now;
         }
 }
 
@@ -11630,6 +11675,7 @@ void VulkanBackend::Show() {
     auto now = std::chrono::steady_clock::now();
     uint32_t shown = 0;
     while (!held_.empty() && !held_.front().after && held_.front().at <= now) {
+        TracePlan(held_.front(), false);
         QueuePresent(held_.front().bi);
         held_.pop_front();
         shown++;
@@ -11645,10 +11691,44 @@ void VulkanBackend::Show() {
 // submitted once their frame is done) came up together and the counter showed 60 of the 120 on screen
 void VulkanBackend::ShowHeld() {
     SubmitHeld();
-    for (const Held& h : held_) QueuePresent(h.bi);
+    for (const Held& h : held_) {
+        TracePlan(h, true);
+        QueuePresent(h.bi);
+    }
     pics_drawn_ += held_.size();
     if (!held_.empty()) CountShown(swap_vsync_ ? uint32_t(held_.size()) : 1u);
     held_.clear();
+}
+
+// XBE_PRESENT_TRACE: what was meant for a held picture as it is queued, beside the watch's line for its id: when it
+// was due, whether the next frame pushed it out, and whether the GPU had drawn it
+void VulkanBackend::TracePlan(const Held& h, bool flushed) {
+    if (!pw_.trace) return;
+    using ms = std::chrono::duration<double, std::milli>;
+    const auto now = std::chrono::steady_clock::now();
+    char timed[64] = "timed from submission";
+    if (h.after)
+        std::snprintf(timed, sizeof timed, "GPU not done with the first");
+    else if (h.timed != std::chrono::steady_clock::time_point{})
+        std::snprintf(timed, sizeof timed, "first done %.2f ms after submission", ms(h.timed - h.made).count());
+    LOGR("present plan %llu: offset %.2f ms, queued %.2f ms after submission, %+.2f ms from its time%s, %s, drawing %s",
+         (unsigned long long)(pw_.queued + 1), ms(h.offset).count(), ms(now - h.made).count(),
+         h.after ? 0.0 : ms(now - h.at).count(), flushed ? " (pushed out by the next frame)" : "", timed,
+         Completed() >= h.value ? "done" : "not done");
+}
+
+// a new frame is here. With presents on a queue of their own, the pictures due within half a frame keep their times:
+// timed from the GPU finishing the first, the last of a frame's falls a few milliseconds into the next, and queued at
+// once it took the screen from the one before it where the display doesn't hold each for a refresh (V-Sync off, or a
+// compositor tearing anyway: FSR 3 at 180 showed 120). Any not timed yet, or further off (the GPU behind), goes now
+void VulkanBackend::CarryHeld() {
+    TimeHeld();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                           std::chrono::duration<double>(gen_period_ * 0.5));
+    const bool carry = present_apart_ && !defer_presents_ && !swap_stale_ &&
+                       std::all_of(held_.begin(), held_.end(), [&](const Held& h) { return !h.after && h.at <= until; });
+    if (carry) Show();
+    else ShowHeld();
 }
 
 void VulkanBackend::QueuePresent(uint32_t bi) {
@@ -11669,7 +11749,7 @@ void VulkanBackend::QueuePresent(uint32_t bi) {
         id.pPresentIds = &next;
         pi.pNext = &id;
     }
-    VkResult r = vkQueuePresentKHR(queue_, &pi);
+    VkResult r = vkQueuePresentKHR(present_queue_, &pi);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
         LOG_FIRST(8, "vulkan: present failed (%d)", int(r));
     {
@@ -12251,7 +12331,7 @@ void VulkanBackend::Present(const Surface& front) {
     }
     if (g_mem_report.exchange(false)) ReportMemory();
     auto perf_t = PerfClock::now();
-    ShowHeld();
+    CarryHeld();
     g_perf.p_held += PerfLap(perf_t);
     if (g_record_dump.exchange(false)) SaveRecorded();
     // frame generation: the pictures Keep and Between took, in turn, its own last; else the front buffer alone. With
@@ -12348,6 +12428,8 @@ void VulkanBackend::Present(const Surface& front) {
     Frame& f = CurrentFrame();
     uint64_t first = 0;  // the first picture's timeline value
     for (size_t i = 0; i < pictures.size(); i++) {
+        // a picture coming due while these are drawn (one carried from the frame before) keeps its time
+        if (present_apart_ && !defer_presents_) Show();
         uint32_t bi = 0;
         perf_t = PerfClock::now();
         const auto acquire_t = std::chrono::steady_clock::now();
@@ -12394,6 +12476,8 @@ void VulkanBackend::Present(const Surface& front) {
             return !(e && *e == '0');
         }();
         held_.push_back({bi, now + offset, i && (!swap_vsync_ || vsync_timed) ? first : 0, offset});
+        held_.back().value = fence_value_;
+        held_.back().made = std::chrono::steady_clock::now();
     }
     if (AcquireTrace())
         LOGR("acquire trace: present %llu: %zu pictures, pictures a frame %u, %zu held after, %s; submitted %llu (main "
