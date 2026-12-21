@@ -121,8 +121,8 @@ std::string Common(uint32_t shading = 0, bool motion = false) {
 
 const char* kVsHelpers = R"(
 vec4 mac_mul(vec4 a, vec4 b) {
-    return vec4(a.x == 0.0 || b.x == 0.0 ? 0.0 : a.x * b.x, a.y == 0.0 || b.y == 0.0 ? 0.0 : a.y * b.y,
-                a.z == 0.0 || b.z == 0.0 ? 0.0 : a.z * b.z, a.w == 0.0 || b.w == 0.0 ? 0.0 : a.w * b.w);
+    // 0 times anything is 0 (infinity included). No branches: NVIDIA's OpenGL links ones per component slowly
+    return mix(a * b, vec4(0.0), bvec4(uvec4(equal(a, vec4(0.0))) | uvec4(equal(b, vec4(0.0)))));
 }
 int mac_arl(float v) { return int(floor(v + 1e-3)); }
 // magnitude clamped between 1 / 2^64 and 2^64, sign kept

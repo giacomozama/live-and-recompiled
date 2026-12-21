@@ -56,8 +56,9 @@ bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* p
 #endif
         o.vulkan_semantics = false;
         o.enable_420pack_extension = pack420;
-        // GLSL before 4.10 names stage inputs and outputs by location only with the extension
-        o.separate_shader_objects = !o.es && version < 410;
+        // each stage is a program of its own: gl_PerVertex redeclared, and GLSL before 4.10 names stage inputs and
+        // outputs by location only with the extension
+        o.separate_shader_objects = !o.es;
         // depth 0 to 1 and the rows are glClipControl's, without it the last vertex stage's (a geometry shader's
         // below: SPIRV-Cross fixes up at the entry point's end only, past its vertices)
         o.vertex.fixup_clipspace = flip && (stage == EShLangVertex || stage == EShLangTessEvaluation);
