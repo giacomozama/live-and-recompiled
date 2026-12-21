@@ -7603,7 +7603,7 @@ void VulkanBackend::TrackPost(const State& s, bool flat, bool can_copy) {
         pt.flat_elsewhere++;
         return;
     }
-    if (ReadsTarget(s)) {
+    if (ReadsTarget(s) && !(fg_on_ && interp::g_run_tag.screen_2d)) {
         pt.flat_reads++;
         return;
     }

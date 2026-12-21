@@ -51,6 +51,9 @@ struct Tag {
     uint8_t hud_mode = 0;
     // d3d::OutlinesAgain: the player outlines drawn over the frame again before this draw (g_outlines)
     bool outlines = false;
+    // d3d::Screen2D: a screen overlay that reads the frame's grab (the vignette), 2D though it samples a target: it
+    // starts the HUD of a frame generation picture instead of staying in the 3D that is interpolated
+    bool screen_2d = false;
     // hardware constant registers under 64 the draw reads beyond its program's own list (ProgramReads): a draw watch
     // that weights vertices to registers below the program's palette, reached by a negative a0 (Conker's hoodie
     // cords and zipper pull), so the in-between pictures blend them with the rest

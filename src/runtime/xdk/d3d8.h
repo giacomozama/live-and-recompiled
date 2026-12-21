@@ -128,6 +128,11 @@ uint8_t OutlineObject(uint8_t scope);
 // commands pushed before are read first. Game thread
 void OutlinesAgain();
 
+// The next draw the title pushes is a screen overlay that samples the frame's grab (the vignette): with frame
+// generation it is 2D (the HUD starts at it), not part of the 3D picture the generator moves. The commands pushed
+// before are read first. Game thread
+void Screen2D();
+
 // The next draw the title pushes is a 2D shape the runtime placed on the CPU about (x, y), on the frame as its vertices
 // are, that moves whole with that point (a redrawn speech bubble about its middle): in the pictures frame generation
 // draws between two frames its vertices go part way from where the frame before had id's point, as small sprites'

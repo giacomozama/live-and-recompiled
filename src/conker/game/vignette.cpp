@@ -14,6 +14,7 @@
 
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
+#include "xdk/d3d8.h"
 
 bool vignette::g_on;
 
@@ -47,5 +48,7 @@ X86_FUNC(sub_0015CAF0) {
         kernel::Return(ctx, ctx.eax, 0);  // cdecl: the caller pops
         return;
     }
+    // frame generation moves the 3D picture: the vignette is laid over it as the HUD is, not carried along
+    if (IsVignette(kernel::R32(ctx.esp + 4))) d3d::Screen2D();
     __imp__sub_0015CAF0(ctx, base);
 }
