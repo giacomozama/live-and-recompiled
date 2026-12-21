@@ -6,8 +6,8 @@
 // gpu::ProgramShading, found by their textures' pack keys.
 namespace explosions {
 
-// the blasts drawn by the runtime's shading instead of the console's small flipbook pictures stretched over the
-// billboards. Read on each draw. Hidden for now: no setting reads or writes it, so it stays off
+// settings.toml modern_explosions: the blasts drawn by the runtime's shading instead of the console's small flipbook
+// pictures stretched over the billboards. Read on each draw, so the F1 menu applies it live.
 extern bool g_on;
 
 // hands the renderer the explosions' shading; after the settings load, before boot, after every other entry (the

@@ -56,6 +56,7 @@
 #include "common/mouse.h"
 #include "common/presets.h"
 #include "common/prompts.h"
+#include "common/explosions.h"
 #include "common/lasers.h"
 #include "common/reflection.h"
 #include "common/rope.h"
@@ -3491,6 +3492,8 @@ void Draw(double fps) {
                     Hint("hint_faraway_grass_sways_stays_thick", true);
                     Check("dynamic_water", &water::g_dynamic);
                     Hint("hint_water_ripples_and_makes_waves", true);
+                    Check("modern_explosions", &explosions::g_on);
+                    Hint("hint_explosions_drawn_as_fire", true);
                     Check("solid_lasers", &lasers::g_on);
                     Hint("hint_solid_lasers", true);
                     Check("floor_depth_of", &reflection::g_floor_depth);
