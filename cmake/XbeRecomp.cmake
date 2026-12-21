@@ -890,7 +890,8 @@ function(add_xbe_android_kit target title)
         list(APPEND libs ${lib}/$<TARGET_FILE_NAME:${l}>)
     endforeach()
     list(APPEND libs ${lib}/libSDL3.a)
-    set(system_libs OpenSLES GLESv2 GLESv1_CM ${XBE_HOST_SYSTEM_LIBS} m)  # ES 2 first, as above
+    # ES 2 first, as above; log and android are SDL's, which the app's own CMake build gets from SDL's target
+    set(system_libs OpenSLES GLESv2 GLESv1_CM log android ${XBE_HOST_SYSTEM_LIBS} m)
     # by their paths in the kit, not -l: for a library it found by name, Zig 0.17 gives lld -L/ -l:<its full path>, which
     # no Windows path survives ("unable to find library -l:C:\...\libGLESv2.so"). Their SONAMEs are what the app needs
     foreach(l ${system_libs})
