@@ -32,7 +32,7 @@ namespace {
 // c85.x * v5.x: c85.x is the shell's offset, 0 on the skin pass under the fur, and v5.x the fur's length there. They
 // light in view space: R2 is the unit normal to the end, c83 the key light's direction from the light. oPos is
 // c3..c6 (a perspective projection) divided by w, then scaled by c-38 and moved by c-37; the shading undoes that for
-// the view space position. Registers in the HLSL are hardware order, D3D's + 96.
+// the view space position. Registers in the GLSL are hardware order, D3D's + 96.
 constexpr const char* kMatch = "mac_mul(((c[181]).xxxx), ((i.v5).xxxx))";
 
 // Of them the little girl squirrel's two scale the color by the vertex color, R9 * v0, as no other furry
@@ -49,12 +49,12 @@ constexpr const char* kGirlSkip = "mac_mul(((R9).xyzw), ((i.v0).xxxx))";
 // x1: the position, and the key light's share of the light the vertex takes
 constexpr const char* kVs = R"(    {
         float w = oPos.w, z = -w;
-        float2 clip = (oPos.xy - c[59].xy) * w / c[58].xy;
+        vec2 clip = (oPos.xy - c[59].xy) * w / c[58].xy;
         float x = (clip.x - c[99].z * z - c[99].w) / c[99].x, y = (clip.y - c[100].z * z - c[100].w) / c[100].y;
         o.d1.xyz = saturate(R1.y * c[180].xyz);
-        float key = dot(o.d1.xyz, 1), sum = key + dot(o.d0.xyz, 1);
-        o.x0 = float4(R2.xyz, saturate(c[181].x * xc.x));
-        o.x1 = float4(x, y, z, sum > 1e-4 ? key / sum : 0);
+        float key = dot(o.d1.xyz, vec3(1.0)), sum = key + dot(o.d0.xyz, vec3(1.0));
+        o.x0 = vec4(R2.xyz, saturate(c[181].x * xc.x));
+        o.x1 = vec4(x, y, z, sum > 1e-4 ? key / sum : 0);
     })";
 
 // the shells, over the color the game lit them with, as a volume of fur the way Perlin's hypertexture lights one: the
@@ -75,29 +75,29 @@ constexpr const char* kVs = R"(    {
 // Don Weaso cutscene, its program shadowed, dark in a cheek super fur had lit
 constexpr const char* kPs = R"({
     float h = i.x0.w;
-    float ref = ((int)misc.y == 4 || (int)misc.y == 6) ? misc.x / 255 : 0;
+    float ref = (int(misc.y) == 4 || int(misc.y) == 6) ? misc.x / 255 : 0;
     if (h > 0 && ref > 0) {
-        float lo = ref * lerp(0.6, 0.8, h);
+        float lo = ref * mix(0.6, 0.8, h);
         r0.a = saturate(ref + (r0.a - lo) / (1 - lo) * (1 - ref));
     }
-    float2 ag = float2(ddx(r0.a), ddy(r0.a));  // outside the branch: derivatives need the whole quad
+    vec2 ag = vec2(dFdx(r0.a), dFdy(r0.a));  // outside the branch: derivatives need the whole quad
     {
-        float4 p = float4(i.x1.xyz, 1);
+        vec4 p = vec4(i.x1.xyz, 1);
         float sx = dot(p, c[159]), sy = dot(p, c[160]), sz = dot(p, c[161]), blobs = 0;
-        [unroll] for (int g = 0; g < 3; g++) {
-            float4 dx = c[146 + 4 * g] - sx, dy = c[147 + 4 * g] - sy, st = c[149 + 4 * g];
-            float4 d2 = max(dx * dx + dy * dy, 1e-6);
-            float4 w = max(min(sqrt(d2), sqrt(abs(st))), 1e-4);  // lighting.cpp LightBlobRamp: narrower near the axis
+        for (int g = 0; g < 3; g++) {
+            vec4 dx = c[146 + 4 * g] - sx, dy = c[147 + 4 * g] - sy, st = c[149 + 4 * g];
+            vec4 d2 = max(dx * dx + dy * dy, 1e-6);
+            vec4 w = max(min(sqrt(d2), sqrt(abs(st))), 1e-4);  // lighting.cpp LightBlobRamp: narrower near the axis
             blobs += dot(smoothstep(-w, w, sz - c[148 + 4 * g]), clamp(st / d2, -2, 2));
         }
         float lit = saturate(1 - 0.5 * blobs);  // the knee per-pixel lighting takes (lighting.cpp LightShadow)
         r0.rgb *= 1 - (1 - lit * lit) * i.x1.w;
     }
     if (h > 0) {
-        float3 n = normalize(i.x0.xyz), e = normalize(-i.x1.xyz), l = normalize(-c[179].xyz);
+        vec3 n = normalize(i.x0.xyz), e = normalize(-i.x1.xyz), l = normalize(-c[179].xyz);
         float nl = dot(n, l), wrap = saturate(nl * 0.5 + 0.5);
         float thick = min((1 - h) / max(wrap, 0.4), 1.5);
-        float3 trans = lerp(exp(-float3(0.14, 0.22, 0.32) * thick), 1, 0.4);
+        vec3 trans = mix(exp(-vec3(0.14, 0.22, 0.32) * thick), vec3(1.0), 0.4);
         float surface = h * h;
         surface *= surface;
         float th = dot(n, normalize(l + e));
@@ -105,8 +105,8 @@ constexpr const char* kPs = R"({
         float rim = pow(1 - saturate(dot(n, e)), 3) * sqrt(wrap);
         float across = 1 - saturate((r0.a - ref) / max(1 - ref, 0.05));
         float agl = length(ag);
-        float2 out2 = agl > 1e-5 ? -ag / agl : 0;  // screen space, y down
-        float3 sn = float3(float2(out2.x, -out2.y) * across, sqrt(saturate(1 - across * across)));
+        vec2 out2 = agl > 1e-5 ? -ag / agl : vec2(0.0);  // screen space, y down
+        vec3 sn = vec3(vec2(out2.x, -out2.y) * across, sqrt(saturate(1 - across * across)));
         float vol = (0.85 + 0.3 * saturate(dot(normalize(sn), l) * 0.5 + 0.5)) * (1 - 0.1 * across * across);
         r0.rgb *= vol * (trans * (1 + surface * 0.25 * saturate(nl)) + h * (0.35 * strand + 0.3 * rim));
     }
@@ -183,28 +183,28 @@ constexpr HairPiece kHairPieces[] = {{276, 0.3f}};
 // programs (the Heist's) by theirs in xs[14]; those left the game's own fur by theirs in xs[9]; a hair piece left the
 // game's own fur (fur::HairOf) by xs[11]
 constexpr const char* kStrandFunctions = R"(
-static float4 furA, furB, furC;
-static float furT;   // tone, xs[15] by kind
-static float2 furS;  // strays (fur::Look::stray): their share of the strands, how far past the coat the longest go
-static float furJoin;  // the shells between and the game's as its one, for the game's own fur: xs[10].x, a hair's y
-static bool furOff;  // the game's own fur: its masks, color and light (the types in xs[9])
-static bool furHair;  // a model's piece of hair (fur::HairOf), whichever fur it has: it moves
+vec4 furA, furB, furC;
+float furT;   // tone, xs[15] by kind
+vec2 furS;  // strays (fur::Look::stray): their share of the strands, how far past the coat the longest go
+float furJoin;  // the shells between and the game's as its one, for the game's own fur: xs[10].x, a hair's y
+bool furOff;  // the game's own fur: its masks, color and light (the types in xs[9])
+bool furHair;  // a model's piece of hair (fur::HairOf), whichever fur it has: it moves
 void FurLook(int k) {
     furA = xs[3 * k];
     furB = xs[3 * k + 1];
     furC = xs[3 * k + 2];
     furT = xs[15][k];
-    furS = float2(xs[18][k], xs[19][k]);
+    furS = vec2(xs[18][k], xs[19][k]);
     furJoin = xs[10].x;
 }
 int FurLookOf() {
 #ifdef FUR_MAP_STRANDS
     return 1;
 #else
-    float4 tag = c[2];  // fur::kTagRegister: type, its byte at 0xA1, level, 1 once tagged
-    bool chipmunk = tag.w == 1 && (any(xs[12] == tag.x) || any(xs[13] == tag.x));
-    bool weasel = tag.w == 1 && any(xs[14] == tag.x);
-    bool off = (tag.w == 1 && any(xs[9] == tag.x)) || xs[10].z > 0;  // z: the draw's model asks, whatever c[2] holds
+    vec4 tag = c[2];  // fur::kTagRegister: type, its byte at 0xA1, level, 1 once tagged
+    bool chipmunk = tag.w == 1.0 && (any(equal(xs[12], vec4(tag.x))) || any(equal(xs[13], vec4(tag.x))));
+    bool weasel = tag.w == 1.0 && any(equal(xs[14], vec4(tag.x)));
+    bool off = (tag.w == 1.0 && any(equal(xs[9], vec4(tag.x)))) || xs[10].z > 0.0;  // z: the draw's model asks, whatever c[2] holds
     return off ? -1 : weasel ? 1 : chipmunk ? 2 : 0;
 #endif
 }
@@ -220,31 +220,31 @@ void FurPick(bool hairy) {
     furJoin = hairy && xs[11].z > 0 && xc.x > xs[11].x ? xs[10].y : xs[10].x;
     furHair = hairy && xs[11].x > 0 && xc.x > xs[11].x;
 }
-float2 FurHash(float2 p) {
-    float3 a = frac(p.xyx * float3(0.1031, 0.1030, 0.0973));
+vec2 FurHash(vec2 p) {
+    vec3 a = fract(p.xyx * vec3(0.1031, 0.1030, 0.0973));
     a += dot(a, a.yzx + 33.33);
-    return frac((a.xx + a.yz) * a.zy);
+    return fract((a.xx + a.yz) * a.zy);
 }
 // the hair's ribbon i: its mix of the springs (fur::kMotionRegister and the four after, the turn's in the last four's
 // w), mostly one or two of them, its own
-void FurRibbon(float i, out float3 m, out float yaw) {
-    float4 a = float4(FurHash(float2(i, 17.3)), FurHash(float2(i, 29.1)));
-    float e = FurHash(float2(i, 41.7)).x;
+void FurRibbon(float i, out vec3 m, out float yaw) {
+    vec4 a = vec4(FurHash(vec2(i, 17.3)), FurHash(vec2(i, 29.1)));
+    float e = FurHash(vec2(i, 41.7)).x;
     a = a * a * a;
     e = e * e * e;
     float sum = max(a.x + a.y + a.z + a.w + e, 1e-3);
     m = (c[3].xyz * a.x + c[4].xyz * a.y + c[5].xyz * a.z + c[6].xyz * a.w + c[7].xyz * e) / sum;
-    float4 t = float4(a.yzw, e) + 0.01;
-    yaw = dot(float4(c[4].w, c[5].w, c[6].w, c[7].w), t) / (t.x + t.y + t.z + t.w);
+    vec4 t = vec4(a.yzw, e) + 0.01;
+    yaw = dot(vec4(c[4].w, c[5].w, c[6].w, c[7].w), t) / (t.x + t.y + t.z + t.w);
 }
-float FurStrands(float2 uv, float h, float du, out float along, out float gap, out float seed, out float across) {
+float FurStrands(vec2 uv, float h, float du, out float along, out float gap, out float seed, out float across) {
     along = 1;
     seed = 0.5;
     across = 0;
-    float2 cu = uv * furB.y, base = floor(cu), center = 0, nearest = 0;
+    vec2 cu = uv * furB.y, base = floor(cu), center = vec2(0.0), nearest = vec2(0.0);
     float best = 9;
-    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) {
-        float2 id = base + float2(x, y), at = id + 0.15 + 0.7 * FurHash(id), v = cu - at;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        vec2 id = base + vec2(x, y), at = id + 0.15 + 0.7 * FurHash(id), v = cu - at;
         float d = dot(v, v);
         if (d < best) {
             best = d;
@@ -252,29 +252,29 @@ float FurStrands(float2 uv, float h, float du, out float along, out float gap, o
             nearest = id;
         }
     }
-    float2 tuft = FurHash(nearest + 17.3);  // the winner's alone: unrolled, a hash in the branch ran for all nine
-    float reach = lerp(0.85, 1, tuft.x), rise = saturate(h / reach);
+    vec2 tuft = FurHash(nearest + 17.3);  // the winner's alone: unrolled, a hash in the branch ran for all nine
+    float reach = mix(0.85, 1, tuft.x), rise = saturate(h / reach);
     float pull = min(furA.y * rise * sqrt(rise), 0.85);
-    float2 root = (cu - center - (tuft.yx - 0.5) * 1.1 * h * h) / (1 - pull);
+    vec2 root = (cu - center - (tuft.yx - 0.5) * 1.1 * h * h) / (1 - pull);
     float dc = length(root);
     gap = saturate(dc / 0.75);
-    gap = lerp(gap, 0.6, saturate(du * furB.y * 3 - 0.5));  // tufts under a few pixels: their crevices would crawl
+    gap = mix(gap, 0.6, saturate(du * furB.y * 3 - 0.5));  // tufts under a few pixels: their crevices would crawl
     float top = reach * (1 - 0.3 * smoothstep(0.15, 0.85, dc));
     float per = furB.x / furB.y;
-    float2 su = (root + center) * per, sb = floor(su);
+    vec2 su = (root + center) * per, sb = floor(su);
     float blur = max(du * furB.x / (1 - pull), 1e-3), cover = 0;
     float toward = saturate(blur / 0.7 - 0.7);  // how far the strands have given way to the coat below
     // the strands' own coverage, where some can reach (no strand is taller than its tuft's top) and the screen still
     // shows them. The four cells nearest the point, not nine: a cell's root lies 0.2 to 0.8 across it, so one in the
     // far row is 0.7 off or more, which only a strand's thick lower part spans, where the near ones cover it anyway
-    [branch] if (h < top && toward < 1) {
-        float2 sb0 = sb - (float2)(su - sb < 0.5);
-        [unroll] for (int y = 0; y <= 1; y++) [unroll] for (int x = 0; x <= 1; x++) {
-            float2 id = sb0 + float2(x, y), r = FurHash(id), q = FurHash(id + 9.1);
-            float len = top * lerp(0.72, 1, q.x);
+    if (h < top && toward < 1) {
+        vec2 sb0 = sb - vec2(lessThan(su - sb, vec2(0.5)));
+        for (int y = 0; y <= 1; y++) for (int x = 0; x <= 1; x++) {
+            vec2 id = sb0 + vec2(x, y), r = FurHash(id), q = FurHash(id + 9.1);
+            float len = top * mix(0.72, 1, q.x);
             if (h >= len) continue;
             float t = h / len;
-            float rad = furA.z * lerp(0.8, 1.2, q.y) * pow(1 - t, furA.w);
+            float rad = furA.z * mix(0.8, 1.2, q.y) * pow(1 - t, furA.w);
             float d = length(su - id - 0.2 - 0.6 * r);
             float c = saturate((rad - d) / blur + 0.5);
             if (c > cover) {
@@ -294,25 +294,25 @@ float FurStrands(float2 uv, float h, float du, out float along, out float gap, o
     // which strand a pixel lands on changes with the slightest move once a strand is a pixel or two across: its root's
     // darkness, edge and tint go to their averages first, before the strands give way, or they flicker as shadows
     float even = saturate(blur * 2.5 - 0.5);
-    along = lerp(along, saturate(h / top), even);
-    across = lerp(across, 0.5, even);
-    seed = lerp(seed, 0.5, even);
-    cover = lerp(cover, far, toward);
+    along = mix(along, saturate(h / top), even);
+    across = mix(across, 0.5, even);
+    seed = mix(seed, 0.5, even);
+    cover = mix(cover, far, toward);
     // strays (fur::Look::stray): strands of their own, one on each cell of a coarser grid (as many strands to a cell as
     // their share leaves), rising from the skin at any tuft's will, each leaning its own way the more it rises and
     // reaching 60 to 100 % of the way to their length, past the coat, frizz or straws of hay. Under the coat they're
     // lost in it, so they need no tuft's gathering. Under a pixel thin, they cover as much less
-    [branch] if (furS.x > 0 && h < furS.y) {
+    if (furS.x > 0 && h < furS.y) {
         float g = sqrt(furS.x);  // a stray's cell across, in its strands'
-        float2 sv = uv * furB.x * g, vb = floor(sv);
+        vec2 sv = uv * furB.x * g, vb = floor(sv);
         float sblur = max(du * furB.x * g, 1e-3);
-        [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) {
-            float2 id = vb + float2(x, y), q = FurHash(id + 71.9);
-            float len = lerp(1, furS.y, lerp(0.6, 1, q.x));
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            vec2 id = vb + vec2(x, y), q = FurHash(id + 71.9);
+            float len = mix(1, furS.y, mix(0.6, 1, q.x));
             if (h >= len) continue;
             float t = h / len;
-            float2 at = id + 0.15 + 0.7 * FurHash(id + 53.1) + (FurHash(id + 89.3) - 0.5) * 0.8 * t * t;
-            float rad = furA.z * lerp(0.6, 1, q.y) * pow(1 - t, furA.w) * g;
+            vec2 at = id + 0.15 + 0.7 * FurHash(id + 53.1) + (FurHash(id + 89.3) - 0.5) * 0.8 * t * t;
+            float rad = furA.z * mix(0.6, 1, q.y) * pow(1 - t, furA.w) * g;
             float d = length(sv - at);
             float c = saturate((rad - d) / sblur + 0.5) * saturate(2 * rad / sblur);
             if (c > cover) {
@@ -338,13 +338,13 @@ constexpr const char* kStrandVs = R"(
 #endif
     {
         float w = oPos.w, z = -w;
-        float2 clip = (oPos.xy - c[59].xy) * w / c[58].xy;
+        vec2 clip = (oPos.xy - c[59].xy) * w / c[58].xy;
         float x = (clip.x - c[99].z * z - c[99].w) / c[99].x, y = (clip.y - c[100].z * z - c[100].w) / c[100].y;
         o.d1.xyz = saturate(R1.y * c[180].xyz);
-        float key = dot(o.d1.xyz, 1), sum = key + dot(o.d0.xyz, 1);
-        float3 n = normalize(FUR_NORMAL.xyz), v = float3(x, y, z);
+        float key = dot(o.d1.xyz, vec3(1.0)), sum = key + dot(o.d0.xyz, vec3(1.0));
+        vec3 n = normalize(FUR_NORMAL.xyz), v = vec3(x, y, z);
         float hh = clamp(FUR_TOP * xc.x, 0, 3);  // past 1 on the shells past the game's outermost, for the strays
-        FurPick(FUR_HAIRY);
+        FurPick(FUR_HAIRY != 0);
         // bare skin (a vertex of length 0: the weasels' hands and feet, Berri's face) grown to the look's fill of half
         // the longest, out along the normal as the program's own offset: in depth too, outward, so a full projection
         float len = FUR_LENGTH, grow = hh > 0 && !furOff ? max(0.5 * furC.w - len, 0) : 0;
@@ -354,19 +354,19 @@ constexpr const char* kStrandVs = R"(
         }
         bool hangs = hh > 0 && furA.x > 0 && !furOff;
         if (hangs) {
-            float3 g = float3(0, -1, 0);
-            float3 hang = (g - n * dot(g, n)) * FUR_TOP * len * hh * furA.x;
+            vec3 g = vec3(0, -1, 0);
+            vec3 hang = (g - n * dot(g, n)) * FUR_TOP * len * hh * furA.x;
             v.xy += hang.xy;  // across the view only: each shell keeps the game's depth, in front of the one under it
         }
         // hair (fur::HairOf) sways: its shells drift across the surface, the outer ones the most, in two slow waves
         // whose phase runs over the mask's coordinates (fixed on the head, unlike the view), and a little up and down it
         bool sways = hh > 0 && furHair && xs[16].w > 0;
         if (sways) {
-            float3 g = float3(0, -1, 0), down = g - n * dot(g, n), side = cross(n, g);
-            side = dot(side, side) > 1e-4 ? normalize(side) : float3(1, 0, 0);
-            float ph = dot(o.tc2.xy, float2(6.3, 4.1)), tm = xc.y;
+            vec3 g = vec3(0, -1, 0), down = g - n * dot(g, n), side = cross(n, g);
+            side = dot(side, side) > 1e-4 ? normalize(side) : vec3(1, 0, 0);
+            float ph = dot(o.tc2.xy, vec2(6.3, 4.1)), tm = xc.y;
             float a = 0.7 * sin(tm * 1.3 + ph) + 0.3 * sin(tm * 2.3 + 1.9 * ph), b = sin(tm * 0.9 + 1.3 * ph);
-            float3 move = (side * a + down * 0.35 * b) * FUR_TOP * len * hh * hh * 2 * xs[16].w;
+            vec3 move = (side * a + down * 0.35 * b) * FUR_TOP * len * hh * hh * 2 * xs[16].w;
             v.xy += move.xy;  // across the view only, as the hang
         }
         // hair trails behind the character's movement (fur::kMotionRegister and the four after, springs on the CPU):
@@ -380,53 +380,53 @@ constexpr const char* kStrandVs = R"(
 #ifdef FUR_POS
         // the hair's skin, drawn with no offset (xc.x 0), as the tail's: its vertices within the hair's extent in the
         // bind pose (xs[16] up and down, xs[17] across)
-        if (FUR_HAIRY && xc.x == 0 && c[3].w == 1 && xs[11].x > 0 && xs[16].z > 0) {
-            float3 p = FUR_POS.xyz;
+        if (FUR_HAIRY != 0 && xc.x == 0.0 && c[3].w == 1 && xs[11].x > 0 && xs[16].z > 0) {
+            vec3 p = FUR_POS.xyz;
             float margin = 0.05 * (xs[16].x - xs[16].y);
             trails = p.y >= xs[16].y - margin && p.y <= xs[16].x + margin && length(p.xz - xs[17].xy) <= xs[17].z;
         }
 #endif
         if (trails) {
-            float3 m = c[3].xyz, rod = 0;
+            vec3 m = c[3].xyz, rod = vec3(0.0);
 #ifdef FUR_POS
             if (xs[16].z > 0) {
-                float3 p = FUR_POS.xyz;
+                vec3 p = FUR_POS.xyz;
                 float span = max(xs[16].x - xs[16].y, 1);
                 // the ribbon around the hair's up the vertex is in, of FUR_RIBBONS a little uneven in width (the
                 // unevenness goes round once evenly, so the ribbons meet where the angle wraps); along a seam the two
                 // either side blend, a narrow band along the strands
-                float2 r = p.xz - xs[17].xy;
-                float u = (atan2(r.y, r.x) / 6.2831853 + 0.5) * FUR_RIBBONS;
+                vec2 r = p.xz - xs[17].xy;
+                float u = (atan(r.y, r.x) / 6.2831853 + 0.5) * FUR_RIBBONS;
                 u += 0.25 * sin(u * 6.2831853 * 2 / FUR_RIBBONS + 1.1);
                 float i0 = floor(u), f = u - i0;
                 i0 = i0 < 0 ? i0 + FUR_RIBBONS : i0 >= FUR_RIBBONS ? i0 - FUR_RIBBONS : i0;
                 float i1 = i0 + 1 >= FUR_RIBBONS ? 0 : i0 + 1;
-                float3 m0, m1;
+                vec3 m0, m1;
                 float yaw0, yaw1;
                 FurRibbon(i0, m0, yaw0);
                 FurRibbon(i1, m1, yaw1);
                 float seam = smoothstep(0.8, 1, f);
-                m = lerp(m0, m1, seam);
-                float yaw = lerp(yaw0, yaw1, seam);
+                m = mix(m0, m1, seam);
+                float yaw = mix(yaw0, yaw1, seam);
                 float down = saturate((xs[16].x - p.y) / span), reach = span * FUR_POS_SCALE;
                 // a strand hangs from the crown along the model's up and can't stretch: what of the trail lies along
                 // it (a jump, a fall) doesn't slide the hair, which tore it from what sits on it (Van Helsing's hat).
                 // Across, it swings; held up as it falls, its ribbons flare out from the middle instead
-                float3 up = float3(FUR_BONE(0).y, FUR_BONE(1).y, FUR_BONE(2).y);
-                up = dot(up, up) > 1e-8 ? normalize(up) : float3(0, 1, 0);
+                vec3 up = vec3(FUR_BONE(0).y, FUR_BONE(1).y, FUR_BONE(2).y);
+                up = dot(up, up) > 1e-8 ? normalize(up) : vec3(0, 1, 0);
                 float lag = dot(m, up);
-                float3 across = m - up * lag;
+                vec3 across = m - up * lag;
                 rod = across * down * reach * 0.35;
                 float rl = length(r);
-                float3 fan = rl > 1e-4 ? float3(r.x, 0, r.y) / rl : 0;
-                fan = float3(dot(FUR_BONE(0).xyz, fan), dot(FUR_BONE(1).xyz, fan), dot(FUR_BONE(2).xyz, fan));
-                fan = dot(fan, fan) > 1e-8 ? normalize(fan) : 0;
+                vec3 fan = rl > 1e-4 ? vec3(r.x, 0.0, r.y) / rl : vec3(0.0);
+                fan = vec3(dot(FUR_BONE(0).xyz, fan), dot(FUR_BONE(1).xyz, fan), dot(FUR_BONE(2).xyz, fan));
+                fan = dot(fan, fan) > 1e-8 ? normalize(fan) : vec3(0.0);
                 float flare = 0.25 * max(lag, 0);  // a fall's: a little, the trail across does the rest
                 rod += fan * flare * down * reach * 0.35;
                 // the turn: about the model's up through the middle of the hair, into the view by its bone
                 yaw *= down;
-                float3 dm = float3(r.y, 0, -r.x) * yaw;
-                rod += float3(dot(FUR_BONE(0).xyz, dm), dot(FUR_BONE(1).xyz, dm), dot(FUR_BONE(2).xyz, dm)) * c[178].x;
+                vec3 dm = vec3(r.y, 0, -r.x) * yaw;
+                rod += vec3(dot(FUR_BONE(0).xyz, dm), dot(FUR_BONE(1).xyz, dm), dot(FUR_BONE(2).xyz, dm)) * c[178].x;
                 rod -= n * min(dot(rod, n), 0);
                 // the ends lift toward the crown as they swing out, as a rod's do
                 float swing = (dot(across, across) + flare * flare) * 0.35 * 0.35 + yaw * yaw;
@@ -434,7 +434,7 @@ constexpr const char* kStrandVs = R"(
                 m = across;  // the shells lean across too
             }
 #endif
-            float3 lean = (m - n * dot(m, n)) * FUR_TOP * len * hh * sqrt(hh);
+            vec3 lean = (m - n * dot(m, n)) * FUR_TOP * len * hh * sqrt(hh);
             v.xy += rod.xy + lean.xy;
             sways = true;
         }
@@ -448,15 +448,15 @@ constexpr const char* kStrandVs = R"(
             float px = (c[99].x * v.x + c[99].z * v.z + c[99].w) / pw * c[58].x + c[59].x;
             float py = (c[100].y * v.y + c[100].z * v.z + c[100].w) / pw * c[58].y + c[59].y;
             if (grow > 0) {
-                float4 at = float4(v, 1);
+                vec4 at = vec4(v, 1);
                 float cw = magclamp(dot(at, c[102])), pz = dot(at, c[101]) / dot(at, c[102]) * c[58].z + c[59].z;
-                o.pos = float4(float2(px * 2 / surf.x - 1, 1 - py * 2 / surf.y) * cw, pz * surf.z * cw, cw);
+                o.pos = vec4(vec2(px * 2 / surf.x - 1, 1 - py * 2 / surf.y) * cw, pz * surf.z * cw, cw);
             } else {
-                o.pos.xy = float2(px * 2 / surf.x - 1, 1 - py * 2 / surf.y) * o.pos.w;  // z and w the program's own
+                o.pos.xy = vec2(px * 2 / surf.x - 1, 1 - py * 2 / surf.y) * o.pos.w;  // z and w the program's own
             }
         }
-        o.x0 = float4(n, hh);
-        o.x1 = float4(v, sum > 1e-4 ? key / sum : 0);
+        o.x0 = vec4(n, hh);
+        o.x1 = vec4(v, sum > 1e-4 ? key / sum : 0);
     })";
 
 // The mask on stage 2 (64 square; a 4x4 white there is the game's own skin pass or no fur), or on stage 3 with a fur
@@ -478,26 +478,26 @@ constexpr const char* kStrandPre = R"(
 #if STAGE3_MODE == 1
         three = texsize[3].x == 64;
 #endif
-        FurPick(FUR_HAIRY);
-        float2 fuv = three ? tc3.xy : tc2.xy;
-        float fdu = max(length(ddx(fuv)), length(ddy(fuv)));  // outside the branch: derivatives need the whole quad
+        FurPick(FUR_HAIRY != 0);
+        vec2 fuv = three ? tc3.xy : tc2.xy;
+        float fdu = max(length(dFdx(fuv)), length(dFdy(fuv)));  // outside the branch: derivatives need the whole quad
         // blurred away by the depth of field (last frame's, gpu::HazeField, at the pixel's own depth: over 90% the
         // blurred copy, or a quarter of the most blur under the smooth depth of field; the game's far blur stops near
         // 0.91 on some depths, its near one goes to 1) where the skin lies
         // behind, facing the eye (a silhouette's fringe shows over what is beyond it, which may be sharp): the strands
         // are lost in the blur, so the coat's distant look takes their place, worked out without them, and the shells
         // between the game's (their tag's y -1) add nothing to it
-        bool hazy = xfield.SampleLevel(xfield_smp, float2(saturate(i.pos.z), 0.5), 0) > 0.9 &&
+        bool hazy = textureLod(sampler2D(xfield, xfield_smp), vec2(saturate(i.pos.z), 0.5), 0.0).x > 0.9 &&
                     dot(normalize(i.x0.xyz), normalize(-i.x1.xyz)) > 0.5;
         if (hazy) fdu = 1e3;
         if ((two || three) && i.x0.w > 0 && !furOff) {
 #if STAGE3_MODE == 1
-            if (three) t2.b = lerp(t2.b, 1, furC.w);  // bare skin filled in as far as the look asks, the game's alpha too
+            if (three) t2.b = mix(t2.b, 1, furC.w);  // bare skin filled in as far as the look asks, the game's alpha too
 #endif
             float reach = furC.z * (three ? saturate(t2.b * 2) : 1);
             furH = i.x0.w / max(reach, 1e-3);
             furCover = furH < max(1, furS.x > 0 ? furS.y : 0) && !(hazy && c[2].y == -1) ? FurStrands(fuv, furH, fdu, furAlong, furGap, furSeed, furAcross) : 0;
-            float4 strands = float4((float3)lerp(0.70, 0.91, saturate(furH)), furCover);
+            vec4 strands = vec4(vec3(mix(0.70, 0.91, saturate(furH))), furCover);
 #if STAGE3_MODE == 1
             if (three) t3 = strands; else
 #endif
@@ -517,16 +517,16 @@ constexpr const char* kStrandPre = R"(
 constexpr const char* kStrandPs = R"({
     float h = saturate(furH);
     // a pixel no strand covers fails the alpha test (10 or more) whatever its color: most of an outer shell's
-    [branch] if (furCover * 255 >= 1) {
+    if (furCover * 255 >= 1) {
 #if !DEPTH_PASS
     float shade = 1;  // the key light the blob shadows leave
     {
-        float4 p = float4(i.x1.xyz, 1);
+        vec4 p = vec4(i.x1.xyz, 1);
         float sx = dot(p, c[159]), sy = dot(p, c[160]), sz = dot(p, c[161]), blobs = 0;
-        [unroll] for (int g = 0; g < 3; g++) {
-            float4 dx = c[146 + 4 * g] - sx, dy = c[147 + 4 * g] - sy, st = c[149 + 4 * g];
-            float4 d2 = max(dx * dx + dy * dy, 1e-6);
-            float4 w = max(min(sqrt(d2), sqrt(abs(st))), 1e-4);  // lighting.cpp LightBlobRamp: narrower near the axis
+        for (int g = 0; g < 3; g++) {
+            vec4 dx = c[146 + 4 * g] - sx, dy = c[147 + 4 * g] - sy, st = c[149 + 4 * g];
+            vec4 d2 = max(dx * dx + dy * dy, 1e-6);
+            vec4 w = max(min(sqrt(d2), sqrt(abs(st))), 1e-4);  // lighting.cpp LightBlobRamp: narrower near the axis
             blobs += dot(smoothstep(-w, w, sz - c[148 + 4 * g]), clamp(st / d2, -2, 2));
         }
         float lit = saturate(1 - 0.5 * blobs);  // the knee per-pixel lighting takes (lighting.cpp LightShadow)
@@ -539,19 +539,19 @@ constexpr const char* kStrandPs = R"({
     }
 #if !DEPTH_PASS
     else if (h > 0) {
-        float3 n = normalize(i.x0.xyz), e = normalize(-i.x1.xyz), l = normalize(-c[179].xyz);
+        vec3 n = normalize(i.x0.xyz), e = normalize(-i.x1.xyz), l = normalize(-c[179].xyz);
         float nl = dot(n, l), wrap = saturate(nl * 0.5 + 0.5);
         float thick = min((1 - h) / max(wrap, 0.4), 1.5);
-        float3 trans = lerp(exp(-float3(0.14, 0.22, 0.32) * thick), 1, 0.4);
-        float3 g = float3(0, -1, 0), t = normalize(n + 2 * h * furA.x * (g - n * dot(g, n)));
-        float3 hv = normalize(l + e);
+        vec3 trans = mix(exp(-vec3(0.14, 0.22, 0.32) * thick), vec3(1.0), 0.4);
+        vec3 g = vec3(0, -1, 0), t = normalize(n + 2 * h * furA.x * (g - n * dot(g, n)));
+        vec3 hv = normalize(l + e);
         float s1 = dot(normalize(t - 0.1 * n), hv), s2 = dot(normalize(t + 0.14 * n), hv);
         float first = pow(saturate(1 - s1 * s1), 60), second = pow(saturate(1 - s2 * s2), 14);
         float deep = saturate(max(1.7 * h, furAlong * furAlong));
-        float ao = lerp(1 - furB.z, 1, deep) * (1 - furB.w * furGap * furGap * saturate(1 - 1.5 * h));
-        float3 albedo = r0.rgb;
-        float3 hue = albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 1e-3);
-        r0.rgb = pow(max(albedo, 1e-4), lerp(1.3, 1, ao)) * lerp(trans, 1, deep * 0.6) * ao;
+        float ao = mix(1 - furB.z, 1, deep) * (1 - furB.w * furGap * furGap * saturate(1 - 1.5 * h));
+        vec3 albedo = r0.rgb;
+        vec3 hue = albedo / max(max(albedo.r, max(albedo.g, albedo.b)), 1e-3);
+        r0.rgb = pow(max(albedo, vec3(1e-4)), vec3(mix(1.3, 1.0, ao))) * mix(trans, vec3(1.0), deep * 0.6) * ao;
         r0.rgb *= (1 + (furSeed - 0.5) * 0.18) * (1 - 0.15 * furAcross * furAcross) * furT;
         float tips = h * sqrt(furAlong);
         float nv = 1 - saturate(dot(n, e)), rim = nv * nv * nv;
@@ -894,19 +894,19 @@ void fur::Init() {
     gpu::g_program_shading.push_back({.match = kMatch, .on = &g_shading, .vs = kVs, .ps = kPs, .top = 85 + 96,
                                       .between = 1, .soft = true, .depth_alpha = depth_alpha, .without = skip,
                                       .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kMatch, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kMatch, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 85 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kHeadMatch, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kHeadMatch, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 90 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kC90Match, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kC90Match, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 90 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kC85V9Match, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kC85V9Match, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 85 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kC94Match, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kC94Match, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 94 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kTediMatch, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kTediMatch, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 85 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
-    gpu::g_program_shading.push_back({.match = kRigidMatch, .on = &kAlways, .vs = "    o.x0 = 0;\n    o.x1 = 0;",
+    gpu::g_program_shading.push_back({.match = kRigidMatch, .on = &kAlways, .vs = "    o.x0 = vec4(0.0);\n    o.x1 = vec4(0.0);",
                                       .top = 18 + 96, .depth_alpha = depth_alpha, .unsharpened = true});
 }
 

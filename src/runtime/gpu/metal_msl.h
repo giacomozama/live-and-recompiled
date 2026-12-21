@@ -1,5 +1,5 @@
 #pragma once
-// The Metal renderer's shaders (gpu/metal.mm): the HLSL every renderer shares, as Metal Shading Language
+// The Metal renderer's shaders (gpu/metal.mm): the GLSL every renderer shares, as Metal Shading Language
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -33,10 +33,10 @@ inline constexpr const char* kMslEntry = "main0";
 // at kMslVertexBuffer + stream
 inline constexpr uint32_t kMslVertexBuffer = 14;
 
-// glslang started, once for the process (any thread, before HlslToMsl)
+// glslang started, once for the process (any thread, before SourceToMsl)
 void MslInit();
-// the HLSL as MSL, any thread: glslang's SPIR-V (the Vulkan renderer's preamble, with XBE_POINT_SIZE: Metal draws points
-// as its own, sized by the vertex shader) through SPIRV-Cross. err: why not, on false
-bool HlslToMsl(const std::string& src, const char* entry, const char* profile, MslStage& out, std::string& err);
+// the GLSL as MSL, any thread: SPIR-V (glsl::Compile, with XBE_POINT_SIZE: Metal draws points as its own, sized by
+// the vertex shader) through SPIRV-Cross. err: why not, on false
+bool SourceToMsl(const std::string& src, const char* entry, const char* profile, MslStage& out, std::string& err);
 
 }  // namespace gpu

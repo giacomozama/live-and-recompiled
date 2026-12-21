@@ -1,12 +1,12 @@
-// The OpenGL renderer's shaders on a real GL context (gpu/opengl.cpp's way: HLSL through glslang and SPIRV-Cross,
+// The OpenGL renderer's shaders on a real GL context (gpu/opengl.cpp's way: GLSL through glslang and SPIRV-Cross,
 // glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)): representative generated shaders and every full-screen pass
 // translated, compiled and linked, then drawn where a wrong orientation, point corner or stencil read shows. Build from
 // the repository root once the zig-glibc build has fetched its dependencies (SPIRV-Cross in _deps), with the pinned Zig:
 //
 //   D=out/build/zig-glibc/obj/_deps; X=$D/spirv_cross-src
-//   toolchain/zig-*-linux/zig c++ -target x86_64-linux-gnu.2.31 -std=gnu++20 -O1 -DENABLE_HLSL \
+//   toolchain/zig-*-linux/zig c++ -target x86_64-linux-gnu.2.31 -std=gnu++20 -O1 \
 //     -Isrc/runtime -I$D/glslang-src -I$D/glslang-build/include -I$X -I$D/sdl3-src/include \
-//     tools/test/opengl-shader-smoke.cpp src/runtime/gpu/opengl_glsl.cpp src/runtime/gpu/shaders.cpp \
+//     tools/test/opengl-shader-smoke.cpp src/runtime/gpu/opengl_glsl.cpp src/runtime/gpu/glsl.cpp src/runtime/gpu/shaders.cpp \
 //     $X/spirv_cross.cpp $X/spirv_glsl.cpp $X/spirv_cfg.cpp $X/spirv_parser.cpp $X/spirv_cross_parsed_ir.cpp \
 //     $D/glslang-build/glslang/libglslang.a $D/glslang-build/glslang/libglslang-default-resource-limits.a \
 //     $D/sdl3-build/libSDL3.a -ldl -lpthread -lm -o opengl-shader-smoke
@@ -24,8 +24,9 @@
 
 #include "app/app.h"
 #include "gpu/opengl_glsl.h"
-#include "gpu/post_hlsl.h"
-#include "gpu/fsr_hlsl.h"
+#include "gpu/post_glsl.h"
+#include "gpu/fsr_glsl.h"
+#include "gpu/fullscreen_glsl.h"
 #include "gpu/shaders.h"
 
 namespace app {
@@ -59,13 +60,13 @@ static unsigned g_failures = 0, g_cases = 0;
 static uint32_t g_version = 420;
 static bool g_flip = false;  // as the renderer draws without glClipControl
 
-// a stage: HLSL to GLSL to a compiled shader, 0 when either fails (reported)
-static GLuint Stage(const char* name, const std::string& hlsl, const char* entry, const char* profile,
+// a stage: GLSL source to the driver's GLSL to a compiled shader, 0 when either fails (reported)
+static GLuint Stage(const char* name, const std::string& source, const char* entry, const char* profile,
                     std::vector<gpu::Bind>* binds = nullptr, bool last = true) {
     g_cases++;
     std::string glsl, err;
     std::vector<gpu::Bind> b;
-    if (!gpu::HlslToGlsl(hlsl, entry, profile, g_version, glsl, b, err, g_flip && last)) {
+    if (!gpu::SourceToDriverGlsl(source, entry, profile, g_version, glsl, b, err, g_flip && last)) {
         std::printf("FAIL %s: translation: %s\n", name, err.c_str());
         g_failures++;
         return 0;
@@ -112,10 +113,8 @@ static GLuint Link(const char* name, std::initializer_list<GLuint> stages) {
     return p;
 }
 
-static const char* kBlitVs = R"(
-struct Out { float4 p:SV_Position; float2 uv:TEXCOORD0; };
-Out vs(uint id:SV_VertexID) { Out o; o.uv=float2((id<<1)&2,id&2); o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1); return o; }
-)";
+// the full-screen passes' vertex shader (gpu/fullscreen_glsl.h's), with a pixel stage that does nothing
+static const std::string kBlitVs = std::string("#version 450\n") + GPU_FS_BEGIN + "void main() { frag = vec4(0.0); }\n" + GPU_FS_END;
 
 static GLuint Target(GLenum internal, GLenum format, GLenum type, int w, int h, const void* pixels = nullptr) {
     GLuint t = 0;
@@ -143,14 +142,16 @@ static GLuint Fbo(GLuint color, GLuint depth) {
 // a picture's top row (row 0 uploaded first) drawn by a full-screen pass lands in the target's row 0, and a pass's
 // SV_Position reads that row's y as D3D does
 static bool TestOrientation(GLuint vs) {
-    const char* ps_hlsl = R"(
-Texture2D img : register(t0); SamplerState ps : register(s1);
-float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return float4(img.SampleLevel(ps, uv, 0).r, p.y < 1 ? 1 : 0, 0, 1);
+    const std::string ps_glsl = std::string(R"(#version 450
+layout(TEXB(0)) uniform texture2D img;
+layout(SMPB(1)) uniform sampler ps;
+)") + GPU_FS_BEGIN + R"(
+void main() {
+    frag = vec4(textureLod(sampler2D(img, ps), uv, 0.0).r, gl_FragCoord.y < 1.0 ? 1.0 : 0.0, 0.0, 1.0);
 }
-)";
+)" + GPU_FS_END;
     std::vector<gpu::Bind> binds;
-    const GLuint ps = Stage("orientation pass", ps_hlsl, "main", "ps_5_0", &binds);
+    const GLuint ps = Stage("orientation pass", ps_glsl, "main", "ps_5_0", &binds);
     const GLuint p = Link("orientation", {vs, ps});
     if (!p) return false;
     const uint8_t pixels[] = {0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255};  // BGRA: top red
@@ -177,14 +178,30 @@ float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
 // the point sprite geometry shader's corners on the GPU (the HD 4000 corrupted them under D3D11)
 static bool TestPointCoordinates() {
-    const std::string geometry = gpu::PointHlsl();
-    const std::string common = geometry.substr(0, geometry.find("[maxvertexcount"));
+    const std::string geometry = gpu::PointGlsl();
+    // the geometry shader's header (the constants), then its varyings: the vertex shader's outs, the pixel shader's ins
+    const std::string common = geometry.substr(0, geometry.find("layout(points) in;"));
+    std::string outs, ins;
+    for (size_t at = 0; (at = geometry.find("layout(location = ", at)) != std::string::npos;) {
+        const size_t end = geometry.find(";\n", at) + 1;
+        std::string line = geometry.substr(at, end - at);
+        at = end;
+        const size_t io = line.find(") in "), go = line.find(" g_");
+        if (io != std::string::npos) {  // v_name[]: out of the vertex stage
+            line.replace(io, 5, ") out ");
+            line.erase(line.find("[]"), 2);
+            outs += line + "\n";
+        } else if (go != std::string::npos) {  // g_name: into the pixel stage as v_name
+            line.replace(line.find(") out "), 6, ") in ");
+            line.replace(line.find(" g_"), 3, " v_");
+            ins += line + "\n";
+        }
+    }
     const GLuint vs = Stage("point test vertex",
-                            common + "VOut main(uint n:SV_VertexID){VOut o=(VOut)0;o.pos=float4(0,0,0.5,1);o.psize=32;"
-                                     "return o;}",
+                            common + outs + "void main() { gl_Position = vec4(0.0, 0.0, 0.5, 1.0); v_psize = 32.0; }\n",
                             "main", "vs_5_0", nullptr, false);
     const GLuint gs = Stage("point sprite geometry", geometry, "main", "gs_5_0");
-    const GLuint ps = Stage("point test pixel", common + "float4 main(VOut i):SV_Target{return float4(i.tc0.xy/i.tc0.w,0,1);}",
+    const GLuint ps = Stage("point test pixel", common + ins + "layout(location = 0) out vec4 frag;\nvoid main() { frag = vec4(v_tc0.xy / v_tc0.w, 0.0, 1.0); }\n",
                             "main", "ps_5_0");
     const GLuint p = Link("point sprite", {vs, gs, ps});
     if (!p) return false;
@@ -227,10 +244,10 @@ static bool TestPointCoordinates() {
     return passed;
 }
 
-// kDepthBytesHlsl from a depth texture and its stencil copy in stencil index mode, as DepthBytes reads them
+// kDepthBytesGlsl from a depth texture and its stencil copy in stencil index mode, as DepthBytes reads them
 static bool TestDepthStencilBytes(GLuint vs) {
     std::vector<gpu::Bind> binds;
-    const GLuint ps = Stage("depth bytes", gpu::kDepthBytesHlsl, "psmain", "ps_5_0", &binds);
+    const GLuint ps = Stage("depth bytes", gpu::kDepthBytesGlsl, "psmain", "ps_5_0", &binds);
     const GLuint p = Link("depth bytes", {vs, ps});
     if (!p) return false;
     const GLuint depth = Target(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, 4);
@@ -322,9 +339,9 @@ int main() {
     TestDepthStencilBytes(vs);
 
     // the draws' shaders
-    const GLuint fixed_vs = Stage("fixed transform", gpu::FixedVertexHlsl(0x1F, false), "main", "vs_5_0");
-    Stage("pretransformed", gpu::FixedVertexHlsl(0x1F, true), "main", "vs_5_0");
-    const GLuint program_vs = Stage("register program", gpu::VertexProgramHlsl({}, 0xFFFF), "main", "vs_5_0");
+    const GLuint fixed_vs = Stage("fixed transform", gpu::FixedVertexGlsl(0x1F, false), "main", "vs_5_0");
+    Stage("pretransformed", gpu::FixedVertexGlsl(0x1F, true), "main", "vs_5_0");
+    const GLuint program_vs = Stage("register program", gpu::VertexProgramGlsl({}, 0xFFFF), "main", "vs_5_0");
     for (int kind = 0; kind <= 3; kind++) {
         gpu::PixelKey key{};
         key.ff[0][0] = 4;
@@ -335,7 +352,7 @@ int main() {
         key.tex[0].kind = uint8_t(kind);
         char name[48];
         std::snprintf(name, sizeof(name), "fixed pixel texture kind %d", kind);
-        const GLuint ps = Stage(name, gpu::PixelHlsl(key), "main", "ps_5_0");
+        const GLuint ps = Stage(name, gpu::PixelGlsl(key), "main", "ps_5_0");
         std::snprintf(name, sizeof(name), "fixed draw, texture kind %d", kind);
         Link(name, {fixed_vs, ps});
     }
@@ -344,10 +361,10 @@ int main() {
     key.count = 1;
     key.tex_modes = 1;
     key.tex[0].kind = gpu::kTex2D;
-    const GLuint combiners = Stage("register combiners", gpu::PixelHlsl(key), "main", "ps_5_0");
+    const GLuint combiners = Stage("register combiners", gpu::PixelGlsl(key), "main", "ps_5_0");
     Link("program draw", {program_vs, combiners});
     key.tex[0].shadow = 1;
-    const GLuint shadow = Stage("depth comparison texture", gpu::PixelHlsl(key), "main", "ps_5_0");
+    const GLuint shadow = Stage("depth comparison texture", gpu::PixelGlsl(key), "main", "ps_5_0");
     Link("shadow draw", {program_vs, shadow});
 
     // the full-screen passes, each with the blit vertex shader
@@ -358,18 +375,18 @@ int main() {
     };
     const Pass passes[] = {
         {"depth bytes multisampled", gpu::GlDepthBytesMultisampled(), "psmain"},
-        {"outline", gpu::kOutlineHlsl, "outline"},
-        {"grade", gpu::kPostHlsl, "grade"},
-        {"occlusion", gpu::kOcclusionHlsl, "occlusion"},
-        {"occlusion blur x", gpu::kOcclusionHlsl, "blurx"},
-        {"occlusion blur y", gpu::kOcclusionHlsl, "blury"},
-        {"occlusion apply", gpu::kOcclusionHlsl, "apply"},
-        {"motion blur", gpu::kMotionBlurHlsl, "blur"},
-        {"SMAA edges", gpu::SmaaHlsl(0), "edges"},
-        {"SMAA weights", gpu::SmaaHlsl(1), "weights"},
-        {"SMAA blend", gpu::SmaaHlsl(2), "blend"},
-        {"FSR EASU", gpu::kFsrHlsl, "easu"},
-        {"FSR RCAS", std::string("#define FSR_PRESENTATION_FADE\n") + gpu::kFsrHlsl, "rcas"},
+        {"outline", gpu::kOutlineGlsl, "outline"},
+        {"grade", gpu::kPostGlsl, "grade"},
+        {"occlusion", gpu::kOcclusionGlsl, "occlusion"},
+        {"occlusion blur x", gpu::kOcclusionGlsl, "blurx"},
+        {"occlusion blur y", gpu::kOcclusionGlsl, "blury"},
+        {"occlusion apply", gpu::kOcclusionGlsl, "apply"},
+        {"motion blur", gpu::kMotionBlurGlsl, "blur"},
+        {"SMAA edges", gpu::SmaaGlsl(0), "edges"},
+        {"SMAA weights", gpu::SmaaGlsl(1), "weights"},
+        {"SMAA blend", gpu::SmaaGlsl(2), "blend"},
+        {"FSR EASU", gpu::kFsrGlsl, "easu"},
+        {"FSR RCAS", gpu::kFsrGlsl, "rcas"},
     };
     for (const Pass& p : passes) {
         const GLuint ps = Stage(p.name, p.source, p.entry, "ps_5_0");

@@ -1,4 +1,4 @@
-// Metal backend: the OpenGL backend's structure (opengl.cpp) on Metal, for the Mac's own GPU API. The same HLSL as the
+// Metal backend: the OpenGL backend's structure (opengl.cpp) on Metal, for the Mac's own GPU API. The same GLSL as the
 // other renderers, made SPIR-V by glslang and Metal Shading Language by SPIRV-Cross (metal_msl.h). Metal's conventions
 // are the title's: rows run from the top, depth is 0 to 1, a pixel shader's position is SV_Position's, so the shared
 // shaders and rectangles carry over unchanged and no target is flipped.
@@ -57,13 +57,14 @@
 #include "gpu/draw_steps.h"
 #include "gpu/dxgi_formats.h"
 #include "gpu/frame_pictures.h"
-#include "gpu/fsr_hlsl.h"
+#include "gpu/fsr_glsl.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
 #include "gpu/metal_msl.h"
 #include "gpu/post_effects.h"
 #include "gpu/lightmap_stage.h"
-#include "gpu/post_hlsl.h"
+#include "gpu/post_glsl.h"
+#include "gpu/fullscreen_glsl.h"
 #include "gpu/shader_gen.h"
 #include "gpu/shader_record.h"
 #include "gpu/smaa_tex.h"
@@ -432,124 +433,132 @@ Rect WholeImage(const Image& im) { return {0, 0, int32_t(im.w), int32_t(im.h)}; 
 constexpr int kSlots = 16;
 constexpr int kBuffers = 4;
 constexpr uint32_t kUniformAlign = 256;  // a constant buffer's offset
-constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurHlsl's
+constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurGlsl's
 
 // a stage of a program: its MSL compiled, and what it reads
 struct Stage {
     uint64_t hash = 0;
     id<MTLFunction> function = nil;
     MslStage msl;  // without the source once compiled
-    std::string source;  // the HLSL, a vertex stage's alone (for a failed compile's log)
+    std::string source;  // the GLSL, a vertex stage's alone (for a failed compile's log)
 };
 struct Program {
     const Stage* vs = nullptr;
     const Stage* ps = nullptr;
 };
 
-const char* kBlit = R"(
-Texture2D picture : register(t0); SamplerState samp : register(s0);
-cbuffer Fade : register(b0) { float fade; float gamma; float brightness; float spare; };
-struct Out { float4 p:SV_Position; float2 uv:TEXCOORD0; };
-Out vs(uint id:SV_VertexID) { Out o; o.uv=float2((id<<1)&2,id&2); o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1); return o; }
-float4 ps(Out i):SV_Target { float3 c=picture.Sample(samp,i.uv).rgb;
- return float4(saturate(pow(saturate(c), gamma)*fade+brightness),1); }
+const char* kBlit = R"(#version 450
+layout(TEXB(0)) uniform texture2D picture;
+layout(SMPB(0)) uniform sampler samp;
+layout(CBUF(0)) uniform Fade { float fade; float gamma; float brightness; float spare; };
+)" GPU_FS_BEGIN R"(
+void main() {
+    vec3 c = SAMPLE(picture, samp, uv).rgb;
+    frag = vec4(saturate(pow(saturate(c), vec3(gamma)) * fade + brightness), 1.0);
+}
+)" GPU_FS_END R"(
 )";
 // the picture (t0, the window's size, 8 bit, as SDR shows it) under the overlay (t2, premultiplied over transparent,
 // when q.y) as the extended range layer takes it: linear Rec.709 in which 1 is the system's SDR white and the display's
 // headroom above it, p.z its share of white. Highlights (q.x): the brightest channel above the knee p.w bent up to p.z at white, where the
 // mask (t1, the 3D picture's size, vp the picture's place in the window) says the picture is still the 3D as it was;
-// as kHdrHlsl does it. p.x the gamma the picture is decoded with, q.z a seed for the dither
-const char* kEdrHlsl = R"(
-cbuffer B : register(b1) { float4 p; float4 vp; float4 q; };
-Texture2D img : register(t0);
-Texture2D aux : register(t1);
-Texture2D ui : register(t2);
-SamplerState ls : register(s0);
-float Hash(float2 v) { return frac(sin(dot(v, float2(12.9898, 78.233))) * 43758.5453); }
-float3 Expand(float3 c) {
+// as kHdrGlsl does it. p.x the gamma the picture is decoded with, q.z a seed for the dither
+const char* kEdrGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; vec4 vp; vec4 q; };
+layout(TEXB(0)) uniform texture2D img;
+layout(TEXB(1)) uniform texture2D aux;
+layout(TEXB(2)) uniform texture2D ui;
+layout(SMPB(0)) uniform sampler ls;
+)" GPU_FS_BEGIN R"(
+float Hash(vec2 v) { return fract(sin(dot(v, vec2(12.9898, 78.233))) * 43758.5453); }
+vec3 Expand(vec3 c) {
     float x = max(c.r, max(c.g, c.b));
     if (x <= p.w) return c;
-    float t = (x - p.w) / (1 - p.w);
-    return c * ((x + (p.z - 1) * t * t) / x);
+    float t = (x - p.w) / (1.0 - p.w);
+    return c * ((x + (p.z - 1.0) * t * t) / x);
 }
-float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    int2 px = int2(pos.xy);
-    float3 g = img.Load(int3(px, 0)).rgb;
-    float4 u = q.y > 0 ? ui.Load(int3(px, 0)) : float4(0, 0, 0, 0);
-    float3 lin = pow(saturate(u.rgb + g * (1 - u.a)), p.x);
-    if (q.x > 0 && u.a < 1) {
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec3 g = texelFetch(img, px, 0).rgb;
+    vec4 u = q.y > 0.0 ? texelFetch(ui, px, 0) : vec4(0.0);
+    vec3 lin = pow(saturate(u.rgb + g * (1.0 - u.a)), vec3(p.x));
+    if (q.x > 0.0 && u.a < 1.0) {
         // k the share of the 3D left; highlights taken from the 3D as it was and darkened after, so that a faint shadow
         // over a light doesn't cut them off
-        float k = aux.SampleLevel(ls, (pos.xy - vp.xy) * vp.zw, 0).g;
-        float m = saturate(k * 2);
-        if (m > 0) {
+        float k = SAMPLE_LOD(aux, ls, (gl_FragCoord.xy - vp.xy) * vp.zw, 0.0).g;
+        float m = saturate(k * 2.0);
+        if (m > 0.0) {
             float s = pow(clamp(k, 0.5, 1.0), p.x);
-            float d = (Hash(pos.xy + q.z) + Hash(pos.xy + q.z + 17.0) - 1) / 255.0;
-            float3 gl = pow(saturate(g + d), p.x);
-            lin += (Expand(min(gl / s, 1.0)) * s - pow(saturate(g), p.x)) * ((1 - u.a) * m);
+            float d = (Hash(gl_FragCoord.xy + q.z) + Hash(gl_FragCoord.xy + q.z + 17.0) - 1.0) / 255.0;
+            vec3 gl = pow(saturate(g + d), vec3(p.x));
+            lin += (Expand(min(gl / s, vec3(1.0))) * s - pow(saturate(g), vec3(p.x))) * ((1.0 - u.a) * m);
         }
     }
-    return float4(lin, 1);
+    frag = vec4(lin, 1.0);
 }
+)" GPU_FS_END R"(
 )";
 // the display calibration's test patterns (g_calibrate) in the picture's place, as a signal put through the brightness
 // and gamma settings as the picture is. p: the window's size, the pattern, the power; q.x the black level.
 // 1 black level: squares a little above black; 2 gamma: a square at the grey that has half of white's light against
 // lines of black and white, alike at gamma 2.2
-const char* kCalibHlsl = R"(
-cbuffer B : register(b1) { float4 p; float4 q; };
-float Level(float c, float b) { return b >= 0 ? b + c * (1 - b) : saturate((c + b) / (1 + b)); }
-bool Box(float2 v, float2 at, float2 half) { return all(abs(v - at) <= half); }
-float Pattern(float2 px) {
-    float2 v = float2((px.x - p.x * 0.5) / p.y, px.y / p.y);
+const char* kCalibGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; vec4 q; };
+)" GPU_FS_BEGIN R"(
+float Level(float c, float b) { return b >= 0.0 ? b + c * (1.0 - b) : saturate((c + b) / (1.0 + b)); }
+bool Box(vec2 v, vec2 at, vec2 half_size) { return all(lessThanEqual(abs(v - at), half_size)); }
+float Pattern(vec2 px) {
+    vec2 v = vec2((px.x - p.x * 0.5) / p.y, px.y / p.y);
     const float y = 0.36;
-    int mode = (int)p.z;
+    int mode = int(p.z);
     if (mode == 1) {
-        const float steps[4] = {0.02, 0.04, 0.07, 0.12};
+        const float steps[4] = float[4](0.02, 0.04, 0.07, 0.12);
         for (int k = 0; k < 4; k++)
-            if (Box(v, float2((k - 1.5) * 0.2, y), 0.06)) return steps[k];
-        return 0;
+            if (Box(v, vec2((float(k) - 1.5) * 0.2, y), vec2(0.06))) return steps[k];
+        return 0.0;
     }
     if (mode == 2) {
-        if (Box(v, float2(0, y), 0.08)) return pow(0.5, 1 / 2.2);
-        if (Box(v, float2(0, y), float2(0.42, 0.18))) return (int(px.y) & 1) ? 1 : 0;
-        return 0;
+        if (Box(v, vec2(0.0, y), vec2(0.08))) return pow(0.5, 1.0 / 2.2);
+        if (Box(v, vec2(0.0, y), vec2(0.42, 0.18))) return (int(px.y) & 1) != 0 ? 1.0 : 0.0;
+        return 0.0;
     }
-    return 0;
+    return 0.0;
 }
-float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float c = Pattern(pos.xy);
-    if (q.x != 0) c = Level(c, q.x);
+void main() {
+    float c = Pattern(gl_FragCoord.xy);
+    if (q.x != 0.0) c = Level(c, q.x);
     c = pow(saturate(c), p.w);
-    return float4(c, c, c, 1);
+    frag = vec4(c, c, c, 1.0);
 }
+)" GPU_FS_END R"(
 )";
-// the lightmap smoother (vulkan.cpp's kLightmapSmoothHlsl as a pixel pass): the larger picture from PrepareLightmap's
+// the lightmap smoother (vulkan.cpp's kLightmapSmoothGlsl as a pixel pass): the larger picture from PrepareLightmap's
 // field (lightmap.cpp), a pixel per texel of it. t0 the lightmap's texels (B, G, R, A) and t1 their structure tensor
 // (xx, xy, yy), both read with clamped texels and sampled bilinearly here; the direction followed along the edge both
 // ways. p: w, h, scale, steps; q.x along, q.y step. The lightmap's B, G, R, A go out as the target's R, G, B, A
-const char* kLightmapSmoothHlsl = R"(
-cbuffer B : register(b1) { float4 p; float4 q; };
-Texture2D<float4> img : register(t0);
-Texture2D<float4> ten : register(t1);
-float4 AtImg(int x, int y) { return img.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
-float4 AtTen(int x, int y) { return ten.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
-float4 SampleImg(float x, float y) {
+const char* kLightmapSmoothGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; vec4 q; };
+layout(TEXB(0)) uniform texture2D img;
+layout(TEXB(1)) uniform texture2D ten;
+)" GPU_FS_BEGIN R"(
+vec4 AtImg(int x, int y) { return texelFetch(img, ivec2(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1)), 0); }
+vec4 AtTen(int x, int y) { return texelFetch(ten, ivec2(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1)), 0); }
+vec4 SampleImg(float x, float y) {
     float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
     int ix = int(fx), iy = int(fy);
-    return (AtImg(ix, iy) * (1 - ax) + AtImg(ix + 1, iy) * ax) * (1 - ay) +
-           (AtImg(ix, iy + 1) * (1 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
+    return (AtImg(ix, iy) * (1.0 - ax) + AtImg(ix + 1, iy) * ax) * (1.0 - ay) +
+           (AtImg(ix, iy + 1) * (1.0 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
 }
-float4 SampleTen(float x, float y) {
+vec4 SampleTen(float x, float y) {
     float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
     int ix = int(fx), iy = int(fy);
-    return (AtTen(ix, iy) * (1 - ax) + AtTen(ix + 1, iy) * ax) * (1 - ay) +
-           (AtTen(ix, iy + 1) * (1 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
+    return (AtTen(ix, iy) * (1.0 - ax) + AtTen(ix + 1, iy) * ax) * (1.0 - ay) +
+           (AtTen(ix, iy + 1) * (1.0 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
 }
 void Tangent(float x, float y, out float tx, out float ty, out float coh) {
-    float4 j = SampleTen(x, y);
+    vec4 j = SampleTen(x, y);
     float a = j.x, b = j.y, c = j.z;
-    float d = sqrt((a - c) * (a - c) + 4 * b * b);
+    float d = sqrt((a - c) * (a - c) + 4.0 * b * b);
     float l1 = (a + c + d) * 0.5, l2 = (a + c - d) * 0.5;
     float gx = b, gy = l1 - a;
     if (abs(gx) + abs(gy) < 1e-12) { gx = a >= c ? 1.0 : 0.0; gy = a >= c ? 0.0 : 1.0; }
@@ -557,18 +566,18 @@ void Tangent(float x, float y, out float tx, out float ty, out float coh) {
     tx = -gy / len;
     ty = gx / len;
     float s = l1 + l2;
-    coh = s > 0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0;
+    coh = s > 0.0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0.0;
 }
-float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float2 id = floor(pos.xy);
+void main() {
+    vec2 id = floor(gl_FragCoord.xy);
     float x = (id.x + 0.5) / p.z - 0.5, y = (id.y + 0.5) / p.z - 0.5;
-    float4 base = SampleImg(x, y);
+    vec4 base = SampleImg(x, y);
     float tx, ty, coh;
     Tangent(x, y, tx, ty, coh);
-    float4 acc = base;
-    float wsum = 1;
+    vec4 acc = base;
+    float wsum = 1.0;
     for (int side = -1; side <= 1; side += 2) {
-        float px = x, py = y, dx = tx * side, dy = ty * side;
+        float px = x, py = y, dx = tx * float(side), dy = ty * float(side);
         for (int k = 1; k <= int(p.w); k++) {
             px += dx * q.y;
             py += dy * q.y;
@@ -579,54 +588,55 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             wsum += wk;
             float nx, ny, nc;
             Tangent(px, py, nx, ny, nc);
-            if (nx * dx + ny * dy < 0) { nx = -nx; ny = -ny; }
+            if (nx * dx + ny * dy < 0.0) { nx = -nx; ny = -ny; }
             dx = nx;
             dy = ny;
         }
     }
-    float4 v = saturate(base + (acc / wsum - base) * coh);
-    return v.zyxw;
+    vec4 v = saturate(base + (acc / wsum - base) * coh);
+    frag = v.zyxw;
 }
+)" GPU_FS_END R"(
 )";
-const char* kCopyColor = R"(
-Texture2D<float4> source : register(t0);
-SamplerState filter : register(s0);
-cbuffer Copy : register(b0) { float4 window; };
-float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return source.SampleLevel(filter, window.xy + window.zw * uv, 0);
-}
+const char* kCopyColor = R"(#version 450
+layout(TEXB(0)) uniform texture2D source;
+layout(SMPB(0)) uniform sampler filter_;
+layout(CBUF(0)) uniform Copy { vec4 window; };
+)" GPU_FS_BEGIN R"(
+void main() { frag = SAMPLE_LOD(source, filter_, window.xy + window.zw * uv, 0.0); }
+)" GPU_FS_END R"(
 )";
 // a single sampled depth and stencil into a target of another size: the depth written, the stencil a bit a pass (no
 // stencil export), its stencil view's value in red
-const char* kCopyDepthStencil = R"(
-Texture2D<float> depth : register(t0);
-Texture2D<uint> stencil : register(t1);
-cbuffer Copy : register(b0) { uint bit; };
-uint2 SourcePixel(float2 uv) {
-    uint width, height;
-    depth.GetDimensions(width, height);
-    uint2 size = uint2(width, height);
-    return min(uint2(saturate(uv) * size), size - 1);
+const char* kCopyDepthStencil = R"(#version 450
+layout(TEXB(0)) uniform texture2D depth;
+layout(TEXB(1)) uniform utexture2D stencil;
+layout(CBUF(0)) uniform Copy { uint bit; };
+)" GPU_FS_BEGIN R"(
+ivec2 SourcePixel(vec2 uv) {
+    ivec2 size = textureSize(depth, 0);
+    return min(ivec2(saturate(uv) * vec2(size)), size - 1);
 }
-float copy_depth(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Depth {
-    return depth.Load(int3(SourcePixel(uv), 0));
-}
-void copy_stencil(float4 position : SV_Position, float2 uv : TEXCOORD0) {
-    if (!(stencil.Load(int3(SourcePixel(uv), 0)) & bit)) discard;
-}
+#if defined(XBE_ENTRY_copy_depth)
+void main() { gl_FragDepth = texelFetch(depth, SourcePixel(uv), 0).x; }
+#elif defined(XBE_ENTRY_copy_stencil)
+void main() { if ((texelFetch(stencil, SourcePixel(uv), 0).x & bit) == 0u) discard; }
+#endif
+)" GPU_FS_END R"(
 )";
 // a full-screen triangle at the depth in b0's second vector, in the colour of its first: a clear of the draws' own
 // state (a scissored clear, as a pass's load action clears the whole target)
-const char* kClear = R"(
-cbuffer Clear : register(b0) { float4 color; float4 depth; };
-struct Out { float4 p : SV_Position; };
-Out vs(uint id : SV_VertexID) {
-    Out o;
-    float2 uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(uv * float2(2, -2) + float2(-1, 1), depth.x, 1);
-    return o;
+const char* kClear = R"(#version 450
+layout(CBUF(0)) uniform Clear { vec4 color; vec4 depth; };
+#ifdef XBE_STAGE_VS
+void main() {
+    vec2 uv = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+    gl_Position = vec4(uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0), depth.x, 1.0);
 }
-float4 ps(Out i) : SV_Target { return color; }
+#else
+layout(location = 0) out vec4 frag;
+void main() { frag = color; }
+#endif
 )";
 
 MTLPixelFormat MetalFormat(Host h) {
@@ -765,7 +775,7 @@ struct CacheRecord {
 };
 static_assert(sizeof(CacheRecord) == 24);
 constexpr uint64_t kShaderCacheMagic = 0x3145484341534D4Dull;  // MMSCACHE1: a stage's textures, samplers, then its MSL
-// bump when HlslToMsl makes other MSL of the same source
+// bump when SourceToMsl makes other MSL of the same source
 constexpr uint64_t kMslRevision = 3;
 constexpr uint32_t kVisibilitySlots = 32768;  // 8 bytes each, the counted draws' passing samples
 
@@ -876,7 +886,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     bool bc_ = false;  // BC1 to BC3 textures
     int vsync_ = -1;
     Ring vertices_, indices_, uniforms_;
-    // what a tessellated draw's vertex stage writes for the next to read (TessCaptureHlsl); the GPU's, never the CPU's
+    // what a tessellated draw's vertex stage writes for the next to read (TessCaptureGlsl); the GPU's, never the CPU's
     Ring tess_ring_;
     std::unordered_map<uint64_t, Stage*> tess_capture_;  // by the vertex stage's hash
     std::unordered_map<uint32_t, Stage*> tess_domain_;   // by g_program_shading entry
@@ -1199,7 +1209,7 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     Image screen_;  // the window's drawable while a picture is drawn onto it (Display)
     // HDR output (macOS calls it extended dynamic range): the layer a 16 bit float one in linear Rec.709 where 1 is the
     // system's SDR white (ConfigureHdr), the picture drawn at the window's size as for SDR into hdr_frame_ and the
-    // overlay into hdr_ui_, kEdrHlsl putting both into the drawable
+    // overlay into hdr_ui_, kEdrGlsl putting both into the drawable
     bool lm_ready_ = false;  // the lightmap smoother runs
     bool hdr_ok_ = false;  // a display offers headroom
     bool hdr_on_ = false;  // the layer is set up for it
@@ -1280,15 +1290,15 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
         if (!im.tex || im.samples != 1) return;
         const Image* src = &im;
         if (im.depth) {
-            static const char* const kDepthGrey = R"(
-Texture2D<float> depth : register(t0);
-float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    uint width, height;
-    depth.GetDimensions(width, height);
-    uint2 size = uint2(width, height);
-    float z = depth.Load(int3(min(uint2(saturate(uv) * size), size - 1), 0));
-    return float4(z, z, z, 1);
+            static const char* const kDepthGrey = R"(#version 450
+layout(TEXB(0)) uniform texture2D depth;
+)" GPU_FS_BEGIN R"(
+void main() {
+    ivec2 size = textureSize(depth, 0);
+    float z = texelFetch(depth, min(ivec2(saturate(uv) * vec2(size)), size - 1), 0).x;
+    frag = vec4(z, z, z, 1.0);
 }
+)" GPU_FS_END R"(
 )";
             if (!ScratchColor(cap_depth_, im.w, im.h)) return;
             if (!FullScreenPass(kDepthGrey, "psmain", cap_depth_, ViewportOf(im.w, im.h), {im.view()}, {})) return;
@@ -1325,7 +1335,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
     void CaptureShader(const char* kind, uint64_t key, const std::string& src) {
         if (!cap_sh_.insert(key).second) return;
         char name[48];
-        std::snprintf(name, sizeof(name), "%s_%016llX.hlsl", kind, (unsigned long long)key);
+        std::snprintf(name, sizeof(name), "%s_%016llX.glsl", kind, (unsigned long long)key);
         if (FILE* f = OpenFile(cap_dir_ / name, "w")) {
             std::fwrite(src.data(), 1, src.size(), f);
             std::fclose(f);
@@ -1431,8 +1441,8 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (count > kQuadVertices && !cap_sh_.count(vs.hash)) CaptureInputs(cap_, s, a, c);
         if (count <= kQuadVertices) CaptureInputs(cap_, s, a, c);
         std::fputc('\n', cap_);
-        CaptureShader("vs", vs.hash, VertexHlsl(MakeVertexEntry(s, a, sh), DrawProgram(s, sh)));
-        CaptureShader("ps", ps.hash, PixelHlsl(pk));
+        CaptureShader("vs", vs.hash, VertexGlsl(MakeVertexEntry(s, a, sh), DrawProgram(s, sh)));
+        CaptureShader("ps", ps.hash, PixelGlsl(pk));
     }
 
     // Begin: a render size SetGuestSize changed worked out before anything is drawn at it
@@ -1806,7 +1816,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             const auto start = std::chrono::steady_clock::now();
             std::string err;
             out.msl = MslStage{};
-            if (!HlslToMsl(source, entry, profile, out.msl, err)) {
+            if (!SourceToMsl(source, entry, profile, out.msl, err)) {
                 LOGE("metal: shader %s/%s: %s", entry, profile, err.c_str());
                 return out;
             }
@@ -2424,7 +2434,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         const Viewport viewport{0, 0, float(out.w), float(out.h)};
         const View stencil = StencilView(*sampled);
         if (cap_) std::fprintf(cap_, "%04u depth bytes %08X format %X\n", cap_i_++, source.data, format);
-        const bool made = FullScreenPass(kDepthBytesHlsl, "psmain", out, viewport,
+        const bool made = FullScreenPass(kDepthBytesGlsl, "psmain", out, viewport,
                                          {sampled->view(), stencil, furred ? furred->view() : View{}}, constants);
         if (made && cap_) {
             char name[48];
@@ -2433,7 +2443,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         }
         return made ? &out : nullptr;
     }
-    // Smooth depth of field (vulkan.cpp's SmoothDepthOfField, kSmoothDofHlsl): the title's composite (NoteDepthOfField's
+    // Smooth depth of field (vulkan.cpp's SmoothDepthOfField, kSmoothDofGlsl): the title's composite (NoteDepthOfField's
     // table) drawn over the frame as a lens blur at half size in its place; false when it can't be, the draw goes on
     bool SmoothDepthOfField(const State& s, Image& rt) {
         TextureDesc d;
@@ -2461,11 +2471,11 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
                              most,        DofFocus(table), furred ? 1.0f : 0.0f, std::max(k, 1.0f)};
         if (cap_) std::fprintf(cap_, "%04u smooth depth of field over %08X by %08X\n", cap_i_++, rt.data, z.data);
         const Viewport half{0, 0, float(hw), float(hh)};
-        bool ok = FullScreenPass(kSmoothDofHlsl, "down", dof_[0], half, {depth->view(), frame->view(), field}, p) &&
-                  FullScreenPass(kSmoothDofHlsl, "nearh", dof_[1], half, {dof_[0].view()}, p) &&
-                  FullScreenPass(kSmoothDofHlsl, "nearv", dof_[2], half, {dof_[1].view()}, p) &&
-                  FullScreenPass(kSmoothDofHlsl, "gather", dof_[3], half, {dof_[0].view(), dof_[2].view()}, p) &&
-                  FullScreenPass(kSmoothDofHlsl, "apply", rt, {0, 0, float(rt.w), float(rt.h)},
+        bool ok = FullScreenPass(kSmoothDofGlsl, "down", dof_[0], half, {depth->view(), frame->view(), field}, p) &&
+                  FullScreenPass(kSmoothDofGlsl, "nearh", dof_[1], half, {dof_[0].view()}, p) &&
+                  FullScreenPass(kSmoothDofGlsl, "nearv", dof_[2], half, {dof_[1].view()}, p) &&
+                  FullScreenPass(kSmoothDofGlsl, "gather", dof_[3], half, {dof_[0].view(), dof_[2].view()}, p) &&
+                  FullScreenPass(kSmoothDofGlsl, "apply", rt, {0, 0, float(rt.w), float(rt.h)},
                                  {frame->view(), dof_[3].view(), depth->view(), field}, p);
         if (ok) MarkWritten(rt);
         return ok;
@@ -2676,7 +2686,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         ClearTargets(true, zero, false, 0, false, 0);
     }
     Image* StencilSnapshot(Image& depth) { return Snapshot(depth); }
-    static const char* OutlineSource() { return kOutlineHlsl; }
+    static const char* OutlineSource() { return kOutlineGlsl; }
     // HDR's highlights: the 3D picture copied as the 2D comes to draw over it
     bool HdrHighlights() const { return hdr_on_ && app::Get().hdr_highlights > 0; }
     void KeepHdrWorld(Image& target) {
@@ -2698,7 +2708,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             !MfxTarget(hdr_mask_, MTLPixelFormatRG8Unorm, image.w, image.h))
             return;
         const float none[4] = {};
-        hdr_mask_ok_ = FullScreenPass(kHdrHlsl, "mask", hdr_mask_, ViewportOf(image.w, image.h),
+        hdr_mask_ok_ = FullScreenPass(kHdrGlsl, "mask", hdr_mask_, ViewportOf(image.w, image.h),
                                       {image.view(), hdr_3d_.view(), View{}}, none);
     }
     // the layer for linear extended range colour, or for plain SDR again
@@ -3013,7 +3023,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         Image img, ten, work;
         if (!field(f.img, img) || !field(f.tensor, ten) || !MfxTarget(work, kColorFormat, ow, oh)) return false;
         const float p[8] = {float(w), float(h), float(j.scale), float(std::max(f.steps, 0)), f.along, f.step, 0, 0};
-        if (!FullScreenPass(kLightmapSmoothHlsl, "ps", work, ViewportOf(ow, oh), {img.view(), ten.view()}, p))
+        if (!FullScreenPass(kLightmapSmoothGlsl, "ps", work, ViewportOf(ow, oh), {img.view(), ten.view()}, p))
             return false;
         uint32_t levels = 1;
         while ((std::max(ow, oh) >> levels) > 0) levels++;
@@ -3472,7 +3482,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         return &k;
     }
     // a tessellated draw (Topology::Patches with a program that tessellates): the vertex stage captured into a buffer, and
-    // a vertex stage that draws each triangle as a grid of pieces by the corners it reads there (TessDomainHlsl)
+    // a vertex stage that draws each triangle as a grid of pieces by the corners it reads there (TessDomainGlsl)
     struct Tess {
         Stage *capture = nullptr, *domain = nullptr;
         uint32_t pieces = 0, triangles = 0, vertices = 0;  // a side of the grid, triangles, vertex ids in the draw
@@ -3509,10 +3519,10 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         if (!pieces) return;
         auto [cit, new_capture] = tess_capture_.try_emplace(vs.hash);
         if (new_capture)
-            cit->second = CachedStage(TessCaptureHlsl(vs.source, vs.source.find("VOut main(VRaw") != std::string::npos),
+            cit->second = CachedStage(TessCaptureGlsl(vs.source),
                                       "capture", "vs_5_0");
         auto [dit, new_domain] = tess_domain_.try_emplace(shading);
-        if (new_domain) dit->second = CachedStage(TessDomainHlsl(shading), "main", "vs_5_0");
+        if (new_domain) dit->second = CachedStage(TessDomainGlsl(shading), "main", "vs_5_0");
         if (!cit->second || !dit->second) return;
         tess = {cit->second, dit->second, pieces, triangles, uint32_t(highest + 1), a.base_vertex};
     }
@@ -3893,14 +3903,14 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
             !MfxTarget(mfx_depth_r32_, MTLPixelFormatR32Float, w, h))
             return;
         ClearNew(mfx_velocity_);
-        static const char* const kDepthToColor = R"(
-Texture2D<float> depth : register(t0);
-float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    uint width, height;
-    depth.GetDimensions(width, height);
-    uint2 size = uint2(width, height);
-    return float4(depth.Load(int3(min(uint2(saturate(uv) * size), size - 1), 0)), 0, 0, 1);
+        static const char* const kDepthToColor = R"(#version 450
+layout(TEXB(0)) uniform texture2D depth;
+)" GPU_FS_BEGIN R"(
+void main() {
+    ivec2 size = textureSize(depth, 0);
+    frag = vec4(texelFetch(depth, min(ivec2(saturate(uv) * vec2(size)), size - 1), 0).x, 0.0, 0.0, 1.0);
 }
+)" GPU_FS_END R"(
 )";
         MarkDepthRead(mfx_depth_.tex);
         if (!FullScreenPass(kDepthToColor, "psmain", mfx_depth_r32_, ViewportOf(w, h), {mfx_depth_.view()}, {})) return;
@@ -3909,7 +3919,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         mfx_velocity_frame_ = frame_;
     }
     // One draw of the frame again into the velocity: its vertex shader hands on where each vertex is and where it was in
-    // the picture before (MotionVertexHlsl, its constants those the picture before had: before), its pixel shader the
+    // the picture before (MotionVertexGlsl, its constants those the picture before had: before), its pixel shader the
     // difference in UV. Tested against the depth the 3D left: a draw that wrote depth passes where it wrote it (nearer or
     // equal), its own test where it didn't, none where it tests none. Left out: points, blended draws that wrote no depth,
     // screen space draws, tessellated draws (the water has no motion of its own), fur's shells (the body under them
@@ -3945,7 +3955,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         auto [vit, new_vs] = mfx_vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ kVertexSalt);
         if (new_vs) {
             const auto ve = MakeVertexEntry(s, a, sh);
-            vit->second = CachedStage(MotionVertexHlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0");
+            vit->second = CachedStage(MotionVertexGlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0");
         }
         Stage* vs = vit->second;
         if (!vs) return;
@@ -3967,7 +3977,7 @@ float4 psmain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target 
         PixelKey pk = MakePixelKey(s, t.info);
         pk.shading = sh.shading;
         auto [pit, new_ps] = mfx_pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)) ^ (plain ? kPlainSalt : kPixelSalt));
-        if (new_ps) pit->second = CachedStage(PixelHlsl(pk, true, !plain), "main", "ps_5_0");
+        if (new_ps) pit->second = CachedStage(PixelGlsl(pk, true, !plain), "main", "ps_5_0");
         Stage* ps = pit->second;
         if (!ps) return;
         Program* program = Link(vs, ps);
@@ -4567,7 +4577,7 @@ private:
         if (calib) {
             const float p[8] = {float(screen_.w), float(screen_.h), float(calib), float(app::Get().gamma) / 220.0f,
                                 float(app::Get().brightness) / 100.0f, 0.0f, 0.0f, 0.0f};
-            FullScreenPass(kCalibHlsl, "ps", canvas, ViewportOf(screen_.w, screen_.h), {}, p);
+            FullScreenPass(kCalibGlsl, "ps", canvas, ViewportOf(screen_.w, screen_.h), {}, p);
             picture = nullptr;
         } else if (!picture) {
             auto it = targets_.find(shown_);
@@ -4671,7 +4681,7 @@ private:
             const float p[12] = {2.2f, 0.0f, peak, knee,
                                  vp.x, vp.y, 1.0f / std::max(vp.w, 1.0f), 1.0f / std::max(vp.h, 1.0f),
                                  expand ? 1.0f : 0.0f, overlay ? 1.0f : 0.0f, float(frame_ % 1024), 0.0f};
-            if (!FullScreenPass(kEdrHlsl, "ps", screen_, {0, 0, float(screen_.w), float(screen_.h)},
+            if (!FullScreenPass(kEdrGlsl, "ps", screen_, {0, 0, float(screen_.w), float(screen_.h)},
                                 {hdr_frame_.view(), expand ? hdr_mask_.view() : View{}, overlay ? hdr_ui_.view() : View{}},
                                 p))
                 MLOG(4, "metal: the HDR picture's pass could not be encoded");
@@ -4912,12 +4922,12 @@ public:
                 if (v.shading > g_program_shading.size()) return;
                 auto p = programs.find(v.program);
                 if (v.program && p == programs.end()) return;
-                src = VertexHlsl(v, v.program ? p->second : none);
+                src = VertexGlsl(v, v.program ? p->second : none);
             } else if (e.kind == shader_record::kPixel && e.bytes.size() == sizeof(PixelKey)) {
                 PixelKey pk;
                 std::memcpy(&pk, e.bytes.data(), sizeof(pk));
                 if (pk.shading > g_program_shading.size()) return;
-                src = PixelHlsl(pk);
+                src = PixelGlsl(pk);
                 profile = "ps_5_0";
             } else {
                 return;
@@ -5363,7 +5373,7 @@ public:
         if (new_vs) {
             const auto ve = MakeVertexEntry(s, a, sh);
             vit->second =
-                CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", point_draw ? "vs_5_0p" : "vs_5_0");
+                CachedStage(VertexGlsl(ve, DrawProgram(s, sh)), "main", point_draw ? "vs_5_0p" : "vs_5_0");
             // recorded for the warm-up (not a point's: the records' are the Vulkan renderer's vs_5_0)
             if (vit->second && !point_draw) {
                 record_.Add(shader_record::kVertex, &ve, sizeof(ve));
@@ -5402,7 +5412,7 @@ public:
         if (a.topology == Topology::Points && s.rs[kRsPointSpriteEnable]) pk.proj |= kProjPointSprite;
         auto [pit, new_ps] = pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)));
         if (new_ps) {
-            pit->second = CachedStage(PixelHlsl(pk), "main", "ps_5_0");
+            pit->second = CachedStage(PixelGlsl(pk), "main", "ps_5_0");
             RecordPixel(pit->second, pk);
         }
         Stage* ps = pit->second;
@@ -5421,7 +5431,7 @@ public:
             key.depth_pass = std::bit_cast<uint32_t>(alpha);
             auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
             if (added) {
-                it->second = CachedStage(PixelHlsl(key), "main", "ps_5_0");
+                it->second = CachedStage(PixelGlsl(key), "main", "ps_5_0");
                 RecordPixel(it->second, key);
             }
             if (it->second) {
@@ -5597,7 +5607,7 @@ public:
         Color(SimpleState(s, kMBlendColor), blend);
         const uint32_t stencil_ref = SimpleState(s, kMStencilRef) & 255;
         ApplyRaster(raster, stencil_ref, blend);
-        // Shared HLSL already applies the Xbox viewport; the host viewport covers the entire target.
+        // Shared GLSL already applies the Xbox viewport; the host viewport covers the entire target.
         Viewport vp{0, 0, float(target.w), float(target.h)};
         // g_hud_split's remap: the target narrowed to the draw's place, the scissor with it
         const float hud_sc = float(target.w) / float(std::max<uint32_t>(target.guest.w, 1));

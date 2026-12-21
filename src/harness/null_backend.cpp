@@ -188,13 +188,13 @@ private:
                      s.vs_handle, s.ps ? s.ps->handle : 0, s.rt.data, s.rt.header, s.textures[0], s.rs[kRsLighting], s.simple[kMBlendEnable >> 2],
                      s.simple[kMSrcBlend >> 2], s.simple[kMDestBlend >> 2], s.simple[kMColorWriteEnable >> 2],
                      s.simple[kMAlphaTestEnable >> 2], s.rs[kRsZEnable], s.simple[0x1B00 >> 2], s.simple[0x1B04 >> 2], s.simple[0x1B0C >> 2]);
-        // DUMP_PS=<hex pixel shader handle>: the HLSL its combiner translates to, once
+        // DUMP_PS=<hex pixel shader handle>: the GLSL its combiner translates to, once
         if (const char* dp = std::getenv("DUMP_PS"); dp && s.ps && s.ps->handle == uint32_t(std::strtoul(dp, nullptr, 16))) {
             static bool done = false;
             if (!done) {
                 done = true;
                 TexInfo ti[4] = {};
-                std::fprintf(f, "PIXELHLSL\n%s\nENDPIXELHLSL\n", PixelHlsl(MakePixelKey(s, ti)).c_str());
+                std::fprintf(f, "PIXELGLSL\n%s\nENDPIXELGLSL\n", PixelGlsl(MakePixelKey(s, ti)).c_str());
             }
         }
         std::fprintf(f, "  spec rs %u chip %u\n", s.rs[kRsSpecularEnable], s.simple[0x3B8 >> 2]);

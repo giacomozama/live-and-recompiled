@@ -1,5 +1,5 @@
 #pragma once
-// The OpenGL renderer's shaders (gpu/opengl.cpp): the HLSL every renderer shares, as GLSL
+// The OpenGL renderer's shaders (gpu/opengl.cpp): the GLSL every renderer shares, as GLSL of the driver's version
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,13 +36,12 @@ struct Bind {
 };
 static_assert(sizeof(Bind) == 8);
 
-// glslang started, once for the process (any thread, before HlslToGlsl)
+// glslang started, once for the process (any thread, before SourceToDriverGlsl)
 void GlslInit();
-// the HLSL to GLSL #version version, any thread: glslang's SPIR-V (registers bN, tN, sN at bindings N, a vertex input
-// at its register's location, VK_LOC) through SPIRV-Cross. Each separate texture and sampler pair becomes one sampler
+// the GLSL source as GLSL of #version version, any thread: SPIR-V (glsl::Compile, the cross bindings) through SPIRV-Cross. Each separate texture and sampler pair becomes one sampler
 // at its Unit (binds: what the stage reads); uniform blocks and samplers are named after the stage, so two stages'
 // views of one cbuffer needn't match to link. err: why not, on false
-bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
+bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
                 std::vector<Bind>& binds, std::string& err, bool flip = false, bool pack420 = true);
 // pack420 false: for a driver without GLSL 4.20's binding layouts (ARB_shading_language_420pack; macOS's OpenGL 4.1).
 // The GLSL then names the bindings instead: a uniform block bN is called B<N>_..., a sampler at unit U u<U>_..., and
@@ -52,7 +51,7 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
 int GlslBindingOf(const char* name, char kind);
 // flip: for a context without glClipControl, the last vertex stage ('v', 'd' or 'g') mirrors the position's y and
 // takes depth 0 to 1 to GL's -1 to 1 itself (the front face to be swapped with it)
-// kDepthBytesHlsl multisampled as GL reads it: the stencil texture's value in red, and the depth's size from the pass
+// kDepthBytesGlsl multisampled as GL reads it: the stencil texture's value in red, and the depth's size from the pass
 // constants (float4 at 8: width, height), as a multisampled texture's GetDimensions asks its sample count too, which
 // GLSL before 4.50 asks only with ARB_texture_query_samples
 const std::string& GlDepthBytesMultisampled();

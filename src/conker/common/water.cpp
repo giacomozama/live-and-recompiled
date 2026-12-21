@@ -22,7 +22,7 @@ namespace {
 // R3, the level's space with y up and about a centimetre to the unit, and takes it to view space by c96..c98 (R4) and
 // to clip space by c99..c102. oT0 scrolls the swirl texture the pixel shader bumps by, oT1 is the clip position over
 // w moved to 0..1 by c112.y, where it reads the copy of the screen through the water, oT2 a mask. Only these
-// programs build oT1 that way. Registers in the HLSL are hardware order, D3D's + 96.
+// programs build oT1 that way. Registers in the GLSL are hardware order, D3D's + 96.
 constexpr const char* kMatch = "(mac_mul(((R6).xyzw), ((c[112]).yyyy)) + ((c[112]).yyyy))";
 // The sewer's sludge (D90817ED2CB8CC09) builds the same spot the same way but hands it on in oT1.z and oT2.z, for the
 // pixel shader's dot products: oT1.x and oT2.y are the bump's scale, v4.x times c112.w, which only it reads.
@@ -82,24 +82,25 @@ constexpr float kEntryRadius = 18;
 // the sheet's height over xz, at least amp times it, faded out over its last tenth: xs[0] is its corner, 1 over its
 // extent and 1 over its cells, xs[1].x 1 over two cells
 constexpr const char* kField = R"(
-#define FIELD(amp) { float2 fuv = (xz - xs[0].xy) * xs[0].z; if (all(fuv > 0) && all(fuv < 1)) { \
-    float2 fe2 = saturate(min(fuv, 1 - fuv) * 10); float fe = fe2.x * fe2.y * (amp), d = xs[0].w; \
-    float fc = xfield.SampleLevel(xfield_smp, fuv, 0); \
-    float fx = xfield.SampleLevel(xfield_smp, fuv + float2(d, 0), 0) - xfield.SampleLevel(xfield_smp, fuv - float2(d, 0), 0); \
-    float fz = xfield.SampleLevel(xfield_smp, fuv + float2(0, d), 0) - xfield.SampleLevel(xfield_smp, fuv - float2(0, d), 0); \
-    h += fc * fe; dh += float2(fx, fz) * xs[1].x * fe; } }
+#define XFIELD(uv) SAMPLE_LOD(xfield, xfield_smp, (uv), 0.0).x
+#define FIELD(amp) { vec2 fuv = (xz - xs[0].xy) * xs[0].z; if (all(greaterThan(fuv, vec2(0.0))) && all(lessThan(fuv, vec2(1.0)))) { \
+    vec2 fe2 = saturate(min(fuv, 1.0 - fuv) * 10.0); float fe = fe2.x * fe2.y * (amp), d = xs[0].w; \
+    float fc = XFIELD(fuv); \
+    float fx = XFIELD(fuv + vec2(d, 0.0)) - XFIELD(fuv - vec2(d, 0.0)); \
+    float fz = XFIELD(fuv + vec2(0.0, d)) - XFIELD(fuv - vec2(0.0, d)); \
+    h += fc * fe; dh += vec2(fx, fz) * xs[1].x * fe; } }
 )";
 
 // mp, the level's position the sheet lifts by h, taken to the screen again as the program does; the copy of
 // the screen is read where the lifted surface lies (the pixel shader bends it)
 constexpr const char* kProject = R"(
-        float4 m = float4(mp.x, mp.y + h, mp.z, 1);
-        float4 v = float4(dot(m, c[96]), dot(m, c[97]), dot(m, c[98]), 1);
-        float4 cp = float4(dot(v, c[99]), dot(v, c[100]), dot(v, c[101]), dot(v, c[102]));
+        vec4 m = vec4(mp.x, mp.y + h, mp.z, 1.0);
+        vec4 v = vec4(dot(m, c[96]), dot(m, c[97]), dot(m, c[98]), 1.0);
+        vec4 cp = vec4(dot(v, c[99]), dot(v, c[100]), dot(v, c[101]), dot(v, c[102]));
         float w = magclamp(cp.w);
-        float3 sp = cp.xyz * c[58].xyz / w + c[59].xyz;
-        o.pos = float4((sp.x * 2 / surf.x - 1) * w, (1 - sp.y * 2 / surf.y) * w, sp.z * surf.z * w, w);
-        float2 screen = (cp.xy / w * float2(1, -1)) * c[112].y + c[112].y;)";
+        vec3 sp = cp.xyz * c[58].xyz / w + c[59].xyz;
+        o.pos = vec4((sp.x * 2.0 / surf.x - 1.0) * w, (1.0 - sp.y * 2.0 / surf.y) * w, sp.z * surf.z * w, w);
+        vec2 screen = (cp.xy / w * vec2(1.0, -1.0)) * c[112].y + c[112].y;)";
 constexpr const char* kScreen = R"(
         o.tc1.xy = screen;)";
 constexpr const char* kSludgeScreen = R"(
@@ -111,16 +112,16 @@ constexpr const char* kSludgeScreen = R"(
 // which lifts the tessellated surface by the ripples, a few units between vertices near the eye, and for the pixel
 // shader.
 constexpr const char* kVsHead = R"(    {
-        float3 mp = R3.xyz;
-        float h = 0;)";
+        vec3 mp = R3.xyz;
+        float h = 0.0;)";
 constexpr const char* kVsTail = R"(
-        o.x0 = float4(mp, 1);
-        o.x1 = 0;
+        o.x0 = vec4(mp, 1.0);
+        o.x1 = vec4(0.0);
     })";
 constexpr const char* kDsHead = R"(    {
-        float3 mp = o.x0.xyz;
-        float h = 0;
-        float2 xz = mp.xz, dh = 0;)";
+        vec3 mp = o.x0.xyz;
+        float h = 0.0;
+        vec2 xz = mp.xz, dh = vec2(0.0);)";
 
 // Per pixel, the ripples' slope drives what the swirl drove on the console: the combiners read the copy of the screen
 // (t1) bumped by the swirl (t0) as much as a tenth of the screen, which buries any movement of the surface under the
@@ -135,26 +136,26 @@ constexpr const char* kDsHead = R"(    {
 constexpr float kRefract = 0.15f;  // screen widths of bend per unit of slope
 constexpr float kSwirlKeep = 1;  // the share of the console's swirl bend kept under the surface's
 constexpr const char* kPsHead = R"({
-    float h = 0;
-    float2 xz = i.x0.xz, dh = 0;)";
+    float h = 0.0;
+    vec2 xz = i.x0.xz, dh = vec2(0.0);)";
 constexpr const char* kPsTail = R"(
     FIELD(1)
     {
 #if STAGE1_MODE == 6 || STAGE1_MODE == 7
-        float3 tilt = float3(-dh.x, 0, -dh.y);
-        float2 bend = float2(dot(tilt, c[96].xyz), -dot(tilt, c[97].xyz)) * REFRACT;
-        float2 swirl = float2(dot(bumpmat[1].xz, duv1), dot(bumpmat[1].yw, duv1)), at = tc1.xy + texsize[1].zw;
-        float4 under = tex1.Sample(smp1, at + SWIRL_KEEP * swirl + bend), was = tex1.Sample(smp1, at + swirl);
-        r0.rgb += (1 - saturate(r0.a)) * (under.rgb - was.rgb) * pc[10].rgb;
+        vec3 tilt = vec3(-dh.x, 0.0, -dh.y);
+        vec2 bend = vec2(dot(tilt, c[96].xyz), -dot(tilt, c[97].xyz)) * REFRACT;
+        vec2 swirl = vec2(dot(bumpmat[1].xz, duv1), dot(bumpmat[1].yw, duv1)), at = tc1.xy + texsize[1].zw;
+        vec4 under = texture(sampler2D(tex1, smp1), at + SWIRL_KEEP * swirl + bend), was = texture(sampler2D(tex1, smp1), at + swirl);
+        r0.rgb += (1.0 - saturate(r0.a)) * (under.rgb - was.rgb) * pc[10].rgb;
 #endif
-        r0.rgb *= 1 - clamp(0.8 * dot(dh, float2(0.6, 0.8)), -0.15, 0.15);
-        float3 eye = -(c[96].xyz * c[96].w + c[97].xyz * c[97].w + c[98].xyz * c[98].w);
-        float3 e = normalize(eye - float3(xz.x, i.x0.y + h, xz.y)), n = normalize(float3(-dh.x, 1, -dh.y));
-        float3 flat = float3(0, 1, 0), sun = normalize(float3(0.4, 0.8, 0.45));
-        if (e.y < 0) { n = -n; flat = -flat; }
-        float fresnel = pow(1 - saturate(dot(n, e)), 5) - pow(1 - saturate(dot(flat, e)), 5);
-        float glint = pow(saturate(dot(reflect(-e, n), sun)), 80) - pow(saturate(dot(reflect(-e, flat), sun)), 80);
-        r0.rgb += (0.25 * fresnel + 0.4 * glint) * float3(0.9, 0.95, 1);
+        r0.rgb *= 1.0 - clamp(0.8 * dot(dh, vec2(0.6, 0.8)), -0.15, 0.15);
+        vec3 eye = -(c[96].xyz * c[96].w + c[97].xyz * c[97].w + c[98].xyz * c[98].w);
+        vec3 e = normalize(eye - vec3(xz.x, i.x0.y + h, xz.y)), n = normalize(vec3(-dh.x, 1.0, -dh.y));
+        vec3 flatn = vec3(0.0, 1.0, 0.0), sun = normalize(vec3(0.4, 0.8, 0.45));
+        if (e.y < 0.0) { n = -n; flatn = -flatn; }
+        float fresnel = pow(1.0 - saturate(dot(n, e)), 5.0) - pow(1.0 - saturate(dot(flatn, e)), 5.0);
+        float glint = pow(saturate(dot(reflect(-e, n), sun)), 80.0) - pow(saturate(dot(reflect(-e, flatn), sun)), 80.0);
+        r0.rgb += (0.25 * fresnel + 0.4 * glint) * vec3(0.9, 0.95, 1.0);
     }
 })";
 
@@ -180,29 +181,29 @@ constexpr float kPoolDepthAlpha = 0.25f;
 // the level's position (the game's waves in) in x0, and how much the surface faces up (1 flat, 0 from 25 degrees off)
 // in x1.x
 constexpr const char* kPoolVs = R"(    {
-        float3 rx = normalize(c[96].xyz), ry = normalize(c[97].xyz), rz = normalize(c[98].xyz);
-        float3 d = float3(dot(R11.xyz, c[96].xyz), dot(R11.xyz, c[97].xyz), dot(R11.xyz, c[98].xyz));
-        float3 n = float3(dot(i.v3.xyz, c[96].xyz), dot(i.v3.xyz, c[97].xyz), dot(i.v3.xyz, c[98].xyz));
-        o.x0 = float4(rx * d.x + ry * d.y + rz * d.z, 1);
+        vec3 rx = normalize(c[96].xyz), ry = normalize(c[97].xyz), rz = normalize(c[98].xyz);
+        vec3 d = vec3(dot(R11.xyz, c[96].xyz), dot(R11.xyz, c[97].xyz), dot(R11.xyz, c[98].xyz));
+        vec3 n = vec3(dot(i.v3.xyz, c[96].xyz), dot(i.v3.xyz, c[97].xyz), dot(i.v3.xyz, c[98].xyz));
+        o.x0 = vec4(rx * d.x + ry * d.y + rz * d.z, 1.0);
         n = rx * n.x + ry * n.y + rz * n.z;
-        o.x1 = float4(smoothstep(0.9, 0.98, n.y * rsqrt(max(dot(n, n), 1e-12))), 0, 0, 0);
+        o.x1 = vec4(smoothstep(0.9, 0.98, n.y * inversesqrt(max(dot(n, n), 1e-12))), 0.0, 0.0, 0.0);
     })";
 
 // the tessellated surface lifted by the ripples where it faces up, taken to the screen again as the
 // program does
 constexpr const char* kPoolDs = R"(    {
-        float3 mp = o.x0.xyz;
-        float h = 0;
-        float2 xz = mp.xz, dh = 0;
+        vec3 mp = o.x0.xyz;
+        float h = 0.0;
+        vec2 xz = mp.xz, dh = vec2(0.0);
         FIELD(POOL_GAIN)
         h *= saturate(o.x1.x);
-        float3 rx = normalize(c[96].xyz), ry = normalize(c[97].xyz), rz = normalize(c[98].xyz);
-        float3 m = float3(mp.x, mp.y + h, mp.z);
-        float4 v = float4(dot(m, rx) + c[96].w, dot(m, ry) + c[97].w, dot(m, rz) + c[98].w, 1);
-        float4 cp = float4(dot(v, c[99]), dot(v, c[100]), dot(v, c[101]), dot(v, c[102]));
+        vec3 rx = normalize(c[96].xyz), ry = normalize(c[97].xyz), rz = normalize(c[98].xyz);
+        vec3 m = vec3(mp.x, mp.y + h, mp.z);
+        vec4 v = vec4(dot(m, rx) + c[96].w, dot(m, ry) + c[97].w, dot(m, rz) + c[98].w, 1.0);
+        vec4 cp = vec4(dot(v, c[99]), dot(v, c[100]), dot(v, c[101]), dot(v, c[102]));
         float w = magclamp(cp.w);
-        float3 sp = cp.xyz * c[58].xyz / w + c[59].xyz;
-        o.pos = float4((sp.x * 2 / surf.x - 1) * w, (1 - sp.y * 2 / surf.y) * w, sp.z * surf.z * w, w);
+        vec3 sp = cp.xyz * c[58].xyz / w + c[59].xyz;
+        o.pos = vec4((sp.x * 2.0 / surf.x - 1.0) * w, (1.0 - sp.y * 2.0 / surf.y) * w, sp.z * surf.z * w, w);
     })";
 
 // Per pixel, before the textures are read: the slope of the ripples moves the cell texture and the noise
@@ -211,52 +212,51 @@ constexpr const char* kPoolDs = R"(    {
 // river's are. After the final combiner the game's surface is laid over that at its own alpha, so the blend writes the
 // whole and what shows through moves with the water; the depth pass, if any, keeps the game's alpha.
 constexpr const char* kPoolCoords = R"(
-    float3 xunder = 0, xlight = 0;
-    float xshade = 1;
+    vec3 xunder = vec3(0.0), xlight = vec3(0.0);
+    float xshade = 1.0;
     {
-        float h = 0;
-        float2 xz = i.x0.xz, dh = 0;
+        float h = 0.0;
+        vec2 xz = i.x0.xz, dh = vec2(0.0);
         // units a pixel across the surface: ripples shorter than some 16 pixels fade out before they alias into stripes
-        float2 ax = ddx(xz), ay = ddy(xz);
+        vec2 ax = dFdx(xz), ay = dFdy(xz);
         float foot = max(max(length(ax), length(ay)), 1e-6);
-        FIELD(POOL_GAIN * saturate(POOL_RIPPLE / foot / 8 - 1))
+        FIELD(POOL_GAIN * saturate(POOL_RIPPLE / foot / 8.0 - 1.0))
         dh *= saturate(i.x1.x);
         // the textures read off as far as the surface tilts, in their units: the ratio of their area to the level's on
         // the screen, which stays steady where the surface turns edge on
         float area = abs(ax.x * ay.y - ay.x * ax.y);
-        float2 shift = -dh * POOL_SHIFT;
-        float2 b0x = ddx(tc0.xy), b0y = ddy(tc0.xy), b1x = ddx(tc1.xy), b1y = ddy(tc1.xy);
-        float s0 = area > 1e-9 ? sqrt(abs(b0x.x * b0y.y - b0y.x * b0x.y) / area) : 0;
-        float s1 = area > 1e-9 ? sqrt(abs(b1x.x * b1y.y - b1y.x * b1x.y) / area) : 0;
+        vec2 shift = -dh * POOL_SHIFT;
+        vec2 b0x = dFdx(tc0.xy), b0y = dFdy(tc0.xy), b1x = dFdx(tc1.xy), b1y = dFdy(tc1.xy);
+        float s0 = area > 1e-9 ? sqrt(abs(b0x.x * b0y.y - b0y.x * b0x.y) / area) : 0.0;
+        float s1 = area > 1e-9 ? sqrt(abs(b1x.x * b1y.y - b1y.x * b1x.y) / area) : 0.0;
         tc0.xy += shift * s0 * tc0.w;
         tc1.xy += shift * s1 * tc1.w;
-        float3 rx = normalize(c[96].xyz), ry = normalize(c[97].xyz), rz = normalize(c[98].xyz);
-        float3 tilt = float3(-dh.x, 0, -dh.y);
-        float2 bend = float2(dot(tilt, rx), -dot(tilt, ry)) * REFRACT;
-        uint sw, sh;
-        xscreen.GetDimensions(sw, sh);
+        vec3 rx = normalize(c[96].xyz), ry = normalize(c[97].xyz), rz = normalize(c[98].xyz);
+        vec3 tilt = vec3(-dh.x, 0.0, -dh.y);
+        vec2 bend = vec2(dot(tilt, rx), -dot(tilt, ry)) * REFRACT;
+        vec2 ssize = vec2(textureSize(xscreen, 0));
         // murky: what lies under is read soft, five taps a little apart
-        float2 at = i.pos.xy / float2(sw, sh) + bend, soft = POOL_BLUR * float2(1, float(sw) / float(sh));
-        xunder = (2 * xscreen.SampleLevel(xscreen_smp, at, 0).rgb + xscreen.SampleLevel(xscreen_smp, at + soft, 0).rgb +
-                  xscreen.SampleLevel(xscreen_smp, at - soft, 0).rgb +
-                  xscreen.SampleLevel(xscreen_smp, at + float2(soft.x, -soft.y), 0).rgb +
-                  xscreen.SampleLevel(xscreen_smp, at - float2(soft.x, -soft.y), 0).rgb) / 6;
-        xshade = 1 - clamp(0.8 * dot(dh, float2(0.6, 0.8)), -0.15, 0.15);
-        float3 tv = float3(c[96].w, c[97].w, c[98].w);
-        float3 eye = -(rx * tv.x + ry * tv.y + rz * tv.z);
-        float3 e = normalize(eye - float3(xz.x, i.x0.y + h, xz.y)), n = normalize(float3(-dh.x, 1, -dh.y));
-        float3 flat = float3(0, 1, 0), sun = normalize(float3(0.4, 0.8, 0.45));
-        if (e.y < 0) { n = -n; flat = -flat; }
-        float fresnel = pow(1 - saturate(dot(n, e)), 5) - pow(1 - saturate(dot(flat, e)), 5);
-        float glint = pow(saturate(dot(reflect(-e, n), sun)), 80) - pow(saturate(dot(reflect(-e, flat), sun)), 80);
-        xlight = (0.25 * fresnel + 0.4 * glint) * float3(0.9, 0.95, 1);
+        vec2 at = i.pos.xy / ssize + bend, soft = POOL_BLUR * vec2(1.0, ssize.x / ssize.y);
+        xunder = (2.0 * SAMPLE_LOD(xscreen, xscreen_smp, at, 0.0).rgb + SAMPLE_LOD(xscreen, xscreen_smp, at + soft, 0.0).rgb +
+                  SAMPLE_LOD(xscreen, xscreen_smp, at - soft, 0.0).rgb +
+                  SAMPLE_LOD(xscreen, xscreen_smp, at + vec2(soft.x, -soft.y), 0.0).rgb +
+                  SAMPLE_LOD(xscreen, xscreen_smp, at - vec2(soft.x, -soft.y), 0.0).rgb) / 6.0;
+        xshade = 1.0 - clamp(0.8 * dot(dh, vec2(0.6, 0.8)), -0.15, 0.15);
+        vec3 tv = vec3(c[96].w, c[97].w, c[98].w);
+        vec3 eye = -(rx * tv.x + ry * tv.y + rz * tv.z);
+        vec3 e = normalize(eye - vec3(xz.x, i.x0.y + h, xz.y)), n = normalize(vec3(-dh.x, 1.0, -dh.y));
+        vec3 flatn = vec3(0.0, 1.0, 0.0), sun = normalize(vec3(0.4, 0.8, 0.45));
+        if (e.y < 0.0) { n = -n; flatn = -flatn; }
+        float fresnel = pow(1.0 - saturate(dot(n, e)), 5.0) - pow(1.0 - saturate(dot(flatn, e)), 5.0);
+        float glint = pow(saturate(dot(reflect(-e, n), sun)), 80.0) - pow(saturate(dot(reflect(-e, flatn), sun)), 80.0);
+        xlight = (0.25 * fresnel + 0.4 * glint) * vec3(0.9, 0.95, 1.0);
     }
 )";
 constexpr const char* kPoolPost = R"(
 #if !DEPTH_PASS
-    xunder = lerp(xunder, outc.rgb * 0.8, POOL_MURK);  // and clouded toward the water's own color
-    outc.rgb = lerp(xunder, outc.rgb, saturate(outc.a)) * xshade + xlight;
-    outc.a = 1;
+    xunder = mix(xunder, outc.rgb * 0.8, POOL_MURK);  // and clouded toward the water's own color
+    outc.rgb = mix(xunder, outc.rgb, saturate(outc.a)) * xshade + xlight;
+    outc.a = 1.0;
 #endif
 )";
 
@@ -322,14 +322,14 @@ void Seen(const gpu::WatchedDraw& d) {
 struct Skin {
     int p = -1, scale = 0;
 };
-Skin ParseSkin(const std::string& hlsl) {
+Skin ParseSkin(const std::string& glsl) {
     static const std::regex pos(R"(mac_mul\(\(\(c\[(\d+)\]\)\.xxxw\), \(\(i\.v(\d)\)\.xyzw\)\))");
     std::smatch m;
-    if (!std::regex_search(hlsl, m, pos)) return {};
+    if (!std::regex_search(glsl, m, pos)) return {};
     int p = std::stoi(m[2]), scale = std::stoi(m[1]);
     std::string weight = "a0 + 108, 0, 191)]).xyzw), ((i.v" + std::to_string(p + 2) + ").xxxx))";
     std::string second = "((i.v" + std::to_string(p + 1) + ").yyyy)";
-    if (p > 13 || hlsl.find(weight) == std::string::npos || hlsl.find(second) == std::string::npos) return {};
+    if (p > 13 || glsl.find(weight) == std::string::npos || glsl.find(second) == std::string::npos) return {};
     return {p, scale};
 }
 
@@ -338,7 +338,7 @@ float Dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + 
 void SeenSkin(const gpu::WatchedDraw& d) {
     static std::unordered_map<uint64_t, Skin> skins;
     auto [it, fresh] = skins.try_emplace(d.program);
-    if (fresh) it->second = ParseSkin(*d.hlsl);
+    if (fresh) it->second = ParseSkin(*d.glsl);
     const Skin& k = it->second;
     if (k.p < 0 || !d.v[k.p] || !d.v[k.p + 1] || !d.v[k.p + 2]) return;
     const float* view[3] = {d.c[96].data(), d.c[97].data(), d.c[98].data()};

@@ -1,10 +1,10 @@
 #pragma once
 // SMAA's SMAA.hlsl as released (http://www.iryoku.com/smaa/), line endings and one non-ASCII character in a comment
-// normalised. The Vulkan renderer compiles it with SMAA_CUSTOM_SL (kSmaaHeadHlsl in vulkan.cpp).
+// normalised. The renderers compile it with SMAA_CUSTOM_SL (kSmaaHeadGlsl in post_glsl.h), its GLSL porting macros under the sampler names it has here.
 
 namespace gpu {
 
-inline const char* kSmaaHlsl = R"SMAA(/**
+inline const char* kSmaa = R"SMAA(/**
  * Copyright (C) 2013 Jorge Jimenez (jorge@iryoku.com)
  * Copyright (C) 2013 Jose I. Echevarria (joseignacioechevarria@gmail.com)
  * Copyright (C) 2013 Belen Masia (bmasia@unizar.es)

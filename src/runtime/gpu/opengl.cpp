@@ -1,5 +1,5 @@
 // OpenGL backend on desktop OpenGL 4.0+ core, for GPUs whose Vulkan is
-// missing or incomplete (Ivy Bridge's HD 4000 on Mesa's crocus: GL 4.2). The same HLSL as the other renderers, made
+// missing or incomplete (Ivy Bridge's HD 4000 on Mesa's crocus: GL 4.2). The same GLSL as the other renderers, made
 // SPIR-V by glslang and GLSL by SPIRV-Cross. glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE) makes every target hold
 // its rows as D3D does (row 0 the top, viewport and scissor rows D3D's, gl_FragCoord SV_Position's, facing kept), so
 // the shared shaders and rectangles carry over unchanged; the window alone is flipped, as the picture is put on it.
@@ -41,13 +41,14 @@
 #include "gpu/draw_steps.h"
 #include "gpu/frame_pictures.h"
 #include "gpu/dxgi_formats.h"
-#include "gpu/fsr_hlsl.h"
+#include "gpu/fsr_glsl.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
 #include "gpu/lightmap_stage.h"
 #include "gpu/opengl_glsl.h"
 #include "gpu/post_effects.h"
-#include "gpu/post_hlsl.h"
+#include "gpu/post_glsl.h"
+#include "gpu/fullscreen_glsl.h"
 #include "gpu/shader_gen.h"
 #include "gpu/shader_record.h"
 #include "gpu/targets.h"
@@ -203,7 +204,7 @@ struct Stage {
     uint64_t hash = 0;
     GLuint shader = 0;
     std::vector<Bind> binds;
-    std::string source;  // the HLSL, a vertex stage's alone (for a failed link's log)
+    std::string source;  // the GLSL, a vertex stage's alone (for a failed link's log)
     // a stage the warm-up left uncompiled (its programs came from binaries): its GLSL, compiled by the render thread
     // only if a link needs it, so a draw doesn't compile what no link reads
     std::string glsl;
@@ -224,69 +225,75 @@ GLenum ShaderType(char profile) {
     }
 }
 
-const char* kBlit = R"(
-Texture2D picture : register(t0); SamplerState samp : register(s0);
-cbuffer Fade : register(b0) { float fade; float gamma; float brightness; float spare; };
-struct Out { float4 p:SV_Position; float2 uv:TEXCOORD0; };
-Out vs(uint id:SV_VertexID) { Out o; o.uv=float2((id<<1)&2,id&2); o.p=float4(o.uv*float2(2,-2)+float2(-1,1),0,1); return o; }
-float4 ps(Out i):SV_Target { float3 c=picture.Sample(samp,i.uv).rgb;
- return float4(saturate(pow(saturate(c), gamma)*fade+brightness),1); }
+const char* kBlit = R"(#version 450
+layout(TEXB(0)) uniform texture2D picture;
+layout(SMPB(0)) uniform sampler samp;
+layout(CBUF(0)) uniform Fade { float fade; float gamma; float brightness; float spare; };
+)" GPU_FS_BEGIN R"(
+void main() {
+    vec3 c = SAMPLE(picture, samp, uv).rgb;
+    frag = vec4(saturate(pow(saturate(c), vec3(gamma)) * fade + brightness), 1.0);
+}
+)" GPU_FS_END R"(
 )";
 // the display calibration's test patterns (g_calibrate) in the picture's place, as a signal put through the gamma and
 // brightness settings as the picture is (kBlit). p: the window's size, the pattern, the gamma power; q.x the brightness.
 // 1 black level: squares a little above black; 2 gamma: a square at the grey that has half of white's light against
 // lines of black and white, alike at gamma 2.2
-const char* kCalibHlsl = R"(
-cbuffer B : register(b1) { float4 p; float4 q; };
-bool Box(float2 v, float2 at, float2 half) { return all(abs(v - at) <= half); }
-float Pattern(float2 px) {
-    float2 v = float2((px.x - p.x * 0.5) / p.y, px.y / p.y);
+const char* kCalibGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; vec4 q; };
+)" GPU_FS_BEGIN R"(
+bool Box(vec2 v, vec2 at, vec2 half_size) { return all(lessThanEqual(abs(v - at), half_size)); }
+float Pattern(vec2 px) {
+    vec2 v = vec2((px.x - p.x * 0.5) / p.y, px.y / p.y);
     const float y = 0.36;
-    int mode = (int)p.z;
+    int mode = int(p.z);
     if (mode == 1) {
-        const float steps[4] = {0.02, 0.04, 0.07, 0.12};
+        const float steps[4] = float[4](0.02, 0.04, 0.07, 0.12);
         for (int k = 0; k < 4; k++)
-            if (Box(v, float2((k - 1.5) * 0.2, y), 0.06)) return steps[k];
-        return 0;
+            if (Box(v, vec2((float(k) - 1.5) * 0.2, y), vec2(0.06))) return steps[k];
+        return 0.0;
     }
     if (mode == 2) {
-        if (Box(v, float2(0, y), 0.08)) return pow(0.5, 1 / 2.2);
-        if (Box(v, float2(0, y), float2(0.42, 0.18))) return (int(px.y) & 1) ? 1 : 0;
-        return 0;
+        if (Box(v, vec2(0.0, y), vec2(0.08))) return pow(0.5, 1.0 / 2.2);
+        if (Box(v, vec2(0.0, y), vec2(0.42, 0.18))) return (int(px.y) & 1) != 0 ? 1.0 : 0.0;
+        return 0.0;
     }
-    return 0;
+    return 0.0;
 }
-float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float c = saturate(pow(saturate(Pattern(pos.xy)), p.w) + q.x);
-    return float4(c, c, c, 1);
+void main() {
+    float c = saturate(pow(saturate(Pattern(gl_FragCoord.xy)), p.w) + q.x);
+    frag = vec4(c, c, c, 1.0);
 }
+)" GPU_FS_END R"(
 )";
-// the lightmap smoother (vulkan.cpp's kLightmapSmoothHlsl as a pixel pass): the larger picture from PrepareLightmap's
+// the lightmap smoother (vulkan.cpp's kLightmapSmoothGlsl as a pixel pass): the larger picture from PrepareLightmap's
 // field (lightmap.cpp), a pixel per texel of it. t0 the lightmap's texels (B, G, R, A) and t1 their structure tensor
 // (xx, xy, yy), both read with clamped texels and sampled bilinearly here; the direction followed along the edge both
 // ways. p: w, h, scale, steps; q.x along, q.y step. The lightmap's B, G, R, A go out as the target's R, G, B, A
-const char* kLightmapSmoothHlsl = R"(
-cbuffer B : register(b1) { float4 p; float4 q; };
-Texture2D<float4> img : register(t0);
-Texture2D<float4> ten : register(t1);
-float4 AtImg(int x, int y) { return img.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
-float4 AtTen(int x, int y) { return ten.Load(int3(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1), 0)); }
-float4 SampleImg(float x, float y) {
+const char* kLightmapSmoothGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; vec4 q; };
+layout(TEXB(0)) uniform texture2D img;
+layout(TEXB(1)) uniform texture2D ten;
+)" GPU_FS_BEGIN R"(
+vec4 AtImg(int x, int y) { return texelFetch(img, ivec2(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1)), 0); }
+vec4 AtTen(int x, int y) { return texelFetch(ten, ivec2(clamp(x, 0, int(p.x) - 1), clamp(y, 0, int(p.y) - 1)), 0); }
+vec4 SampleImg(float x, float y) {
     float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
     int ix = int(fx), iy = int(fy);
-    return (AtImg(ix, iy) * (1 - ax) + AtImg(ix + 1, iy) * ax) * (1 - ay) +
-           (AtImg(ix, iy + 1) * (1 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
+    return (AtImg(ix, iy) * (1.0 - ax) + AtImg(ix + 1, iy) * ax) * (1.0 - ay) +
+           (AtImg(ix, iy + 1) * (1.0 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
 }
-float4 SampleTen(float x, float y) {
+vec4 SampleTen(float x, float y) {
     float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
     int ix = int(fx), iy = int(fy);
-    return (AtTen(ix, iy) * (1 - ax) + AtTen(ix + 1, iy) * ax) * (1 - ay) +
-           (AtTen(ix, iy + 1) * (1 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
+    return (AtTen(ix, iy) * (1.0 - ax) + AtTen(ix + 1, iy) * ax) * (1.0 - ay) +
+           (AtTen(ix, iy + 1) * (1.0 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
 }
 void Tangent(float x, float y, out float tx, out float ty, out float coh) {
-    float4 j = SampleTen(x, y);
+    vec4 j = SampleTen(x, y);
     float a = j.x, b = j.y, c = j.z;
-    float d = sqrt((a - c) * (a - c) + 4 * b * b);
+    float d = sqrt((a - c) * (a - c) + 4.0 * b * b);
     float l1 = (a + c + d) * 0.5, l2 = (a + c - d) * 0.5;
     float gx = b, gy = l1 - a;
     if (abs(gx) + abs(gy) < 1e-12) { gx = a >= c ? 1.0 : 0.0; gy = a >= c ? 0.0 : 1.0; }
@@ -294,18 +301,18 @@ void Tangent(float x, float y, out float tx, out float ty, out float coh) {
     tx = -gy / len;
     ty = gx / len;
     float s = l1 + l2;
-    coh = s > 0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0;
+    coh = s > 0.0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0.0;
 }
-float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float2 id = floor(pos.xy);
+void main() {
+    vec2 id = floor(gl_FragCoord.xy);
     float x = (id.x + 0.5) / p.z - 0.5, y = (id.y + 0.5) / p.z - 0.5;
-    float4 base = SampleImg(x, y);
+    vec4 base = SampleImg(x, y);
     float tx, ty, coh;
     Tangent(x, y, tx, ty, coh);
-    float4 acc = base;
-    float wsum = 1;
+    vec4 acc = base;
+    float wsum = 1.0;
     for (int side = -1; side <= 1; side += 2) {
-        float px = x, py = y, dx = tx * side, dy = ty * side;
+        float px = x, py = y, dx = tx * float(side), dy = ty * float(side);
         for (int k = 1; k <= int(p.w); k++) {
             px += dx * q.y;
             py += dy * q.y;
@@ -316,41 +323,41 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             wsum += wk;
             float nx, ny, nc;
             Tangent(px, py, nx, ny, nc);
-            if (nx * dx + ny * dy < 0) { nx = -nx; ny = -ny; }
+            if (nx * dx + ny * dy < 0.0) { nx = -nx; ny = -ny; }
             dx = nx;
             dy = ny;
         }
     }
-    float4 v = saturate(base + (acc / wsum - base) * coh);
-    return v.zyxw;
+    vec4 v = saturate(base + (acc / wsum - base) * coh);
+    frag = v.zyxw;
 }
+)" GPU_FS_END R"(
 )";
-const char* kCopyColor = R"(
-Texture2D<float4> source : register(t0);
-SamplerState filter : register(s0);
-cbuffer Copy : register(b0) { float4 window; };
-float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    return source.SampleLevel(filter, window.xy + window.zw * uv, 0);
-}
+const char* kCopyColor = R"(#version 450
+layout(TEXB(0)) uniform texture2D source;
+layout(SMPB(0)) uniform sampler filter_;
+layout(CBUF(0)) uniform Copy { vec4 window; };
+)" GPU_FS_BEGIN R"(
+void main() { frag = SAMPLE_LOD(source, filter_, window.xy + window.zw * uv, 0.0); }
+)" GPU_FS_END R"(
 )";
 // a single sampled depth and stencil into a multisampled target: the depth written, the stencil a bit a pass (no
 // stencil export on GL 4.2), its stencil texture's value in red
-const char* kCopyDepthStencil = R"(
-Texture2D<float> depth : register(t0);
-Texture2D<uint> stencil : register(t1);
-cbuffer Copy : register(b0) { uint bit; };
-uint2 SourcePixel(float2 uv) {
-    uint width, height;
-    depth.GetDimensions(width, height);
-    uint2 size = uint2(width, height);
-    return min(uint2(saturate(uv) * size), size - 1);
+const char* kCopyDepthStencil = R"(#version 450
+layout(TEXB(0)) uniform texture2D depth;
+layout(TEXB(1)) uniform utexture2D stencil;
+layout(CBUF(0)) uniform Copy { uint bit; };
+)" GPU_FS_BEGIN R"(
+ivec2 SourcePixel(vec2 uv) {
+    ivec2 size = textureSize(depth, 0);
+    return min(ivec2(saturate(uv) * vec2(size)), size - 1);
 }
-float copy_depth(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Depth {
-    return depth.Load(int3(SourcePixel(uv), 0));
-}
-void copy_stencil(float4 position : SV_Position, float2 uv : TEXCOORD0) {
-    if (!(stencil.Load(int3(SourcePixel(uv), 0)) & bit)) discard;
-}
+#if defined(XBE_ENTRY_copy_depth)
+void main() { gl_FragDepth = texelFetch(depth, SourcePixel(uv), 0).x; }
+#elif defined(XBE_ENTRY_copy_stencil)
+void main() { if ((texelFetch(stencil, SourcePixel(uv), 0).x & bit) == 0u) discard; }
+#endif
+)" GPU_FS_END R"(
 )";
 
 struct HostFormat {
@@ -461,9 +468,9 @@ constexpr uint64_t kProgramCacheMagic = 0x3150474C43415250ull;  // opengl-progra
 constexpr uint64_t kShaderCacheMagic = 0x3145484341434C47ull;  // GLCACHE1: a stage's binds then its GLSL
 // a stage's or program's key apart when it does glClipControl's work
 constexpr uint64_t kFlipKey = 0x9E3779B97F4A7C15ull;
-// bump when HlslToGlsl makes other GLSL of the same source
+// bump when SourceToDriverGlsl makes other GLSL of the same source
 constexpr uint64_t kGlslRevision = 6;
-constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurHlsl's
+constexpr size_t kPassConstantFloats = 32;  // a full-screen pass's constant buffer: 8 float4, kMotionBlurGlsl's
 
 // a buffer written a piece at a time behind the GPU (D3D11's NO_OVERWRITE maps), started over, orphaned, when full
 struct Ring {
@@ -1001,8 +1008,8 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     uint64_t CacheKey(uint64_t hash) const {
         return hash ^ (uint64_t(glsl_version_) << 48) ^ (kGlslRevision << 40) ^ (pack420_ ? 0 : uint64_t(1) << 39);
     }
-    // a stage's GLSL and binds, from the disk cache or else made from the HLSL and saved there; any thread. main: the
-    // render thread, whose counts and timings these are. fresh: set when the HLSL had to be translated
+    // a stage's GLSL and binds, from the disk cache or else made from the GLSL and saved there; any thread. main: the
+    // render thread, whose counts and timings these are. fresh: set when the GLSL had to be translated
     bool Translate(const std::string& source, const char* entry, const char* profile, bool flip, bool main,
                    std::string& glsl, std::vector<Bind>& binds, bool* fresh = nullptr) {
         const uint64_t key = CacheKey(SourceHash(source, entry, profile) ^ (flip ? kFlipKey : 0));
@@ -1024,7 +1031,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         if (fresh) *fresh = true;
         const auto start = std::chrono::steady_clock::now();
         std::string err;
-        if (!HlslToGlsl(source, entry, profile, glsl_version_, glsl, binds, err, flip, pack420_)) {
+        if (!SourceToDriverGlsl(source, entry, profile, glsl_version_, glsl, binds, err, flip, pack420_)) {
             LOGE("opengl: shader %s/%s: %s", entry, profile, err.c_str());
             return false;
         }
@@ -1152,7 +1159,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             gl::GetProgramInfoLog(id, sizeof(log), nullptr, log);
             LOGE("opengl: link: %s", log);
             for (const Stage* s : stages)
-                if (s && !s->source.empty()) LOG_FIRST(2, "opengl: the vertex stage's HLSL:\n%s", s->source.c_str());
+                if (s && !s->source.empty()) LOG_FIRST(2, "opengl: the vertex stage's GLSL:\n%s", s->source.c_str());
             gl::DeleteProgram(id);
             p.binds.clear();
             return false;
@@ -1524,12 +1531,12 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 if (v.shading > g_program_shading.size()) return;
                 auto p = programs.find(v.program);
                 if (v.program && p == programs.end()) return;  // a program this machine has not run
-                src = VertexHlsl(v, v.program ? p->second : none);
+                src = VertexGlsl(v, v.program ? p->second : none);
             } else if (e.kind == shader_record::kPixel && e.bytes.size() == sizeof(PixelKey)) {
                 PixelKey pk;
                 std::memcpy(&pk, e.bytes.data(), sizeof(pk));
                 if (pk.shading > g_program_shading.size()) return;
-                src = PixelHlsl(pk);
+                src = PixelGlsl(pk);
                 profile = "ps_5_0";
             } else {
                 return;
@@ -2074,7 +2081,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         im = std::move(next);
         return true;
     }
-    // Smooth depth of field (vulkan.cpp's SmoothDepthOfField, kSmoothDofHlsl): the title's composite (NoteDepthOfField's
+    // Smooth depth of field (vulkan.cpp's SmoothDepthOfField, kSmoothDofGlsl): the title's composite (NoteDepthOfField's
     // table) drawn over the frame as a lens blur at half size in its place; false when it can't be, the draw goes on
     bool SmoothDepthOfField(const State& s, Image& rt) {
         TextureDesc d;
@@ -2102,11 +2109,11 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                              most,        DofFocus(table), furred ? 1.0f : 0.0f, std::max(k, 1.0f)};
         const Viewport half{0, 0, float(hw), float(hh)};
         const bool ok =
-            FullScreenPass(kSmoothDofHlsl, "down", dof_[0], half, {depth->view(), frame->view(), field}, p) &&
-            FullScreenPass(kSmoothDofHlsl, "nearh", dof_[1], half, {dof_[0].view()}, p) &&
-            FullScreenPass(kSmoothDofHlsl, "nearv", dof_[2], half, {dof_[1].view()}, p) &&
-            FullScreenPass(kSmoothDofHlsl, "gather", dof_[3], half, {dof_[0].view(), dof_[2].view()}, p) &&
-            FullScreenPass(kSmoothDofHlsl, "apply", rt, {0, 0, float(rt.w), float(rt.h)},
+            FullScreenPass(kSmoothDofGlsl, "down", dof_[0], half, {depth->view(), frame->view(), field}, p) &&
+            FullScreenPass(kSmoothDofGlsl, "nearh", dof_[1], half, {dof_[0].view()}, p) &&
+            FullScreenPass(kSmoothDofGlsl, "nearv", dof_[2], half, {dof_[1].view()}, p) &&
+            FullScreenPass(kSmoothDofGlsl, "gather", dof_[3], half, {dof_[0].view(), dof_[2].view()}, p) &&
+            FullScreenPass(kSmoothDofGlsl, "apply", rt, {0, 0, float(rt.w), float(rt.h)},
                            {frame->view(), dof_[3].view(), depth->view(), field}, p);
         if (ok) MarkWritten(rt);
         return ok;
@@ -2180,7 +2187,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         }
         const Viewport viewport{0, 0, float(out.w), float(out.h)};
         const View stencil = StencilView(*sampled);
-        return FullScreenPass(multisampled ? GlDepthBytesMultisampled().c_str() : kDepthBytesHlsl, "psmain", out, viewport,
+        return FullScreenPass(multisampled ? GlDepthBytesMultisampled().c_str() : kDepthBytesGlsl, "psmain", out, viewport,
                               {sampled->view(), stencil, furred ? furred->view() : View{}}, constants)
                    ? &out
                    : nullptr;
@@ -2326,7 +2333,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     }
     // none without stencil textures
     Image* StencilSnapshot(Image& depth) { return stencil_texturing_ ? Snapshot(depth) : nullptr; }
-    static const char* OutlineSource() { return kOutlineHlsl; }
+    static const char* OutlineSource() { return kOutlineGlsl; }
     // no HDR output here
     bool HdrHighlights() const { return false; }
     void KeepHdrWorld(Image&) {}
@@ -2474,7 +2481,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                            GLsizei(std::max(oh >> lv, 1u)), 0, GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
         Complete(GL_TEXTURE_2D, levels);
         const float p[8] = {float(w), float(h), float(j.scale), float(std::max(f.steps, 0)), f.along, f.step, 0, 0};
-        if (!FullScreenPass(kLightmapSmoothHlsl, "ps", out, ViewportOf(ow, oh), {img.view(), ten.view()}, p))
+        if (!FullScreenPass(kLightmapSmoothGlsl, "ps", out, ViewportOf(ow, oh), {img.view(), ten.view()}, p))
             return false;
         gl::ActiveTexture(kEditUnit);
         gl::BindTexture(GL_TEXTURE_2D, out.tex.get());
@@ -3102,7 +3109,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         if (calib) {
             const float p[8] = {float(ww_), float(wh_), float(calib), float(app::Get().gamma) / 220.0f,
                                 float(app::Get().brightness) / 100.0f, 0.0f, 0.0f, 0.0f};
-            FullScreenPass(kCalibHlsl, "ps", screen_, ViewportOf(ww_, wh_), {}, p);
+            FullScreenPass(kCalibGlsl, "ps", screen_, ViewportOf(ww_, wh_), {}, p);
             picture = nullptr;
         }
         const auto vp = PictureViewport();
@@ -3639,7 +3646,7 @@ public:
         if (a.topology == Topology::Patches && shading) {
             auto [it, inserted] = tessellation_.try_emplace(sh.shading);
             if (inserted) {
-                const auto src = TessHlsl(sh.shading);
+                const auto src = TessGlsl(sh.shading);
                 it->second = {CachedStage(src, "hs", "hs_5_0"), CachedStage(src, "ds", "ds_5_0")};
             }
             hull = it->second.first;
@@ -3652,7 +3659,7 @@ public:
             vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ (!clip_control_ && vs_last ? kFlipKey : 0));
         if (new_vs) {
             const auto ve = MakeVertexEntry(s, a, sh);
-            vit->second = CachedStage(VertexHlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0", vs_last);
+            vit->second = CachedStage(VertexGlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0", vs_last);
             if (vit->second) RecordVertex(vit->second, ve, s, sh.prog);
         }
         Stage* vs = vit->second;
@@ -3679,7 +3686,7 @@ public:
         pk.shading = sh.shading;
         auto [pit, new_ps] = pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)));
         if (new_ps) {
-            pit->second = CachedStage(PixelHlsl(pk), "main", "ps_5_0");
+            pit->second = CachedStage(PixelGlsl(pk), "main", "ps_5_0");
             RecordPixel(pit->second, pk);
         }
         Stage* ps = pit->second;
@@ -3689,7 +3696,7 @@ public:
         Image* depth_target = Attachment(ds, multi);
         if ((rt && !color_target) || (ds && !depth_target)) return;
         const uint32_t samples = (color_target ? color_target : depth_target)->samples;
-        Stage* geometry = a.topology == Topology::Points ? CachedStage(PointHlsl(), "main", "gs_5_0") : nullptr;
+        Stage* geometry = a.topology == Topology::Points ? CachedStage(PointGlsl(), "main", "gs_5_0") : nullptr;
         if (a.topology == Topology::Points && !geometry) return;
         Program* program = Link({vs, hull, domain, geometry, ps});
         if (!program) return;
@@ -3702,7 +3709,7 @@ public:
             key.depth_pass = std::bit_cast<uint32_t>(alpha);
             auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
             if (added) {
-                it->second = CachedStage(PixelHlsl(key), "main", "ps_5_0");
+                it->second = CachedStage(PixelGlsl(key), "main", "ps_5_0");
                 RecordPixel(it->second, key);
             }
             if (it->second) {
@@ -3831,7 +3838,7 @@ public:
         Color(SimpleState(s, kMBlendColor), blend);
         const uint32_t stencil_ref = SimpleState(s, kMStencilRef) & 255;
         ApplyRaster(raster, stencil_ref, blend);
-        // Shared HLSL already applies the Xbox viewport; the host viewport covers the entire target.
+        // Shared GLSL already applies the Xbox viewport; the host viewport covers the entire target.
         Viewport vp{0, 0, float(target.w), float(target.h)};
         // g_hud_split's remap: the target narrowed to the draw's place, the scissor with it
         const float hud_sc = float(target.w) / float(std::max<uint32_t>(target.guest.w, 1));

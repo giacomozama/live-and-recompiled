@@ -34,29 +34,29 @@ constexpr uint64_t kLaserKey = 0x9f532608d2bbb394ull;  // globaleffects\laser_be
 // the core over the glow
 constexpr const char* kPost = R"(
     float lv = tc0.y / tc0.w;
-    float lg = max(length(float2(ddx(lv), ddy(lv))), 1e-6);
+    float lg = max(length(vec2(dFdx(lv), dFdy(lv))), 1e-6);
     float lx = abs(lv - 0.5);
     float ld = lx / lg;
     float lcore = saturate(max(0.6, 0.023 / lg) + 0.5 - ld);
-    float lglow = 0.45 * exp(-ld / max(1.5, 0.2 / lg)) * saturate((0.5 - lx) * 10);
-    float la = 1 - (1 - lcore) * (1 - lglow);
-    float3 lc = saturate(v0.rgb);
+    float lglow = 0.45 * exp(-ld / max(1.5, 0.2 / lg)) * saturate((0.5 - lx) * 10.0);
+    float la = 1.0 - (1.0 - lcore) * (1.0 - lglow);
+    vec3 lc = saturate(v0.rgb);
     // multiplayer beams carry their team's colour in the vertices; single player's are white (the red is the picture's)
-    if (min(lc.r, min(lc.g, lc.b)) > 0.7) lc = float3(1, 0.04, 0);
+    if (min(lc.r, min(lc.g, lc.b)) > 0.7) lc = vec3(1.0, 0.04, 0.0);
     // team_colors Blue / orange (xc.w its value / 100), in a match only (xs[0].x): the game's green and red as the other
     // team colours' solid ones; single player's red beams stay red
     else if (xc.w > 0.005 && xs[0].x > 0.5) {
-        if (lc.g > 0.6 && lc.r < 0.5) lc = float3(0x28, 0x8C, 0xFF) / 255.0;
-        else if (lc.r > 0.6 && lc.g < 0.5) lc = float3(0xFF, 0x94, 0x00) / 255.0;
+        if (lc.g > 0.6 && lc.r < 0.5) lc = vec3(0x28, 0x8C, 0xFF) / 255.0;
+        else if (lc.r > 0.6 && lc.g < 0.5) lc = vec3(0xFF, 0x94, 0x00) / 255.0;
     }
-    float3 lrgb = (lerp(lc, 1, 0.55) * lcore + lc * lglow * (1 - lcore)) / max(la, 1e-4);
+    vec3 lrgb = (mix(lc, vec3(1.0), 0.55) * lcore + lc * lglow * (1.0 - lcore)) / max(la, 1e-4);
     la *= saturate(v0.a);
     // dither the alpha: the glow's tail spans a few dozen of the 8 bit levels, which shows as bands
-    float ln = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
-    float ln2 = frac(52.9829189 * frac(dot(i.pos.xy + 17.0, float2(0.06711056, 0.00583715))));
+    float ln = fract(52.9829189 * fract(dot(i.pos.xy, vec2(0.06711056, 0.00583715))));
+    float ln2 = fract(52.9829189 * fract(dot(i.pos.xy + 17.0, vec2(0.06711056, 0.00583715))));
     la = saturate(la + (ln + ln2 - 1.0) / 255.0);
-    if (la < 0.5 / 255) discard;
-    outc = float4(saturate(lrgb), la);
+    if (la < 0.5 / 255.0) discard;
+    outc = vec4(saturate(lrgb), la);
 )";
 
 // xs[0].x: 1 in a match ([0x7819D5]), when the beams' colours are teams'

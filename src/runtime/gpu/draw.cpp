@@ -136,7 +136,7 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
 void ClassifyShaders(const State& s, const Assembled& a, uint32_t count, ShaderChoice& sh) {
     // a shader made from a declaration alone (no program) is the fixed function pipeline on those inputs
     sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
-    // up to a quad with no depth test: it may be a pass over the whole target, see QuadHlsl; points never are
+    // up to a quad with no depth test: it may be a pass over the whole target, see QuadGlsl; points never are
     bool points = a.topology == Topology::Points;
     sh.quad = count <= kQuadVertices && !s.rs[kRsZEnable] && !points;
     sh.fixed_transform = !sh.prog && !a.pretransformed;
@@ -166,7 +166,7 @@ namespace {
 // vertex shader cache key salts
 constexpr uint64_t kDeclarationSalt = 0x10000;    // fixed function seed, above the 16 bit register mask
 constexpr uint64_t kPretransformedSalt = 0x5A5A;  // screen space fixed function vertices, apart from untransformed
-constexpr uint64_t kQuadSalt = 0xC3C30000;        // the QuadHlsl variant, apart from the plain shader
+constexpr uint64_t kQuadSalt = 0xC3C30000;        // the QuadGlsl variant, apart from the plain shader
 
 }  // namespace
 
@@ -341,13 +341,13 @@ void WatchDraw(const State& s, uint32_t start, uint32_t count, const uint8_t* in
     EnsureProgramHash(s);
     struct Match {
         uint64_t watch = 0;  // the entries it matches, bit i for entry i
-        std::string hlsl;
+        std::string glsl;
     };
     static std::unordered_map<uint64_t, Match> matched;  // as DrawShading's
     auto [it, fresh] = matched.try_emplace(s.vs->hash);
     if (fresh) {
         it->second.watch = MatchProgramWatch(s.vs->program);
-        if (it->second.watch) it->second.hlsl = VertexProgramHlsl(s.vs->program, 0xFFFF);
+        if (it->second.watch) it->second.glsl = VertexProgramGlsl(s.vs->program, 0xFFFF);
     }
     static std::vector<float> in[16];  // kept: a watched draw allocating its own was a heap call per draw
     for (uint64_t bits = it->second.watch; bits; bits &= bits - 1) {
@@ -367,7 +367,7 @@ void WatchDraw(const State& s, uint32_t start, uint32_t count, const uint8_t* in
         d.tex_modes = s.ps ? s.rs[kRsPsTextureModes] : 0;
         d.c = s.vsc.data();
         d.program = s.vs->hash;
-        d.hlsl = &it->second.hlsl;
+        d.glsl = &it->second.glsl;
         w.seen(d);
     }
 }
@@ -498,7 +498,7 @@ void EndShadingFrame() {
 
 namespace {
 
-// The register combiners on the CPU, as shaders.cpp's Ps writes them in HLSL, for the alpha a draw outputs: the
+// The register combiners on the CPU, as shaders.cpp's Ps writes them in GLSL, for the alpha a draw outputs: the
 // inputs t (stages 0..3), v0, v1 and fog given
 using C4 = std::array<float, 4>;
 struct Combiners {
@@ -770,7 +770,7 @@ void ShadingReplay(bool begin, float t) {
 }
 
 uint64_t RecordLayout() {
-    uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a over each entry's HLSL and settings
+    uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a over each entry's GLSL and settings
     auto mix = [&h](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 0x100000001B3ull;
     };
@@ -790,15 +790,15 @@ uint64_t RecordLayout() {
     return h == 0xCBF29CE484222325ull ? kRecordLayout : kRecordLayout ^ h;
 }
 
-std::string VertexHlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program) {
-    std::string src = v.program ? VertexProgramHlsl(program, v.regs, v.decode, v.shading)
-                                : FixedVertexHlsl(v.regs, v.pretransformed, v.decode, v.fixed, false, v.shading);
-    return v.quad ? QuadHlsl(std::move(src)) : src;
+std::string VertexGlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program) {
+    std::string src = v.program ? VertexProgramGlsl(program, v.regs, v.decode, v.shading)
+                                : FixedVertexGlsl(v.regs, v.pretransformed, v.decode, v.fixed, false, v.shading);
+    return v.quad ? QuadGlsl(std::move(src)) : src;
 }
 
-std::string MotionVertexHlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program) {
-    return v.program ? VertexProgramHlsl(program, v.regs, v.decode, v.shading, true)
-                     : FixedVertexHlsl(v.regs, v.pretransformed, v.decode, v.fixed, true, v.shading);
+std::string MotionVertexGlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program) {
+    return v.program ? VertexProgramGlsl(program, v.regs, v.decode, v.shading, true)
+                     : FixedVertexGlsl(v.regs, v.pretransformed, v.decode, v.fixed, true, v.shading);
 }
 
 uint32_t SampledStages(const State& s) {

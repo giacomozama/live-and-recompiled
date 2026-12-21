@@ -36,6 +36,8 @@ float saturate(float x) { return clamp(x, 0.0, 1.0); }
 vec2 saturate(vec2 x) { return clamp(x, 0.0, 1.0); }
 vec3 saturate(vec3 x) { return clamp(x, 0.0, 1.0); }
 vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
+#define SAMPLE(T, S, UV) texture(sampler2D(T, S), UV)
+#define SAMPLE_LOD(T, S, UV, L) textureLod(sampler2D(T, S), UV, L)
 )";
 
 }  // namespace
@@ -43,6 +45,11 @@ vec4 saturate(vec4 x) { return clamp(x, 0.0, 1.0); }
 void Init() {
     static std::once_flag once;
     std::call_once(once, [] { glslang::InitializeProcess(); });
+}
+
+std::string Define(const std::string& src, const char* lines) {
+    const size_t eol = src.find('\n');
+    return eol == std::string::npos ? src : src.substr(0, eol + 1) + lines + src.substr(eol + 1);
 }
 
 bool IsGlsl(const std::string& src) { return src.compare(0, 8, "#version") == 0; }
@@ -62,6 +69,7 @@ bool Compile(const std::string& src, const char* entry, const char* profile, con
     text += "#define XBE_TEX " + std::to_string(target.tex) + "\n";
     text += "#define XBE_SMP " + std::to_string(target.smp) + "\n";
     text += "#define CBUF(n) std140, set = 0, binding = (XBE_CB + (n))\n";
+    text += "#define SBUF(n) std430, set = 0, binding = (XBE_CB + (n))\n";
     text += "#define TEXB(n) set = 0, binding = (XBE_TEX + (n))\n";
     text += "#define SMPB(n) set = 0, binding = (XBE_SMP + (n))\n";
     text += StageDefine(profile[0]);

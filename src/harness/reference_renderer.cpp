@@ -1,5 +1,5 @@
 // CPU reference renderer. Surfaces, textures, vertex programs, register combiners and fixed function stages are
-// evaluated per the XDK's definitions, decoded the way gpu/shaders.cpp decodes them for HLSL.
+// evaluated per the XDK's definitions, decoded the way gpu/shaders.cpp decodes them for GLSL.
 // PROBES="x,y x,y": log each color written at those pixels of linear PROBE_WIDTH (640) wide targets, the first
 // probe with its triangle's vertices; TRACE="x,y": log the combiner registers of fragments there.
 #include "reference_renderer.h"

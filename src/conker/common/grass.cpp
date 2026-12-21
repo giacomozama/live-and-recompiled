@@ -16,21 +16,21 @@ namespace {
 // setting: the thrown blades are green streaks across the screen (the bull's charge at the drain, capture 235704)
 constexpr const char* kMatch = "(mac_mul(((c[101]).xyzw), ((R5).xxxx)) + ((R2).xyzw))";
 
-constexpr const char* kVs = R"(    o.x0 = 0;
-    o.x1 = 0;
+constexpr const char* kVs = R"(    o.x0 = vec4(0.0);
+    o.x1 = vec4(0.0);
     {
-        const float wake = 40;
-        float3 base = R3.xyz + c[100].xyz;
+        const float wake = 40.0;
+        vec3 base = R3.xyz + c[100].xyz;
         float s = R5.x, kw = c[101].w;
-        float3 to = c[101].xyz - base * kw;
-        float far = length(to), len = s > 0 ? far / max(1 / s + kw, 1e-30) : 0;
+        vec3 to = c[101].xyz - base * kw;
+        float far = length(to), len = s > 0.0 ? far / max(1.0 / s + kw, 1e-30) : 0.0;
         if (!(len < 1e30)) len = 1e30;
-        float eased = len / pow(1 + pow(len / wake, 4), 0.25);
-        if (far > 0 && eased < len * 0.999) {
-            float4 w = float4(base + to * (eased / far), 1);
-            float4 pos = float4(dot(w, c[136]), dot(w, c[137]), dot(w, c[138]), dot(w, c[139]));
-            float4 p = float4(mac_mul(pos, c[58]).xyz * ilu_rcc(pos.w).x + c[59].xyz, magclamp(pos.w));
-            o.pos = float4(float3(p.x * 2 / surf.x - 1, 1 - p.y * 2 / surf.y, p.z * surf.z) * p.w, p.w);
+        float eased = len / pow(1.0 + pow(len / wake, 4.0), 0.25);
+        if (far > 0.0 && eased < len * 0.999) {
+            vec4 w = vec4(base + to * (eased / far), 1.0);
+            vec4 pos = vec4(dot(w, c[136]), dot(w, c[137]), dot(w, c[138]), dot(w, c[139]));
+            vec4 p = vec4(mac_mul(pos, c[58]).xyz * ilu_rcc(pos.w).x + c[59].xyz, magclamp(pos.w));
+            o.pos = vec4(vec3(p.x * 2.0 / surf.x - 1.0, 1.0 - p.y * 2.0 / surf.y, p.z * surf.z) * p.w, p.w);
         }
     })";
 
@@ -42,7 +42,7 @@ constexpr const char* kVs = R"(    o.x0 = 0;
 // depth the view's, clip w, through the chip's fog of the frame's fogged draws (ProgramShading::world_fog); the fog
 // unit's figure is the share of fog color, and the plain pixel shader blends by the share of the draw's own
 constexpr const char* kFog = R"(
-    if (fogp.w >= 4) o.fogamt = 1 - saturate(fogfactor(min(o.pos.w * c[103].x - c[103].y, c[103].z)));)";
+    if (fogp.w >= 4.0) o.fogamt = 1.0 - saturate(fogfactor(min(o.pos.w * c[103].x - c[103].y, c[103].z)));)";
 
 const bool kOn = true;
 bool g_fogged = true;

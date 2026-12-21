@@ -4117,7 +4117,7 @@ bool Welcome() {
     }
     fade = fade * fade * (3.0f - 2.0f * fade);
     g_fade = fade;
-    gpu::g_welcome_fade.store(fade);  // the backdrop (vulkan.cpp kWelcomeHlsl) with the window
+    gpu::g_welcome_fade.store(fade);  // the backdrop (vulkan.cpp kWelcomeGlsl) with the window
 
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const ImGuiStyle& base = ImGui::GetStyle();

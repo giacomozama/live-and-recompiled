@@ -5,9 +5,12 @@
 //
 // A source starts with its #version line. Compile puts the preamble after it:
 //   CBUF(n)  the layout of uniform block register n (std140, its binding)
+//   SBUF(n)  the same for a storage buffer (std430) a stage reads or writes
 //   TEXB(n)  the binding of texture register n, SMPB(n) of sampler register n; the texture and sampler of one
 //            register number stay apart (texture2D tN, sampler sN), SPIRV-Cross pairs them again for OpenGL and Metal
-//   saturate(x) for float and vectors, the one HLSL name GLSL lacks that the sources use
+//   saturate(x) for float and vectors, the one name GLSL lacks that the sources use
+//   SAMPLE(t, s, uv) and SAMPLE_LOD(t, s, uv, level) read a texture2D with its sampler (a cube or volume writes
+//            texture(samplerCube(t, s), ..) out)
 //   XBE_STAGE_VS, _PS, _GS, _HS, _DS, _CS for the stage, XBE_ENTRY_<entry> for the entry the renderer asks for (a
 //   source with more than one, the full screen passes', picks its main by it)
 #include <cstdint>
@@ -27,6 +30,9 @@ struct Target {
 };
 // the bindings OpenGL and Metal read their registers back from (past the register numbers they have: 16 each)
 inline constexpr uint32_t kCrossCb = 0, kCrossTex = 16, kCrossSmp = 32;
+
+// the source with lines (#define ...) put in after its #version line
+std::string Define(const std::string& src, const char* lines);
 
 // a source that is GLSL: it starts with #version
 bool IsGlsl(const std::string& src);

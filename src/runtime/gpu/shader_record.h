@@ -20,14 +20,14 @@ namespace gpu::shader_record {
 // kMotion*: the motion pass's (MotionVertexEntry, MotionPixelEntry, MotionPipelineEntry in gpu/draw.h)
 enum Kind : uint8_t { kVertex = 1, kPixel = 2, kPipeline = 3, kMotionVertex = 4, kMotionPixel = 5, kMotionPipeline = 6 };
 
-// a vertex shader's inputs: VertexProgramHlsl's with a program, else FixedVertexHlsl's
+// a vertex shader's inputs: VertexProgramGlsl's with a program, else FixedVertexGlsl's
 struct VertexEntry {
     uint64_t program = 0;  // VertexShader::hash, 0 for the fixed function pipeline
     uint64_t decode = 0;
     FixedKey fixed;        // zero with a program
     uint16_t regs = 0;
     uint8_t pretransformed = 0;
-    uint8_t quad = 0;      // QuadHlsl
+    uint8_t quad = 0;      // QuadGlsl
     uint8_t shading = 0;   // g_program_shading's entry, 1 based, 0 none
     uint8_t pad[3] = {};
 };

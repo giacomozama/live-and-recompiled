@@ -65,7 +65,7 @@ FetchContent_Declare(xz_embedded GIT_REPOSITORY https://github.com/tukaani-proje
 FetchContent_Declare(uecc GIT_REPOSITORY https://github.com/kmackay/micro-ecc.git GIT_TAG v2.1 GIT_SHALLOW TRUE
     SOURCE_SUBDIR none)
 # The Vulkan renderer: the API's headers, volk (loads the Vulkan loader at run time, nothing to link), VMA for memory,
-# all three headers only and fetched without their builds (a SOURCE_SUBDIR that isn't there); glslang compiles the HLSL
+# all three headers only and fetched without their builds (a SOURCE_SUBDIR that isn't there); glslang compiles the GLSL
 # the shaders are written in to SPIR-V
 FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.370
     GIT_SHALLOW TRUE SOURCE_SUBDIR none)
@@ -77,9 +77,9 @@ foreach(option ENABLE_OPT ENABLE_GLSLANG_BINARIES ENABLE_SPVREMAPPER ENABLE_PCH 
         BUILD_EXTERNAL)
     set(${option} OFF CACHE BOOL "" FORCE)
 endforeach()
-set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
+set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(glslang GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git GIT_TAG vulkan-sdk-1.4.370.0 GIT_SHALLOW TRUE)
-# The OpenGL renderer: SPIRV-Cross turns glslang's SPIR-V of the same HLSL into GLSL, its core and GLSL parts alone
+# The OpenGL renderer: SPIRV-Cross turns glslang's SPIR-V of the same GLSL into the driver's GLSL, its core and GLSL parts alone
 foreach(option SPIRV_CROSS_CLI SPIRV_CROSS_ENABLE_TESTS SPIRV_CROSS_ENABLE_HLSL SPIRV_CROSS_ENABLE_MSL
         SPIRV_CROSS_ENABLE_CPP SPIRV_CROSS_ENABLE_REFLECT SPIRV_CROSS_ENABLE_C_API SPIRV_CROSS_ENABLE_UTIL
         SPIRV_CROSS_SHARED SPIRV_CROSS_SKIP_INSTALL)
@@ -116,7 +116,6 @@ if(APPLE AND XBE_MACOS_SDK AND TARGET fltk)
         "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-idirafter ${XBE_MACOS_SDK}/usr/include>")
 endif()
 execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_imgui.cmake ${imgui_SOURCE_DIR})
-execute_process(COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/patch_glslang.cmake ${glslang_SOURCE_DIR})
 # where what is run or shipped goes: the game, Setup and what the game loads beside it. tools/configure.cmake gives out/build/<folder>/bin, the build folder
 # being out/build/<folder>/obj; unset, it is the build folder
 set(XBE_OUTPUT_DIR "" CACHE PATH "Folder for the built programs (default: the build folder)")
@@ -422,11 +421,11 @@ list(APPEND XBE_RUNTIME_SOURCES ${XBE_FFX_SOURCES})
 # SDL's headers go to the code that uses it alone (it is linked LINK_ONLY), so the generated sources' compile line stays
 # the same
 set_source_files_properties(${XBE_SDL_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
-# Vulkan's and glslang's the same way, to the renderer and ImGui's backend for it; ENABLE_HLSL is glslang's own define
+# Vulkan's and glslang's the same way, to the renderer and ImGui's backend for it
 set(XBE_VULKAN_INCLUDES ${vulkan_headers_SOURCE_DIR}/include ${volk_SOURCE_DIR})
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
-    COMPILE_DEFINITIONS "ENABLE_HLSL;IMGUI_IMPL_VULKAN_USE_VOLK" COMPILE_OPTIONS -Wno-nullability-completeness)
+    COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK COMPILE_OPTIONS -Wno-nullability-completeness)
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_OPTIONS -Wno-nullability-completeness)
@@ -442,8 +441,7 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/glsl.cpp PROPERTIES
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/opengl_glsl.cpp PROPERTIES
-    INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include;${spirv_cross_SOURCE_DIR}"
-    COMPILE_DEFINITIONS "ENABLE_HLSL")
+    INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include;${spirv_cross_SOURCE_DIR}")
 # glslang's libraries in the order they link, SPIRV-Cross's after them (GLSL before its core): the
 # static libraries the host links and a player kit carries
 set(XBE_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-glsl spirv-cross-core)
@@ -456,8 +454,7 @@ if(APPLE)
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc;-idirafter;${XBE_MACOS_SDK}/usr/include"
         INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include;${imgui_SOURCE_DIR}")
     set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/metal_msl.cpp PROPERTIES
-        INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include;${spirv_cross_SOURCE_DIR}"
-        COMPILE_DEFINITIONS "ENABLE_HLSL")
+        INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include;${spirv_cross_SOURCE_DIR}")
     list(APPEND XBE_RUNTIME_SOURCES ${XBE_METAL_SOURCES})
 else()
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/gpu/metal_msl\\.cpp$")

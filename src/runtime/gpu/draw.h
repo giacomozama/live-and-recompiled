@@ -281,7 +281,7 @@ struct PipelineEntry {
     PsoKey k;
 };
 // the motion pass's in shaders.rec, zeroed before they are filled (their padding is hashed): its vertex shader
-// (MotionVertexHlsl, instanced: MotionInstancedHlsl over it), its pixel shader (PixelHlsl's motion, plain: without the
+// (MotionVertexGlsl, instanced: MotionInstancedGlsl over it), its pixel shader (PixelGlsl's motion, plain: without the
 // draw's discards) and its pipeline, the key as the motion pass made it and the viewports it takes
 struct MotionVertexEntry {
     shader_record::VertexEntry v;
@@ -308,9 +308,9 @@ constexpr uint64_t kRecordLayout = kRecordRevision << 48 | uint64_t(sizeof(Pixel
 // a list that changed starts shaders.rec over. After the game's init has filled the list
 uint64_t RecordLayout();
 // program: the words v.program names, unused without one
-std::string VertexHlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program);
-// the motion pass's vertex shader for the draw (VertexProgramHlsl's motion), never a screen quad's
-std::string MotionVertexHlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program);
+std::string VertexGlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program);
+// the motion pass's vertex shader for the draw (VertexProgramGlsl's motion), never a screen quad's
+std::string MotionVertexGlsl(const shader_record::VertexEntry& v, const std::vector<uint32_t>& program);
 
 // a draw's shaders: what they are made from, their cache keys and the hashes the compiles returned
 struct ShaderChoice {
@@ -416,7 +416,7 @@ float ShadingClock();
 // the stages the pixel shader reads: a combiner's by their texture modes (as MakePixelKey takes them), the fixed
 // function's up to the first disabled one
 uint32_t SampledStages(const State& s);
-// the stages g_program_shading's entry (1 based) may read whatever the combiner does: those its HLSL names (texN,
+// the stages g_program_shading's entry (1 based) may read whatever the combiner does: those its GLSL names (texN,
 // smpN, texsize[N]); 0 for none. With SampledStages, the stages a draw keys and binds (DrawTextures::kept)
 uint32_t ShadingStages(uint32_t shading);
 

@@ -1,11 +1,9 @@
-// The OpenGL renderer's HLSL to GLSL (opengl_glsl.h): glslang, then SPIRV-Cross
+// The OpenGL renderer's GLSL: the source every renderer shares through glslang to SPIR-V, then SPIRV-Cross (opengl_glsl.h)
 #include "gpu/opengl_glsl.h"
 
 #include "gpu/glsl.h"
-#include "gpu/post_hlsl.h"
+#include "gpu/post_glsl.h"
 
-#include <SPIRV/GlslangToSpv.h>
-#include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include <spirv_glsl.hpp>
 
@@ -34,47 +32,17 @@ void GlslInit() {
     glsl::Init();
 }
 
-bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
+bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
                 std::vector<Bind>& binds, std::string& err, bool flip, bool pack420) {
     const EShLanguage stage = LanguageOf(profile[0]);
     std::vector<uint32_t> spirv;
-    const bool glsl_source = glsl::IsGlsl(src);
-    if (glsl_source) {
-        glsl::Target target;
-        target.cb = glsl::kCrossCb, target.tex = glsl::kCrossTex, target.smp = glsl::kCrossSmp;
-        if (!glsl::Compile(src, entry, profile, target, spirv, err)) return false;
-    } else {
-        glslang::TShader sh(stage);
-        const char* text = src.c_str();
-        int len = int(src.size());
-        sh.setStringsWithLengths(&text, &len, 1);
-        sh.setEntryPoint("main");
-        sh.setSourceEntryPoint(entry);
-        sh.setPreamble("#define VK_LOC(n) [[vk::location(n)]]\n");
-        sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
-        sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
-        sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
-        sh.setHlslIoMapping(true);
-        sh.setAutoMapLocations(true);
-        const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
-        if (!sh.parse(GetDefaultResources(), 100, false, msgs)) {
-            err = sh.getInfoLog();
-            return false;
-        }
-        glslang::TProgram prog;
-        prog.addShader(&sh);
-        if (!prog.link(msgs) || !prog.mapIO()) {
-            err = prog.getInfoLog();
-            return false;
-        }
-        glslang::SpvOptions opt;
-        opt.disableOptimizer = true;
-        glslang::GlslangToSpv(*prog.getIntermediate(stage), spirv, &opt);
-        if (spirv.empty()) {
-            err = "no SPIR-V";
-            return false;
-        }
+    if (!glsl::IsGlsl(src)) {
+        err = "not a GLSL source";
+        return false;
     }
+    glsl::Target cross;
+    cross.cb = glsl::kCrossCb, cross.tex = glsl::kCrossTex, cross.smp = glsl::kCrossSmp;
+    if (!glsl::Compile(src, entry, profile, cross, spirv, err)) return false;
     try {
         spirv_cross::CompilerGLSL c(std::move(spirv));
         auto o = c.get_common_options();
@@ -119,10 +87,10 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
         c.build_combined_image_samplers();
         binds.clear();
         for (const auto& r : c.get_combined_image_samplers()) {
-            const uint32_t t = c.get_decoration(r.image_id, spv::DecorationBinding) - (glsl_source ? glsl::kCrossTex : 0);
+            const uint32_t t = c.get_decoration(r.image_id, spv::DecorationBinding) - glsl::kCrossTex;
             const uint32_t s = dummy && r.sampler_id == dummy
                                    ? kNoSampler
-                                   : c.get_decoration(r.sampler_id, spv::DecorationBinding) - (glsl_source ? glsl::kCrossSmp : 0);
+                                   : c.get_decoration(r.sampler_id, spv::DecorationBinding) - glsl::kCrossSmp;
             const int unit = Unit(t, s);
             if (unit < 0) {
                 err = "texture t" + std::to_string(t) + " with sampler s" + std::to_string(s) + " has no unit";
@@ -138,7 +106,7 @@ bool HlslToGlsl(const std::string& src, const char* entry, const char* profile, 
             binds.push_back({uint8_t(unit), uint8_t(t), uint8_t(s), 0, target});
         }
         glsl = c.compile();
-        // ES has no noperspective but by NVIDIA's extension, which Mali lacks: the quads' positions (QuadHlsl) are
+        // ES has no noperspective but by NVIDIA's extension, which Mali lacks: the quads' positions (QuadGlsl) are
         // interpolated with perspective there, the same for 2D draws, whose w is one across a quad
         if (o.es) {
             for (const char* word : {"#extension GL_NV_shader_noperspective_interpolation : require\n", "noperspective "})
@@ -182,19 +150,7 @@ int GlslBindingOf(const char* name, char kind) {
 }
 
 const std::string& GlDepthBytesMultisampled() {
-    static const std::string source = [] {
-        std::string s = std::string("#define DEPTH_MULTISAMPLED\n") + kDepthBytesHlsl;
-        const std::pair<const char*, const char*> edits[] = {
-            {"sten.Load(p,0).y", "sten.Load(p,0).x"},
-            {"cbuffer B : register(b1) { float4 order; float4 fur; };",
-             "cbuffer B : register(b1) { float4 order; float4 fur; float4 gl_size; };"},
-            {"uint2 DepthSize() { uint2 s; uint samples; img.GetDimensions(s.x,s.y,samples); return s; }",
-             "uint2 DepthSize() { return uint2(gl_size.xy); }"},
-        };
-        for (const auto& [from, to] : edits)
-            if (auto at = s.find(from); at != std::string::npos) s.replace(at, std::strlen(from), to);
-        return s;
-    }();
+    static const std::string source = glsl::Define(kDepthBytesGlsl, "#define DEPTH_MULTISAMPLED\n#define DEPTH_SIZE_CONSTANT\n");
     return source;
 }
 

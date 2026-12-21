@@ -1,6 +1,6 @@
 #pragma once
 // SMAA (http://www.iryoku.com/smaa/), Copyright (C) 2013 Jorge Jimenez, Jose I. Echevarria, Belen Masia,
-// Fernando Navarro and Diego Gutierrez, MIT licensed: the full notice heads kSmaaHlsl in gpu/smaa_hlsl.h.
+// Fernando Navarro and Diego Gutierrez, MIT licensed: the full notice heads kSmaa in gpu/smaa.h.
 // Its precomputed lookups, generated from the release's AreaTex and SearchTex: the area texture's red and green, 160 x 560,
 // and the search texture's red, 64 x 16, a row after another from the top.
 #include <cstdint>

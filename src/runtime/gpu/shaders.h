@@ -8,7 +8,7 @@
 
 #include "gpu/state.h"
 
-// HLSL for the title's shaders and for its fixed function state, per the XDK's definitions of both
+// GLSL for the title's shaders and for its fixed function state, per the XDK's definitions of both
 namespace gpu {
 
 enum TexKind : uint8_t { kTexNone, kTex2D, kTex3D, kTexCube };
@@ -54,7 +54,7 @@ struct PixelKey {
     uint32_t alphakill = 0;  // bit per stage
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w; kProjPointSprite
-    uint32_t quad = 0;       // a screen quad: QuadHlsl
+    uint32_t quad = 0;       // a screen quad: QuadGlsl
     uint32_t shading = 0;    // g_program_shading's entry for the draw's vertex program, 1 based, 0 none
     uint32_t depth_pass = 0; // a depth pass: discards what blends in fainter than the float these are the bits of
     // the fog's tint in place of its haze (app::Fog::TintOnly): fogtint on outc by the fog factor, 1 read as D3D's
@@ -63,7 +63,7 @@ struct PixelKey {
     bool operator==(const PixelKey& o) const;
 };
 
-// A game's own shading over vertex programs of the title's, while *on holds: its HLSL goes into the shaders of the
+// A game's own shading over vertex programs of the title's, while *on holds: its GLSL goes into the shaders of the
 // draws that run one. A draw takes the first entry whose match its program's translation contains, that is on. vs runs at the end of the vertex shader, after o is filled from the
 // program's registers, and sets o.x0 and o.x1; ps runs in a programmable pixel shader after the combiner stages,
 // before the final combiner, and may change r0 (t0..t3, v0, v1, i.x0, i.x1 and xc are there too). xc.x is 1 over the largest x the frame and the one before it set in vertex
@@ -74,14 +74,14 @@ struct PixelKey {
 // its state the same: more shells for the fur. soft spreads a greater (or equal) alpha
 // test's edge over a pixel: for alpha blended draws, whose cut out edges then blend in instead of stepping. fill, when
 // set, writes xs (20 float4, declared only in its shaders) for each of its draws. tess, when set and the GPU
-// tessellates, draws the entry's triangles as patches (TessHlsl), each edge split in pieces some 6 console pixels long
+// tessellates, draws the entry's triangles as patches (TessGlsl), each edge split in pieces some 6 console pixels long
 // on the screen, up to 16: the domain shader fills o with what the vertex shader handed on, interpolated across the
 // triangle, then runs tess, which sets o.pos (and anything else that is no straight blend of the corners'); p holds
 // the corners, and the draw's stages are there as Texture2D tex0..tex3 with smp0..smp3. ps sees each stage's
 // PS_TEXTUREMODES mode as STAGE0_MODE..STAGE3_MODE, for a program whose draws set their stages up more than one way. field,
 // when set, hands a grid of floats its shaders read as Texture2D<float> xfield (t4) with SamplerState xfield_smp (s4),
 // linear (between levels too) and clamped (x wrapping where the field says so); it is uploaded again when its version
-// moves on, and entries with the same field share its image. functions is HLSL at the top of its shaders,
+// moves on, and entries with the same field share its image. functions is GLSL at the top of its shaders,
 // after the constants, for vs, ps and tess to call.
 // depth_alpha, when above 0, splits each of its draws that blends and writes depth in two: the color without the
 // depth write, then a depth pass (no color, no stencil) where the output's alpha reaches depth_alpha, so what blends
@@ -213,7 +213,7 @@ struct WatchedDraw {
     uint32_t tex_modes = 0;        // PS_TEXTUREMODES, 5 bits per stage, 0 without a pixel shader
     const std::array<float, 4>* c = nullptr;  // the 192 vertex constants, hardware order
     uint64_t program = 0;                     // the program's hash
-    const std::string* hlsl = nullptr;        // its translation, the one match was found in
+    const std::string* glsl = nullptr;        // its translation, the one match was found in
 };
 struct ProgramWatch {
     const char* match = "";
@@ -230,7 +230,7 @@ inline std::vector<ProgramWatch> g_program_watch;  // filled before the title bo
 
 // A game's look at the draws whose texture on a stage (0 unless set) has a pack key (ProgramShading::texture_key's), whatever vertex
 // program or fixed function draws them, on the render thread, as ProgramWatch's: seen gets each before it is drawn
-// (program 0 and hlsl null for the fixed function), with the input registers regs names of its first vertices; frame
+// (program 0 and glsl null for the fixed function), with the input registers regs names of its first vertices; frame
 // runs at each present.
 struct TextureWatch {
     uint64_t key = 0;
@@ -245,13 +245,13 @@ inline std::vector<TextureWatch> g_texture_watch;  // filled before the title bo
 
 // A game's effect over the 3D picture once its 3D is drawn (where the ambient occlusion goes: before the first 2D draw
 // onto the frame, or the frame's end), while *on holds and fill has something for it (Vulkan only, render thread,
-// each picture shown, frame interpolation's too). Two full screen passes of hlsl, its vertex shader "vs" (as
-// kOcclusionHlsl's) for both (no function of it may be called main, the name the compiler gives the entry): pixel
+// each picture shown, frame interpolation's too). Two full screen passes of glsl, its vertex shader "vs" (as
+// kOcclusionGlsl's) for both (no function of it may be called main, the name the compiler gives the entry): pixel
 // shader "volume" at half the frame's size into a float target (RGBA16F; at a quarter of it for an in-between
 // picture, in the target's corner: px.zw says), then "effect" at its size, writing the frame (its alpha kept as the
 // copy's), which reads the volume's result as t2. Both are drawn only within the box fill gives (the frame's pixels
 // outside it are left as they were, the volume's are stale). Both read the frame as it was
-// (t0, linear and clamped s0) and the depth buffer (t1, point s1). b1 holds the view's 20 floats as kOcclusionHlsl's
+// (t0, linear and clamped s0) and the depth buffer (t1, point s1). b1 holds the view's 20 floats as kOcclusionGlsl's
 // (px, frame, vp, pr, pr2; px.zw the volume's size), the camera's three rows (the level's space to view space,
 // ViewConstants::camera), then (the clock: ShadingClock's, a picture's own under frame interpolation; 0, 0, 0), then
 // fill's floats: fill writes up
@@ -261,7 +261,7 @@ inline std::vector<TextureWatch> g_texture_watch;  // filled before the title bo
 constexpr uint32_t kWorldEffectFloats = 1500;
 struct WorldEffect {
     const bool* on = nullptr;
-    const char* hlsl = "";
+    const char* glsl = "";
     uint32_t (*fill)(float* p, const float (*camera)[4], const float* view, float rect[4]) = nullptr;
     // when set, both passes read it as Texture3D t3 with a linear sampler repeating on every axis (s3): noise_size
     // texels a side, one byte each (0..1), x fastest
@@ -360,27 +360,27 @@ uint64_t BulkHash(const void* p, size_t n, uint64_t h = 1469598103934665603ull);
 
 PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 
-// vertex program microcode to HLSL, regs is the bit mask of v registers the draw supplies
+// vertex program microcode to GLSL, regs is the bit mask of v registers the draw supplies
 // decode: VertexDecode per register, 4 bits each, for elements the input assembler hands over raw
 // shading: a g_program_shading entry, 1 based, 0 none
 // motion: the motion pass's shader, which also runs the program on the constants the picture before had (cp, after c
-// in b0) and hands on both positions, for the pixel shader PixelHlsl makes with motion
-std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0,
+// in b0) and hands on both positions, for the pixel shader PixelGlsl makes with motion
+std::string VertexProgramGlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0,
                               uint32_t shading = 0, bool motion = false);
-// a motion shader of VertexProgramHlsl's made for all the frame's pictures in one instanced draw: instance i reads
+// a motion shader of VertexProgramGlsl's made for all the frame's pictures in one instanced draw: instance i reads
 // its picture's registers and the picture before's from bank i of b0 (cb_, kMotionBank floats4 each: c then cp) and
 // goes to viewport i (SV_ViewportArrayIndex); empty for a shader it can't make so (the fixed function's transform)
 constexpr uint32_t kMotionBank = 384;
-std::string MotionInstancedHlsl(std::string motion_vs);
-// a motion vertex shader drawing into a layer of an array target (SV_RenderTargetArrayIndex): MotionInstancedHlsl's
+std::string MotionInstancedGlsl(std::string motion_vs);
+// a motion vertex shader drawing into a layer of an array target (SV_RenderTargetArrayIndex): MotionInstancedGlsl's
 // the instance's, others the layer after mwvp in b0 (mlayer_c.x); empty for one it can't make so
-std::string MotionLayeredHlsl(std::string motion_vs, bool instanced);
+std::string MotionLayeredGlsl(std::string motion_vs, bool instanced);
 // a vertex program's shader for a run of draws in one state but for the registers it reads (the renderer's
 // constants runs): vertex v reads its draw's registers from rc (binding regs_binding, the draw's regs.size() float4s
 // at rv[v] * regs.size(), in regs' order), rv (binding draws_binding) its draw by vertex index; empty for a shader that
-// indexes c by anything but a number or reads a register regs leaves out. The bindings are as declared: glslang takes
-// a StructuredBuffer for a texture, so CompileSpirv adds its texture shift
-std::string RunConstantsHlsl(const std::string& vs, const std::vector<uint16_t>& regs, uint32_t regs_binding,
+// indexes c by anything but a number or reads a register regs leaves out. The bindings are as declared (glsl::Target's shifts
+// are on the GLSL's own CBUF, SBUF, TEXB macros: none added here)
+std::string RunConstantsGlsl(const std::string& vs, const std::vector<uint16_t>& regs, uint32_t regs_binding,
                              uint32_t draws_binding);
 // the g_program_shading entries a program matches, bit i for entry i + 1 (the first 64), whether they are on or not
 uint64_t MatchProgramShading(const std::vector<uint32_t>& program);
@@ -408,30 +408,30 @@ struct FixedKey {
     uint32_t tex[4] = {};  // per stage: coordinate set, texgen at bit 4, D3DTTFF count at bit 8, projected bit 11, set size at bit 12
 };
 FixedKey MakeFixedKey(const State& s);
-// motion: as VertexProgramHlsl's, the transform the picture before had in mwvp (after cp in b0); none for vertices
+// motion: as VertexProgramGlsl's, the transform the picture before had in mwvp (after cp in b0); none for vertices
 // already on the screen
 // shading: a g_program_shading entry by texture_key (o.x0, o.x1 and its fixed_vs), 0 none
-std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {},
+std::string FixedVertexGlsl(uint16_t regs, bool pretransformed, uint64_t decode = 0, const FixedKey& f = {},
                             bool motion = false, uint32_t shading = 0);
 // motion: the motion pass's (not for a screen quad), which discards as the draw does and writes the pixel's motion
 // as two floats: where it was in the picture before less where it is, in UV units
 // discards false (motion only): the draw's shading left out, where the depth test alone says which pixels are its own
-std::string PixelHlsl(const PixelKey& k, bool motion = false, bool discards = true);
+std::string PixelGlsl(const PixelKey& k, bool motion = false, bool discards = true);
 // a screen quad's vertex or pixel shader: texture coordinates as the quad was drawn, before its far edges were pulled out
-std::string QuadHlsl(std::string s);
+std::string QuadGlsl(std::string s);
 // the geometry shader that draws a point as a square of its size, a point sprite with stage 3 spanning it
-std::string PointHlsl();
+std::string PointGlsl();
 // a g_program_shading entry's tessellation: the hull shader (entry hs) and domain shader (ds)
-std::string TessHlsl(uint32_t shading);
-// the same without a tessellation stage (Metal): the vertex stage's HLSL (VertexHlsl's; raw when its input is VRaw) with
+std::string TessGlsl(uint32_t shading);
+// the same without a tessellation stage (Metal): the vertex stage's GLSL (VertexGlsl's; raw when its input is VRaw) with
 // an entry "capture" that writes each vertex's outputs to the Corner buffer at u8, and a vertex stage "main" that draws
 // the buffer's triangles (indices at t9, corners at t8, parameters at b10) as grids of tp.x pieces a side, instanced
 // by triangle and 3 * tp.x * tp.x vertices each
 inline constexpr uint32_t kTessCornerBytes = 192;
-std::string TessCaptureHlsl(std::string vs, bool raw);
-std::string TessDomainHlsl(uint32_t shading);
+std::string TessCaptureGlsl(std::string vs);
+std::string TessDomainGlsl(uint32_t shading);
 
-// HLSL a backend extension adds; the defaults write the console path
+// GLSL a backend extension adds; the defaults write the console path
 struct ShaderHooks {
     virtual ~ShaderHooks() = default;
     // the cbuffer line for DrawConstants::ext

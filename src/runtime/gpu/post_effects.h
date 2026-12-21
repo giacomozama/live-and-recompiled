@@ -18,8 +18,8 @@
 #include "app/app.h"
 #include "gpu/backend.h"
 #include "gpu/draw.h"
-#include "gpu/fsr_hlsl.h"
-#include "gpu/post_hlsl.h"
+#include "gpu/fsr_glsl.h"
+#include "gpu/post_glsl.h"
 #include "gpu/targets.h"
 
 namespace gpu {
@@ -48,10 +48,10 @@ protected:
         const float params[8] = {1.0f / source.w, 1.0f / source.h, float(source.w), float(source.h)};
         const auto viewport = self.ViewportOf(source.w, source.h);
         self.ClearColor(post_edges_);
-        return self.FullScreenPass(SmaaHlsl(0), "edges", post_edges_, viewport, {self.In(source)}, params) &&
-               self.FullScreenPass(SmaaHlsl(1), "weights", post_weights_, viewport,
+        return self.FullScreenPass(SmaaGlsl(0), "edges", post_edges_, viewport, {self.In(source)}, params) &&
+               self.FullScreenPass(SmaaGlsl(1), "weights", post_weights_, viewport,
                                    {self.In(post_edges_), area, search}, params) &&
-               self.FullScreenPass(SmaaHlsl(2), "blend", destination, viewport,
+               self.FullScreenPass(SmaaGlsl(2), "blend", destination, viewport,
                                    {self.In(source), self.In(post_weights_)}, params);
     }
     // SMAA, unless a temporal upscaler anti-aliases the picture itself (Backend::UpscalerOwnsAa, where there is one)
@@ -155,10 +155,10 @@ protected:
         const auto small = self.ViewportOf(w, h);
         const auto full = self.ViewportOf(target.w, target.h);
         const Input z = self.In(*depth), ao = self.In(occlusion_);
-        if (self.FullScreenPass(kOcclusionHlsl, "occlusion", occlusion_, small, {z, z}, params) &&
-            self.FullScreenPass(kOcclusionHlsl, "blurx", occlusion_blur_, small, {ao, z}, params) &&
-            self.FullScreenPass(kOcclusionHlsl, "blury", occlusion_, small, {self.In(occlusion_blur_), z}, params) &&
-            self.FullScreenPass(kOcclusionHlsl, "apply", target, full, {self.In(*source), ao}, params))
+        if (self.FullScreenPass(kOcclusionGlsl, "occlusion", occlusion_, small, {z, z}, params) &&
+            self.FullScreenPass(kOcclusionGlsl, "blurx", occlusion_blur_, small, {ao, z}, params) &&
+            self.FullScreenPass(kOcclusionGlsl, "blury", occlusion_, small, {self.In(occlusion_blur_), z}, params) &&
+            self.FullScreenPass(kOcclusionGlsl, "apply", target, full, {self.In(*source), ao}, params))
             self.MarkWritten(target);
     }
     bool ApplyMotion(Image& source, Image& destination, const Image& target) {
@@ -175,7 +175,7 @@ protected:
         std::copy(view.begin(), view.end(), params);
         std::copy(std::begin(path), std::end(path), params + view.size());
         Self& self = Backend();
-        return self.FullScreenPass(kMotionBlurHlsl, "blur", destination, self.ViewportOf(target.w, target.h),
+        return self.FullScreenPass(kMotionBlurGlsl, "blur", destination, self.ViewportOf(target.w, target.h),
                                    {self.In(source), self.In(*depth)}, params);
     }
     // g_outlines: the stencil holding the marks (d3d::OutlineMark), the frame's depth buffer (TrackView) at the
@@ -187,7 +187,7 @@ protected:
         if (it == self.targets_.end() || it->second.w != target.w || it->second.h != target.h) return nullptr;
         return self.StencilSnapshot(it->second);
     }
-    // the outlines round the marked players (kOutlineHlsl): the line one of the console's pixels wide, at least one
+    // the outlines round the marked players (kOutlineGlsl): the line one of the console's pixels wide, at least one
     // of the picture's, thinner past 600 units (6 m) where the frame's view is known
     bool ApplyOutline(Image& source, Image& destination, Image& marks, const Image& target) {
         const float width = std::max(1.0f, float(target.w) / float(std::max<uint32_t>(target.guest.w, 1)));
@@ -260,7 +260,7 @@ protected:
                                 set.film_grain / 100.0f,
                                 float(self.frame_ % 1024),
                                 0.0f};
-        if (self.FullScreenPass(kPostHlsl, "grade", target, self.ViewportOf(target.w, target.h), {self.In(*source)},
+        if (self.FullScreenPass(kPostGlsl, "grade", target, self.ViewportOf(target.w, target.h), {self.In(*source)},
                                 params))
             self.MarkWritten(target);
     }
@@ -348,7 +348,7 @@ protected:
                 constants[19] = 1.0f;
             }
             if (!self.ScratchColor(fsr_easu_, width, height) ||
-                !self.FullScreenPass(kFsrHlsl, sgsr ? "sgsr" : "easu", fsr_easu_, self.ViewportOf(width, height), {self.In(picture)},
+                !self.FullScreenPass(kFsrGlsl, sgsr ? "sgsr" : "easu", fsr_easu_, self.ViewportOf(width, height), {self.In(picture)},
                                      constants))
                 return false;
             source = &fsr_easu_;
@@ -367,7 +367,7 @@ protected:
                                    g_fade.load(),
                                    0.0f,
                                    0.0f};
-        static const std::string rcas_source = std::string("#define FSR_PRESENTATION_FADE\n") + kFsrHlsl;
+        static const std::string rcas_source = std::string("#define FSR_PRESENTATION_FADE\n") + kFsrGlsl;
         return self.FullScreenPass(rcas_source.c_str(), "rcas", screen, viewport, {self.In(*source)}, constants);
     }
 

@@ -1,4 +1,4 @@
-// The title's Direct3D 8 calls drawn with Vulkan, on HLSL which glslang compiles to SPIR-V.
+// The title's Direct3D 8 calls drawn with Vulkan, on GLSL which glslang compiles to SPIR-V.
 // Resources move between image layouts; a render pass begins
 // lazily on the draw or clear that needs it and ends at the next barrier or copy.
 #ifdef _WIN32
@@ -80,10 +80,11 @@
 #include "gpu/glsl.h"
 #include "gpu/shaders.h"
 #include "gpu/lightmap_stage.h"
-#include "gpu/post_hlsl.h"
+#include "gpu/post_glsl.h"
 #include "gpu/smaa_tex.h"
-#include "gpu/cvd_hlsl.h"
-#include "gpu/fsr_hlsl.h"
+#include "gpu/cvd_glsl.h"
+#include "gpu/fullscreen_glsl.h"
+#include "gpu/fsr_glsl.h"
 #include "gpu/texture.h"
 #include "gpu/texture_pack.h"
 #include "gpu/vertex.h"
@@ -141,7 +142,7 @@ constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several fra
 constexpr uint32_t kNoQuery = ~0u;
 constexpr size_t kSamplersKept = 2048;  // distinct stage samplers before the cache starts over
 
-// the descriptor set every pipeline takes, pushed per draw: HLSL's b0 b1, t0 to t5 and s0 to s5 (CompileSpirv shifts
+// the descriptor set every pipeline takes, pushed per draw: the shaders' b0 b1, t0 to t5 and s0 to s5 (CompileSpirv shifts
 // the registers to these); t4 and s4 are a ProgramShading's field, t5 and s5 its copy of the screen, the dummy elsewhere
 constexpr uint32_t kBindCb = 0;
 constexpr uint32_t kBindTex = 2;
@@ -168,7 +169,7 @@ struct NoFillAllocator : std::allocator<T> {
         ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
     }
 };
-// past them, for a constants run's vertex shader alone (RunConstantsHlsl): its draws' registers and each vertex's draw,
+// past them, for a constants run's vertex shader alone (RunConstantsGlsl): its draws' registers and each vertex's draw,
 // pushed as the run is drawn (FlushRun); the draws' pushes (PushRaw) leave them as they were
 constexpr uint32_t kBindRunRegs = 14;
 constexpr uint32_t kBindRunDraws = 15;
@@ -179,151 +180,145 @@ constexpr VkImageLayout kRead = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 constexpr VkImageLayout kSrc = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 constexpr VkImageLayout kDst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
-const char* kBlitHlsl = R"(
-cbuffer B : register(b1) { float4 uvrect; float4 opts; float4 opts2; };
-Texture2D img : register(t0);
-Texture2D lut : register(t1);
-SamplerState ls : register(s0);
-SamplerState ps : register(s1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    float2 t = float2((id << 1) & 2, id & 2);
-    o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.uv = uvrect.xy + t * uvrect.zw;
-    return o;
+const char* kBlitGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 uvrect; vec4 opts; vec4 opts2; };
+layout(TEXB(0)) uniform texture2D img;
+layout(TEXB(1)) uniform texture2D lut;
+layout(SMPB(0)) uniform sampler ls;
+layout(SMPB(1)) uniform sampler ps;
+#ifdef XBE_STAGE_VS
+layout(location = 0) out vec2 uv;
+void main() {
+    vec2 t = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+    gl_Position = vec4(t * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    uv = uvrect.xy + t * uvrect.zw;
 }
+#else
+layout(location = 0) in vec2 uv;
+layout(location = 0) out vec4 frag;
 // the brightness setting: black raised to b (b > 0) or b taken down to black (b < 0), white kept
-float3 Level(float3 c, float b) { return b >= 0 ? b + c * (1 - b) : saturate((c + b) / (1 + b)); }
-)" GPU_CVD_HLSL R"(
-float4 psmain(O i) : SV_Target {
-    float4 c = 0;
-    int n = max((int)opts.z, 1);
-    float2 px = fwidth(i.uv);
+vec3 Level(vec3 c, float b) { return b >= 0.0 ? b + c * (1.0 - b) : saturate((c + b) / (1.0 + b)); }
+)" GPU_CVD_GLSL R"(
+void main() {
+    vec4 c = vec4(0.0);
+    int n = max(int(opts.z), 1);
+    vec2 px = fwidth(uv);
     for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
-    c /= n * n;
+        for (int x = 0; x < n; x++) c += SAMPLE_LOD(img, ls, uv + px * ((vec2(float(x), float(y)) + 0.5) / float(n) - 0.5), 0.0);
+    c /= float(n * n);
     c.rgb *= opts.w;
-    if (opts.x > 0) c.rgb = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
-    if (opts2.y != 0) c.rgb = Level(c.rgb, opts2.y);
-    if (opts2.x != 1) c.rgb = pow(saturate(c.rgb), opts2.x);
+    if (opts.x > 0.0) c.rgb = vec3(SAMPLE(lut, ps, vec2(c.r, 0.5)).r, SAMPLE(lut, ps, vec2(c.g, 0.5)).g, SAMPLE(lut, ps, vec2(c.b, 0.5)).b);
+    if (opts2.y != 0.0) c.rgb = Level(c.rgb, opts2.y);
+    if (opts2.x != 1.0) c.rgb = pow(saturate(c.rgb), vec3(opts2.x));
     c.rgb = CvdDisplay(c.rgb, opts2.z);
-    return float4(c.rgb, opts.y > 0 ? c.a : 1);
+    frag = vec4(c.rgb, opts.y > 0.0 ? c.a : 1.0);
 }
+#endif
 )";
 
 // the display calibration's test patterns (g_calibrate) in the picture's place, as a signal put through the brightness
-// and gamma settings as the picture is (kBlitHlsl). p: the window's size, the pattern, the power; q.x the black level.
+// and gamma settings as the picture is (kBlitGlsl). p: the window's size, the pattern, the power; q.x the black level.
 // 1 black level: squares a little above black; 2 gamma: a square at the grey that has half of white's light against
 // lines of black and white, alike at gamma 2.2; 3 paper white: a white card over a grey scale; 4 (the peak) black here,
-// kHdrHlsl draws it
-const char* kCalibHlsl = R"(
-cbuffer B : register(b1) { float4 p; float4 q; };
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-float Level(float c, float b) { return b >= 0 ? b + c * (1 - b) : saturate((c + b) / (1 + b)); }
-bool Box(float2 v, float2 at, float2 half) { return all(abs(v - at) <= half); }
-float Pattern(float2 px) {
+// kHdrGlsl draws it
+const char* kCalibGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; vec4 q; };
+)" GPU_FS_BEGIN R"(
+float Level(float c, float b) { return b >= 0.0 ? b + c * (1.0 - b) : saturate((c + b) / (1.0 + b)); }
+bool Box(vec2 v, vec2 at, vec2 half_size) { return all(lessThanEqual(abs(v - at), half_size)); }
+float Pattern(vec2 px) {
     // in heights, from the top's middle; the patterns sit above the calibration panel
-    float2 v = float2((px.x - p.x * 0.5) / p.y, px.y / p.y);
+    vec2 v = vec2((px.x - p.x * 0.5) / p.y, px.y / p.y);
     const float y = 0.36;
-    int mode = (int)p.z;
+    int mode = int(p.z);
     if (mode == 1) {
-        const float steps[4] = {0.02, 0.04, 0.07, 0.12};
+        const float steps[4] = float[4](0.02, 0.04, 0.07, 0.12);
         for (int k = 0; k < 4; k++)
-            if (Box(v, float2((k - 1.5) * 0.2, y), 0.06)) return steps[k];
-        return 0;
+            if (Box(v, vec2((float(k) - 1.5) * 0.2, y), vec2(0.06))) return steps[k];
+        return 0.0;
     }
     if (mode == 2) {
-        if (Box(v, float2(0, y), 0.08)) return pow(0.5, 1 / 2.2);
-        if (Box(v, float2(0, y), float2(0.42, 0.18))) return (int(px.y) & 1) ? 1 : 0;
-        return 0;
+        if (Box(v, vec2(0.0, y), vec2(0.08))) return pow(0.5, 1.0 / 2.2);
+        if (Box(v, vec2(0.0, y), vec2(0.42, 0.18))) return (int(px.y) & 1) != 0 ? 1.0 : 0.0;
+        return 0.0;
     }
     if (mode == 3) {
-        if (Box(v, float2(0, y - 0.07), float2(0.3, 0.1))) return 1;
-        if (Box(v, float2(0, y + 0.13), float2(0.55, 0.045))) return min(floor((v.x + 0.55) / 0.1), 10) / 10;
+        if (Box(v, vec2(0.0, y - 0.07), vec2(0.3, 0.1))) return 1.0;
+        if (Box(v, vec2(0.0, y + 0.13), vec2(0.55, 0.045))) return min(floor((v.x + 0.55) / 0.1), 10.0) / 10.0;
         return 0.05;
     }
-    return 0;
+    return 0.0;
 }
-float4 ps(O i) : SV_Target {
-    float c = Pattern(i.p.xy);
-    if (q.x != 0) c = Level(c, q.x);
+vec4 ps() {
+    float c = Pattern(gl_FragCoord.xy);
+    if (q.x != 0.0) c = Level(c, q.x);
     c = pow(saturate(c), p.w);
-    return float4(c, c, c, 1);
+    return vec4(c, c, c, 1.0);
 }
+#if defined(XBE_ENTRY_ps)
+void main() { frag = ps(); }
+#endif
+)" GPU_FS_END R"(
 )";
 
-const char* kDepthHlsl = R"(
-Texture2D<float> img : register(t0);
-SamplerState ps : register(s1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-float psmain(O i) : SV_Depth { return img.SampleLevel(ps, i.uv, 0); }
+const char* kDepthGlsl = R"(#version 450
+layout(TEXB(0)) uniform texture2D img;
+layout(SMPB(1)) uniform sampler ps;
+)" GPU_FS_BEGIN R"(
+#if defined(XBE_ENTRY_psmain)
+void main() { gl_FragDepth = SAMPLE_LOD(img, ps, uv, 0.0).r; }
+#endif
+)" GPU_FS_END R"(
 )";
 
 // the picture behind the host menu, blurred (Redisplay): hblur takes the whole picture at t0 down to half its size and
 // blurs it across, vblur blurs that down. b1: px the target's 1 / size, and the spread of a tap in its pixels (0: none)
-const char* kMenuBlurHlsl = R"(
-cbuffer B : register(b1) { float4 px; };
-Texture2D a : register(t0);
-SamplerState ls : register(s0);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-float4 Blur(float2 uv, float2 dir) {
-    float4 sum = 0;
-    float weights = 0;
-    [unroll] for (int k = -4; k <= 4; k++) {
-        float wt = exp(-k * k / 8.0);
-        sum += a.SampleLevel(ls, uv + dir * k, 0) * wt;
+const char* kMenuBlurGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 px; };
+layout(TEXB(0)) uniform texture2D a;
+layout(SMPB(0)) uniform sampler ls;
+)" GPU_FS_BEGIN R"(
+vec4 Blur(vec2 uv, vec2 dir) {
+    vec4 sum = vec4(0.0);
+    float weights = 0.0;
+    for (int k = -4; k <= 4; k++) {
+        float wt = exp(-float(k * k) / 8.0);
+        sum += SAMPLE_LOD(a, ls, uv + dir * float(k), 0.0) * wt;
         weights += wt;
     }
     return sum / weights;
 }
-float4 hblur(O i) : SV_Target { return Blur(i.uv, float2(px.x * px.z, 0)); }
-float4 vblur(O i) : SV_Target { return Blur(i.uv, float2(0, px.y * px.z)); }
+#if defined(XBE_ENTRY_hblur)
+void main() { frag = Blur(uv, vec2(px.x * px.z, 0.0)); }
+#elif defined(XBE_ENTRY_vblur)
+void main() { frag = Blur(uv, vec2(0.0, px.y * px.z)); }
+#endif
+)" GPU_FS_END R"(
 )";
 
 // the welcome screen's backdrop (app::RunWelcome), a placeholder: a dark gradient with soft glows drifting over it,
 // darker at the edges. b1: p.x the seconds since it showed, p.y the window's width over its height, p.z the fade
-const char* kWelcomeHlsl = R"(
-cbuffer B : register(b1) { float4 p; };
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-float Hash(float2 q) { return frac(sin(dot(q, float2(12.9898, 78.233))) * 43758.5453); }
-float Glow(float2 q, float2 at, float reach) { float2 d = q - at; return exp(-dot(d, d) * reach); }
-float4 ps(O i) : SV_Target {
+const char* kWelcomeGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 p; };
+)" GPU_FS_BEGIN R"(
+float Hash(vec2 q) { return fract(sin(dot(q, vec2(12.9898, 78.233))) * 43758.5453); }
+float Glow(vec2 q, vec2 at, float reach) { vec2 d = q - at; return exp(-dot(d, d) * reach); }
+vec4 ps() {
     float t = p.x;
-    float2 q = float2((i.uv.x - 0.5) * p.y, i.uv.y - 0.5);
-    float3 c = lerp(float3(0.030, 0.026, 0.050), float3(0.065, 0.035, 0.080), i.uv.y);
-    c += float3(0.95, 0.45, 0.12) * 0.22 * Glow(q, float2(sin(t * 0.13) * 0.55, cos(t * 0.11) * 0.30), 5.0);
-    c += float3(0.15, 0.45, 0.85) * 0.18 * Glow(q, float2(cos(t * 0.09 + 2.0) * 0.60, sin(t * 0.15 + 1.0) * 0.32), 4.0);
-    c += float3(0.55, 0.20, 0.70) * 0.14 * Glow(q, float2(sin(t * 0.07 + 4.0) * 0.40, cos(t * 0.12 + 3.0) * 0.35), 6.0);
+    vec2 q = vec2((uv.x - 0.5) * p.y, uv.y - 0.5);
+    vec3 c = mix(vec3(0.030, 0.026, 0.050), vec3(0.065, 0.035, 0.080), uv.y);
+    c += vec3(0.95, 0.45, 0.12) * 0.22 * Glow(q, vec2(sin(t * 0.13) * 0.55, cos(t * 0.11) * 0.30), 5.0);
+    c += vec3(0.15, 0.45, 0.85) * 0.18 * Glow(q, vec2(cos(t * 0.09 + 2.0) * 0.60, sin(t * 0.15 + 1.0) * 0.32), 4.0);
+    c += vec3(0.55, 0.20, 0.70) * 0.14 * Glow(q, vec2(sin(t * 0.07 + 4.0) * 0.40, cos(t * 0.12 + 3.0) * 0.35), 6.0);
     c += 0.012 * sin(q.x * 6.0 + q.y * 4.0 + t * 0.4);
     c *= 1.0 - 0.55 * saturate(dot(q, q) / (0.25 * p.y * p.y + 0.25));
-    c += (Hash(i.p.xy + frac(t)) - 0.5) / 255.0;  // dithered, no banding in the dark
-    return float4(saturate(c) * p.z, 1);
+    c += (Hash(gl_FragCoord.xy + fract(t)) - 0.5) / 255.0;  // dithered, no banding in the dark
+    return vec4(saturate(c) * p.z, 1.0);
 }
+#if defined(XBE_ENTRY_ps)
+void main() { frag = ps(); }
+#endif
+)" GPU_FS_END R"(
 )";
 
 // XBE_MOTION_VIEW: a picture's motion vectors (t1, UV units) over it (t0), against the picture shown before it (t2).
@@ -332,123 +327,70 @@ float4 ps(O i) : SV_Target {
 // before along the motion and shows in red where this one is outside the colours of its 3x3 there (a jittered
 // picture's edges land a sub-pixel apart, which that takes in; right motion: red only where the picture itself
 // changed, light, particles, things uncovered); 3 does the same without the motion, to compare 2 with
-const char* kMotionViewHlsl = R"(
-cbuffer B : register(b1) { float4 size; float4 opts; };
-Texture2D now : register(t0);
-Texture2D mv : register(t1);
-Texture2D before : register(t2);
-SamplerState ls : register(s0);
-SamplerState ps : register(s1);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-float4 view(O i) : SV_Target {
-    float2 v = mv.SampleLevel(ps, i.uv, 0).xy;
-    float3 c = now.SampleLevel(ps, i.uv, 0).rgb;
-    float grey = dot(c, float3(0.3, 0.59, 0.11)) * 0.6;
+const char* kMotionViewGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 size; vec4 opts; };
+layout(TEXB(0)) uniform texture2D now;
+layout(TEXB(1)) uniform texture2D mv;
+layout(TEXB(2)) uniform texture2D before;
+layout(SMPB(0)) uniform sampler ls;
+layout(SMPB(1)) uniform sampler ps;
+)" GPU_FS_BEGIN R"(
+vec4 view() {
+    vec2 v = SAMPLE_LOD(mv, ps, uv, 0.0).xy;
+    vec3 c = SAMPLE_LOD(now, ps, uv, 0.0).rgb;
+    float grey = dot(c, vec3(0.3, 0.59, 0.11)) * 0.6;
     if (opts.x < 1.5) {
-        float2 px = v * size.xy;
+        vec2 px = v * size.xy;
         float len = length(px);
-        float3 dir = float3(0.5 + 0.5 * px / max(len, 1e-6), 0.5 - 0.5 * px.x / max(len, 1e-6));
-        return float4(lerp(grey.xxx, dir, saturate(len / 8)), 1);
+        vec3 dir = vec3(0.5 + 0.5 * px / max(len, 1e-6), 0.5 - 0.5 * px.x / max(len, 1e-6));
+        return vec4(mix(vec3(grey), dir, saturate(len / 8.0)), 1.0);
     }
-    float2 at = i.uv + opts.yz + (opts.x < 2.5 ? v : 0);
+    vec2 at = uv + opts.yz + (opts.x < 2.5 ? v : vec2(0.0));
     // against the box of the picture before's 3x3 there: a jittered picture's edges fall a sub-pixel apart each time,
     // which the box takes in, so red is the picture before missed by more than a pixel, or changed
-    float3 lo = 1e9, hi = -1e9;
-    [unroll] for (int y = -1; y <= 1; y++)
-        [unroll] for (int x = -1; x <= 1; x++) {
-            float3 b = before.SampleLevel(ps, at + float2(x, y) / size.xy, 0).rgb;
+    vec3 lo = vec3(1e9), hi = vec3(-1e9);
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            vec3 b = SAMPLE_LOD(before, ps, at + vec2(float(x), float(y)) / size.xy, 0.0).rgb;
             lo = min(lo, b);
             hi = max(hi, b);
         }
-    float3 off = max(lo - c, 0) + max(c - hi, 0);
-    return float4(lerp(grey.xxx, float3(1, 0, 0), saturate(length(off) * 4)), 1);
+    vec3 off = max(lo - c, vec3(0.0)) + max(c - hi, vec3(0.0));
+    return vec4(mix(vec3(grey), vec3(1.0, 0.0, 0.0), saturate(length(off) * 4.0)), 1.0);
 }
+#if defined(XBE_ENTRY_view)
+void main() { frag = view(); }
+#endif
+)" GPU_FS_END R"(
 )";
 
 // a depth buffer's depth and stencil read pixel for pixel, the first sample of each when MS is defined: depth writes
 // the depth, stencilbit keeps the pixels whose stencil has bit opts.x. A stencil view reads the stencil in its first
 // channel (D3D12's in its second).
-const char* kDepthStencilCopyHlsl = R"(
-cbuffer B : register(b1) { uint4 opts; };
+const char* kDepthStencilCopyGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { uvec4 opts; };
 #ifdef MS
-Texture2DMS<float> img : register(t0);
-Texture2DMS<uint> sten : register(t1);
-float depthat(int2 p) { return img.Load(p, 0); }
-uint stencilat(int2 p) { return sten.Load(p, 0); }
+layout(TEXB(0)) uniform texture2DMS img;
+layout(TEXB(1)) uniform utexture2DMS sten;
+float depthat(ivec2 p) { return texelFetch(img, p, 0).x; }
+uint stencilat(ivec2 p) { return texelFetch(sten, p, 0).x; }
 #else
-Texture2D<float> img : register(t0);
-Texture2D<uint> sten : register(t1);
-float depthat(int2 p) { return img.Load(int3(p, 0)); }
-uint stencilat(int2 p) { return sten.Load(int3(p, 0)); }
+layout(TEXB(0)) uniform texture2D img;
+layout(TEXB(1)) uniform utexture2D sten;
+float depthat(ivec2 p) { return texelFetch(img, p, 0).x; }
+uint stencilat(ivec2 p) { return texelFetch(sten, p, 0).x; }
 #endif
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
+)" GPU_FS_BEGIN R"(
 // opts.yz: source pixels per target pixel (as floats), nearest: 1 for a copy of the same size
-int2 at(O i) { return int2(i.p.xy * asfloat(opts.yz)); }
-float depth(O i) : SV_Depth { return depthat(at(i)); }
-void stencilbit(O i) { if (((stencilat(at(i)) >> opts.x) & 1) == 0) discard; }
+ivec2 at() { return ivec2(gl_FragCoord.xy * uintBitsToFloat(opts.yz)); }
+#if defined(XBE_ENTRY_depth)
+void main() { gl_FragDepth = depthat(at()); }
+#elif defined(XBE_ENTRY_stencilbit)
+void main() { if (((stencilat(at()) >> opts.x) & 1u) == 0u) discard; }
+#endif
+)" GPU_FS_END R"(
 )";
 
-// a D24S8 depth buffer as the console's memory holds it, read through a 32 bit color format:
-// R G B A take the bytes order picks.
-// fur.x 1: the frame (t2) holds fur's mark in its alpha (ProgramShading::unsharpened), and a pixel fur mostly covers
-// takes fur's depth for the depth of field: the strands at its edge and the shells between write none (the depth
-// pass leaves what they cover faintly to what's behind), so the composite blurred them by the background's, sharp
-// fur fading into a blurred background and blurred fur left sharp at its edge over a sharp one. Fur's depth there is
-// the nearest of the covered pixels around that wrote theirs, the skin and the dense shells near it: rings out to 8
-// console pixels (fur.z host pixels each), the first ring with one nearer. fur.y: frame pixels per depth pixel
-const char* kDepthBytesHlsl = R"(
-cbuffer B : register(b1) { float4 order; float4 fur; };
-Texture2D<float> img : register(t0);
-Texture2D<uint> sten : register(t1);
-Texture2D mark : register(t2);
-struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
-O vs(uint id : SV_VertexID) {
-    O o;
-    o.uv = float2((id << 1) & 2, id & 2);
-    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return o;
-}
-bool furred(int2 p) { return mark.Load(int3(int2(p * fur.y), 0)).a >= 0.5; }
-float depthof(int2 p) {
-    float own = saturate(img.Load(int3(p, 0)));
-    if (fur.x == 0 || !furred(p)) return own;
-    uint2 size;
-    img.GetDimensions(size.x, size.y);
-    [loop] for (int ring = 1; ring <= 8; ring++) {
-        float best = own;
-        [unroll] for (int t = 0; t < 8; t++) {
-            float ang = (t + (ring & 1) * 0.5) * 0.7853982;
-            int2 q = clamp(p + int2(round(float2(cos(ang), sin(ang)) * ring * fur.z)), 0, int2(size) - 1);
-            float z = saturate(img.Load(int3(q, 0)));
-            if (z < best && furred(q)) best = z;
-        }
-        if (best < own) return best;
-    }
-    return own;
-}
-uint depthword(O i) {
-    uint z = (uint)round(depthof(int2(i.p.xy)) * 16777215.0);
-    // fur.w 1: the outlines' marks (g_outlines, the stencil's top two bits) left out, as the title wrote none
-    return z << 8 | (sten.Load(int3(i.p.xy, 0)) & (fur.w > 0 ? 63 : 255));
-}
-float4 psmain(O i) : SV_Target {
-    uint d = depthword(i);
-    return float4(((d >> ((uint)order.x * 8)) & 255) / 255.0, ((d >> ((uint)order.y * 8)) & 255) / 255.0,
-                  ((d >> ((uint)order.z * 8)) & 255) / 255.0, ((d >> ((uint)order.w * 8)) & 255) / 255.0);
-}
-)";
 
 // D3DBLEND, the console uses GL values
 VkBlendFactor Blend(uint32_t v, bool alpha) {
@@ -706,7 +648,7 @@ struct BlitOptions {
     uint32_t taps = 1;        // n x n box filter per pixel
     float mul = 1;            // color scale
     float power = 1;          // the color raised to it, after the gamma lookup
-    float level = 0;          // the brightness setting's black level (kBlitHlsl Level), before power
+    float level = 0;          // the brightness setting's black level (kBlitGlsl Level), before power
     VkFormat rtv = kBgra;     // the target's format
     bool over = false;        // premultiplied over the target, which keeps its alpha
     uint32_t samples = 1;     // the target's
@@ -792,7 +734,7 @@ struct DrawShaders : ShaderChoice {
     ConstReads reads;  // the registers of c the two read
 };
 
-// the registers of c an HLSL source reads: every one when it indexes c by anything but a number
+// the registers of c an GLSL source reads: every one when it indexes c by anything but a number
 ConstReads ReadsOf(const std::string& src) {
     ConstReads r;
     for (size_t p = src.find("c["); p != std::string::npos; p = src.find("c[", p + 2)) {
@@ -828,8 +770,8 @@ EShLanguage StageOf(const char* profile) {
     }
 }
 
-// the HLSL to SPIR-V, any thread: registers bN, tN, sN at bindings kBindCb + N, kBindTex + N, kBindSampler + N; a
-// vertex input at its register's location (VK_LOC), what the stages hand on in declaration order
+// the GLSL to SPIR-V, any thread: registers bN, tN, sN at bindings kBindCb + N, kBindTex + N, kBindSampler + N; a
+// vertex input at its register's location, what the stages hand on in declaration order
 // SPIR-V 1.6 for a Vulkan 1.3 device, 1.3 for one on 1.1 or 1.2 (PickDevice sets it before any shader compiles)
 bool g_spirv_1_6 = true;
 // a GPU without geometry shaders (MoltenVK on macOS): points drawn as the API's own, sized by the vertex shader
@@ -841,7 +783,7 @@ bool g_point_size = false;
 // it wrote: without it the depths came a step apart over whole surfaces, in stripes and triangles, which kept no motion
 bool g_invariant_position = false;
 
-// Invariant after each BuiltIn Position decoration of a vertex or tessellation evaluation shader (glslang's HLSL has no
+// Invariant after each BuiltIn Position decoration of a vertex or tessellation evaluation shader (glslang has no
 // way to say it: precise only keeps a computation from being contracted)
 void MarkPositionInvariant(Spirv& spv) {
     constexpr uint32_t kOpDecorate = 71, kOpMemberDecorate = 72, kBuiltIn = 11, kPosition = 0, kInvariant = 18;
@@ -867,58 +809,20 @@ void MarkPositionInvariant(Spirv& spv) {
 constexpr uint32_t kSpirvRevision = 1;
 
 bool CompileSpirv(const std::string& src, const char* entry, const char* profile, Spirv& out, std::string& err) {
-    EShLanguage stage = StageOf(profile);
-    if (glsl::IsGlsl(src)) {
-        glsl::Target target;  // the bindings Vulkan has: kBindCb, kBindTex, kBindSampler
-        target.vulkan13 = g_spirv_1_6;
-        target.cb = kBindCb, target.tex = kBindTex, target.smp = kBindSampler;
-        // a GPU without geometry shaders: points as the API's own (the vertex shader sizes them, the pixel shader reads
-        // the corner of the sprite from the point coordinate)
-        if (g_point_size) target.defines = "#define XBE_POINT_SIZE\n";
-        if (!glsl::Compile(src, entry, profile, target, out, err)) return false;
-        if (g_invariant_position && (stage == EShLangVertex || stage == EShLangTessEvaluation)) MarkPositionInvariant(out);
-        return true;
-    }
-    glslang::TShader sh(stage);
-    const char* text = src.c_str();
-    int len = int(src.size());
-    sh.setStringsWithLengths(&text, &len, 1);
-    sh.setEntryPoint("main");  // the SPIR-V's, which every pipeline names; entry is the HLSL function
-    sh.setSourceEntryPoint(entry);
-    // the stage's name for the shared HLSL (shaders.cpp's VOut), and XBE_POINT_SIZE without geometry shaders
-    std::string preamble = "#define VK_LOC(n) [[vk::location(n)]]\n";
-    if (g_point_size) {
-        preamble += "#define XBE_POINT_SIZE\n";
-        if (stage == EShLangVertex) preamble += "#define XBE_STAGE_VS\n";
-        if (stage == EShLangFragment) preamble += "#define XBE_STAGE_PS\n";
-    }
-    sh.setPreamble(preamble.c_str());
-    sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
-    sh.setEnvClient(glslang::EShClientVulkan, g_spirv_1_6 ? glslang::EShTargetVulkan_1_3 : glslang::EShTargetVulkan_1_1);
-    sh.setEnvTarget(glslang::EShTargetSpv, g_spirv_1_6 ? glslang::EShTargetSpv_1_6 : glslang::EShTargetSpv_1_3);
-    sh.setHlslIoMapping(true);
-    sh.setAutoMapLocations(true);
-    sh.setShiftBinding(glslang::EResUbo, kBindCb);
-    sh.setShiftBinding(glslang::EResTexture, kBindTex);
-    sh.setShiftBinding(glslang::EResSampler, kBindSampler);
-    auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
-    if (!sh.parse(GetDefaultResources(), 100, false, msgs)) {
-        err = sh.getInfoLog();
+    if (!glsl::IsGlsl(src)) {
+        err = "not a GLSL source";
         return false;
     }
-    glslang::TProgram prog;
-    prog.addShader(&sh);
-    if (!prog.link(msgs) || !prog.mapIO()) {
-        err = prog.getInfoLog();
-        return false;
-    }
-    glslang::SpvOptions opt;
-    opt.disableOptimizer = true;  // the driver optimizes; glslang is built without SPIRV-Tools
-    out.clear();
-    glslang::GlslangToSpv(*prog.getIntermediate(stage), out, &opt);
-    if (out.empty()) err = "no SPIR-V";
-    else if (g_invariant_position && (stage == EShLangVertex || stage == EShLangTessEvaluation)) MarkPositionInvariant(out);
-    return !out.empty();
+    glsl::Target target;  // the bindings Vulkan has: kBindCb, kBindTex, kBindSampler
+    target.vulkan13 = g_spirv_1_6;
+    target.cb = kBindCb, target.tex = kBindTex, target.smp = kBindSampler;
+    // a GPU without geometry shaders: points as the API's own (the vertex shader sizes them, the pixel shader reads
+    // the corner of the sprite from the point coordinate)
+    if (g_point_size) target.defines = "#define XBE_POINT_SIZE\n";
+    if (!glsl::Compile(src, entry, profile, target, out, err)) return false;
+    const EShLanguage stage = StageOf(profile);
+    if (g_invariant_position && (stage == EShLangVertex || stage == EShLangTessEvaluation)) MarkPositionInvariant(out);
+    return true;
 }
 
 VKAPI_ATTR VkBool32 VKAPI_CALL DebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -1009,7 +913,7 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
            tx.d.depth == d.depth && tx.d.levels == d.levels && tx.d.cube == d.cube && tx.d.pitch == d.pitch;
 }
 
-// XBE_MOTION_VIEW=1..3: motion vectors for the frame's pictures, shown over them (kMotionViewHlsl); 0 when unset
+// XBE_MOTION_VIEW=1..3: motion vectors for the frame's pictures, shown over them (kMotionViewGlsl); 0 when unset
 int MotionView() {
     static const int view = [] {
         const char* e = diag::Env("XBE_MOTION_VIEW");
@@ -1268,17 +1172,17 @@ private:
                         uint64_t cb_bytes = kPassCbBytes);
     Image* Feedback(Target& t);
     Image* DepthBytes(Target& z, uint32_t format, Target* furred);
-    void Pass(const char* hlsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
+    void Pass(const char* glsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
               const VkImageView src[3], const float* p, float blend, uint32_t floats = 8,
               VkImageView src3 = VK_NULL_HANDLE, VkSampler smp3 = VK_NULL_HANDLE, const VkRect2D* box = nullptr);
-    VkPipeline EnsurePassPipeline(const char* hlsl, const char* entry, VkFormat rtv, float blend);
-    // the effects over the 3D picture (kPostHlsl): once a frame, at the first screen space draw onto the frame-sized
+    VkPipeline EnsurePassPipeline(const char* glsl, const char* entry, VkFormat rtv, float blend);
+    // the effects over the 3D picture (kPostGlsl): once a frame, at the first screen space draw onto the frame-sized
     // target after a 3D one, else at Present
     bool PostWanted() const;
     bool HdrExpand() const { return swap_hdr_ && app::Get().hdr_highlights > 0; }
     // the HUD kept out of the upscaler: DLSS or FSR 3.1 take the picture's 3D as the 2D came to draw over it (the
     // highlights' copy, kept per picture by MakeHdrMask), and the 2D is laid back over what they make where the mask
-    // says it drew (kHudApartHlsl), so it carries none of the 3D's motion and leaves no trails. XBE_HUD_SPLIT=0 off
+    // says it drew (kHudApartGlsl), so it carries none of the 3D's motion and leaves no trails. XBE_HUD_SPLIT=0 off
     bool HudApart() const {
         static const bool off = [] {
             const char* e = diag::Env("XBE_HUD_SPLIT");
@@ -1669,7 +1573,7 @@ private:
     bool geometry_ = true;       // geometry shaders; without them g_point_size
     bool large_points_ = false;  // points past a pixel, for g_point_size
     bool portability_ = false;   // VK_KHR_portability_subset (MoltenVK), which must be enabled where listed
-    bool demote_ = false;  // shaderDemoteToHelperInvocation: HLSL's discard and clip compile to it
+    bool demote_ = false;  // shaderDemoteToHelperInvocation: GLSL's discard compile to it
     // phones' GPUs: most have no BC textures (DXT ones are decoded to BGRA on upload)
     bool bc_ = true;
     bool custom_border_ = false;
@@ -1894,7 +1798,7 @@ private:
     };
     KeptDraw kept_;
     // A constants run's pipeline for a kept draw's (by its pipeline): its vertex shader reading each draw's registers
-    // (RunConstantsHlsl) in regs' order, the pixel shader's reads (which stay the bound constants'); pso null when
+    // (RunConstantsGlsl) in regs' order, the pixel shader's reads (which stay the bound constants'); pso null when
     // it can't be made, or XBE_RUN_CONSTANTS=0
     struct RunPso {
         VkPipeline pso = VK_NULL_HANDLE;
@@ -2385,10 +2289,10 @@ private:
     bool motion_all_ = false;
     uint32_t motion_all_n_ = 0, motion_all_first_ = 0, motion_all_w_ = 0;
     uint32_t motion_all_places_ = 0, motion_all_last_ = 0;  // pictures with a place, the last of them
-    // one instanced draw for all the places (MotionInstancedHlsl): the device takes a viewport index from the vertex
+    // one instanced draw for all the places (MotionInstancedGlsl): the device takes a viewport index from the vertex
     // shader
     bool motion_inst_ok_ = false;
-    // MotionAll's places are layers of one array target, the vertex shader picking its picture's (MotionLayeredHlsl):
+    // MotionAll's places are layers of one array target, the vertex shader picking its picture's (MotionLayeredGlsl):
     // each picture drawn at its own origin, as its picture was. Side by side, the viewport moved a picture or two
     // across left fewer bits for the jitter's fraction, a vertex now and then snapped to another sub-pixel and its
     // depth no longer equal to the picture's: pixels without motion, DLSS's specks
@@ -3088,7 +2992,7 @@ bool VulkanBackend::CreateDevice() {
     f.features.fillModeNonSolid = non_solid_;
     f.features.tessellationShader = tess_;
     f.features.occlusionQueryPrecise = precise_;
-    // the motion pass's instanced draw (MotionInstancedHlsl): a viewport for each picture, chosen by the vertex shader
+    // the motion pass's instanced draw (MotionInstancedGlsl): a viewport for each picture, chosen by the vertex shader
     if (core13_) {
         VkPhysicalDeviceVulkan12Features h12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceFeatures2 h{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h12};
@@ -3279,7 +3183,7 @@ bool VulkanBackend::CreateSwapChain() {
             break;
         }
     }
-    // HDR10: 10 bit PQ in Rec.2020, which DrawFrame encodes to (kHdrHlsl) when the setting is on
+    // HDR10: 10 bit PQ in Rec.2020, which DrawFrame encodes to (kHdrGlsl) when the setting is on
     // the same format each time, whichever order the surface lists them in: the list's order follows the compositor's
     // format feedback (a scanout plane's preference arrives after the first frames), and a swap chain made again in
     // the other format makes the compositor take the window off the plane and put it back
@@ -4383,8 +4287,8 @@ VkPipeline VulkanBackend::EnsureDepthCopyPipeline() {
     auto& pso = blit_psos_[kDepthCopyKey];
     if (pso) return pso;
     uint64_t h;
-    const Spirv* vs = Compile(kDepthHlsl, "vs", "vs_5_0", h);
-    const Spirv* ps = Compile(kDepthHlsl, "psmain", "ps_5_0", h);
+    const Spirv* vs = Compile(kDepthGlsl, "vs", "vs_5_0", h);
+    const Spirv* ps = Compile(kDepthGlsl, "psmain", "ps_5_0", h);
     if (!vs || !ps) return VK_NULL_HANDLE;
     pso = CreateFullScreenPipeline(*vs, *ps, {.depth = true, .ds = 1});
     return pso;
@@ -4406,9 +4310,9 @@ void VulkanBackend::DrawDepthCopy(Target& src, Target& dst, VkPipeline pso) {
 // CopyDepthStencil's pipelines, kept in blit_psos_: bit < 0 writes depth, else that stencil bit; null when they fail
 VkPipeline VulkanBackend::EnsureDepthStencilCopyPipeline(bool from_ms, uint32_t samples, int bit) {
     uint64_t seed = uint64_t(from_ms ? 1 : 0) | uint64_t(samples) << 1 | uint64_t(bit + 1) << 8;
-    auto& pso = blit_psos_[Hash(kDepthStencilCopyHlsl, std::strlen(kDepthStencilCopyHlsl), seed)];
+    auto& pso = blit_psos_[Hash(kDepthStencilCopyGlsl, std::strlen(kDepthStencilCopyGlsl), seed)];
     if (pso) return pso;
-    std::string src = std::string(from_ms ? "#define MS 1\n" : "") + kDepthStencilCopyHlsl;
+    std::string src = std::string(from_ms ? "#define MS 1\n" : "") + kDepthStencilCopyGlsl;
     uint64_t h;
     const Spirv* vs = Compile(src, "vs", "vs_5_0", h);
     const Spirv* ps = Compile(src, bit < 0 ? "depth" : "stencilbit", "ps_5_0", h);
@@ -4693,33 +4597,33 @@ VkPipeline VulkanBackend::EnsureBlitPipeline(VkFormat rtv, bool over, uint32_t s
     auto& pso = blit_psos_[uint64_t(rtv) | uint64_t(over) << 32 | uint64_t(samples - 1) << 33];
     if (pso) return pso;
     uint64_t h;
-    const Spirv* vs = Compile(kBlitHlsl, "vs", "vs_5_0", h);
-    const Spirv* ps = Compile(kBlitHlsl, "psmain", "ps_5_0", h);
+    const Spirv* vs = Compile(kBlitGlsl, "vs", "vs_5_0", h);
+    const Spirv* ps = Compile(kBlitGlsl, "psmain", "ps_5_0", h);
     if (!vs || !ps) return VK_NULL_HANDLE;
     pso = CreateFullScreenPipeline(*vs, *ps, {.color = rtv, .samples = samples, .blend = over ? 1 : 0});
     return pso;
 }
 
 // Pass's pipeline for the shader, kept in blit_psos_; null when it can't be made
-VkPipeline VulkanBackend::EnsurePassPipeline(const char* hlsl, const char* entry, VkFormat rtv, float blend) {
+VkPipeline VulkanBackend::EnsurePassPipeline(const char* glsl, const char* entry, VkFormat rtv, float blend) {
     uint64_t seed = uint64_t(rtv) << 1 | (blend >= 0 ? 1 : 0);
-    uint64_t source_seed = Hash(hlsl, std::strlen(hlsl), seed);
+    uint64_t source_seed = Hash(glsl, std::strlen(glsl), seed);
     auto& pso = blit_psos_[Hash(entry, std::strlen(entry), source_seed)];
     if (pso) return pso;
     uint64_t h;
-    const Spirv* vs = Compile(hlsl, "vs", "vs_5_0", h);
-    const Spirv* ps = Compile(hlsl, entry, "ps_5_0", h);
+    const Spirv* vs = Compile(glsl, "vs", "vs_5_0", h);
+    const Spirv* ps = Compile(glsl, entry, "ps_5_0", h);
     if (!vs || !ps) return VK_NULL_HANDLE;
     pso = CreateFullScreenPipeline(*vs, *ps, {.color = rtv, .blend = blend >= 0 ? 2 : 0});
     return pso;
 }
 
 // a full screen pass into target: src are t0 to t2, p's floats (8 unless said) are b1, blend >= 0 blends by that factor
-void VulkanBackend::Pass(const char* hlsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
+void VulkanBackend::Pass(const char* glsl, const char* entry, VkFormat rtv, Image& target, uint32_t w, uint32_t h,
                          const VkImageView src[3], const float* p, float blend, uint32_t floats, VkImageView src3,
                          VkSampler smp3, const VkRect2D* box) {
     writes_++;
-    VkPipeline pso = EnsurePassPipeline(hlsl, entry, rtv, blend);
+    VkPipeline pso = EnsurePassPipeline(glsl, entry, rtv, blend);
     if (!pso) return;
     // past kPassCbBytes only for constants that need it (g_world_effect's)
     const uint64_t bytes = std::max<uint64_t>(kPassCbBytes, (uint64_t(floats) * sizeof(float) + 255) & ~uint64_t(255));
@@ -4740,7 +4644,7 @@ void VulkanBackend::Pass(const char* hlsl, const char* entry, VkFormat rtv, Imag
 }
 
 // the depth target's bytes as color, drawn again each time a draw reads them; null when there is no memory for it.
-// furred, when set, is the frame with fur's mark in its alpha, for fur to lend its depth (kDepthBytesHlsl)
+// furred, when set, is the frame with fur's mark in its alpha, for fur to lend its depth (kDepthBytesGlsl)
 Image* VulkanBackend::DepthBytes(Target& z, uint32_t format, Target* furred) {
     if (!z.zb) {
         z.zb = NewImage({.w = z.w, .h = z.h,
@@ -4764,7 +4668,7 @@ Image* VulkanBackend::DepthBytes(Target& z, uint32_t format, Target* furred) {
         p[5] = float(furred->w) / float(z.w);
         p[6] = std::max(float(z.w) / float(z.gw), 1.0f);
     }
-    Pass(kDepthBytesHlsl, "psmain", kBgra, *z.zb, z.w, z.h, src, p, -1);
+    Pass(kDepthBytesGlsl, "psmain", kBgra, *z.zb, z.w, z.h, src, p, -1);
     Transition(*z.zb, kRead);
     // the bytes as the draw reads them, at the target's own size (alpha kept: the 32 bit BMP holds it)
     if (cap_) {
@@ -4947,7 +4851,7 @@ VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const DrawShaders& sh) {
     if (!pso) {
         uint64_t gh;
         const Spirv* gs = k.topo == uint32_t(Topology::Points) && !g_point_size
-                              ? Compile(PointHlsl(), "main", "gs_5_0", gh)
+                              ? Compile(PointGlsl(), "main", "gs_5_0", gh)
                               : nullptr;
         // a point list needs the geometry shader that sizes its points, or the vertex shader's size (g_point_size)
         if (k.topo == uint32_t(Topology::Points) && !gs && !g_point_size) {
@@ -4956,7 +4860,7 @@ VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const DrawShaders& sh) {
         }
         const Spirv *hs = nullptr, *ds = nullptr;
         if (k.topo == uint32_t(Topology::Patches)) {
-            std::string tess = TessHlsl(sh.shading);
+            std::string tess = TessGlsl(sh.shading);
             hs = Compile(tess, "hs", "hs_5_0", gh);
             ds = Compile(tess, "ds", "ds_5_0", gh);
         }
@@ -5186,12 +5090,12 @@ void VulkanBackend::WarmShaders(const std::vector<const shader_record::Entry*>& 
             if (v.shading > g_program_shading.size()) return;
             auto p = programs.find(v.program);
             if (v.program && p == programs.end()) return;
-            src = VertexHlsl(v, v.program ? p->second : none);
+            src = VertexGlsl(v, v.program ? p->second : none);
         } else if (e.kind == shader_record::kPixel && e.bytes.size() == sizeof(PixelKey)) {
             PixelKey pk;
             std::memcpy(&pk, e.bytes.data(), sizeof(pk));
             if (pk.shading > g_program_shading.size()) return;
-            src = PixelHlsl(pk);
+            src = PixelGlsl(pk);
             profile = "ps_5_0";
         } else if (e.kind == shader_record::kMotionVertex && e.bytes.size() == sizeof(MotionVertexEntry)) {
             MotionVertexEntry mv;
@@ -5199,15 +5103,15 @@ void VulkanBackend::WarmShaders(const std::vector<const shader_record::Entry*>& 
             if (mv.v.shading > g_program_shading.size() || (mv.instanced && !motion_inst_ok_)) return;
             auto p = programs.find(mv.v.program);
             if (mv.v.program && p == programs.end()) return;
-            src = MotionVertexHlsl(mv.v, mv.v.program ? p->second : none);
-            if (mv.instanced) src = MotionInstancedHlsl(std::move(src));
-            if (motion_layer_ok_ && !src.empty()) src = MotionLayeredHlsl(std::move(src), mv.instanced);
+            src = MotionVertexGlsl(mv.v, mv.v.program ? p->second : none);
+            if (mv.instanced) src = MotionInstancedGlsl(std::move(src));
+            if (motion_layer_ok_ && !src.empty()) src = MotionLayeredGlsl(std::move(src), mv.instanced);
             if (src.empty()) return;
         } else if (e.kind == shader_record::kMotionPixel && e.bytes.size() == sizeof(MotionPixelEntry)) {
             MotionPixelEntry mp;
             std::memcpy(&mp, e.bytes.data(), sizeof(mp));
             if (mp.pk.shading > g_program_shading.size()) return;
-            src = PixelHlsl(mp.pk, true, !mp.plain);
+            src = PixelGlsl(mp.pk, true, !mp.plain);
             profile = "ps_5_0";
         } else {
             return;
@@ -5231,7 +5135,7 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
                                     const std::unordered_map<uint64_t, WarmShader>& made) {
     Spirv gs;
     std::string err;
-    const std::string point_src = PointHlsl();
+    const std::string point_src = PointGlsl();
     bool have_gs = !g_point_size &&
                    CompileCached(point_src, "main", "gs_5_0", SourceHash(point_src, "main", "gs_5_0"), gs, err);
     std::atomic<size_t> n{0};
@@ -5851,32 +5755,31 @@ void VulkanBackend::MakePackImage(Tex& tx, const pack::Picture& r) {
 // The lightmap smoother's compute shaders. The first makes the larger picture from PrepareLightmap's field
 // (lightmap.cpp), a thread per texel of it: the lightmap and its structure tensor sampled bilinearly with clamped
 // texels, the direction followed along the edge both ways; the lightmap's B, G, R, A go out as the image's R, G, B, A.
-// The second makes a level from the one above, a 2x2 box filter. All their buffers and images are u registers: CompileSpirv moves t
-// registers by kBindTex even past an explicit binding
-constexpr const char* kLightmapSmoothHlsl = R"(
-struct Params { uint w, h, scale, steps; float along, step, pad0, pad1; };
-[[vk::push_constant]] ConstantBuffer<Params> p;
-[[vk::binding(0)]] RWStructuredBuffer<float4> img;
-[[vk::binding(1)]] RWStructuredBuffer<float4> ten;
-[[vk::binding(2)]] [[spv::format_rgba8]] RWTexture2D<float4> outp;
-float4 AtImg(int x, int y) { return img[uint(clamp(y, 0, int(p.h) - 1)) * p.w + uint(clamp(x, 0, int(p.w) - 1))]; }
-float4 AtTen(int x, int y) { return ten[uint(clamp(y, 0, int(p.h) - 1)) * p.w + uint(clamp(x, 0, int(p.w) - 1))]; }
-float4 SampleImg(float x, float y) {
+// The second makes a level from the one above, a 2x2 box filter. Their bindings are explicit, from 0, with the push constants
+constexpr const char* kLightmapSmoothGlsl = R"(#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Params { uint w, h, scale, steps; float along, stp, pad0, pad1; } p;
+layout(std430, set = 0, binding = 0) readonly buffer Img { vec4 img[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Ten { vec4 ten[]; };
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D outp;
+vec4 AtImg(int x, int y) { return img[uint(clamp(y, 0, int(p.h) - 1)) * p.w + uint(clamp(x, 0, int(p.w) - 1))]; }
+vec4 AtTen(int x, int y) { return ten[uint(clamp(y, 0, int(p.h) - 1)) * p.w + uint(clamp(x, 0, int(p.w) - 1))]; }
+vec4 SampleImg(float x, float y) {
     float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
     int ix = int(fx), iy = int(fy);
-    return (AtImg(ix, iy) * (1 - ax) + AtImg(ix + 1, iy) * ax) * (1 - ay) +
-           (AtImg(ix, iy + 1) * (1 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
+    return (AtImg(ix, iy) * (1.0 - ax) + AtImg(ix + 1, iy) * ax) * (1.0 - ay) +
+           (AtImg(ix, iy + 1) * (1.0 - ax) + AtImg(ix + 1, iy + 1) * ax) * ay;
 }
-float4 SampleTen(float x, float y) {
+vec4 SampleTen(float x, float y) {
     float fx = floor(x), fy = floor(y), ax = x - fx, ay = y - fy;
     int ix = int(fx), iy = int(fy);
-    return (AtTen(ix, iy) * (1 - ax) + AtTen(ix + 1, iy) * ax) * (1 - ay) +
-           (AtTen(ix, iy + 1) * (1 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
+    return (AtTen(ix, iy) * (1.0 - ax) + AtTen(ix + 1, iy) * ax) * (1.0 - ay) +
+           (AtTen(ix, iy + 1) * (1.0 - ax) + AtTen(ix + 1, iy + 1) * ax) * ay;
 }
 void Tangent(float x, float y, out float tx, out float ty, out float coh) {
-    float4 j = SampleTen(x, y);
+    vec4 j = SampleTen(x, y);
     float a = j.x, b = j.y, c = j.z;
-    float d = sqrt((a - c) * (a - c) + 4 * b * b);
+    float d = sqrt((a - c) * (a - c) + 4.0 * b * b);
     float l1 = (a + c + d) * 0.5, l2 = (a + c - d) * 0.5;
     float gx = b, gy = l1 - a;
     if (abs(gx) + abs(gy) < 1e-12) { gx = a >= c ? 1.0 : 0.0; gy = a >= c ? 0.0 : 1.0; }
@@ -5884,51 +5787,52 @@ void Tangent(float x, float y, out float tx, out float ty, out float coh) {
     tx = -gy / len;
     ty = gx / len;
     float s = l1 + l2;
-    coh = s > 0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0;
+    coh = s > 0.0 ? ((l1 - l2) / s) * (s / (s + 4e-5)) : 0.0;
 }
-[numthreads(8, 8, 1)]
-void cs(uint3 id : SV_DispatchThreadID) {
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
     uint ow = p.w * p.scale, oh = p.h * p.scale;
     if (id.x >= ow || id.y >= oh) return;
     float x = (float(id.x) + 0.5) / float(p.scale) - 0.5, y = (float(id.y) + 0.5) / float(p.scale) - 0.5;
-    float4 base = SampleImg(x, y);
+    vec4 base = SampleImg(x, y);
     float tx, ty, coh;
     Tangent(x, y, tx, ty, coh);
-    float4 acc = base;
-    float wsum = 1;
+    vec4 acc = base;
+    float wsum = 1.0;
     for (int side = -1; side <= 1; side += 2) {
-        float px = x, py = y, dx = tx * side, dy = ty * side;
+        float px = x, py = y, dx = tx * float(side), dy = ty * float(side);
         for (int k = 1; k <= int(p.steps); k++) {
-            px += dx * p.step;
-            py += dy * p.step;
+            px += dx * p.stp;
+            py += dy * p.stp;
             if (px < -0.5 || py < -0.5 || px > float(p.w) - 0.5 || py > float(p.h) - 0.5) break;
-            float dd = float(k) * p.step;
+            float dd = float(k) * p.stp;
             float wk = exp(-0.5 * dd * dd / (p.along * p.along));
             acc += SampleImg(px, py) * wk;
             wsum += wk;
             float nx, ny, nc;
             Tangent(px, py, nx, ny, nc);
-            if (nx * dx + ny * dy < 0) { nx = -nx; ny = -ny; }
+            if (nx * dx + ny * dy < 0.0) { nx = -nx; ny = -ny; }
             dx = nx;
             dy = ny;
         }
     }
-    float4 v = saturate(base + (acc / wsum - base) * coh);
-    outp[id.xy] = v.zyxw;
+    vec4 v = saturate(base + (acc / wsum - base) * coh);
+    imageStore(outp, ivec2(id.xy), v.zyxw);
 }
 )";
 
-constexpr const char* kLightmapDownHlsl = R"(
-struct Params { uint sw, sh, dw, dh; };
-[[vk::push_constant]] ConstantBuffer<Params> p;
-[[vk::binding(0)]] [[spv::format_rgba8]] RWTexture2D<float4> src;
-[[vk::binding(1)]] [[spv::format_rgba8]] RWTexture2D<float4> dst;
-[numthreads(8, 8, 1)]
-void cs(uint3 id : SV_DispatchThreadID) {
+constexpr const char* kLightmapDownGlsl = R"(#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Params { uint sw, sh, dw, dh; } p;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
     if (id.x >= p.dw || id.y >= p.dh) return;
-    uint x0 = min(id.x * 2, p.sw - 1), x1 = min(id.x * 2 + 1, p.sw - 1);
-    uint y0 = min(id.y * 2, p.sh - 1), y1 = min(id.y * 2 + 1, p.sh - 1);
-    dst[id.xy] = (src[uint2(x0, y0)] + src[uint2(x1, y0)] + src[uint2(x0, y1)] + src[uint2(x1, y1)]) * 0.25;
+    uint x0 = min(id.x * 2u, p.sw - 1u), x1 = min(id.x * 2u + 1u, p.sw - 1u);
+    uint y0 = min(id.y * 2u, p.sh - 1u), y1 = min(id.y * 2u + 1u, p.sh - 1u);
+    imageStore(dst, ivec2(id.xy), (imageLoad(src, ivec2(x0, y0)) + imageLoad(src, ivec2(x1, y0)) +
+                                   imageLoad(src, ivec2(x0, y1)) + imageLoad(src, ivec2(x1, y1))) * 0.25);
 }
 )";
 
@@ -5936,35 +5840,35 @@ void cs(uint3 id : SV_DispatchThreadID) {
 // p-bit each, 16 weights). The endpoints are the block's principal axis through its mean, cut at the texels'
 // furthest projections, then fitted again by least squares to the weights picked, each weight the nearest of the 16
 // to its texel. Texels past a level's edge repeat its last row and column
-constexpr const char* kLightmapBc7Hlsl = R"(
-struct Params { uint w, h, bw, base; };
-[[vk::push_constant]] ConstantBuffer<Params> p;
-[[vk::binding(0)]] [[spv::format_rgba8]] RWTexture2D<float4> src;
-[[vk::binding(1)]] RWStructuredBuffer<uint4> outp;
-static const float kW[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
-float Err(float4 d) { return dot(d, d); }
+constexpr const char* kLightmapBc7Glsl = R"(#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Params { uint w, h, bw, base; } p;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D src;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uvec4 outp[]; };
+const float kW[16] = float[16](0.0, 4.0, 9.0, 13.0, 17.0, 21.0, 26.0, 30.0, 34.0, 38.0, 43.0, 47.0, 51.0, 55.0, 60.0, 64.0);
+float Err(vec4 d) { return dot(d, d); }
 // an endpoint to 7 bits and the p-bit that suits it best: the decoded value out
-float4 Quant(float4 e, out uint4 q, out uint pb) {
+vec4 Quant(vec4 e, out uvec4 q, out uint pb) {
     float best = 1e30;
-    float4 r = 0;
-    q = 0;
-    pb = 0;
-    for (uint b = 0; b < 2; b++) {
-        uint4 t = uint4(clamp(round((e - float(b)) * 0.5), 0, 127));
-        float4 v = float4(t * 2 + b);
+    vec4 r = vec4(0.0);
+    q = uvec4(0u);
+    pb = 0u;
+    for (uint b = 0u; b < 2u; b++) {
+        uvec4 t = uvec4(clamp(roundEven((e - float(b)) * 0.5), vec4(0.0), vec4(127.0)));
+        vec4 v = vec4(t * 2u + b);
         float er = Err(v - e);
         if (er < best) { best = er; r = v; q = t; pb = b; }
     }
     return r;
 }
-float4 Lerp(float4 a, float4 b, uint i) { return floor((a * (64 - kW[i]) + b * kW[i] + 32) / 64); }
+vec4 Lerp(vec4 a, vec4 b, uint i) { return floor((a * (64.0 - kW[i]) + b * kW[i] + 32.0) / 64.0); }
 // each texel's nearest weight between two decoded endpoints, and the block's error
-float Pick(float4 c[16], float4 a, float4 b, out uint idx[16]) {
-    float total = 0;
-    for (uint t = 0; t < 16; t++) {
+float Pick(vec4 c[16], vec4 a, vec4 b, out uint idx[16]) {
+    float total = 0.0;
+    for (uint t = 0u; t < 16u; t++) {
         float best = 1e30;
-        uint bi = 0;
-        for (uint i = 0; i < 16; i++) {
+        uint bi = 0u;
+        for (uint i = 0u; i < 16u; i++) {
             float er = Err(c[t] - Lerp(a, b, i));
             if (er < best) { best = er; bi = i; }
         }
@@ -5973,63 +5877,63 @@ float Pick(float4 c[16], float4 a, float4 b, out uint idx[16]) {
     }
     return total;
 }
-void Put(inout uint4 o, inout uint pos, uint v, uint n) {
-    uint w = pos >> 5, s = pos & 31;
+void Put(inout uvec4 o, inout uint pos, uint v, uint n) {
+    uint w = pos >> 5, s = pos & 31u;
     o[w] |= v << s;
-    if (s + n > 32) o[w + 1] |= v >> (32 - s);
+    if (s + n > 32u) o[w + 1u] |= v >> (32u - s);
     pos += n;
 }
-[numthreads(8, 8, 1)]
-void cs(uint3 id : SV_DispatchThreadID) {
-    uint bh = (p.h + 3) / 4;
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    uint bh = (p.h + 3u) / 4u;
     if (id.x >= p.bw || id.y >= bh) return;
-    float4 c[16];
-    float4 mean = 0, lo = 255, hi = 0;
-    for (uint t = 0; t < 16; t++) {
-        uint2 xy = min(id.xy * 4 + uint2(t & 3, t >> 2), uint2(p.w - 1, p.h - 1));
-        c[t] = round(saturate(src[xy]) * 255);
+    vec4 c[16];
+    vec4 mean = vec4(0.0), lo = vec4(255.0), hi = vec4(0.0);
+    for (uint t = 0u; t < 16u; t++) {
+        uvec2 xy = min(id.xy * 4u + uvec2(t & 3u, t >> 2), uvec2(p.w - 1u, p.h - 1u));
+        c[t] = roundEven(saturate(imageLoad(src, ivec2(xy))) * 255.0);
         mean += c[t];
         lo = min(lo, c[t]);
         hi = max(hi, c[t]);
     }
-    mean /= 16;
+    mean /= 16.0;
     // the principal axis: power iteration on the covariance, from the bounding box's diagonal
-    float4x4 cov = 0;
-    for (uint t = 0; t < 16; t++) {
-        float4 d = c[t] - mean;
-        cov += float4x4(d * d.x, d * d.y, d * d.z, d * d.w);
+    mat4 cov = mat4(0.0);
+    for (uint t = 0u; t < 16u; t++) {
+        vec4 d = c[t] - mean;
+        cov += mat4(d * d.x, d * d.y, d * d.z, d * d.w);
     }
-    float4 axis = hi - lo;
-    for (uint k = 0; k < 8; k++) {
-        float4 n = mul(cov, axis);
+    vec4 axis = hi - lo;
+    for (uint k = 0u; k < 8u; k++) {
+        vec4 n = cov * axis;
         float len = length(n);
         if (len < 1e-6) break;
         axis = n / len;
     }
-    float4 e0 = mean, e1 = mean;
+    vec4 e0 = mean, e1 = mean;
     float al = dot(axis, axis);
     if (al > 1e-6) {
         axis /= sqrt(al);
         float tmin = 1e30, tmax = -1e30;
-        for (uint t = 0; t < 16; t++) {
+        for (uint t = 0u; t < 16u; t++) {
             float pr = dot(c[t] - mean, axis);
             tmin = min(tmin, pr);
             tmax = max(tmax, pr);
         }
-        e0 = clamp(mean + axis * tmin, 0, 255);
-        e1 = clamp(mean + axis * tmax, 0, 255);
+        e0 = clamp(mean + axis * tmin, vec4(0.0), vec4(255.0));
+        e1 = clamp(mean + axis * tmax, vec4(0.0), vec4(255.0));
     }
-    uint4 q0, q1;
+    uvec4 q0, q1;
     uint p0, p1;
-    float4 a = Quant(e0, q0, p0), b = Quant(e1, q1, p1);
+    vec4 a = Quant(e0, q0, p0), b = Quant(e1, q1, p1);
     uint idx[16];
     float err = Pick(c, a, b, idx);
     // least squares endpoints for the weights picked, kept where they do better
-    for (uint it = 0; it < 2 && err > 0; it++) {
-        float A = 0, B = 0, C = 0;
-        float4 X = 0, Y = 0;
-        for (uint t = 0; t < 16; t++) {
-            float w = kW[idx[t]] / 64, v = 1 - w;
+    for (uint it = 0u; it < 2u && err > 0.0; it++) {
+        float A = 0.0, B = 0.0, C = 0.0;
+        vec4 X = vec4(0.0), Y = vec4(0.0);
+        for (uint t = 0u; t < 16u; t++) {
+            float w = kW[idx[t]] / 64.0, v = 1.0 - w;
             A += v * v;
             B += v * w;
             C += w * w;
@@ -6038,34 +5942,34 @@ void cs(uint3 id : SV_DispatchThreadID) {
         }
         float det = A * C - B * B;
         if (abs(det) < 1e-6) break;
-        float4 n0 = clamp((X * C - Y * B) / det, 0, 255), n1 = clamp((Y * A - X * B) / det, 0, 255);
-        uint4 r0, r1;
+        vec4 n0 = clamp((X * C - Y * B) / det, vec4(0.0), vec4(255.0)), n1 = clamp((Y * A - X * B) / det, vec4(0.0), vec4(255.0));
+        uvec4 r0, r1;
         uint s0, s1;
-        float4 na = Quant(n0, r0, s0), nb = Quant(n1, r1, s1);
+        vec4 na = Quant(n0, r0, s0), nb = Quant(n1, r1, s1);
         uint nidx[16];
         float nerr = Pick(c, na, nb, nidx);
         if (nerr >= err) break;
         err = nerr;
         q0 = r0; q1 = r1; p0 = s0; p1 = s1;
-        for (uint t = 0; t < 16; t++) idx[t] = nidx[t];
+        for (uint t = 0u; t < 16u; t++) idx[t] = nidx[t];
     }
     // the first texel's weight has its top bit implied 0: swap the ends where it is set
-    if (idx[0] >= 8) {
-        uint4 tq = q0; q0 = q1; q1 = tq;
+    if (idx[0] >= 8u) {
+        uvec4 tq = q0; q0 = q1; q1 = tq;
         uint tp = p0; p0 = p1; p1 = tp;
-        for (uint t = 0; t < 16; t++) idx[t] = 15 - idx[t];
+        for (uint t = 0u; t < 16u; t++) idx[t] = 15u - idx[t];
     }
-    uint4 o = 0;
-    uint pos = 0;
-    Put(o, pos, 0x40, 7);
-    for (uint ch = 0; ch < 4; ch++) {
-        Put(o, pos, q0[ch], 7);
-        Put(o, pos, q1[ch], 7);
+    uvec4 o = uvec4(0u);
+    uint pos = 0u;
+    Put(o, pos, 0x40u, 7u);
+    for (uint ch = 0u; ch < 4u; ch++) {
+        Put(o, pos, q0[ch], 7u);
+        Put(o, pos, q1[ch], 7u);
     }
-    Put(o, pos, p0, 1);
-    Put(o, pos, p1, 1);
-    Put(o, pos, idx[0], 3);
-    for (uint t = 1; t < 16; t++) Put(o, pos, idx[t], 4);
+    Put(o, pos, p0, 1u);
+    Put(o, pos, p1, 1u);
+    Put(o, pos, idx[0], 3u);
+    for (uint t = 1u; t < 16u; t++) Put(o, pos, idx[t], 4u);
     outp[p.base + id.y * p.bw + id.x] = o;
 }
 )";
@@ -6088,11 +5992,11 @@ bool VulkanBackend::InitLightmapSmoother() {
         vkCreateFence(dev_, &fci, nullptr, &lms_.fence) != VK_SUCCESS)
         return false;
     // a pipeline of a shader, its bindings' types and its push constants' bytes
-    auto make = [&](const char* hlsl, std::initializer_list<VkDescriptorType> types, uint32_t push,
+    auto make = [&](const char* glsl, std::initializer_list<VkDescriptorType> types, uint32_t push,
                     VkDescriptorSetLayout& set, VkPipelineLayout& layout, VkPipeline& pipe) {
         Spirv spv;
         std::string err;
-        if (!CompileSpirv(hlsl, "cs", "cs_6_0", spv, err)) {
+        if (!CompileSpirv(glsl, "cs", "cs_6_0", spv, err)) {
             LOGE("vulkan: lightmap smoother: %s", err.c_str());
             return false;
         }
@@ -6127,8 +6031,8 @@ bool VulkanBackend::InitLightmapSmoother() {
         return r == VK_SUCCESS;
     };
     constexpr VkDescriptorType kBuf = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kImg = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    if (!make(kLightmapSmoothHlsl, {kBuf, kBuf, kImg}, 32, lms_.smooth_set, lms_.smooth_layout, lms_.smooth) ||
-        !make(kLightmapDownHlsl, {kImg, kImg}, 16, lms_.down_set, lms_.down_layout, lms_.down))
+    if (!make(kLightmapSmoothGlsl, {kBuf, kBuf, kImg}, 32, lms_.smooth_set, lms_.smooth_layout, lms_.smooth) ||
+        !make(kLightmapDownGlsl, {kImg, kImg}, 16, lms_.down_set, lms_.down_layout, lms_.down))
         return false;
     // BC7 unless XBE_LIGHTMAP_BC7=0 (uncompressed, for an A/B)
     const char* bc7_env = diag::Env("XBE_LIGHTMAP_BC7");
@@ -6140,7 +6044,7 @@ bool VulkanBackend::InitLightmapSmoother() {
                                                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                                                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if ((fp.optimalTilingFeatures & kNeed) != kNeed ||
-            !make(kLightmapBc7Hlsl, {kImg, kBuf}, 16, lms_.bc7_set, lms_.bc7_layout, lms_.bc7_pipe)) {
+            !make(kLightmapBc7Glsl, {kImg, kBuf}, 16, lms_.bc7_set, lms_.bc7_layout, lms_.bc7_pipe)) {
             LOGI("vulkan: no BC7 for smoothed lightmaps, they stay uncompressed");
             lms_.bc7 = false;
         }
@@ -6613,7 +6517,7 @@ void VulkanBackend::EnsureVertexShader(const State& s, const Assembled& a, DrawS
         return;
     }
     shader_record::VertexEntry v = MakeVertexEntry(s, a, sh);
-    std::string src = VertexHlsl(v, DrawProgram(s, sh));
+    std::string src = VertexGlsl(v, DrawProgram(s, sh));
     sh.vs_code = Compile(src, "main", "vs_5_0", sh.vh);
     sh.vid = shader_record::Id(shader_record::kVertex, &v, sizeof(v));
     ConstReads reads = ReadsOf(src);
@@ -6646,7 +6550,7 @@ void VulkanBackend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
         last_ps_ = {sh.pkey, &pit->second, sh.ps_code};
         return;
     }
-    std::string src = PixelHlsl(pk);
+    std::string src = PixelGlsl(pk);
     sh.ps_code = Compile(src, "main", "ps_5_0", sh.ph);
     sh.pid = shader_record::Id(shader_record::kPixel, &pk, sizeof(pk));
     ConstReads reads = ReadsOf(src);
@@ -6804,7 +6708,7 @@ void VulkanBackend::EndDrawCapture(const State& s, const Assembled& a, uint32_t 
 void VulkanBackend::CaptureShader(const char* kind, uint64_t key, const std::string& src) {
     if (!cap_sh_.insert(key).second) return;
     char name[48];
-    snprintf(name, sizeof(name), "%s_%016llX.hlsl", kind, (unsigned long long)key);
+    snprintf(name, sizeof(name), "%s_%016llX.glsl", kind, (unsigned long long)key);
     if (FILE* f = OpenFile(cap_dir_ / name, "w")) {
         fwrite(src.data(), 1, src.size(), f);
         fclose(f);
@@ -6813,8 +6717,8 @@ void VulkanBackend::CaptureShader(const char* kind, uint64_t key, const std::str
 }
 
 void VulkanBackend::CaptureShaders(const State& s, const Assembled& a, const DrawShaders& sh, const PixelKey& pk) {
-    CaptureShader("vs", sh.vkey, VertexHlsl(MakeVertexEntry(s, a, sh), DrawProgram(s, sh)));
-    CaptureShader("ps", sh.pkey, PixelHlsl(pk));
+    CaptureShader("vs", sh.vkey, VertexGlsl(MakeVertexEntry(s, a, sh), DrawProgram(s, sh)));
+    CaptureShader("ps", sh.pkey, PixelGlsl(pk));
 }
 
 // a stage without a texture reads a dummy of its kind; the samplers read the views' levels. same_state: what they were
@@ -7239,7 +7143,7 @@ void VulkanBackend::FlushRun() {
         const uint64_t rbytes = run_.regs.size() * sizeof(run_.regs[0]), dbytes = run_.draw_of.size() * 4;
         Alloc ra = Upload(std::max<uint64_t>(rbytes, 16), kCbAlign);
         std::memcpy(ra.cpu, run_.regs.data(), rbytes);
-        // rv[0] the last draw, then each vertex's draw (RunConstantsHlsl)
+        // rv[0] the last draw, then each vertex's draw (RunConstantsGlsl)
         const uint64_t hbytes = dbytes + 4;
         Alloc da = Upload(std::max<uint64_t>(hbytes, 16), kCbAlign);
         const uint32_t last = uint32_t(run_.regs.size() / consts->regs.size()) - 1;
@@ -8036,7 +7940,7 @@ void VulkanBackend::ApplyOcclusion() {
     auto run = [&](const char* entry, VkFormat fmt, Image& dst, uint32_t w, uint32_t h, Image* in0, Image* in1) {
         for (Image* im : {in0, in1}) Transition(*im, kRead);
         const VkImageView views[3] = {in0->Sampled(), in1->Sampled(), VK_NULL_HANDLE};
-        Pass(kOcclusionHlsl, entry, fmt, dst, w, h, views, p, -1, 20);
+        Pass(kOcclusionGlsl, entry, fmt, dst, w, h, views, p, -1, 20);
     };
     run("occlusion", kBgra, occ, hw, hh, z->res.get(), z->res.get());
     run("blurx", kBgra, blur, hw, hh, &occ, z->res.get());
@@ -8072,7 +7976,7 @@ void VulkanBackend::ApplyWorldEffect() {
     constexpr uint32_t kHead = 36;
     float p[kHead + kWorldEffectFloats] = {};
     static_assert((kHead + kWorldEffectFloats) * 4 <= 16384);  // Vulkan's least maxUniformBufferRange
-    // the view as the occlusion takes it (kOcclusionHlsl's px, frame, vp, pr, pr2), the camera, the clock
+    // the view as the occlusion takes it (kOcclusionGlsl's px, frame, vp, pr, pr2), the camera, the clock
     const auto &s = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1], &zr = view_pr_[2];
     // the volume at half the frame's size; an in-between picture's at a quarter (XBE_WORLD_LIGHT=0: half too), drawn
     // into the corner of the same image. Its softness hides the coarser steps, and it is shown for half as long
@@ -8097,8 +8001,8 @@ void VulkanBackend::ApplyWorldEffect() {
     constexpr VkFormat kVolume = VK_FORMAT_R16G16B16A16_SFLOAT;
     if (world_warm_fmt_ != t->fmt) {
         world_warm_fmt_ = t->fmt;
-        EnsurePassPipeline(e.hlsl, "volume", kVolume, -1);
-        EnsurePassPipeline(e.hlsl, "effect", t->fmt, -1);
+        EnsurePassPipeline(e.glsl, "volume", kVolume, -1);
+        EnsurePassPipeline(e.glsl, "effect", t->fmt, -1);
     }
     if (!n) return skip("nothing to draw");
     // the box the passes are drawn in, whole pixels and two more round it; the volume's the texels under it, two more
@@ -8165,12 +8069,12 @@ void VulkanBackend::ApplyWorldEffect() {
     Transition(*z->res, kRead);
     const VkImageView depth_only[3] = {world_tmp_->Sampled(), z->res->Sampled(), VK_NULL_HANDLE};
     // the constants all sent, whatever n: the passes' cbuffer is declared at its full size
-    Pass(e.hlsl, "volume", kVolume, *world_vol_, hw, hh, depth_only, p, -1, kHead + kWorldEffectFloats, noise, wrap_3d_,
+    Pass(e.glsl, "volume", kVolume, *world_vol_, hw, hh, depth_only, p, -1, kHead + kWorldEffectFloats, noise, wrap_3d_,
          &vbox);
     Transition(*world_vol_, kRead);
     Transition(*z->res, kRead);
     const VkImageView views[3] = {world_tmp_->Sampled(), z->res->Sampled(), world_vol_->Sampled()};
-    Pass(e.hlsl, "effect", t->fmt, *t->res, t->w, t->h, views, p, -1, kHead + kWorldEffectFloats, noise, wrap_3d_,
+    Pass(e.glsl, "effect", t->fmt, *t->res, t->w, t->h, views, p, -1, kHead + kWorldEffectFloats, noise, wrap_3d_,
          &box);
 }
 
@@ -8232,7 +8136,7 @@ bool VulkanBackend::SmoothDepthOfField(const State& s) {
     auto run = [&](const char* entry, VkFormat fmt, Image& dst, uint32_t w, uint32_t h,
                    std::array<VkImageView, 4> views) {
         writes_++;
-        VkPipeline pso = EnsurePassPipeline(kSmoothDofHlsl, entry, fmt, -1);
+        VkPipeline pso = EnsurePassPipeline(kSmoothDofGlsl, entry, fmt, -1);
         if (!pso) return;
         Alloc cb = Upload(kPassCbBytes);
         std::memcpy(cb.cpu, p, sizeof(p));
@@ -8388,7 +8292,7 @@ VulkanBackend::MotionCam VulkanBackend::DecideMotionCamera(const State& s, const
     ForgetDrawCmd();
     Transition(*m.depth, kRead);
     const VkImageView views[3] = {m.depth->Sampled(), m.depth->Sampled(), VK_NULL_HANDLE};
-    Pass(kMotionCameraHlsl, "camera", VK_FORMAT_R16G16_SFLOAT, velocity, velocity.w, velocity.h, views, bp, -1, 32);
+    Pass(kMotionCameraGlsl, "camera", VK_FORMAT_R16G16_SFLOAT, velocity, velocity.w, velocity.h, views, bp, -1, 32);
     ForgetDrawCmd();
     bound_rt_ = bound_ds_ = nullptr;
     return kCamPassed;
@@ -8679,8 +8583,8 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         };
         if (vit == motion_shaders_.end()) {
             const MotionVertexEntry mv = motion_vs(false);
-            std::string src = MotionVertexHlsl(mv.v, DrawProgram(s, sh));
-            if (motion_layer_ok_) src = MotionLayeredHlsl(std::move(src), false);
+            std::string src = MotionVertexGlsl(mv.v, DrawProgram(s, sh));
+            if (motion_layer_ok_) src = MotionLayeredGlsl(std::move(src), false);
             const Spirv* code = Compile(src, "main", "vs_5_0", hash);
             if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
             vit = motion_shaders_.emplace(vkey, MotionShader{code, ReadsOf(src)}).first;
@@ -8695,8 +8599,8 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
             auto iit = motion_shaders_.find(ikey);
             if (iit == motion_shaders_.end()) {
                 const MotionVertexEntry mv = motion_vs(true);
-                std::string src = MotionInstancedHlsl(MotionVertexHlsl(mv.v, DrawProgram(s, sh)));
-                if (!src.empty()) src = MotionLayeredHlsl(std::move(src), true);
+                std::string src = MotionInstancedGlsl(MotionVertexGlsl(mv.v, DrawProgram(s, sh)));
+                if (!src.empty()) src = MotionLayeredGlsl(std::move(src), true);
                 const Spirv* code = src.empty() ? nullptr : Compile(src, "main", "vs_5_0", hash);
                 if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
                 static bool told = false;
@@ -8730,7 +8634,7 @@ void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t pr
         mp.pk = pk;
         mp.plain = plain;
         if (pit == motion_shaders_.end()) {
-            std::string src = PixelHlsl(pk, true, !plain);
+            std::string src = PixelGlsl(pk, true, !plain);
             const Spirv* code = Compile(src, "main", "ps_5_0", hash);
             if (code) record_.Add(shader_record::kMotionPixel, &mp, sizeof(mp));
             pit = motion_shaders_.emplace(pkey, MotionShader{code, ReadsOf(src)}).first;
@@ -9344,7 +9248,7 @@ void VulkanBackend::MotionConstants(const State& s, const Before& before, const 
         for (const auto& [i, mtx] : put) w.transforms[i] = mtx;
         std::memcpy(pw, pc.wvp, kWvp);
     }
-    // the layer after mwvp (MotionLayeredHlsl's mlayer_c), for a shader drawing into an array target
+    // the layer after mwvp (MotionLayeredGlsl's mlayer_c), for a shader drawing into an array target
     const float layer[4] = {float(motion_layer_), 0, 0, 0};
     const bool same = mc_ok_ && mc_ring_ == ring_gen_ && mc_layer_ == motion_layer_ && mc_reads_ == reads &&
                       reads.Same(s.vsc.data(), mc_now_.data()) && reads.Same(was.data(), mc_was_.data()) &&
@@ -9388,7 +9292,7 @@ void VulkanBackend::ShowMotion(std::vector<Image*>& shows, const std::vector<Ima
         const VkImageView views[3] = {now.view, m.velocity->view, before->view};
         float p[8] = {float(now.w), float(now.h), 0, 0,
                       float(MotionView()), (jb[0] - jn[0]) / float(now.w), (jb[1] - jn[1]) / float(now.h), 0};
-        Pass(kMotionViewHlsl, "view", kBgra, *out, now.w, now.h, views, p, -1);
+        Pass(kMotionViewGlsl, "view", kBgra, *out, now.w, now.h, views, p, -1);
         Transition(*out, kRead);
         shows[i] = out.get();
     }
@@ -9716,7 +9620,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
             const VkImageView views[3] = {made.view, color.Sampled(), split ? mask->view : made.view};
             float p[8] = {1.0f / float(out.width), 1.0f / float(out.height), float(color.w), float(color.h),
                           view, native ? 1.0f : 0.0f};
-            Pass(kHudApartHlsl, "hudmix", dst->format, *dst, dst->w, dst->h, views, p, -1);
+            Pass(kHudApartGlsl, "hudmix", dst->format, *dst, dst->w, dst->h, views, p, -1);
             // what came after the copy drawn again at the output's size; when that drew nothing (the frame's draws
             // counted otherwise), laid over as HudApart's, or the picture itself scaled up where the upscaler had
             // only its first copy (what came after it isn't in it) or no copy
@@ -9730,7 +9634,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
                     p[5] = 0;
                     p[6] = split && !hud.first ? 0.0f : 1.0f;
                     Transition(made, kRead);
-                    Pass(kHudApartHlsl, "hudmix", dst->format, *dst, dst->w, dst->h, views, p, -1);
+                    Pass(kHudApartGlsl, "hudmix", dst->format, *dst, dst->w, dst->h, views, p, -1);
                 }
             }
         }
@@ -9987,7 +9891,7 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
             const VkImageView views[3] = {fg_out.view, color->Sampled(), split ? mask->view : fg_out.view};
             float p[8] = {1.0f / float(cur.w), 1.0f / float(cur.h), float(color->w), float(color->h), 0,
                           native ? 1.0f : 0.0f};
-            Pass(kHudApartHlsl, "hudmix", fg_mix->format, *fg_mix, fg_mix->w, fg_mix->h, views, p, -1);
+            Pass(kHudApartGlsl, "hudmix", fg_mix->format, *fg_mix, fg_mix->w, fg_mix->h, views, p, -1);
             if (native) {
                 bool drawn = false;
                 if (BeginHud(hud, slots[0], fg_mix)) {
@@ -9998,7 +9902,7 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
                     p[5] = 0;
                     p[6] = split && !hud.first ? 0.0f : 1.0f;
                     Transition(fg_out, kRead);
-                    Pass(kHudApartHlsl, "hudmix", fg_mix->format, *fg_mix, fg_mix->w, fg_mix->h, views, p, -1);
+                    Pass(kHudApartGlsl, "hudmix", fg_mix->format, *fg_mix, fg_mix->w, fg_mix->h, views, p, -1);
                 }
             }
             Transition(*fg_mix, kRead);
@@ -10509,14 +10413,14 @@ void VulkanBackend::ApplyPost(Target& t) {
     t.drawn = true;
     float p[8] = {1.0f / t.w, 1.0f / t.h, float(t.w), float(t.h),
                   set.chromatic_aberration / 100.0f, set.film_grain / 100.0f, float(presents_ % 1024), 0};
-    auto run = [&](const char* hlsl, const char* entry, Image& dst, std::initializer_list<Image*> in) {
+    auto run = [&](const char* glsl, const char* entry, Image& dst, std::initializer_list<Image*> in) {
         VkImageView views[3] = {};
         size_t i = 0;
         for (Image* im : in) {
             Transition(*im, kRead);
             views[i++] = im->view;
         }
-        Pass(hlsl, entry, t.fmt, dst, t.w, t.h, views, p, -1);
+        Pass(glsl, entry, t.fmt, dst, t.w, t.h, views, p, -1);
     };
     Image* src = post_tmp_[0].get();
     if (blur) {
@@ -10534,7 +10438,7 @@ void VulkanBackend::ApplyPost(Target& t) {
         Transition(*src, kRead);
         Transition(*z->res, kRead);
         const VkImageView views[3] = {src->view, z->res->Sampled(), VK_NULL_HANDLE};
-        Pass(kMotionBlurHlsl, "blur", t.fmt, dst, t.w, t.h, views, bp, -1, 32);
+        Pass(kMotionBlurGlsl, "blur", t.fmt, dst, t.w, t.h, views, bp, -1, 32);
         src = &dst;
     }
     if (outline) {
@@ -10554,7 +10458,7 @@ void VulkanBackend::ApplyPost(Target& t) {
                              g_silhouette.load(std::memory_order_relaxed) ? 2.0f : float(g_team_colors.load(std::memory_order_relaxed))};
         const VkImageView views[3] = {src->view, marks->res->stencil_view,
                                       marks->res->depth_view ? marks->res->depth_view : src->view};
-        Pass(kOutlineHlsl, "outline", t.fmt, dst, t.w, t.h, views, op, -1);
+        Pass(kOutlineGlsl, "outline", t.fmt, dst, t.w, t.h, views, op, -1);
         src = &dst;
     }
     if (smaa) {
@@ -10562,12 +10466,12 @@ void VulkanBackend::ApplyPost(Target& t) {
         Image& edges = *post_tmp_[2];
         Image& weights = *post_tmp_[3];
         ClearWhole(edges);  // the edge pass discards where it finds none
-        run(SmaaHlsl(0), "edges", edges, {src});
-        run(SmaaHlsl(1), "weights", weights, {&edges, smaa_area_.get(), smaa_search_.get()});
-        run(SmaaHlsl(2), "blend", dst, {src, &weights});
+        run(SmaaGlsl(0), "edges", edges, {src});
+        run(SmaaGlsl(1), "weights", weights, {&edges, smaa_area_.get(), smaa_search_.get()});
+        run(SmaaGlsl(2), "blend", dst, {src, &weights});
         src = &dst;
     }
-    if (grade) run(kPostHlsl, "grade", *t.res, {src});
+    if (grade) run(kPostGlsl, "grade", *t.res, {src});
     post_trace_.outcome = "drawn";
     KeepHdr3d(t);
 }
@@ -10645,7 +10549,7 @@ void VulkanBackend::OutlinesAgain() {
                          g_silhouette.load(std::memory_order_relaxed) ? 2.0f : float(g_team_colors.load(std::memory_order_relaxed))};
     const VkImageView views[3] = {outline_tmp_->view, marks->res->stencil_view,
                                   marks->res->depth_view ? marks->res->depth_view : outline_tmp_->view};
-    Pass(kOutlineHlsl, "outline", t->fmt, *t->res, t->w, t->h, views, op, -1);
+    Pass(kOutlineGlsl, "outline", t->fmt, *t->res, t->w, t->h, views, op, -1);
     bound_rt_ = bound_ds_ = nullptr;
     kept_.ok = false;
     same_state_ = false;
@@ -10691,15 +10595,15 @@ void VulkanBackend::SmaaAgain(Target& t) {
     Transition(*z->res, kRead);
     ClearWhole(edges);  // the edge pass discards where it finds none
     VkImageView v0[3] = {src.view, z->res->depth_view, VK_NULL_HANDLE};
-    Pass(SmaaHlsl(3), "edges", t.fmt, edges, t.w, t.h, v0, p, -1);
+    Pass(SmaaGlsl(3), "edges", t.fmt, edges, t.w, t.h, v0, p, -1);
     Transition(edges, kRead);
     VkImageView v1[3] = {edges.view, smaa_area_->view, smaa_search_->view};
-    Pass(SmaaHlsl(1), "weights", t.fmt, weights, t.w, t.h, v1, p, -1);
+    Pass(SmaaGlsl(1), "weights", t.fmt, weights, t.w, t.h, v1, p, -1);
     Transition(*smaa_area_, kRead);
     Transition(*smaa_search_, kRead);
     Transition(weights, kRead);
     VkImageView v2[3] = {src.view, weights.view, VK_NULL_HANDLE};
-    Pass(SmaaHlsl(2), "blend", t.fmt, *t.res, t.w, t.h, v2, p, -1);
+    Pass(SmaaGlsl(2), "blend", t.fmt, *t.res, t.w, t.h, v2, p, -1);
     bound_rt_ = bound_ds_ = nullptr;
     kept_.ok = false;
     same_state_ = false;
@@ -10824,7 +10728,7 @@ bool VulkanBackend::HdrCompare(Target& t, ImageRef& dst) {
     if (part) Transition(*part, kRead);
     const VkImageView views[3] = {t.res->Sampled(), hdr_3d_->view, part ? part->view : VK_NULL_HANDLE};
     const float p[8] = {part ? 1.0f : 0.0f};
-    Pass(kHdrHlsl, "mask", VK_FORMAT_R8G8_UNORM, *dst, t.w, t.h, views, p, -1);
+    Pass(kHdrGlsl, "mask", VK_FORMAT_R8G8_UNORM, *dst, t.w, t.h, views, p, -1);
     Transition(*dst, kRead);
     return true;
 }
@@ -11376,7 +11280,7 @@ static std::vector<uint32_t> SpirvBindings(const Spirv& m) {
 }
 
 // The kept draw's constants run pipeline, made the first time: the vertex shader made again of the kept draw's
-// choice (s and a are in its state), its reads of c from the run's registers (RunConstantsHlsl), the pixel shader
+// choice (s and a are in its state), its reads of c from the run's registers (RunConstantsGlsl), the pixel shader
 // and the rest of the pipeline the kept draw's
 const VulkanBackend::RunPso* VulkanBackend::EnsureRunPso(const State& s, const Assembled& a) {
     auto [it, made] = run_psos_.try_emplace(kept_.pso);
@@ -11386,13 +11290,13 @@ const VulkanBackend::RunPso* VulkanBackend::EnsureRunPso(const State& s, const A
     auto pit = shader_src_.find(kept_.choice.pkey ^ kPixelKeySalt);
     if (pit == shader_src_.end()) return nullptr;
     const auto t = std::chrono::steady_clock::now();
-    const std::string vs = VertexHlsl(MakeVertexEntry(s, a, kept_.choice), DrawProgram(s, kept_.choice));
+    const std::string vs = VertexGlsl(MakeVertexEntry(s, a, kept_.choice), DrawProgram(s, kept_.choice));
     if (SourceHash(vs, "main", "vs_5_0") != kept_.choice.vh) return nullptr;  // not the kept draw's shader after all
     const ConstReads reads = ReadsOf(vs);
     for (size_t i = 0; i < kConstRegs; i++)
         if (reads[i]) r.regs.push_back(uint16_t(i));
     if (r.regs.empty() || r.regs.size() == kConstRegs) return nullptr;  // none to vary, or c indexed
-    const std::string run = RunConstantsHlsl(vs, r.regs, kBindRunRegs - kBindTex, kBindRunDraws - kBindTex);  // CompileSpirv's shift
+    const std::string run = RunConstantsGlsl(vs, r.regs, kBindRunRegs - kBindTex, kBindRunDraws - kBindTex);  // CompileSpirv's shift
     if (run.empty()) return nullptr;
     uint64_t h;
     const Spirv* code = Compile(run, "main", "vs_5_0", h);
@@ -12099,7 +12003,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                     con[18] = float(set.fsr_sharpness) / 100.0f;
                     con[19] = 1.0f;
                 }
-                Pass(kFsrHlsl, sgsr ? "sgsr" : "easu", kBgra, *fsr_easu_, out_w, out_h, src_views, con, -1, 20);
+                Pass(kFsrGlsl, sgsr ? "sgsr" : "easu", kBgra, *fsr_easu_, out_w, out_h, src_views, con, -1, 20);
                 Transition(*fsr_easu_, kRead);
                 final_src = fsr_easu_->view;
                 if (sgsr) sharpness = 0.0f;
@@ -12133,7 +12037,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
             rcas_params(p, picture->w, picture->h);
             if (mark) Transition(*mark, kRead);
             const VkImageView src_views[3] = {final_src, lut_->view, mark ? mark->Sampled() : VK_NULL_HANDLE};
-            Pass(kFsrHlsl, "rcas", kBgra, *fsr_rcas_, picture->w, picture->h, src_views, p, -1, 12);
+            Pass(kFsrGlsl, "rcas", kBgra, *fsr_rcas_, picture->w, picture->h, src_views, p, -1, 12);
             Transition(*fsr_rcas_, kRead);
             final_src = fsr_rcas_->view;
             sharpened = true;
@@ -12153,7 +12057,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                 if (mark) Transition(*mark, kRead);
                 Alloc cb = Upload(kPassCbBytes);
                 std::memcpy(cb.cpu, p, sizeof(p));
-                DrawFullScreen(EnsurePassPipeline(kFsrHlsl, "rcas", kBgra, -1), cb,
+                DrawFullScreen(EnsurePassPipeline(kFsrGlsl, "rcas", kBgra, -1), cb,
                                {final_src, lut_->view, mark ? mark->Sampled() : VK_NULL_HANDLE, VK_NULL_HANDLE});
             } else {
                 Blit(final_src, uv, {.gamma = gamma_, .power = shown, .level = level, .rtv = kBgra});
@@ -12169,7 +12073,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
         SetScissor(0, 0, int32_t(bb_w_), int32_t(bb_h_));
         Alloc cb = Upload(kPassCbBytes);
         std::memcpy(cb.cpu, p, sizeof(p));
-        DrawFullScreen(EnsurePassPipeline(kCalibHlsl, "ps", out_fmt, -1), cb, {});
+        DrawFullScreen(EnsurePassPipeline(kCalibGlsl, "ps", out_fmt, -1), cb, {});
     }
 
     // the welcome screen, before the title has drawn a picture: its backdrop over the whole window
@@ -12181,7 +12085,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
         SetScissor(0, 0, int32_t(bb_w_), int32_t(bb_h_));
         Alloc cb = Upload(kPassCbBytes);
         std::memcpy(cb.cpu, p, sizeof(p));
-        DrawFullScreen(EnsurePassPipeline(kWelcomeHlsl, "ps", out_fmt, -1), cb, {});
+        DrawFullScreen(EnsurePassPipeline(kWelcomeGlsl, "ps", out_fmt, -1), cb, {});
     }
 
     // a colour vision deficiency simulated over the finished picture, the settings menu left out (g_cvd_sim): in the
@@ -12198,7 +12102,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
             if (mark) Transition(*mark, kRead);
             Alloc cb = Upload(kPassCbBytes);
             std::memcpy(cb.cpu, p, sizeof(p));
-            DrawFullScreen(EnsurePassPipeline(kFsrHlsl, "rcas", out_fmt, -1), cb,
+            DrawFullScreen(EnsurePassPipeline(kFsrGlsl, "rcas", out_fmt, -1), cb,
                            {final_src, lut_->view, mark ? mark->Sampled() : VK_NULL_HANDLE, VK_NULL_HANDLE});
         } else {
             float uv[4] = {0, 0, 1, 1};
@@ -12242,7 +12146,7 @@ void VulkanBackend::DrawFrame(Image* picture, uint32_t bi, bool fsr, Image* mask
                          expand ? 1.0f : 0.0f, ui ? 1.0f : 0.0f, float(presents_ % 1024), float(calib ? 0 : cvd),
                          float(calib), float(app::HdrPeak()) / paper, w, h};
     std::memcpy(cb.cpu, p, sizeof(p));
-    DrawFullScreen(EnsurePassPipeline(kHdrHlsl, "encode", swap_fmt_, -1), cb,
+    DrawFullScreen(EnsurePassPipeline(kHdrGlsl, "encode", swap_fmt_, -1), cb,
                    {bb.view, expand ? mask->view : VK_NULL_HANDLE, ui ? hdr_ui_->view : VK_NULL_HANDLE,
                     VK_NULL_HANDLE});
     Transition(out, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
@@ -13393,10 +13297,10 @@ void VulkanBackend::Redisplay(bool blur) {
             if (ok) {
                 const float p[8] = {1.0f / w, 1.0f / h, kBlurSpread * k, 0};
                 const VkImageView from_picture[3] = {shown_->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
-                Pass(kMenuBlurHlsl, "hblur", kBgra, *menu_blur_[0], w, h, from_picture, p, -1);
+                Pass(kMenuBlurGlsl, "hblur", kBgra, *menu_blur_[0], w, h, from_picture, p, -1);
                 Transition(*menu_blur_[0], kRead);
                 const VkImageView from_half[3] = {menu_blur_[0]->Sampled(), VK_NULL_HANDLE, VK_NULL_HANDLE};
-                Pass(kMenuBlurHlsl, "vblur", kBgra, *menu_blur_[1], w, h, from_half, p, -1);
+                Pass(kMenuBlurGlsl, "vblur", kBgra, *menu_blur_[1], w, h, from_half, p, -1);
                 Transition(*menu_blur_[1], kRead);
                 pic = menu_blur_[1].get();
             }

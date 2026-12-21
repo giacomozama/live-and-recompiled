@@ -33,7 +33,7 @@ namespace {
 // the key light's edge and the blob shadows crawl along them as they move. The shading hands on the normal and the
 // position instead and works both out again at each pixel. The program's own oD0 gives the ambient's scale. Registers
 // are hardware order, D3D's + 96.
-constexpr const char* kAmbientOf = "dot(float4(((R%d).xyzw).xyz, 1), ((c[166]).xyzw))";
+constexpr const char* kAmbientOf = "vec4(dot(vec4(((R%d).xyzw).xyz, 1.0), ((c[166]).xyzw)))";
 constexpr const char* kKeyInD1 = "((c[180]).xyzz));\n        oD1.xyz = mr.xyz;";
 constexpr const char* kKeyInD0 = "((c[180]).xyzz)) + ((";
 constexpr const char* kThreeGroups = "c[157]";
@@ -42,11 +42,11 @@ constexpr const char* kPlaced = "c[159]";
 constexpr int kRegisters = 12;
 
 constexpr const char* kFunctions = R"(
-float3 LightAmbient(float3 n) {
-    float4 q = float4(n, 1);
-    return float3(dot(q, float4(dot(q, c[166]), dot(q, c[167]), dot(q, c[168]), dot(q, c[169]))),
-                  dot(q, float4(dot(q, c[170]), dot(q, c[171]), dot(q, c[172]), dot(q, c[173]))),
-                  dot(q, float4(dot(q, c[174]), dot(q, c[175]), dot(q, c[176]), dot(q, c[177]))));
+vec3 LightAmbient(vec3 n) {
+    vec4 q = vec4(n, 1);
+    return vec3(dot(q, vec4(dot(q, c[166]), dot(q, c[167]), dot(q, c[168]), dot(q, c[169]))),
+                  dot(q, vec4(dot(q, c[170]), dot(q, c[171]), dot(q, c[172]), dot(q, c[173]))),
+                  dot(q, vec4(dot(q, c[174]), dot(q, c[175]), dot(q, c[176]), dot(q, c[177]))));
 }
 // soft: the program's steps, spread at a vertex over its triangles, would lie as hard edged flat bands at each pixel.
 // Each blob comes in across its own radius (sqrt of its strength, where it alone darkens fully) about the plane it
@@ -56,18 +56,18 @@ float3 LightAmbient(float3 n) {
 // surface toward the light, a little inside it, and the s / d^2 that climbs without bound there darkened a spot in
 // the middle of the lit side (Conker's forehead under its head's blob). Each blob's s / d^2 also stops at the dark
 // flat before the ramp scales it.
-float4 LightBlobRamp(float4 dz, float4 d2, float4 s) {
-    float4 w = max(min(sqrt(d2), sqrt(abs(s))), 1e-4);
+vec4 LightBlobRamp(vec4 dz, vec4 d2, vec4 s) {
+    vec4 w = max(min(sqrt(d2), sqrt(abs(s))), 1e-4);
     return smoothstep(-w, w, dz);
 }
-float LightBlobs(float3 p, bool soft) {
-    float4 q = float4(p, 1);
-    float sx = dot(q, c[159]), sy = dot(q, c[160]), sz = dot(q, c[161]), b = 0;
-    [unroll] for (int g = 0; g < LIGHT_GROUPS; g++) {
-        float4 dx = c[146 + 4 * g] - sx, dy = c[147 + 4 * g] - sy, s = c[149 + 4 * g];
-        float4 d2 = max(dx * dx + dy * dy, 1e-6), e = s / d2, dz = sz - c[148 + 4 * g];
-        if (soft) b += dot(LightBlobRamp(dz, d2, s), clamp(e, -2, 2));
-        else b += dot((float4)(dz >= 0), e);
+float LightBlobs(vec3 p, bool soft) {
+    vec4 q = vec4(p, 1);
+    float sx = dot(q, c[159]), sy = dot(q, c[160]), sz = dot(q, c[161]), b = 0.0;
+    for (int g = 0; g < LIGHT_GROUPS; g++) {
+        vec4 dx = c[146 + 4 * g] - sx, dy = c[147 + 4 * g] - sy, s = c[149 + 4 * g];
+        vec4 d2 = max(dx * dx + dy * dy, 1e-6), e = s / d2, dz = sz - c[148 + 4 * g];
+        if (soft) b += dot(LightBlobRamp(dz, d2, s), clamp(e, vec4(-2.0), vec4(2.0)));
+        else b += dot(vec4(greaterThanEqual(dz, vec4(0.0))), e);
     }
     return b;
 }
@@ -75,45 +75,45 @@ float LightShadow(float b, bool soft) {
     float k = saturate(1 - 0.5 * b);
     return soft ? k * k : saturate(1 - b);
 }
-float3 LightKey(float3 n, float3 p, bool soft) {
+vec3 LightKey(vec3 n, vec3 p, bool soft) {
     return c[180].xyz * max(dot(n, -c[179].xyz), 0) * LightShadow(LightBlobs(p, soft), soft);
 }
 // rim light (lighting::g_rim, r its share): a Fresnel edge, (1 - N.E)^3, where the surface turns away from the eye e.
 // It takes the room's ambient a, so it glows in the room's own color, and the key light, on the edges turned toward
 // it and most when it lies behind the subject; the key's part is shadowed as the key is (sh)
-float3 LightRim(float3 n, float3 e, float3 a, float sh, float r) {
+vec3 LightRim(vec3 n, vec3 e, vec3 a, float sh, float r) {
     float f = 1 - saturate(dot(n, e));
     f *= f * f;
-    float3 l = normalize(-c[179].xyz);
+    vec3 l = normalize(-c[179].xyz);
     float side = saturate(0.5 + 0.5 * dot(n, l)), back = saturate(-dot(l, e));
     return r * f * (0.6 * a + c[180].xyz * side * (0.4 + 0.6 * back) * sh);
 }
 // the scale the program put on the ambient a to make d
-float LightScale(float3 d, float3 a) { return clamp(dot(d, a) / max(dot(a, a), 1e-8), 0, 4); }
+float LightScale(vec3 d, vec3 a) { return clamp(dot(d, a) / max(dot(a, a), 1e-8), 0, 4); }
 )";
 
 // x0: the normal and the ambient's scale; x1: the position. oPos undone for it as the fur's shading does
 constexpr const char* kVs = R"(    {
         float w = oPos.w, z = -w;
-        float2 clip = (oPos.xy - c[59].xy) * w / c[58].xy;
-        float3 p = float3((clip.x - c[99].z * z - c[99].w) / c[99].x, (clip.y - c[100].z * z - c[100].w) / c[100].y, z);
-        float3 n = R%d.xyz;
-        o.x0 = float4(n, LightScale(oD0.rgb%s, LightAmbient(n)));
-        o.x1 = float4(p, 0);
+        vec2 clip = (oPos.xy - c[59].xy) * w / c[58].xy;
+        vec3 p = vec3((clip.x - c[99].z * z - c[99].w) / c[99].x, (clip.y - c[100].z * z - c[100].w) / c[100].y, z);
+        vec3 n = R%d.xyz;
+        o.x0 = vec4(n, LightScale(oD0.rgb%s, LightAmbient(n)));
+        o.x1 = vec4(p, 0);
     })";
 
 // the colors again at the pixel: the back faces of a two sided draw keep the back colors the program left them
 constexpr const char* kPs = R"({
     float nl = length(i.x0.xyz);
-    if ((!PS_TWO_SIDED || front) && nl > 1e-6) {
-        float3 n = i.x0.xyz / nl, a = i.x0.w * LightAmbient(n);
+    if ((PS_TWO_SIDED == 0 || front) && nl > 1e-6) {
+        vec3 n = i.x0.xyz / nl, a = i.x0.w * LightAmbient(n);
         float sh = LightShadow(LightBlobs(i.x1.xyz, true), true);
-        float3 k = c[180].xyz * max(dot(n, -c[179].xyz), 0) * sh;
-        if (xc.w > 0) a += LightRim(n, normalize(-i.x1.xyz), a, sh, xc.w);
+        vec3 k = c[180].xyz * max(dot(n, -c[179].xyz), 0) * sh;
+        if (xc.w > 0.0) a += LightRim(n, normalize(-i.x1.xyz), a, sh, xc.w);
 %s
     }
 })";
-constexpr const char* kPsKeyInD1 = "        v0.rgb = saturate(a);\n        if (misc.w != 0) v1.rgb = saturate(k);";
+constexpr const char* kPsKeyInD1 = "        v0.rgb = saturate(a);\n        if (misc.w != 0.0) v1.rgb = saturate(k);";
 constexpr const char* kPsKeyInD0 = "        v0.rgb = saturate(a + k);";
 
 // A character's eyes (Conker's in F3 captures 115303_0, draws 0269/0270, and 173944_0, 0279/0280): one lit draw each,
@@ -169,45 +169,45 @@ uint32_t EyeVariant(const gpu::PixelKey& k) {
 // 3) too. The tuning comes in xs (EyeFill), a draw's constants, so the F1 menu's sliders apply live.
 constexpr const char* kEyePs = R"(#if PS_VARIANT == 1 && !DEPTH_PASS
 {
-    float2 euv = tc1.xy / tc1.w + texsize[1].zw;
-    float2 eux = ddx(euv), euy = ddy(euv);
-    float3 ep = i.x1.xyz, epx = ddx(ep), epy = ddy(ep);
-    if (xc.x > 0) {
-        const float2 C = float2(0.508, 0.492), R0 = float2(0.219, 0.344);
-        float2 iz = max(xs[2].zw, 0.05), R = R0 * iz;
+    vec2 euv = tc1.xy / tc1.w + texsize[1].zw;
+    vec2 eux = dFdx(euv), euy = dFdy(euv);
+    vec3 ep = i.x1.xyz, epx = dFdx(ep), epy = dFdy(ep);
+    if (xc.x > 0.0) {
+        const vec2 C = vec2(0.508, 0.492), R0 = vec2(0.219, 0.344);
+        vec2 iz = max(xs[2].zw, 0.05), R = R0 * iz;
         float nl = length(i.x0.xyz);
-        float3 N = nl > 1e-6 ? i.x0.xyz / nl : float3(0, 0, 1);
-        float3 V = normalize(-ep);
-        float2 e_pre = (euv - C) / R0;
-        float3 q2 = cross(epy, N), q1 = cross(N, epx);
-        float3 T = q2 * eux.x + q1 * euy.x, B = q2 * eux.y + q1 * euy.y;
+        vec3 N = nl > 1e-6 ? i.x0.xyz / nl : vec3(0.0, 0.0, 1.0);
+        vec3 V = normalize(-ep);
+        vec2 e_pre = (euv - C) / R0;
+        vec3 q2 = cross(epy, N), q1 = cross(N, epx);
+        vec3 T = q2 * eux.x + q1 * euy.x, B = q2 * eux.y + q1 * euy.y;
         float hand = dot(N, cross(epx, epy)) < 0 ? -1 : 1;
-        T *= hand * rsqrt(max(dot(T, T), 1e-30));
-        B *= hand * rsqrt(max(dot(B, B), 1e-30));
-        float3 tilt = T * e_pre.x + B * e_pre.y;
-        float2 e = e_pre / iz;
+        T *= hand * inversesqrt(max(dot(T, T), 1e-30));
+        B *= hand * inversesqrt(max(dot(B, B), 1e-30));
+        vec3 tilt = T * e_pre.x + B * e_pre.y;
+        vec2 e = e_pre / iz;
         float pe = max(length(eux / R), length(euy / R)) + 1e-5;
-        float3 Vt = float3(dot(V, T), dot(V, B), dot(V, N));
-        float3 L = normalize(-c[179].xyz);
-        float3 Lt = float3(dot(L, T), dot(L, B), dot(L, N));
+        vec3 Vt = vec3(dot(V, T), dot(V, B), dot(V, N));
+        vec3 L = normalize(-c[179].xyz);
+        vec3 Lt = vec3(dot(L, T), dot(L, B), dot(L, N));
         float sh = LightShadow(LightBlobs(ep, true), true);
-        float3 k = pc[10].rgb * 4;
-        float3 keyq = c[180].xyz * sh * t0.rgb;
-        float3 lit = saturate(v0.rgb);
+        vec3 k = pc[10].rgb * 4;
+        vec3 keyq = c[180].xyz * sh * t0.rgb;
+        vec3 lit = saturate(v0.rgb);
 
         // the pupil by the light the character stands in, the same for both eyes
-        float3 around = saturate(LightAmbient(float3(0, 0, 1)) + 0.6 * c[180].xyz) * k;
-        float light = dot(around, float3(0.3, 0.59, 0.11));
+        vec3 around = saturate(LightAmbient(vec3(0, 0, 1)) + 0.6 * c[180].xyz) * k;
+        float light = dot(around, vec3(0.3, 0.59, 0.11));
         float dil = 1 + xs[0].z * (0.06 * (1 - smoothstep(0.1, 0.45, light)) - 0.06 * smoothstep(0.55, 1.0, light));
         dil *= 1 + xs[0].z * (0.012 * sin(xc.y * 1.3) + 0.008 * sin(xc.y * 3.1 + 1.7));
-        float2 P = min(float2(0.4, 0.6) * xs[0].xy / iz * float2(lerp(1, dil, 0.6), dil), 0.88);
+        vec2 P = min(vec2(0.4, 0.6) * xs[0].xy / iz * vec2(mix(1, dil, 0.6), dil), 0.88);
 
         // the iris under the cornea
         float re = length(e);
         float inside = 1 - smoothstep(1.0, 1.3, re);
-        float2 er = e - Vt.xy / max(Vt.z, 0.35) * 0.12 * xs[1].x * inside;
+        vec2 er = e - Vt.xy / max(Vt.z, 0.35) * 0.12 * xs[1].x * inside;
         float r = length(er);
-        float2 dir = er / max(r, 1e-4);
+        vec2 dir = er / max(r, 1e-4);
         float rp = length(er / P);
         float rpe = r / max(rp, 1e-4);
         float ri = saturate((r - rpe) / max(1 - rpe, 1e-3));
@@ -215,28 +215,28 @@ constexpr const char* kEyePs = R"(#if PS_VARIANT == 1 && !DEPTH_PASS
         // collarette at 0.3), eye_ring_tuck of it tucked under the pupil and what shows narrowed or widened to
         // eye_inner_ring of the iris, the rest stretched to fill
         float cz = clamp(0.3 * xs[3].x, 0.03, 0.9), s0 = 0.3 * saturate(xs[3].z);
-        float ra = ri < cz ? lerp(s0, 0.3, ri / cz) : 0.3 + (ri - cz) / (1 - cz) * 0.7;
+        float ra = ri < cz ? mix(s0, 0.3, ri / cz) : 0.3 + (ri - cz) / (1 - cz) * 0.7;
         // the texture's colors along the ray, smoothed across it (its painted streaks, magnified, were smudges)
-        float3 ic = 0;
-        [unroll] for (int j = -1; j <= 1; j++) {
-            float cs = cos(0.12 * j), sn = sin(0.12 * j);
-            float2 d = float2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
-            ic += tex1.SampleLevel(smp1, C + d * R0 * lerp(0.52, 0.95, ra), 0).rgb / 3;
+        vec3 ic = vec3(0.0);
+        for (int j = -1; j <= 1; j++) {
+            float cs = cos(0.12 * float(j)), sn = sin(0.12 * float(j));
+            vec2 d = vec2(dir.x * cs - dir.y * sn, dir.x * sn + dir.y * cs);
+            ic += textureLod(sampler2D(tex1, smp1), C + d * R0 * mix(0.52, 0.95, ra), 0.0).rgb / 3.0;
         }
         // the iris map: round it, across it from the pupil's edge; its levels by how far a pixel spans (the angle's
         // step back across its seam taken off)
-        float a01 = atan2(dir.y, dir.x) / 6.2831853 + 0.5;
-        float2 gx = float2(ddx(a01), ddx(ra)), gy = float2(ddy(a01), ddy(ra));
-        gx.x -= round(gx.x);
-        gy.x -= round(gy.x);
-        float tone = xfield.SampleGrad(xfield_smp, float2(a01, ra), gx, gy) * 2;
+        float a01 = atan(dir.y, dir.x) / 6.2831853 + 0.5;
+        vec2 gx = vec2(dFdx(a01), dFdx(ra)), gy = vec2(dFdy(a01), dFdy(ra));
+        gx.x -= roundEven(gx.x);
+        gy.x -= roundEven(gy.x);
+        float tone = textureGrad(sampler2D(xfield, xfield_smp), vec2(a01, ra), gx, gy).x * 2.0;
         float inner = 1 - smoothstep(0.22, 0.38, ra);
-        ic = lerp(ic, ic * 1.06 + float3(0.02, 0.018, 0.01), inner * 0.5 * saturate(xs[0].w));
+        ic = mix(ic, ic * 1.06 + vec3(0.02, 0.018, 0.01), inner * 0.5 * saturate(xs[0].w));
         ic *= max(1 + (tone - 1) * xs[0].w, 0.05) * xs[3].y;
         // the pupil's dark rim, tucked under with the ring, drawn again at its edge
         ic *= 1 - 0.35 * saturate(s0 / 0.06) * (1 - smoothstep(0, 0.05, ri)) * saturate(xs[0].w);
-        ic *= lerp(1, 0.75, smoothstep(0.85, 1.0, r));
-        float caust = 0, ll = length(Lt.xy);
+        ic *= mix(1, 0.75, smoothstep(0.85, 1.0, r));
+        float caust = 0.0, ll = length(Lt.xy);
         if (ll > 1e-3) {
             caust = saturate(dot(dir, -Lt.xy / ll));
             caust *= caust * smoothstep(0.25, 0.95, ri) * saturate(ll * 2) * saturate(Lt.z + 0.5) * 0.6 * xs[1].y;
@@ -246,28 +246,28 @@ constexpr const char* kEyePs = R"(#if PS_VARIANT == 1 && !DEPTH_PASS
         float im = 1 - smoothstep(1 - 1.5 * pe - 0.04, 1 + 1.5 * pe, r);
 
         // the white, rounded off and shaded under the brow
-        float3 Nb = normalize(N + tilt * 0.4);
+        vec3 Nb = normalize(N + tilt * 0.4);
         float facing = saturate(dot(Nb, V));
-        float rounded = lerp(1 - 0.12 * xs[2].x, 1, smoothstep(0.35, 0.9, facing));
-        float up = dot(tilt, float3(0, 1, 0));
-        float brow = lerp(1, 1 - 0.1 * xs[2].x, smoothstep(0.6, 1.6, up));
+        float rounded = mix(1 - 0.12 * xs[2].x, 1, smoothstep(0.35, 0.9, facing));
+        float up = dot(tilt, vec3(0, 1, 0));
+        float brow = mix(1, 1 - 0.1 * xs[2].x, smoothstep(0.6, 1.6, up));
         float warm = saturate((1 - facing) * 0.2 * xs[2].x);
-        float3 sclera = lerp(float3(0.97, 0.97, 0.98), float3(0.97, 0.9, 0.88), warm) * rounded;
-        float3 iris = ic * (lit + keyq * caust * 2.5);
-        float3 col = lerp(sclera * lit, lerp(iris, 0.03 * lit, pm), im) * brow;
-        col = lerp(col, lit * t2.rgb, saturate(t2.a * xs[2].y));
+        vec3 sclera = mix(vec3(0.97, 0.97, 0.98), vec3(0.97, 0.9, 0.88), warm) * rounded;
+        vec3 iris = ic * (lit + keyq * caust * 2.5);
+        vec3 col = mix(sclera * lit, mix(iris, 0.03 * lit, pm), im) * brow;
+        col = mix(col, lit * t2.rgb, saturate(t2.a * xs[2].y));
         col = saturate(col) * k;
 
         // the cornea's lights
-        float3 Nc = normalize(N + tilt * (0.4 + 0.94 * saturate(1 - re * re / 1.5625)));
+        vec3 Nc = normalize(N + tilt * (0.4 + 0.94 * saturate(1 - re * re / 1.5625)));
         float nh = saturate(dot(Nc, normalize(L + V)));
-        float3 keys = keyq * k * saturate(dot(N, L) * 4 + 0.5);
+        vec3 keys = keyq * k * saturate(dot(N, L) * 4 + 0.5);
         col += keys * (pow(nh, 600) * 3 + pow(nh, 60) * 0.1) * xs[1].z;
         float fr = 0.04 + 0.96 * pow(1 - saturate(dot(Nc, V)), 5);
         col += saturate(i.x0.w * LightAmbient(reflect(-V, Nc))) * k * fr * 0.35 * xs[1].w;
 
         // the lid as the game lays it
-        col = lerp(col, saturate(lit * t3.rgb) * k, t3.a);
+        col = mix(col, saturate(lit * t3.rgb) * k, t3.a);
         r0.rgb = saturate(col);
     }
 }
@@ -370,7 +370,7 @@ void lighting::Init() {
         bool key_in_d0;
     };
     for (Shape sh : {Shape{3, true}, Shape{3, false}, Shape{1, false}}) {
-        const char* functions = Keep("static const int LIGHT_GROUPS = " + std::to_string(sh.groups) + ";\n" + kFunctions);
+        const char* functions = Keep("const int LIGHT_GROUPS = " + std::to_string(sh.groups) + ";\n" + kFunctions);
         std::string ps = kPs;
         ps.replace(ps.find("%s"), 2, sh.key_in_d0 ? kPsKeyInD0 : kPsKeyInD1);
         const char* pre = Keep(ps);

@@ -161,7 +161,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-AMD FidelityFX Super Resolution 1.0 (https://github.com/GPUOpen-Effects/FidelityFX-FSR), its EASU and RCAS passes ported to HLSL in the renderer
+AMD FidelityFX Super Resolution 1.0 (https://github.com/GPUOpen-Effects/FidelityFX-FSR), its EASU and RCAS passes in the renderer (AMD's GLSL)
 
 Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
 
@@ -233,7 +233,7 @@ SOFTWARE.
 
 glslang vulkan-sdk-1.4.370.0 (https://github.com/KhronosGroup/glslang)
 
-Here, glslang proper means core GLSL parsing, HLSL parsing, and SPIR-V code
+Here, glslang proper means core GLSL parsing and SPIR-V code
 generation. Glslang proper requires use of a number of licenses, one that covers
 preprocessing and others that covers non-preprocessing.
 

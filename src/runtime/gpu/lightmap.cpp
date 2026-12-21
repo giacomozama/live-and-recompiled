@@ -5,7 +5,7 @@
 // luminance, gathered over a few texels so that the steps of one edge read as one slope) for a few texels each way, as
 // much as the direction is clear; across the edge it is the lightmap filtered as before. Flat light and corners,
 // where no one direction holds, stay as they were. The Vulkan renderer's lightmap smoother draws the larger picture
-// (vulkan.cpp, kLightmapSmoothHlsl) from what PrepareLightmap makes here.
+// (vulkan.cpp, kLightmapSmoothGlsl) from what PrepareLightmap makes here.
 
 #include "gpu/texture.h"
 

@@ -1,10 +1,8 @@
-// The Metal renderer's HLSL to MSL (metal_msl.h): glslang, then SPIRV-Cross
+// The Metal renderer's GLSL to MSL (metal_msl.h): glslang, then SPIRV-Cross
 #include "gpu/metal_msl.h"
 
 #include "gpu/glsl.h"
 
-#include <SPIRV/GlslangToSpv.h>
-#include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include <spirv_msl.hpp>
 
@@ -73,59 +71,19 @@ void MslInit() {
     glsl::Init();
 }
 
-bool HlslToMsl(const std::string& src, const char* entry, const char* profile, MslStage& out, std::string& err) {
+bool SourceToMsl(const std::string& src, const char* entry, const char* profile, MslStage& out, std::string& err) {
     const bool vertex = profile[0] == 'v';
-    const EShLanguage stage = vertex ? EShLangVertex : EShLangFragment;
     std::vector<uint32_t> spirv;
-    const bool glsl_source = glsl::IsGlsl(src);
-    if (glsl_source) {
-        glsl::Target target;
-        target.cb = glsl::kCrossCb, target.tex = glsl::kCrossTex, target.smp = glsl::kCrossSmp;
-        // Metal refuses a point size written for any other primitive, so a vertex shader has it only when its profile
-        // ends in 'p' (vs_5_0p, for points); the pixel shader reads the corner of the sprite whatever it is drawn with
-        if (profile[0] != 'v' || profile[std::strlen(profile) - 1] == 'p') target.defines = "#define XBE_POINT_SIZE\n";
-        if (!glsl::Compile(src, entry, profile, target, spirv, err)) return false;
+    if (!glsl::IsGlsl(src)) {
+        err = "not a GLSL source";
+        return false;
     }
-    if (!glsl_source) {
-        glslang::TShader sh(stage);
-        const char* text = src.c_str();
-        int len = int(src.size());
-        sh.setStringsWithLengths(&text, &len, 1);
-        sh.setEntryPoint("main");
-        sh.setSourceEntryPoint(entry);
-        // the Vulkan renderer's preamble, and points as the API's own (it has no geometry shader to size them): the vertex
-        // shader hands on the point's size and the pixel shader reads the corner of the sprite it is at (shaders.cpp)
-        // Metal refuses a point size written for any other primitive, so a vertex shader has it only when its profile ends
-        // in 'p' (vs_5_0p, for points); the pixel shader reads the corner whatever it is drawn with
-        const bool points = !vertex || profile[std::strlen(profile) - 1] == 'p';
-        std::string preamble = "#define VK_LOC(n) [[vk::location(n)]]\n";
-        if (points) preamble += "#define XBE_POINT_SIZE\n";
-        preamble += vertex ? "#define XBE_STAGE_VS\n" : "#define XBE_STAGE_PS\n";
-        sh.setPreamble(preamble.c_str());
-        sh.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 100);
-        sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
-        sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
-        sh.setHlslIoMapping(true);
-        sh.setAutoMapLocations(true);
-        const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
-        if (!sh.parse(GetDefaultResources(), 100, false, msgs)) {
-            err = sh.getInfoLog();
-            return false;
-        }
-        glslang::TProgram prog;
-        prog.addShader(&sh);
-        if (!prog.link(msgs) || !prog.mapIO()) {
-            err = prog.getInfoLog();
-            return false;
-        }
-        glslang::SpvOptions opt;
-        opt.disableOptimizer = true;
-        glslang::GlslangToSpv(*prog.getIntermediate(stage), spirv, &opt);
-        if (spirv.empty()) {
-            err = "no SPIR-V";
-            return false;
-        }
-    }
+    glsl::Target target;
+    target.cb = glsl::kCrossCb, target.tex = glsl::kCrossTex, target.smp = glsl::kCrossSmp;
+    // Metal refuses a point size written for any other primitive, so a vertex shader has it only when its profile
+    // ends in 'p' (vs_5_0p, for points); the pixel shader reads the corner of the sprite whatever it is drawn with
+    if (!vertex || profile[std::strlen(profile) - 1] == 'p') target.defines = "#define XBE_POINT_SIZE\n";
+    if (!glsl::Compile(src, entry, profile, target, spirv, err)) return false;
     try {
         spirv_cross::CompilerMSL c(std::move(spirv));
         auto o = c.get_msl_options();
@@ -133,8 +91,8 @@ bool HlslToMsl(const std::string& src, const char* entry, const char* profile, M
         o.platform = spirv_cross::CompilerMSL::Options::macOS;
         o.argument_buffers = false;
         o.enable_decoration_binding = false;  // the bindings below, by register
-        // HLSL's precise (the vertex shaders' positions, for EQUAL depth passes) reaches SPIRV-Cross as NoContraction,
-        // which it wraps by itself; invariant_float_math would wrap every float operation of every shader
+        // GLSL's precise reaches SPIRV-Cross as NoContraction, which it wraps by itself; invariant_float_math would wrap
+        // every float operation of every shader
         o.invariant_float_math = false;
         c.set_msl_options(o);
         // every register at its own index in each of the three tables: bN buffer(N), tN texture(N), sN sampler(N)
@@ -146,11 +104,7 @@ bool HlslToMsl(const std::string& src, const char* entry, const char* profile, M
             b.msl_buffer = n;
             b.msl_texture = n;
             b.msl_sampler = n;
-            if (!glsl_source) {
-                c.add_msl_resource_binding(b);
-                continue;
-            }
-            // GLSL: the three kinds of register at their own bindings (glsl::kCrossCb and the like)
+            // the three kinds of register at their own bindings (glsl::kCrossCb and the like)
             b.binding = glsl::kCrossCb + n;
             c.add_msl_resource_binding(b);
             b.binding = glsl::kCrossTex + n;
