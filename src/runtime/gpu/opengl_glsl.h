@@ -41,6 +41,8 @@ void GlslInit();
 // the GLSL source as GLSL of #version version, any thread: SPIR-V (glsl::Compile, the cross bindings) through SPIRV-Cross. Each separate texture and sampler pair becomes one sampler
 // at its Unit (binds: what the stage reads); uniform blocks and samplers are named after the stage, so two stages'
 // views of one cbuffer needn't match to link. err: why not, on false
+// a function that ends in a discard gets a return after it (NVIDIA rejects one without); on cached text too
+void ReturnAfterDiscard(std::string& glsl);
 bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
                 std::vector<Bind>& binds, std::string& err, bool flip = false, bool pack420 = true);
 // pack420 false: for a driver without GLSL 4.20's binding layouts (ARB_shading_language_420pack; macOS's OpenGL 4.1).

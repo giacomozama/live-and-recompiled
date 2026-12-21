@@ -1080,6 +1080,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     };
     Linking LinkBegin(Stage&& st, std::string&& glsl, char profile) {
         const auto start = std::chrono::steady_clock::now();
+        ReturnAfterDiscard(glsl);
         Linking l{gl::CreateProgram(), MakeShader(glsl, profile), std::move(st), std::move(glsl)};
         gl::ProgramParameteri(l.program, GL_PROGRAM_SEPARABLE, GL_TRUE);
         gl::AttachShader(l.program, l.shader);
@@ -1099,7 +1100,8 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             if (!ok) gl::GetShaderInfoLog(l.shader, sizeof(log), nullptr, log);
             else gl::GetProgramInfoLog(l.program, sizeof(log), nullptr, log);
             LOGE("opengl: GLSL: %s", log);
-            LOG_FIRST(4, "opengl: the GLSL:\n%s", l.glsl.c_str());
+            static std::atomic<int> shown{0};
+            if (shown.fetch_add(1) < 2) LOGR("opengl: the GLSL:\n%s", l.glsl.c_str());
             gl::DeleteShader(l.shader);
             gl::DeleteProgram(l.program);
             return false;

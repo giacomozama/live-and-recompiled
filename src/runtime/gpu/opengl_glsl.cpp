@@ -32,6 +32,29 @@ void GlslInit() {
     glsl::Init();
 }
 
+// A pixel shader whose alpha test never passes ends in a discard with its return (dead code) removed: SPIRV-Cross prints
+// "discard;" last in a function that returns a value, which NVIDIA's compiler rejects ("has no return statement").
+// A return of zero is put after it, in each function at the left margin whose header line starts with a float or
+// vector type and whose last statement is the discard
+void ReturnAfterDiscard(std::string& glsl) {
+    static const char kEnd[] = "discard;\n}\n";
+    for (size_t at = glsl.find(kEnd); at != std::string::npos; at = glsl.find(kEnd, at + 1)) {
+        // the body's opening brace at the left margin, and the header line before it
+        const size_t brace = glsl.rfind("\n{\n", at);
+        if (brace == std::string::npos) continue;
+        const size_t line = glsl.rfind('\n', brace - 1);
+        const size_t start = line == std::string::npos ? 0 : line + 1;
+        // a function's end is at the left margin: no other function's brace lies between
+        if (glsl.find("\n}\n", brace) < at) continue;
+        const std::string header = glsl.substr(start, brace - start);
+        size_t space = header.find(' ');
+        if (space == std::string::npos) continue;
+        const std::string type = header.substr(0, space);
+        if (type != "float" && type.rfind("vec", 0) != 0) continue;
+        glsl.insert(at + 9, "    return " + type + "(0.0);\n");
+    }
+}
+
 bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* profile, uint32_t version, std::string& glsl,
                 std::vector<Bind>& binds, std::string& err, bool flip, bool pack420) {
     const EShLanguage stage = LanguageOf(profile[0]);
@@ -107,6 +130,7 @@ bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* p
             binds.push_back({uint8_t(unit), uint8_t(t), uint8_t(s), 0, target});
         }
         glsl = c.compile();
+        ReturnAfterDiscard(glsl);
         // ES has no noperspective but by NVIDIA's extension, which Mali lacks: the quads' positions (QuadGlsl) are
         // interpolated with perspective there, the same for 2D draws, whose w is one across a quad
         if (o.es) {
