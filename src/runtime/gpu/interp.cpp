@@ -1719,14 +1719,18 @@ void Match() {
     if (Moving()) Settle(prev, cur);
 }
 
+bool IsPresented(uint32_t data) {
+    return std::find(g_presented.begin(), g_presented.end(), data) != g_presented.end();
+}
+
 void Presented(uint32_t data) {
     if (std::find(g_presented.begin(), g_presented.end(), data) != g_presented.end()) return;
     if (g_presented.size() >= 8) g_presented.erase(g_presented.begin());  // a new swap chain's
     g_presented.push_back(data);
 }
 
-void EndFrame() {
-    Match();
+void EndFrame(bool match) {
+    if (match) Match();
     if (Tracing()) {
         Frame& prev = g_frames[g_cur ^ 1];
         g_t.gone += uint64_t(std::count(prev.taken.begin(), prev.taken.end(), false));
@@ -2684,6 +2688,86 @@ bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi) {
         }
     }
     return yes;
+}
+
+// Where a draw was in the frame before, as its tag says: the draw the frame before had under its key, if it is the
+// same program and drawn into the same target, with the registers (or transforms) of it that differ from the draw's
+// now, the values it had. What Blend decides for a draw found, at the picture before's time, but for the draws no
+// tag finds: those are pairs only a frame's whole matching tells (Match), which comes after the frame is drawn, and
+// the motion a draw writes as it is drawn can't wait for it. The frame before is whole by then, and read alone
+// (only the recorder writes the frame being drawn). A palette register that jumped is kept as the draw has it, as
+// Blend does a stale one (the draws' staleness is the recorder's to track, in its order); any other that jumped, a
+// draw that teleported, leaves the draw unpaired
+bool Previous(const State& s, const Tag& tag, Before& out) {
+    out.vsc.clear();
+    out.xf.clear();
+    if (!tag.key || tag.group) return false;
+    if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) EnsureProgramHash(s);
+    const Frame& prev = g_frames[g_cur ^ 1];
+    const uint32_t* at = prev.tags.Find(tag.key);
+    if (!at || *at >= prev.snaps.size()) return false;
+    const Snap& o = prev.snaps[*at];
+    if (o.program != ProgramOf(s) || o.tag.extra_reads != tag.extra_reads) return false;
+    // into the same target, as MakeKeys has it
+    const bool back = std::find(g_presented.begin(), g_presented.end(), s.rt.data) != g_presented.end();
+    if (o.parts[kTarget] != Mix(uint64_t(s.rt.format) << 32 | s.rt.size, back ? 0 : s.rt.data)) return false;
+    if (!o.reads) {
+        for (size_t i = 0; i < kXf; i++) {
+            const auto& a = o.xf[i];
+            const auto& b = s.transforms[size_t(kTransforms[i])];
+            if (std::memcmp(&a, &b, sizeof(a)) == 0) continue;
+            float tmp[16];
+            if (!Lerp(a.data(), b.data(), 16, 0.0f, tmp, Reach16(a, b).data())) return false;
+            out.xf.emplace_back(uint32_t(kTransforms[i]), a);
+        }
+        return true;
+    }
+    const Reads& rd = *o.reads;
+    const std::array<float, 4>* old = prev.Values(o);
+    const size_t n = rd.regs.size();
+    float reach = 0;
+    for (size_t j = 0; j < n; j++) reach = Reach(Reach(reach, old[j][3]), s.vsc.v[rd.regs[j]][3]);
+    static thread_local std::vector<uint8_t> keep;  // 1 as the draw has it, kFlip from the row negated
+    keep.assign(n, 0);
+    uint32_t flips = 0;
+    for (size_t j = 0; j < n; j++) {
+        if (!Flipped(old[j].data(), s.vsc.v[rd.regs[j]].data())) continue;
+        keep[j] = kFlip;
+        flips++;
+    }
+    if (flips < 2) std::fill(keep.begin(), keep.end(), 0);
+    for (size_t j = 0; j < n; j++) {
+        if (keep[j] == kFlip) continue;
+        const uint8_t r = rd.regs[j];
+        const float* a = old[j].data();
+        const float* c = s.vsc.v[r].data();
+        if (std::memcmp(a, c, 16) == 0) continue;
+        bool packed = false;
+        for (size_t i = 0; i < 4; i++) packed |= std::memcmp(&a[i], &c[i], 4) != 0 && (Packed(a[i]) || Packed(c[i]));
+        if (packed || Wrapped(a, c) || Cleared(a, c)) {
+            keep[j] = 1;
+            continue;
+        }
+        if (!RowJumped(a, c, reach)) continue;
+        if (r >= rd.relative) {
+            // the rows either side too, however its matrix lines up (Blend's stale palette register)
+            for (size_t k = j >= 2 ? j - 2 : 0; k < std::min(j + 3, n); k++) {
+                const uint8_t q = rd.regs[k];
+                if (q >= rd.relative && q + 2 >= r && q <= r + 2) keep[k] = 1;
+            }
+            continue;
+        }
+        return false;
+    }
+    for (size_t j = 0; j < n; j++) {
+        if (keep[j] == 1) continue;
+        const uint8_t r = rd.regs[j];
+        std::array<float, 4> v = old[j];
+        if (keep[j] == kFlip)
+            for (float& x : v) x = -x;
+        if (std::memcmp(&v, &s.vsc.v[r], 16) != 0) out.vsc.emplace_back(uint32_t(r), v);
+    }
+    return true;
 }
 
 // the guest memory MoveVertices writes moved vertices to, and the vertex buffer headers that point at them; the

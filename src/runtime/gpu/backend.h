@@ -95,6 +95,13 @@ public:
     virtual void MotionPass(bool /*on*/, uint32_t /*slot*/) {}
     virtual void DrawMotion(const State& /*s*/, const Before& /*before*/, uint32_t /*prim*/, uint32_t /*start*/,
                             uint32_t /*count*/, const uint8_t* /*indices*/) {}
+    // MotionInDraw: the backend writes the motion as the frame draws, each 3D draw a second output into the picture's
+    // velocity (as an engine's own draw does), and Motion() is not asked: no pass draws the frame again. Before each
+    // Draw the caller says where that draw was in the picture shown before it (DrawWas): paired, the title's tag
+    // found it there (or Blend did), with the registers and transforms that differ from it, as Before has them;
+    // not paired, the draw is new to the picture
+    virtual bool MotionInDraw() { return false; }
+    virtual void DrawWas(bool /*paired*/, const Before& /*was*/) {}
     // asked before each draw of a motion pass: true, the backend leaves it out (it counted it), so its constants for
     // the picture before and this one needn't be worked out
     virtual bool MotionSkips(const State& /*s*/) { return false; }

@@ -457,6 +457,22 @@ vec2 camera() {
 #if defined(XBE_ENTRY_camera)
 void main() { frag = vec4(camera(), 0.0, 0.0); }
 #endif
+// MotionInDraw: the draws that moved wrote their motion into the velocity (a), the rest left what the clear put there
+// (past 60000: no draw's), which is the camera's alone. resolve: as the camera moved, from the depth (b); fill: not
+// known, none
+vec2 drawn() { return texelFetch(a, ivec2(gl_FragCoord.xy), 0).xy; }
+#if defined(XBE_ENTRY_resolve)
+void main() {
+    vec2 v = drawn();
+    frag = vec4(v.x > 60000.0 ? camera() : v, 0.0, 0.0);
+}
+#endif
+#if defined(XBE_ENTRY_fill)
+void main() {
+    vec2 v = drawn();
+    frag = vec4(v.x > 60000.0 ? vec2(0.0) : v, 0.0, 0.0);
+}
+#endif
 )" GPU_FS_END R"(
 )";
 

@@ -16,6 +16,10 @@
 // XBE_INTERP_TRACE=1 measures how well that holds: every 120 frames it logs the draws found in the frame before, the
 // ones only their vertex or texture addresses kept apart (dynamic buffers), the new ones, and which vertex program
 // constants and fixed function transforms moved between the draws found.
+namespace gpu {
+struct Before;
+}
+
 namespace gpu::interp {
 
 bool Tracing();
@@ -117,7 +121,11 @@ void Match();
 // are found by the target's shape alone, other targets' by their address too
 void Presented(uint32_t data);
 // the frame's draws are done: it becomes the frame before
-void EndFrame();
+// match false: the draws of the frame aren't matched to the frame before's (nothing draws it again: Previous finds
+// them by their tags alone), which is most of what a frame's recording costs
+void EndFrame(bool match = true);
+// a surface the title has presented: the back buffers, whose memory rotates every Swap
+bool IsPresented(uint32_t data);
 // the frame's draw n drawn again at t between the frame before (0) and this one (1): its vertex constants and
 // transforms in s taken that far from the draw it was found as (or that a neighbour found, of its program or
 // another, moved from: kBorrowed).
@@ -147,6 +155,11 @@ Blended Blend(uint32_t n, float t, State& s, Undo& undo);
 // picture's own and the one before it (a pass of all the pictures, 2p and 2p + 1 for picture p, up to 10)
 void BeginMotion();
 Blended At(uint32_t n, float t, uint32_t slot, State& s, Undo& undo);
+// Where a draw of the frame being drawn was in the frame before, by its tag alone, before the frame is matched: the
+// registers and transforms of the draw that differ from the frame before's, the values they had (as Before has them).
+// False: no draw of the frame before is known under its tag, or it went somewhere else (jumped). Read on the render
+// thread, beside the recorder, from the frame before alone
+bool Previous(const State& s, const Tag& tag, Before& out);
 // the frame's draw n stands still in the world: its program's registers as the draw it was found as had them, but for
 // [lo, hi) (the camera's), so its motion is the camera's alone (the motion pass leaves it to the camera's pass)
 bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi);

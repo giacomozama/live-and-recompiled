@@ -42,6 +42,12 @@ constexpr uint32_t kDepthPassAlphaOnly = 0x80000000u;
 // PixelKey::proj's top bit: a point sprite drawn without a geometry shader (Vulkan's g_point_size), whose pixel shader
 // takes the corners from the point coordinate; none other reads it, as Metal has it for points alone
 constexpr uint32_t kProjPointSprite = 1u << 31;
+// PixelKey::proj: the draw writes its motion beside its colour (a second output at location 1). Moves: where the
+// pixel was in the picture before, from the position its vertex shader hands on (the motion variant,
+// MotionVertexGlsl); Still: the value that leaves the pixel to the camera's motion (kNoVelocity). In bits the title's
+// stages and kProjPointSprite leave
+constexpr uint32_t kProjVelMoves = 1u << 30;
+constexpr uint32_t kProjVelStill = 1u << 29;
 
 struct PixelKey {
     uint32_t programmable = 0;

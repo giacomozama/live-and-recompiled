@@ -1055,6 +1055,11 @@ public:
         if (replay_) pass_serial_++;
     }
     bool Motion() override;
+    bool MotionInDraw() override;
+    void DrawWas(bool paired, const Before& was) override {
+        was_in_ = &was;
+        was_paired_ = paired;
+    }
     void MotionPass(bool on, uint32_t slot) override;
     void DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
                     const uint8_t* indices) override;
@@ -1107,6 +1112,7 @@ private:
     struct Attach {
         Image* color = nullptr;
         Image* depth = nullptr;
+        Image* vel = nullptr;  // the picture's velocity beside the colour (MotionInDraw), drawn into with it
         bool operator==(const Attach&) const = default;
     };
     // what a draw's descriptors hold: b0 and b1, t0 to t5, s0 to s5
@@ -1143,7 +1149,7 @@ private:
     void HostBarrier();
     void ClearWhole(Image& im);
     // render passes: SetTargets names the attachments, EnsureRendering begins a pass on them when none is
-    void SetTargets(Image* color, Image* depth) { desired_ = {color, depth}; }
+    void SetTargets(Image* color, Image* depth, Image* vel = nullptr) { desired_ = {color, depth, vel}; }
     void EnsureRendering();
     // the target's color started as clear's, not loaded: a whole picture drawn over it (DrawFrame). On a tile-based GPU
     // (MoltenVK) LOAD reads the image back in and a clear drawn after is a pass over every pixel more
@@ -1778,6 +1784,7 @@ private:
         std::array<float, 2> jitter{};  // its viewport's offset (Jitter)
         ConstReads reads;
         bool quad = false;
+        bool moving = false;  // it drew with the picture before's constants beside its own (MotionInDraw)
         DrawTextures stages{};
         VkPipeline pso = VK_NULL_HANDLE;
         Bindings b;
@@ -2192,8 +2199,40 @@ private:
         uint32_t rt = 0;
         ImageRef depth, velocity;
         uint64_t taken = 0, drawn = 0;
+        // MotionInDraw: the picture's draws wrote the velocity (from_draw, the frame as drawn + 1), and what no draw
+        // wrote is filled from the camera's motion and the depth once it is read (resolved)
+        uint64_t from_draw = 0, resolved = 0;
     };
     std::array<MotionSlot, kMaxGen> motion_;
+    // MotionInDraw (Backend): each 3D draw into the frame writes its motion as a second output, into the picture's
+    // velocity image (bound_vel_ while the frame's target is bound, cleared at the picture's first draw to a value
+    // past 60000 that says no draw's). A draw that stands still, or moves as the camera does, writes that value too
+    // where it writes depth, so what it covers lets go of a moving draw's motion under it; ResolveVelocity, where the
+    // velocity is first read, fills those pixels from the depth and the camera's rows
+    Image* bound_vel_ = nullptr;
+    const Before* was_in_ = nullptr;  // DrawWas: where the next draw was in the picture before (paired: a tag found it)
+    bool was_paired_ = false;
+    uint32_t vel_target_ = 0;   // the presented target the picture's velocity belongs to
+    bool vel_fresh_ = false;    // its velocity cleared since the target was
+    ImageRef vel_copy_;         // the velocity as the draws wrote it, read while it is filled in
+    struct VelCamera {
+        bool have = false;
+        std::array<float, 4> now[3] = {}, was[3] = {};  // the camera's rows, and the picture before's
+    } vel_cam_;
+    static constexpr float kNoVelocity = 65504.0f;
+    Image* VelocityFor(const State& s, Target& rt);
+    void NoteCamera(const State& s, const Before& was);
+    void ResolveVelocity(uint32_t slot);
+    // whether a draw moves of itself: a register or transform of it beside the camera's rows differs from the picture
+    // before's (a draw not found there is taken as standing in the world)
+    bool DrawMoves(bool paired, const Before* was) const {
+        if (!paired || !was) return false;
+        if (!was->xf.empty()) return true;
+        const int cam = g_view_constants.camera;
+        for (const auto& [r, v] : was->vsc)
+            if (cam < 0 || r < uint32_t(cam) || r >= uint32_t(cam) + 4) return true;
+        return false;
+    }
     bool motion_pass_ = false;
     uint32_t motion_slot_ = 0;
     Surface motion_rs_{}, motion_zs_{};
@@ -3739,28 +3778,36 @@ void VulkanBackend::EnsureRendering() {
     EndRendering();
     Image* c = desired_.color;
     Image* z = desired_.depth;
+    Image* v = c ? desired_.vel : nullptr;
     if (!c && !z) return;
     if (c) Transition(*c, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    if (v) Transition(*v, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (z) Transition(*z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     Barrier();
-    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingAttachmentInfo ca[2]{{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO},
+                                    {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}};
     VkRenderingAttachmentInfo za{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    for (VkRenderingAttachmentInfo* a : {&ca, &za}) {
+    for (VkRenderingAttachmentInfo* a : {&ca[0], &ca[1], &za}) {
         a->loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         a->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     }
     if (const VkClearColorValue* clear = std::exchange(clear_next_, nullptr); clear && c) {
-        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        ca.clearValue.color = *clear;
+        ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca[0].clearValue.color = *clear;
     }
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     uint32_t w = c ? c->w : z->w;
     uint32_t h = c ? c->h : z->h;
     if (c) {
-        ca.imageView = c->view;
-        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca[0].imageView = c->view;
+        ca[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         ri.colorAttachmentCount = 1;
-        ri.pColorAttachments = &ca;
+        ri.pColorAttachments = ca;
+        if (v) {
+            ca[1].imageView = v->view;
+            ca[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ri.colorAttachmentCount = 2;
+        }
     }
     if (z) {
         za.imageView = z->view;
@@ -3771,6 +3818,11 @@ void VulkanBackend::EnsureRendering() {
         h = std::min(h, z->h);
     }
     ri.renderArea = {{0, 0}, {w, h}};
+    if (v) {
+        w = std::min(w, v->w);
+        h = std::min(h, v->h);
+        ri.renderArea = {{0, 0}, {w, h}};
+    }
     ri.layerCount = c && z ? std::min(c->layers, z->layers) : c ? c->layers : z->layers;
     vkCmdBeginRendering(cmd_, &ri);
     rendering_ = true;
@@ -4269,13 +4321,16 @@ bool VulkanBackend::BindTargets(const State& s) {
         }
         t->drawn = true;
     }
-    if (rt != bound_rt_ || ds != bound_ds_ || ms != bound_ms_) {
+    // MotionInDraw: the frame's own target takes the picture's velocity beside its colour
+    Image* vel = rt && !ms && MotionInDraw() ? VelocityFor(s, *rt) : nullptr;
+    if (rt != bound_rt_ || ds != bound_ds_ || ms != bound_ms_ || vel != bound_vel_) {
         Image* color = rt ? (ms ? rt->ms.get() : rt->res.get()) : nullptr;
         Image* depth = ds ? (ms ? ds->ms.get() : ds->res.get()) : nullptr;
-        SetTargets(color, depth);
+        SetTargets(color, depth, vel);
         bound_rt_ = rt;
         bound_ds_ = ds;
         bound_ms_ = ms;
+        bound_vel_ = vel;
     }
     return true;
 }
@@ -4763,9 +4818,13 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
         ba.srcAlphaBlendFactor = ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;  // MAX ignores them
         ba.alphaBlendOp = VK_BLEND_OP_MAX;
     }
+    // the velocity beside the colour (kWmaskVel): no blend, the pixel shader's second output where it writes it
+    VkPipelineColorBlendAttachmentState attachments[2] = {ba, {}};
+    attachments[1].colorWriteMask = k.wmask & kWmaskVelWrite ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT : 0;
+    const bool velocity = k.has_rt && (k.wmask & kWmaskVel);
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    cb.attachmentCount = k.has_rt ? 1 : 0;
-    cb.pAttachments = &ba;
+    cb.attachmentCount = k.has_rt ? (velocity ? 2 : 1) : 0;
+    cb.pAttachments = attachments;
     // the strides only with buffers to bind: a draw without vertex inputs binds none to set them
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT,           VK_DYNAMIC_STATE_SCISSOR,
                             VK_DYNAMIC_STATE_BLEND_CONSTANTS,    VK_DYNAMIC_STATE_STENCIL_REFERENCE,
@@ -4778,10 +4837,10 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = uint32_t(std::size(dyn)) - (nb ? 0 : 1);
     dy.pDynamicStates = dyn;
-    VkFormat color = VkFormatOf(k.rtfmt);
+    VkFormat color[2] = {VkFormatOf(k.rtfmt), VK_FORMAT_R16G16_SFLOAT};
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    ri.colorAttachmentCount = k.has_rt ? 1 : 0;
-    ri.pColorAttachmentFormats = &color;
+    ri.colorAttachmentCount = k.has_rt ? (velocity ? 2 : 1) : 0;
+    ri.pColorAttachmentFormats = color;
     ri.depthAttachmentFormat = k.has_ds ? depth_fmt_ : VK_FORMAT_UNDEFINED;
     ri.stencilAttachmentFormat = k.has_ds && HasStencil(depth_fmt_) ? depth_fmt_ : VK_FORMAT_UNDEFINED;
     // shaded once per 2x1 or 2x2 pixels (kWmaskCoarseWide / kWmaskCoarseTall), where the GPU covers that many samples
@@ -8208,6 +8267,130 @@ void VulkanBackend::KeepMotionDepth(bool again) {
     m.taken = presents_ + 1;
 }
 
+
+// MotionInDraw: each 3D draw writes its motion beside its colour. Not with more than one picture a frame (the frame
+// drawn again at other times keeps the motion pass: Motion), nor multisampled targets (the velocity has one sample)
+bool VulkanBackend::MotionInDraw() {
+    static const bool off = [] {
+        const char* e = diag::Env("XBE_MOTION_DRAW");
+        return e && *e == '0';
+    }();
+    return !off && MotionOn() && msaa_ <= 1 && Pictures() <= 1 && !hud_replay_;
+}
+
+// The picture's velocity for a draw into rt: the frame's own target, a presented one at the frame's size (what
+// DrawJitter jitters). Made at the picture's first draw and cleared to kNoVelocity, which no pixel's motion is, the
+// same when the frame clears the target again (Clear)
+Image* VulkanBackend::VelocityFor(const State& s, Target& rt) {
+    if (hud_replay_ || replay_ || rt.gw != guest_w_ || rt.gh != guest_h_ || !rt.res) return nullptr;
+    if (!interp::IsPresented(s.rt.data) || (vel_target_ && vel_target_ != rt.data)) return nullptr;
+    MotionSlot& m = motion_[pic_slot_ % kMaxGen];
+    if (!m.velocity || m.velocity->w != rt.res->w || m.velocity->h != rt.res->h) {
+        if (m.velocity) Retire(m.velocity);
+        m.velocity = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = rt.res->w, .h = rt.res->h,
+                               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});  // (NGX may copy it)
+        if (!m.velocity) return nullptr;
+        vel_fresh_ = false;
+    }
+    if (!vel_fresh_ || m.from_draw != presents_ + 1) {
+        FlushRun();
+        EndRendering();
+        ForgetDrawCmd();
+        Transition(*m.velocity, kDst);
+        Barrier();
+        VkClearColorValue clear{};
+        clear.float32[0] = clear.float32[1] = kNoVelocity;
+        const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd_, m.velocity->image, kDst, &clear, 1, &r);
+        vel_fresh_ = true;
+        vel_cam_ = {};
+        bound_rt_ = bound_ds_ = nullptr;  // the passes begin again
+        bound_vel_ = nullptr;
+    }
+    m.from_draw = m.drawn = presents_ + 1;
+    vel_target_ = rt.data;
+    return m.velocity.get();
+}
+
+// the camera's rows now and as the picture before had them, from the first draw into the frame whose camera rows
+// moved (a draw the title found in the picture before whose registers differ there): what ResolveVelocity moves the
+// pixels no draw wrote by. The same rows a motion pass takes (DecideMotionCamera): the title's camera block, tagged
+// by the row after it
+void VulkanBackend::NoteCamera(const State& s, const Before& was) {
+    const int cam = g_view_constants.camera;
+    if (cam < 0 || vel_cam_.have || was.vsc.empty() || size_t(cam) + 4 > s.vsc.size()) return;
+    const auto& tag = s.vsc[size_t(cam + 3)];
+    if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) return;
+    VelCamera c;
+    bool moved = false;
+    for (int i = 0; i < 3; i++) c.now[i] = c.was[i] = s.vsc[size_t(cam + i)];
+    for (const auto& [r, v] : was.vsc) {
+        if (r < uint32_t(cam) || r >= uint32_t(cam) + 3) continue;
+        c.was[r - uint32_t(cam)] = v;
+        moved = true;
+    }
+    if (!moved) return;
+    c.have = true;
+    vel_cam_ = c;
+}
+
+// The velocity filled in where it is first read (a consumer's, or the frame's end): what no draw wrote (it still holds
+// kNoVelocity) is the camera's motion at the pixel's depth, as the camera pass of the motion pass has it
+void VulkanBackend::ResolveVelocity(uint32_t slot) {
+    slot %= kMaxGen;
+    MotionSlot& m = motion_[slot];
+    if (m.from_draw != presents_ + 1 || m.resolved == presents_ + 1) return;
+    if (slot == pic_slot_ % kMaxGen) KeepMotionDepth(true);
+    if (m.taken != presents_ + 1 || !m.depth || !m.velocity || m.velocity->w != m.depth->w ||
+        m.velocity->h != m.depth->h) {
+        m.drawn = 0;  // its depth never kept: the consumers take the picture as standing still
+        return;
+    }
+    m.resolved = presents_ + 1;
+    const uint32_t w = m.velocity->w, h = m.velocity->h;
+    if (!vel_copy_ || vel_copy_->w != w || vel_copy_->h != h) {
+        if (vel_copy_) Retire(vel_copy_);
+        vel_copy_ = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = w, .h = h,
+                              .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
+        if (!vel_copy_) {
+            m.drawn = 0;
+            return;
+        }
+    }
+    FlushRun();
+    EndRendering();
+    ForgetDrawCmd();
+    Transition(*m.velocity, kSrc);
+    Transition(*vel_copy_, kDst);
+    Barrier();
+    VkImageCopy r{};
+    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {w, h, 1};
+    vkCmdCopyImage(cmd_, m.velocity->image, kSrc, vel_copy_->image, kDst, 1, &r);
+    Transition(*vel_copy_, kRead);
+    Transition(*m.depth, kRead);
+    const VkImageView views[3] = {vel_copy_->Sampled(), m.depth->Sampled(), VK_NULL_HANDLE};
+    float bp[32] = {};
+    const char* entry = "fill";
+    const ViewCamera& vc = view_cam_[slot];
+    float d[12];
+    if (vel_cam_.have && view_ok_ && !many_views_ && vc.frame == presents_ + 1 &&
+        CameraMotion(vel_cam_.now, vel_cam_.was, d)) {
+        const auto &sc = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1];
+        bp[4] = float(guest_w_), bp[5] = float(guest_h_), bp[6] = vc.depth_to_view[0], bp[7] = vc.depth_to_view[1];
+        bp[8] = sc[0], bp[9] = sc[1], bp[10] = o[0], bp[11] = o[1];
+        bp[12] = x[0], bp[13] = x[2], bp[14] = x[3];
+        bp[16] = y[1], bp[17] = y[2], bp[18] = y[3];
+        std::copy(d, d + 12, bp + 20);
+        entry = "resolve";
+    }
+    Pass(kMotionCameraGlsl, entry, VK_FORMAT_R16G16_SFLOAT, *m.velocity, w, h, views, bp, -1, 32);
+    ForgetDrawCmd();
+    bound_rt_ = bound_ds_ = nullptr;
+    bound_vel_ = nullptr;
+}
+
 void VulkanBackend::MotionPass(bool on, uint32_t slot) {
     FlushRun();
     EndRendering();
@@ -9275,6 +9458,7 @@ void VulkanBackend::ShowMotion(std::vector<Image*>& shows, const std::vector<Ima
                                const std::vector<uint32_t>& slots) {
     for (size_t i = 0; i < sources.size(); i++) {
         Image& now = *sources[i];
+        ResolveVelocity(slots[i]);
         const MotionSlot& m = motion_[slots[i] % kMaxGen];
         if (m.drawn != presents_ + 1 || !m.velocity || m.velocity->w != now.w || m.velocity->h != now.h) continue;
         Image* before = i ? sources[i - 1] : motion_before_.get();
@@ -9521,6 +9705,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, const std::vector<Image*
     for (size_t i = 0; i < sources.size(); i++) {
         Image& color = *sources[i];
         if (color.w != first.w || color.h != first.h) continue;
+        ResolveVelocity(slots[i]);
         const MotionSlot& m = motion_[slots[i] % kMaxGen];
         bool moved = m.drawn == presents_ + 1 && m.velocity && m.depth && m.velocity->w == color.w &&
                      m.velocity->h == color.h;
@@ -9734,6 +9919,7 @@ bool VulkanBackend::FrameGenerate(std::vector<Image*>& shows, std::vector<Image*
                                   const std::vector<uint32_t>& slots) {
     if (shows.size() != 1 || slots.empty() || !shows[0]) return false;
     Image& cur = *shows[0];
+    ResolveVelocity(slots[0]);
     const MotionSlot& m = motion_[slots[0] % kMaxGen];
     const bool moved = m.drawn == presents_ + 1 && m.velocity && m.depth && m.velocity->w == m.depth->w &&
                        m.velocity->h == m.depth->h && m.depth->w <= cur.w && m.depth->h <= cur.h;
@@ -10773,6 +10959,11 @@ void VulkanBackend::SendHdrMetadata() {
 }
 
 void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+    // where the draw was in the picture before, as DrawWas said (a draw it didn't say for is new to the picture)
+    static const Before kNoBefore;
+    const Before* was_in = std::exchange(was_in_, nullptr);
+    const bool paired = std::exchange(was_paired_, false) && was_in;
+    const Before& was = was_in ? *was_in : kNoBefore;
     const bool uncounted = std::exchange(uncounted_, false);
     if (&s != &sprite_ && !uncounted) pass_serial_++;
     const bool as_drawn = std::exchange(as_drawn_, false) && !uncounted;
@@ -10859,7 +11050,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     bool patches = tess_ && TessellatedDraw(s, prim);
     // the effects watch for the first screen space draw, which a draw like a 3D one isn't
     fast_why_ = ProgramPerf::kFast;
-    if (same && kept_.ok && !cap_ && (!PostWanted() || post_done_ || kept_.solid) && !(hdr_stale_ && !kept_.solid) &&
+    // a draw that moves of itself takes the whole way, as does the draw after one: its motion is its own constants'
+    const bool moves_now = bound_vel_ && DrawMoves(paired, &was);
+    if (same && kept_.ok && !cap_ && !(moves_now || kept_.moving) && (!PostWanted() || post_done_ || kept_.solid) &&
+        !(hdr_stale_ && !kept_.solid) &&
         !(kept_.surface && SurfaceDepth(s, start, count, indices)) &&
         ((replay_ && ReuseRun(s)) || FastDraw(s, prim, start, count, indices, patches))) {
         g_perf.fast++;
@@ -10925,6 +11119,40 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         }
     }
     if (FurOcclusion(s, sh.shading) && !BindTargets(s)) return CountedSkip(s, "targets");  // its passes unbound them
+
+    // What pass writes the draw's depth: its own, or with ProgramShading::depth_alpha (or a g_surface_depth surface)
+    // the depth pass after it, which then writes the velocity too; the keys the passes are made by are the draw's
+    const ProgramShading* zps = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
+    float zalpha = 0;
+    int surface = -1;  // g_surface_depth's answer for the draw, -1 not asked
+    bool vel_color = false, vel_depth = false, vel_moving = false;
+    {
+        PsoKey probe;
+        BuildPipelineKey(s, a, 0, 0, probe);
+        KeyShadingBlend(sh.shading, probe);
+        if (zps && zps->depth_alpha > 0 && probe.blend && probe.zen && probe.zwrite &&
+            (zps->top < 0 || s.vsc[size_t(zps->top)][0] > 0))
+            zalpha = zps->depth_alpha;
+        else if (zps && zps->surface_alpha > 0 && probe.blend && probe.zen && !probe.zwrite)
+            zalpha = zps->surface_alpha;
+        else if (probe.blend && probe.zen && !probe.zwrite && (surface = SurfaceDepth(s, start, count, indices)))
+            zalpha = g_surface_depth.alpha;
+        // MotionInDraw: a 3D draw that writes depth writes its motion with it, a moving one its own, the rest the
+        // value that leaves it to the camera. Not points, screen space draws, quads
+        if (bound_vel_ && probe.zen && !sh.quad && a.topology != Topology::Points && !ScreenSpaceDraw(s, a)) {
+            vel_color = probe.zwrite && zalpha <= 0;
+            vel_depth = zalpha > 0;
+            // the vertex shader's second run needs its stage to hand it on: not tessellated, not screen space; and the
+            // shells a shading draws between and beyond its draw (drawn with bindings of the vertex constants alone)
+            // are the color pass's, which only a plain shading with none may make a moving draw
+            const bool shells = zps && (zps->between > 0 || zps->between_live || zps->between_of || zps->beyond_of);
+            vel_moving = DrawMoves(paired, &was) && a.topology != Topology::Patches &&
+                         !(!sh.prog && a.pretransformed) && (vel_depth || !shells);
+            if (!vel_color && !vel_depth) vel_moving = false;
+        }
+    }
+    if (bound_vel_) NoteCamera(s, was);
+    sh.motion = vel_color && vel_moving;
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
     g_perf.d_vs += PerfLap(lap);
@@ -10941,6 +11169,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     pk.shading = sh.shading;
+    if (vel_color) pk.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
     // without a geometry shader a point sprite's pixel shader reads the point coordinate, which only points may
     if (g_point_size && a.topology == Topology::Points && s.rs[kRsPointSpriteEnable]) pk.proj |= kProjPointSprite;
     sh.pkey = Hash(&pk, sizeof(pk));
@@ -10952,10 +11181,11 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
     KeyShadingBlend(sh.shading, k);
+    // the velocity beside the colour (MotionInDraw), written where this pass writes it
+    if (bound_vel_) k.wmask |= kWmaskVel | (vel_color ? kWmaskVelWrite : 0);
     // ProgramShading::depth_alpha: the depth goes in a pass of its own after the color, where it isn't faint; and so
     // does a g_surface_depth surface's, which the title draws without
     VkPipeline zpso = VK_NULL_HANDLE;
-    const ProgramShading* zps = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
     // ProgramShading::unsharpened: what the draw covers marked in the target's alpha for FSR to leave soft, and for
     // the depth of field to blur by fur's depth (DepthBytes)
     // (and RCAS over DLSS's picture, which reads it from the picture DLSS made it from)
@@ -10988,26 +11218,28 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const bool shown_other = (k.wmask & kCoarseBits) != shown_coarse;
     PsoKey zk_kept{};
     DrawShaders zsh_kept{};
-    float zalpha = 0;
-    int surface = -1;  // g_surface_depth's answer for the draw, -1 not asked
-    if (zps && zps->depth_alpha > 0 && k.blend && k.zen && k.zwrite &&
-        (zps->top < 0 || s.vsc[size_t(zps->top)][0] > 0))
-        zalpha = zps->depth_alpha;
-    else if (zps && zps->surface_alpha > 0 && k.blend && k.zen && !k.zwrite)
-        zalpha = zps->surface_alpha;
-    else if (k.blend && k.zen && !k.zwrite && (surface = SurfaceDepth(s, start, count, indices)))
-        zalpha = g_surface_depth.alpha;
     if (zalpha > 0) {
         PixelKey zpk = pk;
         zpk.depth_pass = std::bit_cast<uint32_t>(zalpha);
+        zpk.proj &= ~(kProjVelMoves | kProjVelStill);
+        if (vel_depth) zpk.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
         DrawShaders zsh = sh;
+        // the depth pass's vertex shader hands on the picture before's position when it writes the draw's motion
+        if (vel_depth && vel_moving) {
+            zsh.motion = true;
+            zsh.vkey = VertexKey(s, a, zsh);
+            EnsureVertexShader(s, a, zsh);
+        }
         zsh.pkey = Hash(&zpk, sizeof(zpk));
         EnsurePixelShader(zpk, zsh);
-        if (zsh.ps_code) {
+        if (zsh.ps_code && zsh.vs_code) {
             PsoKey zk = k;
             zk.ps = zsh.ph;
+            if (zsh.motion) zk.vs = zsh.vh;
             zk.blend = 0;
-            zk.wmask = k.wmask & (kWmaskCoarseWide | kWmaskCoarseTall);  // no color, the color pass's rate
+            // no color, the color pass's rate; the velocity where this pass writes it
+            zk.wmask = (k.wmask & (kWmaskCoarseWide | kWmaskCoarseTall)) | (bound_vel_ ? kWmaskVel : 0) |
+                       (vel_depth ? kWmaskVelWrite : 0);
             zk.sten = 0;
             zk.zwrite = 1;
             zpso = EnsurePipeline(zk, zsh);
@@ -11025,7 +11257,17 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     SurfaceSize(bound_rt_ ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
     Bindings b;
-    UploadConstants(s, sh, k, stages, size, c, b);
+    // a draw that writes its own motion has the picture before's constants beside its own (MotionConstants), in the
+    // color pass or, where the depth goes in a pass of its own, in that one's bindings (bm)
+    const bool moving_color = vel_color && vel_moving;
+    const bool moving_depth = vel_depth && vel_moving && zpso;
+    UploadConstants(s, sh, k, stages, size, c, b, !moving_color);
+    Bindings bm = b;
+    if (moving_color || moving_depth) {
+        motion_layer_ = 0;
+        if (moving_color) MotionConstants(s, was, sh, sh.reads, c.wvp, size, b);
+        if (moving_depth) MotionConstants(s, was, zsh_kept, zsh_kept.reads, c.wvp, size, bm);
+    }
     g_perf.d_consts += PerfLap(lap);
     const bool dof = !sh.shading && k.blend && (pk.tex[0].flags & kTexDepthBytes) && NoteDepthOfField(pk, c.pc, k.dst);
 
@@ -11145,7 +11387,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, zpso);
         drawn_.pso = zpso;
         SetDynamic(zk_kept);
+        if (moving_depth) PushRaw(bm);
         IssueGeometry(a);
+        if (moving_depth) PushRaw(b);  // drawn_.b held the color pass's
     }
     // what a kept draw is drawn again with: a light frame's fur at its pictures' rate (shown_other)
     const auto shown = [&](PsoKey& kk, VkPipeline& p, VkPipeline& zp) {
@@ -11179,6 +11423,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if ((!sh.shading || g_program_shading[sh.shading - 1].plain) && !zpso && &s != &sprite_ &&
         (!hud || (keep_hud && !hud_.bars))) {
         KeepDraw(a, sh, stages, pso, b, size);
+        kept_.moving = moving_color;
         kept_.k = k;
         kept_.surface = k.blend && k.zen && !k.zwrite;
         kept_.solid = !flat;
@@ -11527,6 +11772,11 @@ void VulkanBackend::Clear(const State& s, uint32_t count, const uint8_t* rects, 
         } else {
             motion_blocked_ = true;
         }
+    }
+    // MotionInDraw: the frame's color cleared whole, the picture starts over: its velocity is cleared at its next draw
+    if (rt && (flags & kClearTarget) && vel_target_ && rt->data == vel_target_ && !(count && rects)) {
+        const auto& v = s.viewport;
+        if (v.x == 0 && v.y == 0 && v.w >= rt->gw && v.h >= rt->gh) vel_fresh_ = false;
     }
     std::vector<VkClearRect> rs;
     ClearArgs c{.count = count, .rects = rects, .flags = flags, .color = color, .z = z, .stencil = stencil};
@@ -12195,6 +12445,8 @@ void VulkanBackend::FinishFront(Target& t, ImageRef* mask, ImageRef* copy, int s
 // what one picture's effects kept, forgotten for the next: the frame's pictures each have their own (a picture drawn
 // again after its frame's own, not shown, kept the effects marked done, and showed without ambient occlusion)
 void VulkanBackend::EndPicture() {
+    // MotionInDraw: the picture's velocity filled in while its view and depth are its own (ResolveVelocity)
+    ResolveVelocity(pic_slot_);
     fsr_copies_ = 0;
     fsr_solid_since_ = fsr_gave_up_ = false;
     post_rt_ = 0;
@@ -12203,6 +12455,9 @@ void VulkanBackend::EndPicture() {
     occlusion_done_ = world_done_ = view_ok_ = many_views_ = false;
     motion_z_ = false;
     motion_late_ = motion_blocked_ = false;
+    vel_target_ = 0;
+    vel_fresh_ = false;
+    bound_vel_ = nullptr;
     hdr_3d_rt_ = 0;
     hdr_part_n_ = -1;
     hdr_stale_ = false;

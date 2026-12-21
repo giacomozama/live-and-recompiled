@@ -242,6 +242,10 @@ constexpr uint32_t kWmaskAlphaMax = 0x10;
 // (ProgramShading::coarse)
 constexpr uint32_t kWmaskCoarseWide = 0x20;
 constexpr uint32_t kWmaskCoarseTall = 0x40;
+// PsoKey::wmask: the pipeline draws into the frame's velocity image beside its colour (a second attachment, R16G16
+// float), and with kWmaskVelWrite writes it (the pixel shader's second output); without, the attachment is masked off
+constexpr uint32_t kWmaskVel = 0x80;
+constexpr uint32_t kWmaskVelWrite = 0x100;
 struct PsoKey {
     uint64_t vs;
     uint64_t ps;
@@ -325,6 +329,7 @@ struct ShaderChoice {
     uint64_t vid = 0;  // shader_record ids
     uint64_t pid = 0;
     uint32_t shading = 0;  // g_program_shading's entry, 1 based: DrawShading
+    bool motion = false;   // the vertex shader hands on the position as the picture before had it too (MotionVertexGlsl)
 };
 
 // the render target's console size in pixels, or the depth buffer's without one

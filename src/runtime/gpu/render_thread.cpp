@@ -828,8 +828,11 @@ private:
     // a frame starts: kept for drawing again, from the state it starts with; frame generation draws it again between
     // frames when it is on, and the motion passes draw it again for the motion vectors
     void BeginFrame() {
-        motion_ = inner_->Motion();
-        keeping_ = app::Get().frame_generation > 1 || motion_;
+        // a backend that writes the motion as it draws (MotionInDraw) wants no motion pass; its draws are recorded all the
+        // same, for the frame after to find them by their tags (interp::Previous)
+        in_draw_motion_ = inner_->MotionInDraw();
+        motion_ = inner_->Motion() && !in_draw_motion_;
+        keeping_ = app::Get().frame_generation > 1 || motion_ || in_draw_motion_;
         holding_ = keeping_ || g_freeze.load();  // a frame frozen on is kept whole
         frame_start_ = state_;
         if (keeping_) {
@@ -1364,7 +1367,9 @@ private:
         inner_->SetHudDraw(nullptr, nullptr);
         hud_last_ = nullptr;
         hud_start_.counted = hud_start_.ok = false;
-        interp::EndFrame();  // a frame not tracked leaves none to find draws in
+        // a frame not tracked leaves none to find draws in; its draws are matched to the frame before's only for
+        // drawing again (the motion written as it was drawn found them by their tags)
+        interp::EndFrame(gen || motion || !in_draw_motion_);
         frame_over_ = true;
     }
 
@@ -1386,6 +1391,11 @@ private:
                 inner_->Changed(changed_);
                 changed_ = false;
                 interp::g_run_tag = c.tag;
+                // where the draw was in the frame before, by its tag: its motion is written as it is drawn
+                if (in_draw_motion_) {
+                    const bool paired = interp::Previous(state_, c.tag, was_);
+                    inner_->DrawWas(paired, was_);
+                }
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
                 break;
             case Op::Clear: inner_->Clear(state_, c.a, c.size ? data : nullptr, c.b, c.c, c.f, c.d); break;
@@ -1437,6 +1447,8 @@ private:
     State frame_start_, replay_state_;
     bool keeping_ = false, frame_over_ = false;
     bool motion_ = false;  // the backend wants motion vectors for the frame's pictures (Backend::Motion)
+    bool in_draw_motion_ = false;  // ... and writes them as it draws (Backend::MotionInDraw), from was_
+    Before was_;
     // ReplayHud: the Present's batch while the backend presents, and each picture slot's time
     const Batch* hud_last_ = nullptr;
     float hud_t_[Backend::kMostPictures + 1] = {};

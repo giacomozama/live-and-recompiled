@@ -29,7 +29,8 @@ struct VertexEntry {
     uint8_t pretransformed = 0;
     uint8_t quad = 0;      // QuadGlsl
     uint8_t shading = 0;   // g_program_shading's entry, 1 based, 0 none
-    uint8_t pad[3] = {};
+    uint8_t motion = 0;    // MotionVertexGlsl: the position as the picture before had it, handed on too
+    uint8_t pad[2] = {};
 };
 static_assert(sizeof(VertexEntry) == 48, "no implicit padding: the bytes are hashed and stored");
 

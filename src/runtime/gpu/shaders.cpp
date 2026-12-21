@@ -1307,8 +1307,13 @@ std::string FixedVertexGlsl(uint16_t regs, bool pretransformed, uint64_t decode,
 
 std::string PixelGlsl(const PixelKey& k, bool motion, bool discards) {
     motion = motion && !k.quad;
-    const std::vector<Field> fields = Fields(k.shading != 0, motion);
-    std::string s = Common(k.shading, motion);
+    // the draw's own picture and its motion in one go, the motion at location 1 (kProjVelMoves: from the position the
+    // vertex shader hands on as the picture before had it; kProjVelStill: the value the frame's velocity is cleared
+    // to, which leaves the camera's motion to be filled in where it is read)
+    const bool moves = (k.proj & kProjVelMoves) && !k.quad && !motion;
+    const bool vel = (k.proj & (kProjVelMoves | kProjVelStill)) && !k.quad && !motion;
+    const std::vector<Field> fields = Fields(k.shading != 0, motion || moves);
+    std::string s = Common(k.shading, motion || moves);
     s += PsHelpers();
     bool soft = k.shading && Shading(k.shading).soft;
     if (soft) s += kPsSoftAlphaTest;
@@ -1321,6 +1326,7 @@ std::string PixelGlsl(const PixelKey& k, bool motion, bool discards) {
     }
     s += Varyings(fields, "in", "v_");
     s += motion ? "layout(location = 0) out vec2 frag;\n" : "layout(location = 0) out vec4 frag;\n";
+    if (vel) s += "layout(location = 1) out vec2 velocity;\n";
     s += "vec4 shade(VOut i, bool front) {\n";
     s += "    vec4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     // a point sprite's corners from the point coordinate, where no geometry shader set them (PointGlsl); ptsk.w is set
@@ -1454,6 +1460,13 @@ std::string PixelGlsl(const PixelKey& k, bool motion, bool discards) {
         s += discards ? "    shade(i, gl_FrontFacing);\n" : "";
         s += "    vec2 now = i.mcur.xy / i.mcur.w, before = i.mprev.xy / i.mprev.w;\n"
              "    frag = (before - now) * vec2(0.5, -0.5);\n}\n";
+    } else if (vel) {
+        // after the shading, whose discards leave the pixel's motion where it was; where the pixel was in the picture
+        // before, as the motion pass has it (the same units, y down)
+        s += "    frag = shade(i, gl_FrontFacing);\n";
+        s += moves ? "    vec2 now = i.mcur.xy / i.mcur.w, before = i.mprev.xy / i.mprev.w;\n"
+                     "    velocity = (before - now) * vec2(0.5, -0.5);\n}\n"
+                   : "    velocity = vec2(65504.0);\n}\n";
     } else {
         s += "    frag = shade(i, gl_FrontFacing);\n}\n";
     }
