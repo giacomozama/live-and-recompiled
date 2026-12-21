@@ -1,5 +1,5 @@
 # Flat PE of an XBE for Ghidra: the image at its load address, recompiler functions and config names as exports.
-# usage, from the repository root after a build: python src/symbols/xbe2pe.py src/conker/game.toml game.exe
+# usage, from the repository root after a build: python tools/re/xbe2pe.py src/conker/game.toml game.exe
 import re
 import struct
 import sys
