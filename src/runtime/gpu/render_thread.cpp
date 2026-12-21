@@ -912,6 +912,11 @@ private:
                             // the frame's own draw but for its constants, unless its vertices were moved
                             inner_->AsDrawn(!moved);
                             auto draw_start = perf ? PerfClock::now() : PerfClock::time_point{};
+                            // its motion against the frame before's, by its tag as the frame's own draw's was
+                            if (in_draw_motion_) {
+                                const bool paired = interp::Previous(rs, c.tag, was_);
+                                inner_->DrawWas(paired, was_);
+                            }
                             inner_->Draw(rs, c.a, start, c.c, c.d ? data : nullptr);
                             // and the frame before's indices, when the title left chunks of it out this frame
                             const uint8_t* extra = nullptr;
@@ -1255,6 +1260,7 @@ private:
         if (gen) {
             // the frame's own picture takes the last slot, those drawn again the first ones in turn
             const uint32_t own_slot = std::max(inner_->Pictures(), 1u) - 1;
+            if (in_draw_motion_) inner_->MotionScale(own_slot, 1.0f - before(pictures - 1));
             inner_->Keep(c.s1, own);
             // all the pictures' motion in one pass after the last is drawn (each picture's depth kept as it is drawn,
             // MotionDepth), else each picture's pass after it
@@ -1273,6 +1279,7 @@ private:
             for (uint32_t i = 1; i <= again; i++) {
                 float t = times[i - 1];
                 if (i - 1 < std::size(hud_t_)) hud_t_[i - 1] = t;
+                if (in_draw_motion_ && t > 0.0f) inner_->MotionScale(i - 1, (t - before(i - 1)) / t);
                 inner_->Replaying(true);
                 ShadingReplay(true, t);
                 interp::BeginPass(t);
@@ -1292,6 +1299,8 @@ private:
             }
             if (all && all_n) MotionAll(b, all_n, all_slots, all_t, all_before);
             changed_ = true;
+        } else if (in_draw_motion_) {
+            inner_->MotionScale(std::max(inner_->Pictures(), 1u) - 1, 1.0f - before(pictures - 1));
         } else if (motion) {
             // its own picture alone: in its own slot, from the picture shown before (the whole frame without frame
             // generation)

@@ -461,16 +461,17 @@ void main() { frag = vec4(camera(), 0.0, 0.0); }
 // (past 60000: no draw's), which is the camera's alone. resolve: as the camera moved, from the depth (b); fill: not
 // known, none
 vec2 drawn() { return texelFetch(a, ivec2(gl_FragCoord.xy), 0).xy; }
+// px.x scales it all: the picture's time against the picture shown before it (MotionScale)
 #if defined(XBE_ENTRY_resolve)
 void main() {
     vec2 v = drawn();
-    frag = vec4(v.x > 60000.0 ? camera() : v, 0.0, 0.0);
+    frag = vec4((v.x > 60000.0 ? camera() : v) * px.x, 0.0, 0.0);
 }
 #endif
 #if defined(XBE_ENTRY_fill)
 void main() {
     vec2 v = drawn();
-    frag = vec4(v.x > 60000.0 ? vec2(0.0) : v, 0.0, 0.0);
+    frag = vec4(v.x > 60000.0 ? vec2(0.0) : v * px.x, 0.0, 0.0);
 }
 #endif
 )" GPU_FS_END R"(

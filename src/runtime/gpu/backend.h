@@ -102,6 +102,10 @@ public:
     // not paired, the draw is new to the picture
     virtual bool MotionInDraw() { return false; }
     virtual void DrawWas(bool /*paired*/, const Before& /*was*/) {}
+    // the velocity of a picture's draws is against the frame before's, at the picture's time t; the picture shown before
+    // it was at time before, so its motion is scale = (t - before) / t of that (the own picture: t 1). Told before the
+    // picture's draws are finished (slot as Keep and Between number them)
+    virtual void MotionScale(uint32_t /*slot*/, float /*scale*/) {}
     // asked before each draw of a motion pass: true, the backend leaves it out (it counted it), so its constants for
     // the picture before and this one needn't be worked out
     virtual bool MotionSkips(const State& /*s*/) { return false; }

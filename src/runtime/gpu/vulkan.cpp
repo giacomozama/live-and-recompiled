@@ -1056,6 +1056,7 @@ public:
     }
     bool Motion() override;
     bool MotionInDraw() override;
+    void MotionScale(uint32_t slot, float scale) override { vel_scale_[slot % kMaxGen] = scale; }
     void DrawWas(bool paired, const Before& was) override {
         was_in_ = &was;
         was_paired_ = paired;
@@ -2220,6 +2221,13 @@ private:
         std::array<float, 4> now[3] = {}, was[3] = {};  // the camera's rows, and the picture before's
     } vel_cam_;
     static constexpr float kNoVelocity = 65504.0f;
+    std::array<float, kMaxGen> vel_scale_ = [] {
+        std::array<float, kMaxGen> a;
+        a.fill(1.0f);
+        return a;
+    }();
+    // whether a kept draw's pipeline has the velocity attachment as the targets bound now do
+    bool VelMatches(const PsoKey& k) const { return bool(k.wmask & kWmaskVel) == (bound_vel_ != nullptr); }
     Image* VelocityFor(const State& s, Target& rt);
     void NoteCamera(const State& s, const Before& was);
     void ResolveVelocity(uint32_t slot);
@@ -7255,7 +7263,8 @@ bool VulkanBackend::ReuseRun(const State& s) {
     const KeptRun& r = kept_runs_[kept_run_next_];
     // a run of placed HUD draws: placed a draw at a time (FastDraw), not reused unplaced
     if (kept_.hud) return false;
-    if (bound_rt_ != kept_.rt || bound_ds_ != kept_.ds || bound_ms_ != kept_.ms || (!bound_rt_ && !bound_ds_))
+    if (bound_rt_ != kept_.rt || bound_ds_ != kept_.ds || bound_ms_ != kept_.ms || (!bound_rt_ && !bound_ds_) ||
+        !VelMatches(kept_.k))
         return false;
     if (!KeptConstants(s, nullptr)) return false;
     FlushRun();
@@ -7359,7 +7368,7 @@ bool VulkanBackend::ReuseDraw(const State& s) {
     // ran the glow passes again at the output's size (HudKeepSafe: first record isn't the copy's draw), its dome brighter
     if (&s != &sprite_ && !hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordDraw(s);
     if (!BindTargets(s) || bound_rt_ != r.kept.rt || bound_ds_ != r.kept.ds || bound_ms_ != r.kept.ms ||
-        (!bound_rt_ && !bound_ds_)) {
+        (!bound_rt_ && !bound_ds_) || !VelMatches(r.k)) {
         g_perf.redraw_refused++;
         return false;
     }
@@ -8268,21 +8277,22 @@ void VulkanBackend::KeepMotionDepth(bool again) {
 }
 
 
-// MotionInDraw: each 3D draw writes its motion beside its colour. Not with more than one picture a frame (the frame
-// drawn again at other times keeps the motion pass: Motion), nor multisampled targets (the velocity has one sample)
+// MotionInDraw: each 3D draw writes its motion beside its colour, the frame's own and those of its pictures drawn again
+// (each against the frame before's, scaled when it is read: MotionScale). Not multisampled targets (the velocity has
+// one sample)
 bool VulkanBackend::MotionInDraw() {
     static const bool off = [] {
         const char* e = diag::Env("XBE_MOTION_DRAW");
         return e && *e == '0';
     }();
-    return !off && MotionOn() && msaa_ <= 1 && Pictures() <= 1 && !hud_replay_;
+    return !off && MotionOn() && msaa_ <= 1 && !hud_replay_;
 }
 
 // The picture's velocity for a draw into rt: the frame's own target, a presented one at the frame's size (what
 // DrawJitter jitters). Made at the picture's first draw and cleared to kNoVelocity, which no pixel's motion is, the
 // same when the frame clears the target again (Clear)
 Image* VulkanBackend::VelocityFor(const State& s, Target& rt) {
-    if (hud_replay_ || replay_ || rt.gw != guest_w_ || rt.gh != guest_h_ || !rt.res) return nullptr;
+    if (hud_replay_ || rt.gw != guest_w_ || rt.gh != guest_h_ || !rt.res) return nullptr;
     if (!interp::IsPresented(s.rt.data) || (vel_target_ && vel_target_ != rt.data)) return nullptr;
     MotionSlot& m = motion_[pic_slot_ % kMaxGen];
     if (!m.velocity || m.velocity->w != rt.res->w || m.velocity->h != rt.res->h) {
@@ -8372,6 +8382,8 @@ void VulkanBackend::ResolveVelocity(uint32_t slot) {
     Transition(*m.depth, kRead);
     const VkImageView views[3] = {vel_copy_->Sampled(), m.depth->Sampled(), VK_NULL_HANDLE};
     float bp[32] = {};
+    bp[0] = vel_scale_[slot];
+    vel_scale_[slot] = 1.0f;
     const char* entry = "fill";
     const ViewCamera& vc = view_cam_[slot];
     float d[12];
@@ -11431,7 +11443,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         kept_.jitter = jitter_;
         // for the frame's drawing again (ReuseDraw): a draw kept (a plain shading's too: per-pixel lighting, the
         // bloodbath's soldiers), its geometry bound as DrawGeometry left it
-        if (!replay_ && !hud_replay_ && !bound && !cap_ && Pictures() > 1 && !hud) {
+        if (!replay_ && !hud_replay_ && !bound && !cap_ && Pictures() > 1 && !hud && !moving_color) {
             KeptOne& one = kept_draws_.emplace_back();
             one.serial = pass_serial_;
             one.flat = flat;
@@ -11441,7 +11453,8 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             one.sh = sh;
             one.g = geom_;
         }
-    } else if (&s != &sprite_ && !hud && !replay_ && !hud_replay_ && !cap_ && Pictures() > 1 && FurReuse()) {
+    } else if (&s != &sprite_ && !hud && !replay_ && !hud_replay_ && !cap_ && Pictures() > 1 && FurReuse() &&
+               !moving_color && !moving_depth) {
         // drawn again whole (ReuseDraw), its shells and depth pass with it
         KeptOne& one = kept_draws_.emplace_back();
         one.serial = pass_serial_;
