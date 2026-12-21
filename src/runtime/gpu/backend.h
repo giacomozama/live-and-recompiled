@@ -17,6 +17,9 @@ namespace gpu {
 struct Before {
     std::vector<std::pair<uint32_t, std::array<float, 4>>> vsc;
     std::vector<std::pair<uint32_t, std::array<float, 16>>> xf;
+    // a row of the draw's own went further than the interpolation's limit (a bone turned past 120 degrees, a
+    // translation that doubled): the draw is the same one, but it may be a cut, which moves them all
+    bool jumped = false;
 };
 
 // D3DCLEAR flags as the XDK defines them

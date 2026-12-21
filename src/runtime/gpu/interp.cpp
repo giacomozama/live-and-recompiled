@@ -2705,6 +2705,7 @@ thread_local uint32_t g_vel_reg = ~0u;  // XBE_VEL_TRACE: the register whose row
 static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
     out.vsc.clear();
     out.xf.clear();
+    out.jumped = false;
     if (!tag.key) return why = 1, false;
     if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) EnsureProgramHash(s);
     const Frame& prev = g_frames[g_cur ^ 1];
@@ -2750,7 +2751,7 @@ static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
             const auto& b = s.transforms[size_t(kTransforms[i])];
             if (std::memcmp(&a, &b, sizeof(a)) == 0) continue;
             float tmp[16];
-            if (!Lerp(a.data(), b.data(), 16, 0.0f, tmp, Reach16(a, b).data())) return why = 6, false;
+            if (!Lerp(a.data(), b.data(), 16, 0.0f, tmp, Reach16(a, b).data())) why = 6, out.jumped = true;
             out.xf.emplace_back(uint32_t(kTransforms[i]), a);
         }
         return true;
@@ -2790,8 +2791,12 @@ static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
             }
             continue;
         }
+        // the draw is the one it was, its constants far from where they were: its motion is that far (a wheel turning
+        // fast, a bone's swing), unless the whole picture jumped (the backend asks)
         g_vel_reg = r;
-        return why = 6, false;
+        why = 6;
+        out.jumped = true;
+        continue;
     }
     for (size_t j = 0; j < n; j++) {
         if (keep[j] == 1) continue;

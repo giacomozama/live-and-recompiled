@@ -2216,6 +2216,7 @@ private:
     const Before* was_in_ = nullptr;  // DrawWas: where the next draw was in the picture before (paired: a tag found it)
     bool was_paired_ = false;
     uint32_t vel_target_ = 0;   // the presented target the picture's velocity belongs to
+    uint32_t vel_clean_ = 0, vel_jumped_ = 0;  // its draws found without a jump, and those found past one
     bool vel_fresh_ = false;    // its velocity cleared since the target was
     uint32_t vel_ms_checked_ = 0;
     bool vel_ms_ok_ = false;
@@ -8342,6 +8343,7 @@ Image* VulkanBackend::VelocityFor(const State& s, Target& rt, bool ms) {
             vkCmdClearColorImage(cmd_, m.velocity->image, kDst, &clear, 1, &r);
             vel_fresh_ = true;
             vel_cam_ = {};
+            vel_clean_ = vel_jumped_ = 0;
         }
         if (ms_first) {  // the samples start as no draw's too, whenever the picture first draws into them
             Transition(*m.velocity_ms, kDst);
@@ -11015,7 +11017,15 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // where the draw was in the picture before, as DrawWas said (a draw it didn't say for is new to the picture)
     static const Before kNoBefore;
     const Before* was_in = std::exchange(was_in_, nullptr);
-    const bool paired = std::exchange(was_paired_, false) && was_in;
+    bool paired = std::exchange(was_paired_, false) && was_in;
+    // a draw whose rows went past the interpolation's limit moves that far, unless the picture is a cut (they all jump):
+    // taken once most of what it has drawn before was found without a jump
+    if (paired && was_in->jumped) {
+        vel_jumped_++;
+        if (vel_clean_ < 8 || vel_clean_ < 8 * vel_jumped_) paired = false;
+    } else if (paired) {
+        vel_clean_++;
+    }
     const Before& was = was_in ? *was_in : kNoBefore;
     const bool uncounted = std::exchange(uncounted_, false);
     if (&s != &sprite_ && !uncounted) pass_serial_++;
