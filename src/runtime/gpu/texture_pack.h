@@ -11,7 +11,10 @@
 // They live in ConfigDir/textures, in any folders under it, as PNGs any power of two times the texture's size (1x for
 // a retouch, the same factor both ways). A file is found by its name: <key>.png (16 hex digits), or, beside an
 // index.tsv as tools/extract/dump_textures.py writes it with the dump, by the path the index gives the texture
-// (<name>.png, an animated one's frames <name>.<frame>.png), so an upscaled copy of the dump works as it is.
+// (<name>.png, an animated one's frames <name>.<frame>.png), so an upscaled copy of the dump works as it is, with its
+// index.tsv or without.
+// conker-live-recompiled packs work too: by their textures.tsv, files named <their hash>_anything.png, or files laid
+// out as their dump (zpackage/..., texture/...).
 // Each picture is made ready off the render thread (its levels, BC1 or BC3 where it has alpha) and kept in
 // CacheDir/texture_pack until the PNG changes. Vulkan, OpenGL and Metal.
 namespace gpu::pack {
@@ -37,7 +40,8 @@ std::string Folder();
 bool Eligible(const TextureDesc& d);
 // whether it has a key (Key), packs or not: Eligible's layout (a recolouring, gpu::SetRedraw, keys by it too)
 bool Keyable(const TextureDesc& d);
-// its key: the format, the size and the palette's hash, then level 0's bytes (tools/extract/dump_textures.py pack_key)
+// its key: the format, the size and the palette's hash, then level 0's bytes (tools/extract/dump_textures.py pack_key).
+// A conker-live-recompiled picture for the same bytes is filed under it here, for Find
 uint64_t Key(const TextureDesc& d, const uint8_t* guest, uint64_t palette_hash);
 
 enum class State : uint8_t { None, Pending, Ready };

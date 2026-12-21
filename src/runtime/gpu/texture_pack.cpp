@@ -3,6 +3,14 @@
 // ConfigDir/textures/**/<key>.png         a picture by its key
 // ConfigDir/textures/**/index.tsv          the dump's index (tools/extract/dump_textures.py): name, package, format, size, frames,
 //                                          keys (one per frame, "-" none); <name>.png and <name>.<frame>.png beside it
+// A conker-live-recompiled pack (github.com/cdetv/conker-live-recompiled) goes by its own hash of level 0 (ClarHash):
+// ConfigDir/textures/**/textures.tsv       its dump's manifest, found by its columns hash, replace and png (a path from
+//                                          the manifest's folder, '\\' between folders)
+// ConfigDir/textures/**/<hash>_any.png     a picture by that hash, whatever follows it
+// ConfigDir/textures/**/zpackage/...png    a picture by where its dump puts the texture (texture/...png too), through
+//                                          the built-in table (texture_pack_paths.inc)
+// ConfigDir/textures/**/<name>.png         our dump's layout without its index.tsv, through texture_pack_names.inc
+//
 // CacheDir/texture_pack/<key>.bin          a picture made ready: its levels' blocks, kept while the PNG's size and
 //                                          time match
 #include "gpu/texture_pack.h"
@@ -11,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -61,7 +70,11 @@ struct Shared {
     std::condition_variable wake;
     std::atomic<bool> active{false};
     fs::path dir, cache;
-    std::unordered_map<uint64_t, fs::path> files;
+    std::unordered_map<uint64_t, fs::path> files;  // by key, the other packs' added as their textures are met
+    // conker-live-recompiled pictures by ClarHash; written by Scan alone
+    std::unordered_map<uint64_t, fs::path> clar;
+    std::unordered_set<uint64_t> matched;  // keys already looked for in clar
+    size_t pictures = 0;
     std::unordered_set<uint64_t> loading, failed;
     std::unordered_map<uint64_t, Kept> kept;
     std::list<uint64_t> ages;  // kept, the most recently asked for first
@@ -89,11 +102,11 @@ std::string Hex(uint64_t key) {
     return s;
 }
 
-// a path in the index, '/' between folders, as the file beside it
-fs::path Beside(const fs::path& dir, const std::string& name) {
+// a path in a manifest, `sep` between folders, as the file beside it
+fs::path Beside(const fs::path& dir, const std::string& name, char sep = '/') {
     fs::path p = dir;
     size_t from = 0;
-    for (size_t at; (at = name.find('/', from)) != std::string::npos; from = at + 1) p /= name.substr(from, at - from);
+    for (size_t at; (at = name.find(sep, from)) != std::string::npos; from = at + 1) p /= name.substr(from, at - from);
     return p / name.substr(from);
 }
 
@@ -106,25 +119,111 @@ uint32_t PngWidth(const fs::path& p) {
     return uint32_t(h[16]) << 24 | uint32_t(h[17]) << 16 | uint32_t(h[18]) << 8 | h[19];
 }
 
-// the folder's pictures, by name and through each index; a key found twice keeps the larger picture (an upscaled
+// conker-live-recompiled's texture hash over level 0 (its src/texkit.c): FNV-1a taking 8 bytes at a time
+uint64_t ClarHash(const uint8_t* p, size_t n) {
+    constexpr uint64_t kPrime = 0x100000001B3ull;
+    uint64_t h = 0xCBF29CE484222325ull;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * kPrime;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++) h = (h ^ p[i]) * kPrime;
+    return h;
+}
+
+// where each dump puts each texture: the path's FNV-1a and the texture's hash, by the first
+struct DumpPath {
+    uint64_t path, hash;
+};
+// conker-live-recompiled's dump, by its ClarHash
+constexpr DumpPath kClarPaths[] = {
+#include "gpu/texture_pack_paths.inc"
+};
+// our named textures (tools/extract/dump_textures.py), by their keys
+constexpr DumpPath kNamePaths[] = {
+#include "gpu/texture_pack_names.inc"
+};
+
+// the hash the table gives a path, 0 for none
+template <size_t N>
+uint64_t ByPath(const DumpPath (&table)[N], const std::string& path, size_t from) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (size_t i = from; i < path.size(); i++) h = (h ^ uint8_t(path[i])) * 0x100000001B3ull;
+    const DumpPath* it = std::lower_bound(std::begin(table), std::end(table), h,
+                                          [](const DumpPath& e, uint64_t v) { return e.path < v; });
+    return it != std::end(table) && it->path == h ? it->hash : 0;
+}
+
+// a picture's path from the pack folder, '/' between folders
+std::string Generic(const fs::path& relative) {
+    const std::u8string utf8 = relative.generic_u8string();
+    return std::string(utf8.begin(), utf8.end());
+}
+
+// the ClarHash of a picture laid out as that dump, 0 for another: its path from its zpackage or texture folder, in any
+// case, wherever in the pack folder those lie
+uint64_t ClarByPath(std::string path) {
+    for (char& c : path) c = char(std::tolower(static_cast<unsigned char>(c)));
+    size_t from = std::string::npos;
+    for (size_t at = 0; at != std::string::npos; at = path.find('/', at), at += at != std::string::npos)
+        if (!path.compare(at, 9, "zpackage/") || !path.compare(at, 8, "texture/")) from = at;
+    return from == std::string::npos ? 0 : ByPath(kClarPaths, path, from);
+}
+
+// the key of a picture laid out as our dump, 0 for another: the longest end of its path that names a texture
+uint64_t KeyByPath(const std::string& path) {
+    for (size_t at = 0; path.find('/', at) != std::string::npos; at = path.find('/', at) + 1)
+        if (const uint64_t key = ByPath(kNamePaths, path, at)) return key;
+    return 0;
+}
+
+// a tab-separated line's columns
+std::vector<std::string> Columns(std::string& line) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::vector<std::string> col;
+    std::stringstream ss(line);
+    for (std::string c; std::getline(ss, c, '\t');) col.push_back(c);
+    return col;
+}
+
+// the folder's pictures, by name and through each manifest; one found twice keeps the larger picture (an upscaled
 // copy over the dump it was made from)
 void Scan() {
     std::error_code ec;
     size_t dups = 0;
-    auto add = [&](uint64_t key, const fs::path& p) {
+    std::unordered_set<std::string> found;  // the pictures some key or hash names
+    auto add = [&](std::unordered_map<uint64_t, fs::path>& to, uint64_t key, const fs::path& p) {
         if (!key) return;
-        auto [it, added] = g.files.emplace(key, p);
-        if (added) return;
+        found.insert(p.string());
+        auto [it, added] = to.emplace(key, p);
+        if (added || it->second == p) return;
         dups++;
         if (PngWidth(p) > PngWidth(it->second)) it->second = p;
     };
-    std::vector<fs::path> indexes;
+    std::vector<fs::path> indexes, manifests;
     for (auto it = fs::recursive_directory_iterator(g.dir, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
         const fs::path& p = it->path();
         if (p.filename() == "index.tsv") indexes.push_back(p);
-        else if (p.extension() == ".png" || p.extension() == ".PNG") add(HexKey(p.stem().string()), p);
+        else if (p.filename() == "textures.tsv") manifests.push_back(p);
+        else if (p.extension() == ".png" || p.extension() == ".PNG") {
+            // a bare 16 digits may be either hash; with more after them, conker-live-recompiled's
+            const std::string stem = p.stem().string();
+            if (const uint64_t k = HexKey(stem)) add(g.files, k, p), add(g.clar, k, p);
+            else if (const uint64_t named = stem.size() > 16 && !std::isxdigit(static_cast<unsigned char>(stem[16]))
+                                                ? HexKey(stem.substr(0, 16))
+                                                : 0)
+                add(g.clar, named, p);
+            else {
+                const std::string path = Generic(p.lexically_relative(g.dir));
+                if (const uint64_t hash = ClarByPath(path)) add(g.clar, hash, p);
+                else add(g.files, KeyByPath(path), p);
+            }
+        }
     }
     for (const fs::path& index : indexes) {
         std::ifstream f(index);
@@ -132,10 +231,7 @@ void Scan() {
         std::getline(f, line);  // the header
         const fs::path dir = index.parent_path();
         while (std::getline(f, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            std::vector<std::string> col;
-            std::stringstream ss(line);
-            for (std::string c; std::getline(ss, c, '\t');) col.push_back(c);
+            const std::vector<std::string> col = Columns(line);
             if (col.size() < 6) continue;
             std::stringstream keys(col[5]);
             int frame = 0;
@@ -143,10 +239,31 @@ void Scan() {
                 const uint64_t key = HexKey(k);
                 if (!key) continue;
                 const fs::path p = Beside(dir, col[0] + (frame ? "." + std::to_string(frame) : "") + ".png");
-                if (fs::is_regular_file(p, ec)) add(key, p);
+                if (fs::is_regular_file(p, ec)) add(g.files, key, p);
             }
         }
     }
+    for (const fs::path& manifest : manifests) {
+        std::ifstream f(manifest);
+        std::string line;
+        std::getline(f, line);
+        const std::vector<std::string> head = Columns(line);
+        auto column = [&](const char* name) { return size_t(std::find(head.begin(), head.end(), name) - head.begin()); };
+        const size_t hash = column("hash"), replace = column("replace"), png = column("png");
+        const size_t need = std::max({hash, replace, png});
+        if (need >= head.size()) continue;
+        const fs::path dir = manifest.parent_path();
+        while (std::getline(f, line)) {
+            const std::vector<std::string> col = Columns(line);
+            // "no (...)" is a texture that pack's game never replaces
+            if (col.size() <= need || col[replace].rfind("no", 0) == 0) continue;
+            const uint64_t k = HexKey(col[hash]);
+            if (!k) continue;
+            const fs::path p = Beside(dir, col[png], '\\');
+            if (fs::is_regular_file(p, ec)) add(g.clar, k, p);
+        }
+    }
+    g.pictures = found.size();
     if (dups) LOGR("Texture pack: %zu keys with more than one picture, the largest kept", dups);
 }
 
@@ -360,10 +477,10 @@ void Start() {
     fs::create_directories(g.dir, ec);
     const auto t0 = std::chrono::steady_clock::now();
     Scan();
-    if (g.files.empty()) return;
+    if (g.files.empty() && g.clar.empty()) return;
     fs::create_directories(g.cache, ec);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    LOGR("Texture pack: %zu pictures in %s (%.0f ms)", g.files.size(), g.dir.string().c_str(), ms);
+    LOGR("Texture pack: %zu pictures in %s (%.0f ms)", g.pictures, g.dir.string().c_str(), ms);
     // the PNG decode and the BC compression are the cost, the first time a picture is drawn
     const unsigned n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u);
     for (unsigned i = 0; i < n; i++) std::thread(Worker).detach();
@@ -372,7 +489,7 @@ void Start() {
 
 bool Active() { return g.active.load(std::memory_order_acquire); }
 
-size_t Files() { return Active() ? g.files.size() : 0; }
+size_t Files() { return Active() ? g.pictures : 0; }
 
 size_t Loaded() { return g.loaded.load(std::memory_order_relaxed); }
 
@@ -390,7 +507,18 @@ bool Keyable(const TextureDesc& d) {
 
 uint64_t Key(const TextureDesc& d, const uint8_t* guest, uint64_t palette_hash) {
     const uint64_t head[4] = {d.format, d.width, d.height, palette_hash};
-    return Hash(guest, LevelSize(d, 0), Hash(head, sizeof(head)));
+    const size_t size = LevelSize(d, 0);
+    const uint64_t key = Hash(guest, size, Hash(head, sizeof(head)));
+    // a conker-live-recompiled picture for these bytes goes under our key from here on
+    if (Active() && !g.clar.empty()) {
+        std::lock_guard<std::mutex> lock(g.lock);
+        if (g.matched.insert(key).second)
+            if (const auto it = g.clar.find(ClarHash(guest, size)); it != g.clar.end()) {
+                auto [own, added] = g.files.emplace(key, it->second);
+                if (!added && PngWidth(it->second) > PngWidth(own->second)) own->second = it->second;
+            }
+    }
+    return key;
 }
 
 State Find(uint64_t key, const TextureDesc& d, PictureRef& out) {
