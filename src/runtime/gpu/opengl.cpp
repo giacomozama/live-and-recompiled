@@ -1,4 +1,4 @@
-// OpenGL backend: the D3D11 backend's structure (d3d11.cpp) on desktop OpenGL 4.0+ core, for GPUs whose Vulkan is
+// OpenGL backend on desktop OpenGL 4.0+ core, for GPUs whose Vulkan is
 // missing or incomplete (Ivy Bridge's HD 4000 on Mesa's crocus: GL 4.2). The same HLSL as the other renderers, made
 // SPIR-V by glslang and GLSL by SPIRV-Cross. glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE) makes every target hold
 // its rows as D3D does (row 0 the top, viewport and scissor rows D3D's, gl_FragCoord SV_Position's, facing kept), so

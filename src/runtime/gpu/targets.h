@@ -1,5 +1,5 @@
 #pragma once
-// The render targets the D3D11 and OpenGL renderers keep for the title's surfaces (gpu/d3d11.cpp, gpu/opengl.cpp):
+// The render targets the OpenGL renderer keeps for the title's surfaces (gpu/opengl.cpp):
 // made at the render resolution, filled from what the CPU wrote, resolved from their multisampled copies, resized and
 // copied. Vulkan has its own.
 //

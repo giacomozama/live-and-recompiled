@@ -1,5 +1,5 @@
 #pragma once
-// The parts of a draw the D3D11 and OpenGL renderers share (gpu/d3d11.cpp, gpu/opengl.cpp): what it draws into and
+// The parts of a draw the OpenGL and Metal renderers share (gpu/opengl.cpp, gpu/metal.mm): what it draws into and
 // samples, its extra depth pass, constants, scissor and fur shells. Each backend's Draw calls them between its own
 // shaders, buffers, state and binding.
 //
@@ -43,7 +43,7 @@ protected:
         SpriteStage(self.sprite_);
         return self.sprite_;
     }
-    // an element aligned to min(4, its size), as D3D11 and Vulkan want: Xbox SHORT3 streams can have six byte offsets
+    // an element aligned to min(4, its size), as Vulkan wants: Xbox SHORT3 streams can have six byte offsets
     // and strides; those repacked into storage. bytes_of: a format's size, 0 for none (false: the draw dropped)
     template <class BytesOf>
     static bool AlignStreams(Assembled& a, std::array<std::vector<uint8_t>, 16>& storage, BytesOf bytes_of) {

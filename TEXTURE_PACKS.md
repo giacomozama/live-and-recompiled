@@ -2,7 +2,7 @@
 
 A texture pack is a folder of PNGs that are drawn in place of the game's own textures. Each picture is matched to a
 texture by a hash of that texture's contents, so a pack works in every level and cutscene that uses the texture, and
-the game's files are never touched. Texture packs need the Vulkan renderer. D3D11 and OpenGL ignore them.
+the game's files are never touched. Texture packs need the Vulkan renderer. OpenGL ignores them.
 
 ## Installing a pack
 

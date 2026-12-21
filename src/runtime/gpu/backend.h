@@ -185,9 +185,6 @@ std::string RendererName();
 // the window could not be made for the renderer named: name the one it was made for instead (macOS: no MoltenVK; Android: no
 // GPU for Vulkan)
 void ForceRenderer(const std::string& name);
-#ifdef _WIN32
-std::unique_ptr<Backend> CreateD3D11Backend();
-#endif
 // the same backend driven from a thread of its own: calls return once recorded
 std::unique_ptr<Backend> CreateThreadedBackend(std::unique_ptr<Backend> inner);
 
@@ -205,7 +202,7 @@ inline std::atomic<uint64_t> g_perf_rec_cycles[5];
 
 // DLSS as the renderer found it, for the menu: 0 not there (no NVIDIA RTX GPU or driver for it), 1 there, 2 there
 // but failed to start, 3 an NVIDIA GPU but no DLSS module beside the game (the log says why), 4 a renderer without
-// DLSS (D3D11, OpenGL)
+// DLSS (OpenGL)
 inline std::atomic<int> g_dlss_state{0};
 // the GPU runs DLSS's transformer well: an NVIDIA card from the RTX 40 series on (Ada's device IDs start at 0x2680),
 // whose FP8 the transformer is made for; on the RTX 20 and 30 series it costs several times the CNN
@@ -225,10 +222,8 @@ inline std::atomic<int> g_mfx_fg_state{0};
 inline std::atomic<int> g_dlssg_state{0};
 // the most pictures NGX makes between two (3 on an RTX 50 series card, 1 before): 0 until NGX has been asked
 inline std::atomic<int> g_dlssg_between{0};
-// the D3D11 renderer draws: the menu greys out what only Vulkan's draws (adaptive fur shading, picture timing, the
+// the OpenGL renderer draws: the menu greys out what only Vulkan's draws (adaptive fur shading, picture timing, the
 // colour vision simulation, the calibration's patterns)
-inline std::atomic<bool> g_d3d11{false};
-// the OpenGL renderer draws: the menu greys out the same as for D3D11, which it matches
 inline std::atomic<bool> g_opengl{false};
 // the Metal renderer draws (g_opengl is set with it, for the menu's greying)
 inline std::atomic<bool> g_metal{false};
@@ -239,7 +234,7 @@ inline std::atomic<bool> g_metal{false};
 inline std::atomic<bool> g_metalfx_temporal_failed{false};
 
 // the Vulkan renderer smooths baked lightmaps on the GPU (its lightmap smoother made, on a queue of its own): the
-// menu greys the setting out where it doesn't (D3D11, OpenGL, or a device with no queue to spare)
+// menu greys the setting out where it doesn't (OpenGL, or a device with no queue to spare)
 inline std::atomic<bool> g_lightmap_smoothing{false};
 
 // XBE_TRACE_MEM (core/loadtrace.h): the renderer logs its caches and device memory at its next present

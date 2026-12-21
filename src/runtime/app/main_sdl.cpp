@@ -1378,10 +1378,10 @@ int Run(int argc, char** argv) {
         }
     }
 #endif
-#ifdef __ANDROID__
-    // asked before the window is made, which is for one API: a device Vulkan can't draw on gets OpenGL ES
+#if defined(__ANDROID__) || defined(_WIN32)
+    // asked before the window is made, which is for one API: a device Vulkan can't draw on gets OpenGL (ES on Android)
     if (gpu::RendererName() == "vulkan" && !gpu::VulkanUsable()) {
-        LOGW("vulkan: unavailable, drawing with OpenGL ES");
+        LOGW("vulkan: unavailable, drawing with OpenGL");
         gpu::ForceRenderer("opengl");
     }
 #endif
@@ -1404,13 +1404,6 @@ int Run(int argc, char** argv) {
     }
     if (!app::g_window)
         app::g_window = SDL_CreateWindow(app::Utf8(title).c_str(), 1280, 720, flags | SDL_WINDOW_VULKAN);
-#ifdef _WIN32
-    // no Vulkan loader on the PC (vulkan-1.dll): the window without it, for the D3D11 renderer (gpu::CreateBackend)
-    if (!app::g_window) {
-        LOGW("SDL: no Vulkan window (%s), opening one for D3D11", SDL_GetError());
-        app::g_window = SDL_CreateWindow(app::Utf8(title).c_str(), 1280, 720, flags);
-    }
-#endif
     if (!app::g_window) {
         LOGE("SDL: no window: %s", SDL_GetError());
         app::Alert(L"The game window could not open, see the log: " + std::filesystem::path(logx::Path()).wstring());

@@ -1,5 +1,5 @@
 #pragma once
-// Frame generation as the D3D11 and OpenGL renderers do it (gpu/d3d11.cpp, gpu/opengl.cpp): the frame's pictures kept
+// Frame generation as the OpenGL renderer does it (gpu/opengl.cpp): the frame's pictures kept
 // as they are drawn, shown on a schedule spread over the frame, and counted for the frame rate. Vulkan has its own.
 //
 // Self, the backend deriving from this (a friend of it) and from Targets, has hud_, FinishPicture(image, slot),

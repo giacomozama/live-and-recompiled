@@ -1,5 +1,5 @@
 #pragma once
-// The post effects the D3D11 and OpenGL renderers share (gpu/d3d11.cpp, gpu/opengl.cpp): which target and view they
+// The post effects the OpenGL renderer keeps (gpu/opengl.cpp): which target and view they
 // are for, their order and their pass constants. Vulkan has its own.
 //
 // Self, the backend deriving from it (a friend of this) and from Targets (gpu/targets.h), has Targets' and:

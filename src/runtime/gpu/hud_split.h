@@ -1,5 +1,5 @@
 #pragma once
-// g_hud_split for the renderers (vulkan.cpp, d3d11.cpp): which of a frame's draws are the HUD's (interp::g_run_tag's
+// g_hud_split for the renderers (vulkan.cpp, opengl.cpp): which of a frame's draws are the HUD's (interp::g_run_tag's
 // scopes), the box each element takes on the guest frame, and the x remap a draw of one is drawn with
 #include <cstdint>
 #include <unordered_map>
