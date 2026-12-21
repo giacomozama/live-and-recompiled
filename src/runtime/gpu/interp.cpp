@@ -2632,16 +2632,15 @@ static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
     if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) EnsureProgramHash(s);
     const Frame& prev = g_frames[g_cur ^ 1];
     const Snap* partner = nullptr;
-    if (tag.group) {
-        // a group's draws (an effect's particles) come in another order each frame: the one of the frame before with
-        // the nearest values, among those of its program and target, as Match's Nearest has it
-        const auto it = prev.groups.find(tag.key);
-        if (it == prev.groups.end()) return why = 3, false;
-        const uint64_t program = ProgramOf(s);
-        const bool presented = std::find(g_presented.begin(), g_presented.end(), s.rt.data) != g_presented.end();
-        const uint64_t target = Mix(uint64_t(s.rt.format) << 32 | s.rt.size, presented ? 0 : s.rt.data);
+    const uint64_t program = ProgramOf(s);
+    const bool presented = std::find(g_presented.begin(), g_presented.end(), s.rt.data) != g_presented.end();
+    const uint64_t target = Mix(uint64_t(s.rt.format) << 32 | s.rt.size, presented ? 0 : s.rt.data);
+    // the draw of the candidates (indices into the frame before) with the nearest values, among those of its program
+    // and target, as Match's Nearest has it
+    auto nearest = [&](const std::vector<uint32_t>& list) {
+        const Snap* best_snap = nullptr;
         float best = INFINITY;
-        for (const uint32_t i : it->second) {
+        for (const uint32_t i : list) {
             if (i >= prev.snaps.size()) continue;
             const Snap& c = prev.snaps[i];
             if (c.program != program || c.tag.extra_reads != tag.extra_reads || c.parts[kTarget] != target) continue;
@@ -2653,14 +2652,40 @@ static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
                 for (size_t m = 0; m < kXf; m++)
                     for (size_t k = 0; k < 16; k += 4) AddRel4(&c.xf[m][k], &s.transforms[size_t(kTransforms[m])][k], 1.0f, d);
             }
-            if (d < best) best = d, partner = &c;
+            if (d < best) best = d, best_snap = &c;
             if (d == 0) break;
         }
+        return best_snap;
+    };
+    if (tag.group) {
+        // a group's draws (an effect's particles) come in another order each frame
+        const auto it = prev.groups.find(tag.key);
+        if (it == prev.groups.end()) return why = 3, false;
+        partner = nearest(it->second);
         if (!partner) return why = 4, false;
     } else {
         const uint32_t* at = prev.tags.Find(tag.key);
-        if (!at || *at >= prev.snaps.size()) return why = 3, false;
-        partner = &prev.snaps[*at];
+        if (at && *at < prev.snaps.size()) partner = &prev.snaps[*at];
+        // the turn is the Nth time the frame drew this object's piece: an object drawn into another target some frames
+        // (a reflection, a shadow pass) shifts the turns, and a turn the frame before lacked or had in another target
+        // is the same draw as the nearest of its place's, in the target it is drawn into now (Match's recounted)
+        if ((!partner || partner->parts[kTarget] != target || partner->program != program) && tag.place &&
+            prev.places.Find(tag.place)) {
+            static thread_local uint64_t built = ~0ull;
+            static thread_local std::unordered_map<uint64_t, std::vector<uint32_t>> by_place;
+            if (built != g_frame) {
+                built = g_frame;
+                by_place.clear();
+                for (uint32_t i = 0; i < prev.snaps.size(); i++) {
+                    const Snap& c = prev.snaps[i];
+                    if (c.leader < 0 && c.tag.key && !c.tag.group && c.tag.place) by_place[c.tag.place].push_back(i);
+                }
+            }
+            const auto it = by_place.find(tag.place);
+            if (it != by_place.end())
+                if (const Snap* alt = nearest(it->second)) partner = alt;
+        }
+        if (!partner) return why = 3, false;
     }
     const Snap& o = *partner;
     if (o.program != ProgramOf(s) || o.tag.extra_reads != tag.extra_reads) return why = 4, false;
@@ -2752,6 +2777,16 @@ struct VelCount {
     int kind = 0;
 };
 std::map<VelKey, VelCount> g_vel;
+// the draws (by tag key) the frame before found a partner for, and this frame's so far: one the frame before paired and this
+// doesn't is a motion lost for a picture (a draw that comes and goes, a key that changes), counted by why and where
+std::unordered_set<uint64_t> g_vel_paired[2];
+uint32_t g_vel_side = 0;
+// every tag key the main target's draws had, the last three frames (by g_vel_n % 3): a draw the frame before lacked and
+// the one before it had is drawn every other frame
+std::unordered_set<uint64_t> g_vel_seen[3];
+uint64_t g_vel_n = 0, g_vel_missing_verts = 0, g_vel_two_back_verts = 0, g_vel_moved_verts = 0;
+std::unordered_set<uint32_t> g_vel_pieces[3];  // the pieces drawn, by frame: the same piece under another object is a moved instance
+std::map<VelKey, VelCount> g_vel_lost, g_vel_pics;
 VelCount* g_vel_last = nullptr;
 uint64_t g_vel_frames = 0;
 bool VelTracing() {
@@ -2771,6 +2806,25 @@ void VelLog() {
          (unsigned long long)(all / std::max<uint64_t>(g_vel_frames, 1)));
     for (int i = 0; i < 7; i++)
         if (by[i]) LOGR("vel:   %-28s %5.1f%%", kWhy[i], 100.0 * double(by[i]) / double(std::max<uint64_t>(all, 1)));
+    for (int pass = 0; pass < 2; pass++) {
+        std::vector<std::pair<VelKey, VelCount>> v((pass ? g_vel_pics : g_vel_lost).begin(), (pass ? g_vel_pics : g_vel_lost).end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.verts > b.second.verts; });
+        int n = 0;
+        for (const auto& [k, c] : v) {
+            if (n++ >= 10) break;
+            LOGR("vel:   %s: %s program %016llx caller %08X source %08X walked %08X object %08X%s, row c%d: %llu draws, %llu vertices a frame",
+                 pass ? "unpaired in the pictures drawn again" : "paired the frame before, not now", kWhy[k.why], (unsigned long long)k.program,
+                 k.caller, k.source, k.walked, c.object, k.world ? " (world)" : "", int(k.reg), (unsigned long long)(c.draws / std::max<uint64_t>(g_vel_frames, 1)),
+                 (unsigned long long)(c.verts / std::max<uint64_t>(g_vel_frames, 1)));
+        }
+    }
+    LOGR("vel:   of the draws the frame before lacked, %.1f%% (by vertices) were in the frame two before",
+         100.0 * double(g_vel_two_back_verts) / double(std::max<uint64_t>(g_vel_missing_verts, 1)));
+    LOGR("vel:   of them, %.1f%% had their piece in the frame before under another object (an instance that moved)",
+         100.0 * double(g_vel_moved_verts) / double(std::max<uint64_t>(g_vel_missing_verts, 1)));
+    g_vel_missing_verts = g_vel_two_back_verts = g_vel_moved_verts = 0;
+    g_vel_lost.clear();
+    g_vel_pics.clear();
     std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.verts > b.second.verts; });
     int shown = 0;
     for (const auto& [k, c] : top) {
@@ -2788,14 +2842,43 @@ void VelLog() {
 }  // namespace
 
 void VelFrame() {
-    if (VelTracing() && ++g_vel_frames >= 300) VelLog();
+    if (!VelTracing()) return;
+    g_vel_side ^= 1;
+    g_vel_paired[g_vel_side].clear();
+    g_vel_n++;
+    g_vel_seen[g_vel_n % 3].clear();
+    g_vel_pieces[g_vel_n % 3].clear();
+    if (++g_vel_frames >= 300) VelLog();
 }
 
 bool Previous(const State& s, const Tag& tag, Before& out, uint32_t vertices) {
     int why = 0;
     g_vel_reg = ~0u;
     const bool found = PreviousWhy(s, tag, out, why);
-    if (VelTracing() && !g_passes && IsPresented(s.rt.data)) {
+    if (VelTracing() && IsPresented(s.rt.data)) {
+        const VelKey key{why, ProgramOf(s), tag.caller, tag.source, tag.walked, why == 6 ? g_vel_reg : ~0u, tag.world};
+        if (g_passes) {
+            if (!found) {
+                VelCount& c = g_vel_pics[key];
+                c.draws++, c.verts += vertices, c.object = tag.object;
+            }
+            g_vel_last = nullptr;
+            return found;
+        }
+        if (tag.key && !tag.group) {
+            g_vel_seen[g_vel_n % 3].insert(tag.key);
+            g_vel_pieces[g_vel_n % 3].insert(tag.piece);
+            if (why == 3) {
+                g_vel_missing_verts += vertices;
+                if (g_vel_pieces[(g_vel_n + 2) % 3].count(tag.piece)) g_vel_moved_verts += vertices;
+                if (g_vel_seen[(g_vel_n + 1) % 3].count(tag.key)) g_vel_two_back_verts += vertices;
+            }
+            if (found) g_vel_paired[g_vel_side].insert(tag.key);
+            else if (g_vel_paired[g_vel_side ^ 1].count(tag.key)) {
+                VelCount& c = g_vel_lost[key];
+                c.draws++, c.verts += vertices, c.object = tag.object;
+            }
+        }
         VelCount& c = g_vel[{why, ProgramOf(s), tag.caller, tag.source, tag.walked, why == 6 ? g_vel_reg : ~0u, tag.world}];
         c.draws++;
         c.verts += vertices;

@@ -454,7 +454,9 @@ vec2 UvOf(vec3 v) {
 vec2 camera() {
     vec3 p = ViewAt(uv, ViewW(SAMPLE_LOD(b, ps, uv, 0.0).r));
     vec3 q = vec3(dot(d0.xyz, p) + d0.w, dot(d1.xyz, p) + d1.w, dot(d2.xyz, p) + d2.w);
-    if (q.z > -1.0) return vec2(0.0);
+    // behind the camera of the picture before (geometry the camera is passing or turning towards), where it has no
+    // place: taken at its nearest, a far vector out of the picture, not a stand-still that history would be read from
+    q.z = min(q.z, -1.0);
     return UvOf(q) - uv;
 }
 // MotionInDraw: the draws that moved wrote their motion into the velocity (a), the rest left what the clear put there

@@ -8181,19 +8181,14 @@ Image* VulkanBackend::VelocityFor(const State& s, Target& rt, bool ms) {
 // pixels no draw wrote by. The same rows a motion pass takes (DecideMotionCamera): the title's camera block, tagged
 // by the row after it
 void VulkanBackend::NoteCamera(const State& s, const Before& was) {
-    const int cam = g_view_constants.camera;
-    if (cam < 0 || vel_cam_.have || was.vsc.empty() || size_t(cam) + 4 > s.vsc.size()) return;
-    const auto& tag = s.vsc[size_t(cam + 3)];
-    if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) return;
+    (void)s, (void)was;
+    // the camera's rows now and in the frame before, as TrackView keeps them for the motion blur: no program reads them
+    // (display::kCameraRegister's), so a draw's constants of the picture before never hold them
+    if (g_view_constants.camera < 0 || vel_cam_.have || !cam_seen_ || !cam_before_seen_ ||
+        ((cam_frame_ - cam_before_frame_) & 0xFFFFFF) != 1)
+        return;
     VelCamera c;
-    bool moved = false;
-    for (int i = 0; i < 3; i++) c.now[i] = c.was[i] = s.vsc[size_t(cam + i)];
-    for (const auto& [r, v] : was.vsc) {
-        if (r < uint32_t(cam) || r >= uint32_t(cam) + 3) continue;
-        c.was[r - uint32_t(cam)] = v;
-        moved = true;
-    }
-    if (!moved) return;
+    for (int i = 0; i < 3; i++) c.now[i] = cam_[i], c.was[i] = cam_before_[i];
     c.have = true;
     vel_cam_ = c;
 }
@@ -8240,6 +8235,46 @@ void VulkanBackend::ResolveVelocity(uint32_t slot) {
     const char* entry = "fill";
     const ViewCamera& vc = view_cam_[slot];
     float d[12];
+    {
+        // XBE_VEL_TRACE=1: why the pixels no draw wrote take no camera's motion (fill, a stand-still), every 300 pictures
+        static const bool trace = [] {
+            const char* e = diag::Env("XBE_VEL_TRACE");
+            return e && *e && *e != '0';
+        }();
+        static uint32_t n = 0, reason[6] = {};
+        if (trace) {
+            const bool cm = vel_cam_.have && view_ok_ && !many_views_ && vc.frame == presents_ + 1 &&
+                            CameraMotion(vel_cam_.now, vel_cam_.was, d);
+            reason[cm ? 5 : !vel_cam_.have ? 0 : !view_ok_ ? 1 : many_views_ ? 2 : vc.frame != presents_ + 1 ? 3 : 4]++;
+            if (++n >= 300) {
+                LOGR("vel: camera for the pixels no draw wrote, of %u pictures: known %u, no moved draw's camera rows %u, "
+                     "view unknown %u, several views %u, view of another frame %u, camera rows singular %u",
+                     n, reason[5], reason[0], reason[1], reason[2], reason[3], reason[4]);
+                n = 0;
+                std::fill(std::begin(reason), std::end(reason), 0u);
+            }
+        }
+    }
+    {
+        // XBE_VEL_TRACE=1: why the pixels no draw wrote take no camera's motion (fill, a stand-still), every 300 pictures
+        static const bool trace = [] {
+            const char* e = diag::Env("XBE_VEL_TRACE");
+            return e && *e && *e != '0';
+        }();
+        static uint32_t n = 0, reason[6] = {};
+        if (trace) {
+            const bool cm = vel_cam_.have && view_ok_ && !many_views_ && vc.frame == presents_ + 1 &&
+                            CameraMotion(vel_cam_.now, vel_cam_.was, d);
+            reason[cm ? 5 : !vel_cam_.have ? 0 : !view_ok_ ? 1 : many_views_ ? 2 : vc.frame != presents_ + 1 ? 3 : 4]++;
+            if (++n >= 300) {
+                LOGR("vel: camera for the pixels no draw wrote, of %u pictures: known %u, no moved draw's camera rows %u, "
+                     "view unknown %u, several views %u, view of another frame %u, camera rows singular %u",
+                     n, reason[5], reason[0], reason[1], reason[2], reason[3], reason[4]);
+                n = 0;
+                std::fill(std::begin(reason), std::end(reason), 0u);
+            }
+        }
+    }
     if (vel_cam_.have && view_ok_ && !many_views_ && vc.frame == presents_ + 1 &&
         CameraMotion(vel_cam_.now, vel_cam_.was, d)) {
         const auto &sc = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1];
@@ -12289,8 +12324,9 @@ void VulkanBackend::Present(const Surface& front) {
     fsr_copies_ = 0;
     fsr_solid_since_ = fsr_gave_up_ = false;
     // what each picture showed: the upscaler's result with the HUD drawn again over it, else its source
-    if (t && interp::Recording()) RecordPictures(shows, notes, t->gw, t->gh);
+    // (XBE_MOTION_VIEW: the pictures as that shows them, motion vectors over them, as the record keeps them too)
     if (MotionView() && !sources.empty()) ShowMotion(shows, sources, slots);
+    if (t && interp::Recording()) RecordPictures(shows, notes, t->gw, t->gh);
     if (pictures.empty()) pictures.push_back(VK_NULL_HANDLE);
     // the frame's pictures share out the time to the next frame, the first shown now; the time between frames is
     // measured
