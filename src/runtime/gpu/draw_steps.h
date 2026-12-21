@@ -99,6 +99,7 @@ protected:
         if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
         if (!rt && !ds) return false;
         if (rt) self.CpuWrite(*rt);
+        self.hud_.host_x = self.output_scale_.x, self.hud_.host_y = self.output_scale_.y;
         hud = rt && self.hud_.Place(s, a, start, count, indices, self.PosW(s), rt->guest.w, rt->guest.h,
                                     self.guest_frame_.w, self.guest_frame_.h, self.replaying_);
         // a HUD draw left out (kHudSlot's hidden box)

@@ -47,6 +47,7 @@ protected:
     uint64_t frame_ = 0;
     GuestExtent guest_frame_{};
     app::Scale render_scale_{1, 1};
+    app::Scale output_scale_{1, 1};  // host pixels per console pixel at the window's picture, whatever the render size (kHudNative)
     GuestExtent requested_frame_{};
     uint32_t samples_ = 1, requested_samples_ = 0, supported_samples_ = 1;
 
@@ -149,6 +150,8 @@ protected:
         const auto [place_w, place_h] = Self::ViewportSize(self.PictureViewport());
         const float share = app::ResolutionShare();
         const float picture_w = float(place_w) * share, picture_h = float(place_h) * share;
+        output_scale_ = {picture_w / float(std::max<uint32_t>(guest_frame_.w, 1)),
+                         picture_h / float(std::max<uint32_t>(guest_frame_.h, 1))};
         const auto& set = app::Get();
         // a temporal upscaler's quality setting picks the render size under the screen (UpscalePercent, where the
         // backend has one and it runs), else the render size setting

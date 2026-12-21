@@ -52,6 +52,7 @@ struct HudSplit {
     float scale = 1, shift = 0;
     // a slot's place (kHudSlot) is the same down the frame (the guest's y), and a draw hide is left out
     float scale_y = 1, shift_y = 0;
+    float host_x = 1, host_y = 1;  // the host pixels a guest pixel has across and down, set before Place (kHudNative)
     bool hide = false;
     bool bars = false;
     HudBox box;       // the last placed draw's box, and the place it took (for captures)
@@ -76,6 +77,7 @@ struct HudSplit {
     // - kHudInPlaceBars: kHudInPlace, and a draw covering the frame's width gets black down the sides it leaves
     // - kHudInPlaceEach: the frame's shape about the middle of each draw's own box
     // - kHudStretched: as the frame has it
+    // - kHudNative: the frame's 640 by 480 at 640 by 480 host pixels in the middle, its edges on whole pixels
     // - kHudCentred: every draw (2D and models alike) in the frame's shape about the screen's middle, so a 4:3 frame's
     //   screen of 2D sits unstretched there; with g_hud_split off too
     // A draw not in screen space (a model) is drawn with its element's place but adds nothing to its box. replay: the

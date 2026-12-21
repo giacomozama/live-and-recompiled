@@ -332,11 +332,12 @@ inline std::atomic<uint32_t> g_grab_texture{0};
 // how the draws of a HUD scope (d3d::HudScope) are placed: by the edge the element's box keeps nearest to (held),
 // unstretched where it is (about the element's box, or each draw's own), or as the frame has them. kHudInPlaceBars is
 // kHudInPlace with black down the sides of a draw that covers the frame (a sniper's scope, no longer to the edges);
+// kHudNative: the frame's 640 by 480 drawn at 640 by 480 host pixels, whole ones, in the middle of the frame (the boot logo)
 // kHudLeftEdge is kHudEdge kept to the left edge whatever its box (what is drawn over the radar)
 // kHudSlot: kHudEdge, but the draws that lie in one of g_hud_slot_src's boxes are carried into that slot's place (g_hud_slot_dest)
 // and the others in g_hud_slot_hide's box are left out
 enum HudMode : uint8_t {
-    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge, kHudSlot, kHudColumn
+    kHudNone, kHudEdge, kHudInPlace, kHudInPlaceEach, kHudStretched, kHudInPlaceBars, kHudCentred, kHudLeftEdge, kHudSlot, kHudColumn, kHudNative
 };
 // HUD parts carried into places of the window (a touch controller's buttons show the game's item pictures): a slot is the box
 // its draws lie in on the guest frame (set once by the game) and where they go, as fractions of the frame (x0 y0 x1 y1, set

@@ -276,6 +276,49 @@ uint8_t OffsetSigned(uint32_t f, uint32_t sign) {
     return uint8_t((sign >> 29 & 1) | (sign >> 29 & 2) | (sign >> 29 & 4) | (sign >> 25 & 8));
 }
 
+namespace {
+// The boot logo is a 640x480 picture in the corner of a 1024x512 DXT1 texture whose other texels are solid magenta
+// (0xF81F). The console samples the quad's far edge half a texel short, but upscaled, the last half texel blends with
+// the padding: a magenta line on the picture's right and bottom. The padding is made the picture's edge texels, in
+// guest memory, once: the corner block of the texture is the test, a block compare per Describe of one size.
+void ExtendMagentaPadding(const TextureDesc& d) {
+    if (d.format != 0x0C || d.width != 1024 || d.height != 512 || d.cube || d.depth != 1) return;
+    // a stale header names no texture: its data has to lie in the contiguous memory, whole
+    constexpr uint32_t kBytes = 1024 / 4 * 512 / 4 * 8;
+    if (d.data < mem::kContiguousBase || d.data - mem::kContiguousBase > mem::kPhysicalSize - kBytes) return;
+    uint8_t* p = static_cast<uint8_t*>(kernel::HostPtr(d.data));
+    constexpr uint32_t kCols = 256, kRows = 128, kBlock = 8;
+    auto block = [&](uint32_t cx, uint32_t cy) { return p + (size_t(cy) * kCols + cx) * kBlock; };
+    // a block that decodes to magenta alone: colour 0 is F81F and the second colour or the indices keep it
+    auto magenta = [&](uint32_t cx, uint32_t cy) {
+        const uint8_t* b = block(cx, cy);
+        const uint32_t idx = b[4] | b[5] << 8 | b[6] << 16 | uint32_t(b[7]) << 24;
+        const bool c0 = b[0] == 0x1F && b[1] == 0xF8, c1 = b[2] == 0x1F && b[3] == 0xF8;
+        return c0 && (c1 || idx == 0);
+    };
+    static bool logged = false;
+    if (!magenta(kCols - 1, kRows - 1) || !magenta(kCols - 1, 0)) {
+        if (!logged) {
+            logged = true;
+            const uint8_t* b = block(kCols - 1, 0);
+            LOGR("texture: 1024x512 DXT1 corner block %02X%02X%02X%02X %02X%02X%02X%02X, not the logo's padding", b[0], b[1],
+                 b[2], b[3], b[4], b[5], b[6], b[7]);
+        }
+        return;
+    }
+    uint32_t w = kCols, h = kRows;
+    while (w > 1 && magenta(w - 1, 0)) w--;
+    while (h > 1 && magenta(0, h - 1)) h--;
+    if (w == kCols && h == kRows) return;
+    for (uint32_t y = 0; y < kRows; y++)
+        for (uint32_t x = 0; x < kCols; x++)
+            if (x >= w || y >= h) std::memcpy(block(x, y), block(std::min(x, w - 1), std::min(y, h - 1)), kBlock);
+    LOGR("texture: the logo's magenta padding past %ux%u blocks made its edge", w, h);
+    std::lock_guard<std::mutex> lock(g_dirty_lock);
+    g_dirty[d.data] = ++g_epoch;
+}
+}  // namespace
+
 bool Describe(uint32_t header, TextureDesc& d) {
     using namespace kernel;
     if (!header) return false;
@@ -304,6 +347,7 @@ bool Describe(uint32_t header, TextureDesc& d) {
         d.linear = !Format(d.format).swizzled && !Format(d.format).compressed;
         d.pitch = d.width * Format(d.format).bits / 8;
     }
+    ExtendMagentaPadding(d);
     return true;
 }
 

@@ -818,6 +818,17 @@ X86_FUNC(sub_002A60B0) {
     d3d::HudScopeEnd();
 }
 
+// 0x2A6EA0, main_init_DrawSplashScreen: the boot logo, the game's first frames (a 640x480 picture in the corner of a
+// 1024x512 texture, quad over the whole frame), stretched to the display. In one scope it is drawn at its own size,
+// 640x480 host pixels, in the middle of the display (gpu::kHudNative), the frame's clear black around it
+X86_EXTERN_FUNC(__imp__sub_002A6EA0);
+X86_FUNC(sub_002A6EA0) {
+    constexpr uint32_t kSplashElement = 0xFD000003u;
+    d3d::HudScope(kSplashElement, gpu::kHudNative);
+    __imp__sub_002A6EA0(ctx, base);
+    d3d::HudScopeEnd();
+}
+
 // 0x37C020, a view's HUD: its scene graph (the widgets, 0x37E230 each node) and the radar's markers. From the frame's
 // drawing 0x2A3FD0, once a view, before the effect layers' 2D pass
 X86_EXTERN_FUNC(__imp__sub_0037C020);

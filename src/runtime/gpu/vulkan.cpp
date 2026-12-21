@@ -1960,6 +1960,13 @@ private:
     // history; a target drawn smaller is a texture with its detail gone (the MP character select's text, drawn into a
     // 256x256 target textured onto 3D panels, came out at 205x154 at 20%)
     app::Scale aside_{1, 1};
+    // host pixels per console pixel at the window's picture: what the upscaler's output or, without one, the render size
+    // at 100 % has (kHudNative draws in these, whatever the render size)
+    app::Scale OutputScale() {
+        if (upscale_) return AsideScale(scale_);
+        const float k = std::max(app::RenderPercent(), 1u) / 100.0f;
+        return {scale_.x / k, scale_.y / k};
+    }
     app::Scale AsideScale(app::Scale frame) {
         if (!upscale_ || !guest_w_ || !guest_h_) return frame;
         const VkExtent2D out = UpscaleExtent();
@@ -3748,6 +3755,16 @@ void VulkanBackend::EnsureRendering() {
     rendering_ = true;
     active_ = desired_;
     if (diag::Perf() && !stamp_kind_) PassStamp(true);
+}
+
+// XBE_CAPTURE_AT=N: the capture an F3 would make, started at the Nth present, for the frames before there is a key to press (the boot screen)
+static bool BootCaptureDue() {
+    static const long at = [] {
+        const char* e = diag::Env("XBE_CAPTURE_AT");
+        return e ? std::strtol(e, nullptr, 10) : 0l;
+    }();
+    static long presents = 0;
+    return at > 0 && ++presents == at;
 }
 
 void VulkanBackend::BeginClearedRendering(Image& target, const VkClearColorValue& clear) {
@@ -10061,6 +10078,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (CurrentFrame().used > kUploadSize - kUploadReserve) Submit(true);
     if (!BindTargets(s)) return CountedSkip(s, "targets");
     // a 2D draw g_hud_split places isn't kept: a draw in the same state may lie in another group
+    hud_.host_x = OutputScale().x, hud_.host_y = OutputScale().y;
     const bool hud = bound_rt_ && hud_.Place(s, a, start, count, indices, PosW(s), bound_rt_->gw, bound_rt_->gh,
                                              guest_w_, guest_h_, replay_ || hud_replay_);
     if (hud && hud_.hide) {  // a HUD draw left out (kHudSlot's hidden box)
@@ -10622,6 +10640,7 @@ bool VulkanBackend::FastDraw(const State& s, uint32_t prim, uint32_t start, uint
     // like an unplaced kept one, or the other way round, or one with bars, goes the whole way (which places it again,
     // its box the same)
     fast_why_ = ProgramPerf::kGated;
+    hud_.host_x = OutputScale().x, hud_.host_y = OutputScale().y;
     const bool hud = bound_rt_ && hud_.Place(s, a, start, count, indices, PosW(s), bound_rt_->gw, bound_rt_->gh,
                                              guest_w_, guest_h_, replay_ || hud_replay_);
     if (hud != kept_.hud || hud_.bars || hud_.hide) {
@@ -12329,7 +12348,7 @@ void VulkanBackend::Present(const Surface& front) {
             cap_seq_++;
             StartCapture();
         }
-    } else if (g_capture.exchange(false) && CaptureOn()) {
+    } else if ((g_capture.exchange(false) || BootCaptureDue()) && CaptureOn()) {
         const char* n = diag::Env("XBE_CAPTURE_FRAMES");
         cap_more_ = n ? uint32_t(std::max(1l, std::strtol(n, nullptr, 10)) - 1) : 0;
         cap_seq_ = 0;

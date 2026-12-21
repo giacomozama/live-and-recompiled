@@ -5,6 +5,8 @@
 #include <cmath>
 
 #include "app/app.h"
+#include "core/diag.h"
+#include "core/log.h"
 #include "gpu/interp.h"
 #include "gpu/vertex.h"
 
@@ -147,6 +149,23 @@ bool HudSplit::Place(const State& s, const Assembled& a, uint32_t start, uint32_
             }
         }
         mode = kHudEdge;
+    }
+    if (mode == kHudNative) {
+        // the quad covers the frame, 4:3 picture and all: its middle 640 by 480 host pixels, the corner on a whole pixel
+        const float hx = std::max(host_x, 1e-3f), hy = std::max(host_y, 1e-3f);
+        const float w = 640.0f / hx, h = 480.0f / hy;  // the picture's size in guest pixels
+        scale = w / gw;
+        scale_y = h / gh;
+        shift = std::round((gw - w) * 0.5f * hx) / hx;
+        shift_y = std::round((gh - h) * 0.5f * hy) / hy;
+        static const bool trace = diag::Env("XBE_HUD_TRACE") != nullptr;
+        static int logged = 0;
+        if (trace && logged++ < 4)
+            LOGR("hud: native frame %.0fx%.0f target %ux%u host %.3f x %.3f -> scale %.3f x %.3f shift %.2f x %.2f", gw, gh,
+                 target_gw, target_gh, hx, hy, scale, scale_y, shift, shift_y);
+        took = 'N';
+        box = {};
+        return true;
     }
     if (mode != kHudCentred && !g_hud_split.load(std::memory_order_relaxed)) return false;
     const float wider = app::FrameAspect() * gh / gw;  // the frame's width as the window shows it, over its own
