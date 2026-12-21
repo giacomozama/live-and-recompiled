@@ -207,6 +207,8 @@ inline bool DlssCnn(uint32_t network) {
 inline std::atomic<int> g_fsr3_state{0};
 // FSR 3's frame generation likewise (the Vulkan renderer's gpu/fsr3_fg.cpp), for the menu
 inline std::atomic<int> g_fsr3_fg_state{0};
+// the Vulkan renderer's surface offers the mailbox present mode (app::Settings::vsync_mailbox), for the menu
+inline std::atomic<bool> g_mailbox_offered{false};
 // MetalFX frame generation (the Metal renderer's): 0 not asked yet, 1 can run, 2 failed to start, 3 not on this system or GPU
 inline std::atomic<int> g_mfx_fg_state{0};
 // DLSS frame generation (NGX in the DLSS module): 0 none, 1 can run, 2 failed to start or isn't on this GPU, 3 no module

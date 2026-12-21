@@ -1570,6 +1570,7 @@ private:
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = kBgra;
     bool swap_vsync_ = true;
+    bool swap_mailbox_ = false;  // app::Settings::vsync_mailbox as the swap chain was made
     bool swap_hdr_want_ = false;  // app::Settings::hdr as the swap chain was made
     bool swap_scrgb_ = false;     // with swap_hdr_: linear extended sRGB in half floats (Android's own HDR), not PQ
     bool swap_hdr_ = false;       // HDR10: DrawFrame draws into hdr_frame_, then encodes it into the swap chain image
@@ -3168,6 +3169,9 @@ bool VulkanBackend::CreateSwapChain() {
     // without vsync the frame tears in as soon as it is done, as D3D12's tearing does
     if (!swap_vsync_) mode = has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
                              : has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : mode;
+    g_mailbox_offered = has(VK_PRESENT_MODE_MAILBOX_KHR);
+    swap_mailbox_ = app::Get().vsync_mailbox;
+    if (swap_vsync_ && swap_mailbox_ && has(VK_PRESENT_MODE_MAILBOX_KHR)) mode = VK_PRESENT_MODE_MAILBOX_KHR;
     {
         auto name = [](VkPresentModeKHR m) {
             return m == VK_PRESENT_MODE_IMMEDIATE_KHR      ? "immediate"
@@ -10924,6 +10928,7 @@ void VulkanBackend::ResizeSwap() {
     bool vsync = app::Vsync(app::Get());
     uint32_t gen = std::clamp<uint32_t>(app::Get().frame_generation, 1, kMaxGen);
     if (swap_ && !swap_stale_ && ext.width == bb_w_ && ext.height == bb_h_ && vsync == swap_vsync_ && gen == swap_gen_ &&
+        (!vsync || app::Get().vsync_mailbox == swap_mailbox_) &&
         app::Get().hdr == swap_hdr_want_)
         return;
     if (!swap_stale_) {
@@ -11717,14 +11722,15 @@ void VulkanBackend::TracePlan(const Held& h, bool flushed) {
          Completed() >= h.value ? "done" : "not done");
 }
 
-// a new frame is here. With presents on a queue of their own, the pictures due within half a frame keep their times:
+// a new frame is here. With presents on a queue of their own, the pictures due within a frame keep their times (the
+// next frame comes early often enough that half a frame sent the last ones of four out together):
 // timed from the GPU finishing the first, the last of a frame's falls a few milliseconds into the next, and queued at
 // once it took the screen from the one before it where the display doesn't hold each for a refresh (V-Sync off, or a
 // compositor tearing anyway: FSR 3 at 180 showed 120). Any not timed yet, or further off (the GPU behind), goes now
 void VulkanBackend::CarryHeld() {
     TimeHeld();
     const auto until = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                           std::chrono::duration<double>(gen_period_ * 0.5));
+                           std::chrono::duration<double>(gen_period_));
     const bool carry = present_apart_ && !defer_presents_ && !swap_stale_ &&
                        std::all_of(held_.begin(), held_.end(), [&](const Held& h) { return !h.after && h.at <= until; });
     if (carry) Show();

@@ -2971,17 +2971,13 @@ void Draw(double fps) {
                     ImGui::EndDisabled();
                     Hint(locked ? "hint_can_t_be_changed_during" :
                                   "hint_rates_past_the_monitor_s", true);
-                    // forced on with frame generation and past the monitor's refresh (app::VsyncForced): shown on and
-                    // greyed, the setting kept
-                    if (app::VsyncForced(app::Get())) {
-                        bool on = true;
-                        ImGui::BeginDisabled();
-                        Check("v_sync", &on);
-                        ImGui::EndDisabled();
-                        Hint("hint_always_on_while_the_frame", true);
-                    } else {
-                        Check("v_sync", &s.vsync);
-                        Hint("hint_waits_for_the_display_to", true);
+                    Check("v_sync", &s.vsync);
+                    Hint("hint_waits_for_the_display_to", true);
+                    if (s.vsync && !NotVulkan() && gpu::g_mailbox_offered.load(std::memory_order_relaxed)) {
+                        int queue = s.vsync_mailbox ? 0 : 1;
+                        if (Segmented("vsync_mode", &queue, {"vsync_mailbox", "vsync_fifo"}))
+                            s.vsync_mailbox = queue == 0;
+                        Hint("hint_mailbox_shows_the_newest", true);
                     }
                     // what makes the pictures between the game's frames (app::Settings::frame_generator): the game drawn
                     // again, FSR 3's frame generation, or DLSS's. Only with a rate past the game's own; both need the

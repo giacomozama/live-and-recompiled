@@ -158,6 +158,11 @@ std::span<const app::Setting> Registry() {
             .def = true,
         },
         {
+            .key = "vsync_mailbox",
+            .storage = &s.vsync_mailbox,
+            .def = true,
+        },
+        {
             .key = "picture_timing_exact",
             .storage = &s.picture_timing_exact,
             .def = false,

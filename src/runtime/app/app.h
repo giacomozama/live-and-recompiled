@@ -68,6 +68,10 @@ struct Settings {
     // (kAdaptiveInterp), whatever the settings file says
     bool adaptive_interp{};
     bool vsync{};
+    // the Vulkan swap chain's present mode with vsync, where the surface offers mailbox: mailbox (the newest picture at
+    // each refresh, none queued behind it) or FIFO (every picture, in turn: pictures past the refresh rate hold the
+    // game back)
+    bool vsync_mailbox{};
     // HDR output (an HDR10 swap chain, where the display and compositor offer one): the SDR picture shown with its
     // white at hdr_paper_white nits, 0 the display's (HdrPaperWhite)
     bool hdr{};
@@ -507,10 +511,7 @@ double MonitorHz();
 inline bool PastRefresh(const Settings& s) {
     return s.fps_cap && double(s.fps_cap) * double(s.frame_generation > 1 ? s.frame_generation : 1) > MonitorHz() + 0.5;
 }
-// vsync forced on: with frame generation (120 FPS and up), whose pictures without it went up unevenly or not at all
-// depending on the driver and compositor (Wayland: one in two passed over, immediate or mailbox, tearing or not), and
-// past the monitor's refresh; Vsync, the swap chain's: the setting or that
-inline bool VsyncForced(const Settings& s) { return s.frame_generation > 1 || PastRefresh(s); }
-inline bool Vsync(const Settings& s) { return s.vsync || VsyncForced(s); }
+// Vsync, the swap chain's: the setting
+inline bool Vsync(const Settings& s) { return s.vsync; }
 
 }  // namespace app
