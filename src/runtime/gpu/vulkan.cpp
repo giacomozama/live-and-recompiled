@@ -2199,6 +2199,8 @@ private:
     struct MotionSlot {
         uint32_t rt = 0;
         ImageRef depth, velocity;
+        ImageRef velocity_ms;  // MotionInDraw into multisampled targets: the samples of velocity (the first one is read)
+        uint64_t ms_drawn = 0; // the frame (as drawn + 1) its draws wrote velocity_ms
         uint64_t taken = 0, drawn = 0;
         // MotionInDraw: the picture's draws wrote the velocity (from_draw, the frame as drawn + 1), and what no draw
         // wrote is filled from the camera's motion and the depth once it is read (resolved)
@@ -2215,6 +2217,8 @@ private:
     bool was_paired_ = false;
     uint32_t vel_target_ = 0;   // the presented target the picture's velocity belongs to
     bool vel_fresh_ = false;    // its velocity cleared since the target was
+    uint32_t vel_ms_checked_ = 0;
+    bool vel_ms_ok_ = false;
     ImageRef vel_copy_;         // the velocity as the draws wrote it, read while it is filled in
     struct VelCamera {
         bool have = false;
@@ -2228,7 +2232,7 @@ private:
     }();
     // whether a kept draw's pipeline has the velocity attachment as the targets bound now do
     bool VelMatches(const PsoKey& k) const { return bool(k.wmask & kWmaskVel) == (bound_vel_ != nullptr); }
-    Image* VelocityFor(const State& s, Target& rt);
+    Image* VelocityFor(const State& s, Target& rt, bool ms);
     void NoteCamera(const State& s, const Before& was);
     void ResolveVelocity(uint32_t slot);
     // whether a draw moves of itself: a register or transform of it beside the camera's rows differs from the picture
@@ -4330,7 +4334,7 @@ bool VulkanBackend::BindTargets(const State& s) {
         t->drawn = true;
     }
     // MotionInDraw: the frame's own target takes the picture's velocity beside its colour
-    Image* vel = rt && !ms && MotionInDraw() ? VelocityFor(s, *rt) : nullptr;
+    Image* vel = rt && MotionInDraw() ? VelocityFor(s, *rt, ms) : nullptr;
     if (rt != bound_rt_ || ds != bound_ds_ || ms != bound_ms_ || vel != bound_vel_) {
         Image* color = rt ? (ms ? rt->ms.get() : rt->res.get()) : nullptr;
         Image* depth = ds ? (ms ? ds->ms.get() : ds->res.get()) : nullptr;
@@ -8278,20 +8282,30 @@ void VulkanBackend::KeepMotionDepth(bool again) {
 
 
 // MotionInDraw: each 3D draw writes its motion beside its colour, the frame's own and those of its pictures drawn again
-// (each against the frame before's, scaled when it is read: MotionScale). Not multisampled targets (the velocity has
-// one sample)
+// (each against the frame before's, scaled when it is read: MotionScale). Multisampled targets take a velocity of their
+// samples, whose first one ResolveVelocity reads
 bool VulkanBackend::MotionInDraw() {
     static const bool off = [] {
         const char* e = diag::Env("XBE_MOTION_DRAW");
         return e && *e == '0';
     }();
-    return !off && MotionOn() && msaa_ <= 1 && !hud_replay_;
+    if (off || !MotionOn() || hud_replay_) return false;
+    if (msaa_ <= 1) return true;
+    // multisampled: the velocity has the targets' samples, the first of them is the pixel's (as the depth's resolve)
+    if (vel_ms_checked_ != msaa_) {
+        vel_ms_checked_ = msaa_;
+        vel_ms_ok_ = SamplesSupported(VK_FORMAT_R16G16_SFLOAT,
+                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                      msaa_);
+    }
+    return vel_ms_ok_;
 }
 
 // The picture's velocity for a draw into rt: the frame's own target, a presented one at the frame's size (what
 // DrawJitter jitters). Made at the picture's first draw and cleared to kNoVelocity, which no pixel's motion is, the
 // same when the frame clears the target again (Clear)
-Image* VulkanBackend::VelocityFor(const State& s, Target& rt) {
+Image* VulkanBackend::VelocityFor(const State& s, Target& rt, bool ms) {
     if (hud_replay_ || rt.gw != guest_w_ || rt.gh != guest_h_ || !rt.res) return nullptr;
     if (!interp::IsPresented(s.rt.data) || (vel_target_ && vel_target_ != rt.data)) return nullptr;
     MotionSlot& m = motion_[pic_slot_ % kMaxGen];
@@ -8303,24 +8317,44 @@ Image* VulkanBackend::VelocityFor(const State& s, Target& rt) {
         if (!m.velocity) return nullptr;
         vel_fresh_ = false;
     }
-    if (!vel_fresh_ || m.from_draw != presents_ + 1) {
+    if (ms && (!m.velocity_ms || m.velocity_ms->w != rt.res->w || m.velocity_ms->h != rt.res->h ||
+               m.velocity_ms->samples != VkSampleCountFlagBits(msaa_))) {
+        if (m.velocity_ms) Retire(m.velocity_ms);
+        m.velocity_ms = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = rt.res->w, .h = rt.res->h,
+                                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  .samples = VkSampleCountFlagBits(msaa_)});
+        if (!m.velocity_ms) return nullptr;
+        vel_fresh_ = false;
+    }
+    const bool whole = !vel_fresh_ || m.from_draw != presents_ + 1;
+    const bool ms_first = ms && (whole || m.ms_drawn != presents_ + 1);
+    if (whole || ms_first) {
         FlushRun();
         EndRendering();
         ForgetDrawCmd();
-        Transition(*m.velocity, kDst);
-        Barrier();
         VkClearColorValue clear{};
         clear.float32[0] = clear.float32[1] = kNoVelocity;
         const VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd_, m.velocity->image, kDst, &clear, 1, &r);
-        vel_fresh_ = true;
-        vel_cam_ = {};
+        if (whole) {
+            Transition(*m.velocity, kDst);
+            Barrier();
+            vkCmdClearColorImage(cmd_, m.velocity->image, kDst, &clear, 1, &r);
+            vel_fresh_ = true;
+            vel_cam_ = {};
+        }
+        if (ms_first) {  // the samples start as no draw's too, whenever the picture first draws into them
+            Transition(*m.velocity_ms, kDst);
+            Barrier();
+            vkCmdClearColorImage(cmd_, m.velocity_ms->image, kDst, &clear, 1, &r);
+        }
         bound_rt_ = bound_ds_ = nullptr;  // the passes begin again
         bound_vel_ = nullptr;
     }
     m.from_draw = m.drawn = presents_ + 1;
     vel_target_ = rt.data;
-    return m.velocity.get();
+    if (ms) m.ms_drawn = presents_ + 1;
+    return ms ? m.velocity_ms.get() : m.velocity.get();
 }
 
 // the camera's rows now and as the picture before had them, from the first draw into the frame whose camera rows
@@ -8397,7 +8431,14 @@ void VulkanBackend::ResolveVelocity(uint32_t slot) {
         std::copy(d, d + 12, bp + 20);
         entry = "resolve";
     }
-    Pass(kMotionCameraGlsl, entry, VK_FORMAT_R16G16_SFLOAT, *m.velocity, w, h, views, bp, -1, 32);
+    // multisampled draws wrote their samples: the first of them where a draw wrote one (the depth's resolve takes it too)
+    VkImageView samples = VK_NULL_HANDLE;
+    if (m.velocity_ms && m.ms_drawn == presents_ + 1) {
+        Transition(*m.velocity_ms, kRead);
+        samples = m.velocity_ms->Sampled();
+        entry = entry[0] == 'r' ? "resolve_ms" : "fill_ms";
+    }
+    Pass(kMotionCameraGlsl, entry, VK_FORMAT_R16G16_SFLOAT, *m.velocity, w, h, views, bp, -1, 32, samples);
     ForgetDrawCmd();
     bound_rt_ = bound_ds_ = nullptr;
     bound_vel_ = nullptr;

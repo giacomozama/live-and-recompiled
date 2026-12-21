@@ -437,6 +437,9 @@ layout(TEXB(0)) uniform texture2D a;
 layout(TEXB(1)) uniform texture2D b;
 layout(SMPB(0)) uniform sampler ls;
 layout(SMPB(1)) uniform sampler ps;
+#if defined(XBE_ENTRY_resolve_ms) || defined(XBE_ENTRY_fill_ms)
+layout(TEXB(3)) uniform texture2DMS vms;
+#endif
 )" GPU_FS_BEGIN R"(
 float ViewW(float d) { return frame.w / min(d - frame.z, -1e-7); }
 vec3 ViewAt(vec2 uv, float w) {
@@ -460,15 +463,22 @@ void main() { frag = vec4(camera(), 0.0, 0.0); }
 // MotionInDraw: the draws that moved wrote their motion into the velocity (a), the rest left what the clear put there
 // (past 60000: no draw's), which is the camera's alone. resolve: as the camera moved, from the depth (b); fill: not
 // known, none
-vec2 drawn() { return texelFetch(a, ivec2(gl_FragCoord.xy), 0).xy; }
+vec2 drawn() {
+    vec2 v = texelFetch(a, ivec2(gl_FragCoord.xy), 0).xy;
+#if defined(XBE_ENTRY_resolve_ms) || defined(XBE_ENTRY_fill_ms)
+    vec2 q = texelFetch(vms, ivec2(gl_FragCoord.xy), 0).xy;  // multisampled draws': the first sample
+    if (q.x < 60000.0) v = q;
+#endif
+    return v;
+}
 // px.x scales it all: the picture's time against the picture shown before it (MotionScale)
-#if defined(XBE_ENTRY_resolve)
+#if defined(XBE_ENTRY_resolve) || defined(XBE_ENTRY_resolve_ms)
 void main() {
     vec2 v = drawn();
     frag = vec4((v.x > 60000.0 ? camera() : v) * px.x, 0.0, 0.0);
 }
 #endif
-#if defined(XBE_ENTRY_fill)
+#if defined(XBE_ENTRY_fill) || defined(XBE_ENTRY_fill_ms)
 void main() {
     vec2 v = drawn();
     frag = vec4(v.x > 60000.0 ? vec2(0.0) : v * px.x, 0.0, 0.0);
