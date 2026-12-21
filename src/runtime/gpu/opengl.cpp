@@ -1303,9 +1303,9 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             warm_contexts_.push_back(c);
         }
     }
-    // fn(i) for each i below n, on the warm-up's contexts at once (its own thread among them), until stopped
-    // ---- the hold: the logo's frame is shown, then the render thread parks until the warm-up is done (it has the
-    // driver's lock to itself, the warm-up's 3000 loads take 2.6 s instead of stalling every call)
+    // ---- the hold: the logo's frame is shown, then the render thread only presents that frame again, the overlay
+    // over it, until the warm-up is done: the warm-up has the driver nearly to itself (its 3000 loads take 2.6 s
+    // instead of stalling every call of the game's frames)
     std::atomic<bool> warm_go_{true};  // the warm-up's GL work may start
     bool hold_pending_ = false;        // the render thread's: no present has started the warm-up yet
     static constexpr unsigned kHoldMinDraws = 4;    // draws a present needs to be the logo's
@@ -1334,17 +1334,49 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         const unsigned index = present_index_ + 1;
         hold_text_ = frame_draws_ >= kHoldMinDraws || index >= 30;
     }
+    // the composed picture (screen_) on the window, and the overlay over it
+    void DrawToWindow() {
+        // onto the window, flipped: its rows run bottom up
+        Neutral();
+        SetReadFbo(FramebufferOf(screen_));
+        SetDrawFbo(0);
+        gl::BlitFramebuffer(0, 0, GLint(ww_), GLint(wh_), 0, GLint(wh_), GLint(ww_), 0, GL_COLOR_BUFFER_BIT,
+                            GL_NEAREST);
+        if (ui_) {
+            std::lock_guard lock(app::UiLock());
+            app::UiNewFrame();
+            app::UiFontResize();
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui::NewFrame();
+            if (app::Welcoming()) app::DrawWelcome();
+            else if (app::kGame.ui) app::kGame.ui(fps_);
+            if (hold_text_) DrawLoadingText();
+            touch::Draw();
+            ImGui::Render();
+            if (clip_control_) gl::ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);  // ImGui draws the window's way up
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            if (clip_control_) gl::ClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+            Invalidate();
+            gl::BindVertexArray(vao_);
+            gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_.buffer);
+        }
+    }
     // after a present, on the render thread
     void HoldForWarmUp() {
         const uint64_t draws = std::exchange(frame_draws_, 0);
         present_index_++;
         if (!hold_text_) return;  // decided when the present began (HoldCandidate): its picture carries the text
-        hold_text_ = false;
         hold_pending_ = false;
         const auto start = std::chrono::steady_clock::now();
         LOGR("opengl: the game waits at present %u (%llu draws) for the shaders", present_index_, (unsigned long long)draws);
         warm_go_ = true;
-        while (warm_running_ && SinceMs(start) < 20000) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        // the held picture presented again and again meanwhile, for the overlay over it to keep moving
+        while (warm_running_ && SinceMs(start) < 20000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            DrawToWindow();
+            SDL_GL_SwapWindow(window_);
+        }
+        hold_text_ = false;
         if (!warm_running_) TouchTextures();
         LOGR("opengl: the game goes on after %.0f ms", SinceMs(start));
     }
@@ -3032,30 +3064,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
             gl::ReadPixels(GLint(x), GLint(y), GLsizei(w), GLsizei(h), GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
             screenshot::Save(std::move(pixels), w, h, size_t(w) * 4, false);
         }
-        // onto the window, flipped: its rows run bottom up
-        Neutral();
-        SetReadFbo(FramebufferOf(screen_));
-        SetDrawFbo(0);
-        gl::BlitFramebuffer(0, 0, GLint(ww_), GLint(wh_), 0, GLint(wh_), GLint(ww_), 0, GL_COLOR_BUFFER_BIT,
-                            GL_NEAREST);
-        if (ui_) {
-            std::lock_guard lock(app::UiLock());
-            app::UiNewFrame();
-            app::UiFontResize();
-            ImGui_ImplOpenGL3_NewFrame();
-            ImGui::NewFrame();
-            if (app::Welcoming()) app::DrawWelcome();
-            else if (app::kGame.ui) app::kGame.ui(fps_);
-            if (hold_text_) DrawLoadingText();
-            touch::Draw();
-            ImGui::Render();
-            if (clip_control_) gl::ClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);  // ImGui draws the window's way up
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-            if (clip_control_) gl::ClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
-            Invalidate();
-            gl::BindVertexArray(vao_);
-            gl::BindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices_.buffer);
-        }
+        DrawToWindow();
         const int vsync = app::Vsync(app::Get()) ? 1 : 0;
         if (vsync != vsync_) {
             SDL_GL_SetSwapInterval(vsync);
