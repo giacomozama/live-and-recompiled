@@ -150,11 +150,6 @@ struct Undo {
 };
 enum class Blended { kNotFound, kJumped, kBorrowed, kYes };
 Blended Blend(uint32_t n, float t, State& s, Undo& undo);
-// Motion vectors (a temporal upscaler's): the frame's draw n at t as Blend takes it, counted in no picture's note.
-// Each motion pass begins with BeginMotion; slot (0 or 1) keeps apart the two t a pass asks each draw for, the
-// picture's own and the one before it (a pass of all the pictures, 2p and 2p + 1 for picture p, up to 10)
-void BeginMotion();
-Blended At(uint32_t n, float t, uint32_t slot, State& s, Undo& undo);
 // Where a draw of the frame being drawn was in the frame before, by its tag alone, before the frame is matched: the
 // registers and transforms of the draw that differ from the frame before's, the values they had (as Before has them).
 // False: no draw of the frame before is known under its tag, or it went somewhere else (jumped). Read on the render
@@ -163,9 +158,6 @@ bool Previous(const State& s, const Tag& tag, Before& out, uint32_t vertices = 0
 // XBE_VEL_TRACE: what the draw Previous just counted turned out to be (the backend's shading of it): fur shells (the
 // shading draws shells between its own, or fades them), kind 1, or another shading, kind 2
 void VelNote(int kind);
-// the frame's draw n stands still in the world: its program's registers as the draw it was found as had them, but for
-// [lo, hi) (the camera's), so its motion is the camera's alone (the motion pass leaves it to the camera's pass)
-bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi);
 // A 2D draw the game places on the CPU (a speech bubble, a marker over a character) moves in its vertices, not its
 // constants: the frame's draw n, after Blend came out how, drawn with its positions at t from the draw of the frame
 // before it was found as, when both are small, untagged and laid out alike. s's stream then reads a copy in the ring

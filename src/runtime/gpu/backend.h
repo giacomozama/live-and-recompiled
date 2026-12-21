@@ -90,16 +90,8 @@ public:
     virtual void Uncounted() {}
     // the HUD drawn again at the output's size (SetHudDraw's), before each of its draws: its number in the frame
     virtual void HudDrawAt(uint32_t /*draw*/) {}
-    // motion vectors, for a temporal upscaler: Motion says the backend wants them for each of the frame's pictures.
-    // Between MotionPass(true, slot) and MotionPass(false, slot) the frame's draws come again through DrawMotion, at
-    // the picture's own t, each with what its constants were in the picture shown before it (Before). slot numbers
-    // the frame's pictures as Keep and Between do: Pictures() - 1 its own, i - 1 Between's i
-    virtual bool Motion() { return false; }
-    virtual void MotionPass(bool /*on*/, uint32_t /*slot*/) {}
-    virtual void DrawMotion(const State& /*s*/, const Before& /*before*/, uint32_t /*prim*/, uint32_t /*start*/,
-                            uint32_t /*count*/, const uint8_t* /*indices*/) {}
     // MotionInDraw: the backend writes the motion as the frame draws, each 3D draw a second output into the picture's
-    // velocity (as an engine's own draw does), and Motion() is not asked: no pass draws the frame again. Before each
+    // velocity (as an engine's own draw does). Before each
     // Draw the caller says where that draw was in the picture shown before it (DrawWas): paired, the title's tag
     // found it there (or Blend did), with the registers and transforms that differ from it, as Before has them;
     // not paired, the draw is new to the picture
@@ -109,21 +101,6 @@ public:
     // it was at time before, so its motion is scale = (t - before) / t of that (the own picture: t 1). Told before the
     // picture's draws are finished (slot as Keep and Between number them)
     virtual void MotionScale(uint32_t /*slot*/, float /*scale*/) {}
-    // asked before each draw of a motion pass: true, the backend leaves it out (it counted it), so its constants for
-    // the picture before and this one needn't be worked out
-    virtual bool MotionSkips(const State& /*s*/) { return false; }
-    // told before a motion pass's draw that isn't left out: whether state came between it and the last such draw
-    // (more than constants and vertex sources), so the backend may take up the setup it worked out for that one
-    virtual void MotionChanged(bool /*any*/) {}
-    // MotionAll: the backend takes all the frame's pictures in one pass after the last is drawn. Each picture's depth is
-    // kept right after it is drawn (MotionDepth), then between MotionPasses(true, slots, n) and MotionPasses(false, ..)
-    // each draw comes through DrawMotionAt once for each picture p (0..n-1, slots[p] its slot), in turn, the first's
-    // MotionSkips asked once for all
-    virtual bool MotionAll() { return false; }
-    virtual void MotionDepth() {}
-    virtual void MotionPasses(bool /*on*/, const uint32_t* /*slots*/, uint32_t /*n*/) {}
-    virtual void DrawMotionAt(uint32_t /*p*/, const State& /*s*/, const Before& /*before*/, uint32_t /*prim*/,
-                              uint32_t /*start*/, uint32_t /*count*/, const uint8_t* /*indices*/) {}
     // the HUD drawn at the output's size: set around Present while the frame's commands can be drawn again (null
     // otherwise). Present, a picture upscaled, calls it for a slot (numbered as Keep and Between do) whose 2D it can
     // take there: the frame's draws from draw from (0 its first) drawn again at that picture's time, the draws before

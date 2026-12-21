@@ -94,14 +94,6 @@ struct Perf {
     // (a FastDraw one, fur, a depth pass), or refused (ring, targets, textures)
     uint64_t redraw_changed = 0, redraw_unkept = 0, redraw_refused = 0;
     uint64_t redraw_textures = 0;  // refused: its stages of other kinds than the frame's draw had
-    // motion passes' draws: worked out the whole way, taken whole from the frame's first pass, left out
-    uint64_t motion_slow = 0, motion_reused = 0, motion_skipped = 0;
-    uint64_t motion_same = 0;  // motion draws worked out with the setup of the draw before (MotionSame)
-    double motion_slow_ms = 0, motion_reused_ms = 0;  // the backend's time for each kind
-    // inside them, logged as 'perf: motion draw steps': worked out (assemble and classify, vertex shader, textures,
-    // pixel shader, pipeline, constants, the picture before's constants, recording), then taken from the first pass
-    // (constants, the picture before's, recording)
-    double ms_steps[11] = {};
     // the frame's whole-way draws drawn again (ReuseDraw), logged as 'perf: frame's draws again': how many drew, and
     // the time of its steps: finding the draw and binding its targets, its stage textures, its constants, recording,
     // keeping its state for the fast draws after it

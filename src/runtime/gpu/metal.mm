@@ -875,6 +875,30 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     uint32_t mfx_jitter_i_ = 0, mfx_scaled_mask_ = 0;
     uint64_t mfx_multi_frame_ = UINT64_MAX;
     std::array<Image, 4> mfx_slot_vel_, mfx_slot_z_, mfx_slot_out_;
+    // MotionInDraw (Backend): each 3D draw into the frame writes its motion as its pass's second output, into
+    // mfx_velocity_ (cleared at the picture's first draw to kNoVelocity, which no pixel's motion is). A draw that stands
+    // still, or moves as the camera does, writes that too where it writes depth, so what it covers lets go of a moving
+    // draw's motion under it; MfxResolveVelocity, where the picture ends, fills those pixels from the depth and the
+    // camera's rows. The picture's draws found in the one before by the render thread (DrawWas), their velocity scaled by
+    // the pictures' times (MotionScale)
+    static constexpr float kNoVelocity = 65504.0f;
+    const Before* was_in_ = nullptr;
+    bool was_paired_ = false;
+    uint32_t mfx_vel_clean_ = 0, mfx_vel_jumped_ = 0;  // draws found without a jump, and found past one (a cut jumps all)
+    bool mfx_vel_fresh_ = false, mfx_vel_live_ = false;  // cleared for this picture; its draws wrote it, unresolved
+    uint64_t mfx_vel_frame_ = UINT64_MAX;                // frame_ it is for
+    uint32_t mfx_vel_target_ = 0;                        // the presented target the picture's velocity belongs to
+    std::array<float, 4> mfx_vel_scale_{1, 1, 1, 1};
+    Image mfx_vel_copy_;  // the velocity as the draws wrote it, read while it is filled in
+    struct VelCamera {
+        bool have = false;
+        std::array<float, 4> now[3] = {}, was[3] = {};  // the camera's rows, and the picture before's
+    } mfx_vel_cam_;
+    // the view of the 3D (MfxView): viewport rows, projection rows, and depth = A + B / distance
+    std::array<float, 4> mfx_vp_[2]{}, mfx_pr_[4]{};
+    float mfx_depth_ab_[2] = {};
+    bool mfx_view_ok_ = false, mfx_view_many_ = false;
+    uint64_t mfx_view_frame_ = UINT64_MAX;
     std::array<std::array<float, 2>, 4> mfx_slot_jitter_{};
     std::array<uint64_t, 4> mfx_slot_frame_{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
     uint32_t mfx_phases_ = 16;  // the jitter's cycle: 8 a pixel of the output each render pixel covers (as Vulkan's upscalers)
@@ -978,6 +1002,10 @@ class MetalBackend final : public Backend, Targets<MetalBackend, Image>, FramePi
     }
     id<MTLRenderCommandEncoder> enc_ = nil;
     __unsafe_unretained id<MTLTexture> enc_color_ = nil, enc_depth_ = nil;
+    // the picture's velocity beside the colour (MotionInDraw), the pass's and the wanted one's; want_vel_write_: the
+    // draws to come write it (their pipelines do), else only have it attached
+    __unsafe_unretained id<MTLTexture> enc_vel_ = nil, want_vel_ = nil;
+    bool want_vel_write_ = false;
     // a multisampled colour target's own texture, resolved into as its pass ends (Image::resolve): the pass's, the
     // wanted one's
     __unsafe_unretained id<MTLTexture> enc_resolve_ = nil, want_resolve_ = nil;
@@ -1486,7 +1514,7 @@ void main() {
         }
         [enc_ endEncoding];
         enc_ = nil;
-        enc_color_ = enc_depth_ = nil;
+        enc_color_ = enc_depth_ = enc_vel_ = nil;
         enc_resolve_ = nil;
     }
     // the shortest time a picture stays on screen when the pictures a second (the fps cap times frame generation) are a
@@ -1586,8 +1614,9 @@ void main() {
     }
 
     // ---- passes: what the next draw is drawn into
-    void SetTargets(const Image* color, const Image* depth) {
+    void SetTargets(const Image* color, const Image* depth, const Image* vel = nullptr) {
         id<MTLTexture> c = color ? color->tex : nil;
+        want_vel_ = color && vel ? vel->tex : nil;
         want_resolve_ = color && !color->depth && color->samples > 1 ? color->resolve : nil;
         id<MTLTexture> d = depth ? depth->tex : nil;
         // clears waiting belong to the targets they were asked for: made before others are wanted
@@ -1598,7 +1627,8 @@ void main() {
     // the pass for the targets wanted, begun if there is none or it is another's (or has clears waiting)
     // overwrites: the draw to come covers the whole color target, so a pass begun for it need not read it back
     id<MTLRenderCommandEncoder> Encoder(bool overwrites = false) {
-        if (enc_ && enc_color_ == want_color_ && enc_depth_ == want_depth_ && !clear_color_ && !clear_z_ &&
+        if (enc_ && enc_color_ == want_color_ && enc_depth_ == want_depth_ && enc_vel_ == want_vel_ && !clear_color_ &&
+            !clear_z_ &&
             !clear_stencil_)
             return enc_;
         EndEncoderNow();
@@ -1612,6 +1642,12 @@ void main() {
                 c.clearColor = MTLClearColorMake(clear_rgba_[0], clear_rgba_[1], clear_rgba_[2], clear_rgba_[3]);
             } else {
                 c.loadAction = overwrites ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            }
+            if (want_vel_) {
+                MTLRenderPassColorAttachmentDescriptor* v = pass.colorAttachments[1];
+                v.texture = want_vel_;
+                v.loadAction = MTLLoadActionLoad;
+                v.storeAction = MTLStoreActionStore;
             }
             resolved_.erase((__bridge void*)want_color_);  // drawn again: its resolve is to be made anew
             if (want_resolve_) {
@@ -1664,6 +1700,7 @@ void main() {
         enc_ = [Cmd() renderCommandEncoderWithDescriptor:pass];
         enc_color_ = want_color_;
         enc_depth_ = want_depth_;
+        enc_vel_ = want_color_ ? want_vel_ : nil;
         enc_resolve_ = want_color_ ? want_resolve_ : nil;
         id<MTLTexture> first = want_color_ ? want_color_ : want_depth_;
         enc_w_ = first ? uint32_t(first.width) : 0;
@@ -1894,11 +1931,13 @@ void main() {
     // the key a draw's pipeline is kept by (pipelines_, warm_.psos)
     static uint64_t PipelineHash(uint64_t vs, uint64_t ps, const Layout* layout, const Raster& r, bool has_color,
                                  bool has_depth, MTLPrimitiveTopologyClass topology, uint32_t samples,
-                                 MTLPixelFormat format) {
+                                 MTLPixelFormat format, uint32_t vel = 0) {
         struct Key {
             uint64_t vs, ps, layout;
             uint32_t blend, src, dst, src_alpha, dst_alpha, op, op_alpha, mask, color, depth, topology, samples, format;
+            uint32_t vel;
         } k{};
+        k.vel = has_color ? vel : 0;
         k.vs = vs;
         k.ps = ps;
         k.layout = layout ? layout->hash : 0;
@@ -1921,7 +1960,7 @@ void main() {
     MTLRenderPipelineDescriptor* PipelineDescriptor(const Program& p, const Layout* layout, const Raster& r,
                                                     bool has_color, bool has_depth,
                                                     MTLPrimitiveTopologyClass topology, uint32_t samples,
-                                                    MTLPixelFormat format) const {
+                                                    MTLPixelFormat format, uint32_t vel = 0) const {
         MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = p.vs->function;
         d.fragmentFunction = p.ps ? p.ps->function : nil;
@@ -1940,6 +1979,13 @@ void main() {
                 c.destinationAlphaBlendFactor = r.dst_alpha;
                 c.rgbBlendOperation = r.op;
                 c.alphaBlendOperation = r.op_alpha;
+            }
+            if (vel) {
+                // the velocity beside it: the pixel shader's second output, written (2) or not (1)
+                MTLRenderPipelineColorAttachmentDescriptor* v = d.colorAttachments[1];
+                v.pixelFormat = MTLPixelFormatRG16Float;
+                v.writeMask = vel == 2 ? (MTLColorWriteMaskRed | MTLColorWriteMaskGreen) : MTLColorWriteMaskNone;
+                v.blendingEnabled = NO;
             }
         }
         if (has_depth) {
@@ -1981,8 +2027,9 @@ void main() {
             uint32_t(want_color_ ? want_color_.sampleCount : want_depth_ ? want_depth_.sampleCount : 1);
         // the colour target's format: the frame's, or a motion pass's velocity (RG16F)
         const MTLPixelFormat format = want_color_ ? want_color_.pixelFormat : kColorFormat;
-        const uint64_t key =
-            PipelineHash(p.vs->hash, p.ps ? p.ps->hash : 0, layout, r, has_color, has_depth, topology, samples, format);
+        const uint32_t vel = want_vel_ ? (want_vel_write_ ? 2u : 1u) : 0u;
+        const uint64_t key = PipelineHash(p.vs->hash, p.ps ? p.ps->hash : 0, layout, r, has_color, has_depth, topology,
+                                          samples, format, vel);
         auto [it, added] = pipelines_.try_emplace(key, nil);
         if (!added) return it->second;
         if (made) *made = true;
@@ -1997,7 +2044,7 @@ void main() {
         PerfScope timing{g_perf.compile};
         g_perf.psos++;
         MTLRenderPipelineDescriptor* d =
-            PipelineDescriptor(p, layout, r, has_color, has_depth, topology, samples, format);
+            PipelineDescriptor(p, layout, r, has_color, has_depth, topology, samples, format, vel);
         NSError* error = nil;
         id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
         if (!pso) MLOG(16, "metal: pipeline: %s", error.localizedDescription.UTF8String);
@@ -3707,8 +3754,8 @@ void main() {
     // ---- MetalFX's temporal scaler. It wants, besides the picture at the render size, its depth and the motion of every
     // pixel (where it was in the picture before, less where it is, in pixels) and the sub-pixel jitter the 3D was drawn
     // with. The jitter moves the viewport of the frame's 3D draws (Draw); the depth is kept as the 3D leaves it, at the
-    // first 2D drawn over it (TrackMfx); and the frame's draws come again from the render thread (Backend::Motion), each
-    // through DrawMotion into a velocity target, tested against that depth. With the game's frame generation each
+    // first 2D drawn over it (TrackMfx); and the motion is written by the 3D draws themselves into a second output
+    // (MotionInDraw), the pixels none wrote filled in from the depth and the camera (MfxResolveVelocity). With the game's frame generation each
     // picture it draws again has a jitter, depth and motion of its own, and all go through the scaler at Present
     // (MfxScaleKept)
     bool MfxOn() {
@@ -3826,7 +3873,14 @@ void main() {
                                  pr[2][1] == 0 && pr[2][3] != 0 && pr[3][0] == 0 && pr[3][1] == 0 && pr[3][2] == -1 &&
                                  pr[3][3] == 0 && v0[0] != 0 && v0[1] != 0 && v0[2] != 0;
         if (!perspective) return;
+        if (mfx_view_frame_ != frame_) mfx_view_ok_ = mfx_view_many_ = false;
+        if (mfx_view_ok_ && (v0 != mfx_vp_[0] || v1 != mfx_vp_[1])) mfx_view_many_ = true;
+        mfx_view_frame_ = frame_;
+        mfx_vp_[0] = v0, mfx_vp_[1] = v1;
+        std::copy(pr, pr + 4, mfx_pr_);
+        mfx_view_ok_ = true;
         const float A = (v1[2] - v0[2] * pr[2][2]) / s.zscale, B = v0[2] * pr[2][3] / s.zscale;
+        mfx_depth_ab_[0] = A, mfx_depth_ab_[1] = B;
         const float vx = 1.0f / std::fabs(pr[0][0]), vy = 1.0f / std::fabs(pr[1][1]);
         if (std::fabs(A) > 1e-9f && A < 1.0f && B != 0) {
             const float n = std::fabs(B / A), f = std::fabs(B / (1.0f - A));
@@ -3888,201 +3942,10 @@ void main() {
         out_h = std::max(RenderSize(vp.h * k), picture.h);
         return true;
     }
-    // the frame's motion pass begins (on) or ends: the depth the 3D left, in the form the scaler reads, and a velocity
-    // target cleared (what no draw covers stood still)
-    void MotionPassMfx(bool on) {
-        mfx_pass_ = false;
-        if (!on) SetBucket(0);
-        if (!on || !MfxOn()) return;
-        SetBucket(1);
-        Begin();
-        if (mfx_z_ && (!mfx_kept_ || mfx_late_)) MfxKeepDepth();
-        if (!mfx_kept_ || !HasTexture(mfx_depth_)) return;
-        const uint32_t w = mfx_depth_.w, h = mfx_depth_.h;
-        if (!MfxTarget(mfx_velocity_, MTLPixelFormatRG16Float, w, h) ||
-            !MfxTarget(mfx_depth_r32_, MTLPixelFormatR32Float, w, h))
-            return;
-        ClearNew(mfx_velocity_);
-        static const char* const kDepthToColor = R"(#version 450
-layout(TEXB(0)) uniform texture2D depth;
-)" GPU_FS_BEGIN R"(
-void main() {
-    ivec2 size = textureSize(depth, 0);
-    frag = vec4(texelFetch(depth, min(ivec2(saturate(uv) * vec2(size)), size - 1), 0).x, 0.0, 0.0, 1.0);
-}
-)" GPU_FS_END R"(
-)";
-        MarkDepthRead(mfx_depth_.tex);
-        if (!FullScreenPass(kDepthToColor, "psmain", mfx_depth_r32_, ViewportOf(w, h), {mfx_depth_.view()}, {})) return;
-        mfx_pass_ = true;
-        mfx_motion_count_++;
-        mfx_velocity_frame_ = frame_;
-    }
-    // One draw of the frame again into the velocity: its vertex shader hands on where each vertex is and where it was in
-    // the picture before (MotionVertexGlsl, its constants those the picture before had: before), its pixel shader the
-    // difference in UV. Tested against the depth the 3D left: a draw that wrote depth passes where it wrote it (nearer or
-    // equal), its own test where it didn't, none where it tests none. Left out: points, blended draws that wrote no depth,
-    // screen space draws, tessellated draws (the water has no motion of its own), fur's shells (the body under them
-    // has it), draws to another target than the 3D's
-    void DrawMotionMfx(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
-                       const uint8_t* indices) {
-        std::optional<Pool> own;
-        if (!BatchedPool()) own.emplace();
-        if (!mfx_pass_ || !count || !queue_ || MfxSkip('m')) return;
-        Begin();
-        if (prim == kPrimPoints || FixedSprite(s, prim) || TessellatedDraw(s, prim)) return;
-        PsoKey key{};
-        KeyBlend(s, key);
-        const bool zen = s.rs[kRsZEnable] != 0;
-        const bool zwrite = zen && SimpleState(s, kMZWriteEnable) != 0;
-        if (key.blend && !zwrite) return;
-        Image* rt = Target(s.rt, false);
-        if (!rt || rt->data != mfx_rt_data_ || rt->w != mfx_velocity_.w || rt->h != mfx_velocity_.h) return;
-        Assembled& a = assembled_;
-        if (!Assemble(s, prim, start, count, indices, a, false)) return;
-        if (!AlignStreams(a, color_buffers_, [](uint32_t format) { return Attrib(format).bytes; }) || !PadStreams(a))
-            return;
-        ShaderChoice sh;
-        ClassifyShaders(s, a, count, sh);
-        if (sh.quad || (!sh.prog && a.pretransformed)) return;
-        if (ScreenSpace(s, a, sh.prog ? PosW(s) : kPosWUnknown)) return;
-        if (sh.prog) EnsureProgramHash(s);
-        sh.shading = DrawShading(s, sh);
-        const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
-        if (shading && key.blend) return;
-        constexpr uint64_t kVertexSalt = 0x6D6F74696F6E5653ull, kPixelSalt = 0x6D6F74696F6E5053ull,
-                           kPlainSalt = 0x6D6F74696F6E504Cull;
-        auto [vit, new_vs] = mfx_vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ kVertexSalt);
-        if (new_vs) {
-            const auto ve = MakeVertexEntry(s, a, sh);
-            vit->second = CachedStage(MotionVertexGlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0");
-        }
-        Stage* vs = vit->second;
-        if (!vs) return;
-        // a draw that wrote depth is tested against it, so its shading's discards are left out
-        const bool plain = zwrite;
-        StageTextures t;
-        View views[6]{};
-        id<MTLSamplerState> samplers[6] = {};
-        ReadStageTextures(s, rt, nullptr, *rt, t, views);
-        const uint32_t sampled = SampledStages(s);
-        const bool clamp = UnitTexcoords(s, a);
-        if (!plain)
-            for (int i = 0; i < 4; i++)
-                if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, t.info[i].shadow != 0, clamp, smooth_[i], lod_[i]);
-        if (shading) {
-            views[4] = GetField(shading->field);
-            samplers[4] = samplers[5] = blit_sampler_;
-        }
-        PixelKey pk = MakePixelKey(s, t.info);
-        pk.shading = sh.shading;
-        auto [pit, new_ps] = mfx_pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)) ^ (plain ? kPlainSalt : kPixelSalt));
-        if (new_ps) pit->second = CachedStage(PixelGlsl(pk, true, !plain), "main", "ps_5_0");
-        Stage* ps = pit->second;
-        if (!ps) return;
-        Program* program = Link(vs, ps);
-        if (!program) return;
-        Raster raster = RasterOf(s, a, vs->hash, 1, DepthPass::Original);
-        raster.blend = false;
-        raster.mask = 3;
-        raster.sten = false;
-        raster.zwrite = false;
-        if (zwrite) {
-            raster.zen = true;
-            raster.zfunc = MTLCompareFunctionLessEqual;
-        }
-        // the geometry again in the rings, as Draw puts it
-        uint32_t base[16]{};
-        uint32_t streams = 0;
-        for (uint32_t i = 0; i < a.buffer_count; i++) streams += (a.buffers[i].bytes + 15) & ~15u;
-        Reserve(vertices_, streams + 16);
-        for (uint32_t i = 0; i < a.buffer_count; i++) {
-            if (!a.buffers[i].bytes) continue;
-            if (!Put(vertices_, a.buffers[i].src, a.buffers[i].bytes, 16, base[i])) return;
-        }
-        const uint32_t index_bytes = a.index_count * (a.index16 ? 2 : 4);
-        if (index_bytes) {
-            if (!Put(indices_, a.index_src, index_bytes, 16, index_offset_)) return;
-            index_type_ = a.index16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-        }
-        Layout layout;
-        layout.regs = a.regs;
-        {
-            for (int r = 0; r < 16; r++) {
-                if (!((a.regs >> r) & 1)) continue;
-                const VertexElement e = a.elements[r];
-                if (e.buffer >= a.buffer_count) return;
-                const uint32_t stride = a.buffers[e.buffer].stride;
-                const AttribFormat f = Attrib(e.format);
-                if (f.format == MTLVertexFormatInvalid) return;
-                layout.e[r] = {f.format, stride, e.offset, e.buffer};
-            }
-            HashLayout(layout);
-        }
-        // constants: the draw's own (b1), and b0 as the motion vertex shader reads it, the registers now, those the
-        // picture before had, and the fixed function's transform then
-        DrawConstants c{};
-        FillDrawConstants(s, a, sh, pk, t, *rt, &s == &sprite_, c);
-        constexpr size_t kVc = sizeof(s.vsc.v), kWvp = sizeof(DrawConstants::wvp);
-        static std::vector<uint8_t> motion_vc;
-        motion_vc.resize(kVc * 2 + kWvp);
-        auto was = s.vsc.v;
-        for (const auto& [r, v] : before.vsc)
-            if (r < was.size()) was[r] = v;
-        float wvp[16];
-        std::memcpy(wvp, c.wvp, kWvp);
-        if (sh.fixed_transform && !before.xf.empty()) {
-            State& w = const_cast<State&>(s);  // the render thread's own, its matrices the picture before's meanwhile
-            std::vector<std::pair<uint32_t, std::array<float, 16>>> put;
-            for (const auto& [i, m] : before.xf) {
-                put.emplace_back(i, w.transforms[i]);
-                w.transforms[i] = m;
-            }
-            DrawConstants pc{};
-            FillTransformConstants(w, rt->guest, pc);
-            for (const auto& [i, m] : put) w.transforms[i] = m;
-            std::memcpy(wvp, pc.wvp, kWvp);
-        }
-        std::memcpy(motion_vc.data(), s.vsc.data(), kVc);
-        std::memcpy(motion_vc.data() + kVc, was.data(), kVc);
-        std::memcpy(motion_vc.data() + kVc * 2, wvp, kWvp);
-        id<MTLBuffer> vc_buffer = nil;
-        uint32_t vc_offset = 0;
-        uint64_t vc_generation = 0;
-        if (!PutConstants(motion_vc.data(), uint32_t(motion_vc.size()), vc_buffer, vc_offset, vc_generation)) return;
-        if (!last_dc_valid_ || dc_generation_ != uniforms_.generation || std::memcmp(&last_dc_, &c, sizeof(c))) {
-            if (!PutConstants(&c, sizeof(c), dc_buffer_, dc_offset_, dc_generation_)) return;
-            last_dc_ = c;
-            last_dc_valid_ = true;
-        }
-        mode_ = a.topology == Topology::Points  ? MTLPrimitiveTypePoint
-                : a.topology == Topology::Lines ? (a.strip ? MTLPrimitiveTypeLineStrip : MTLPrimitiveTypeLine)
-                                                : (a.strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle);
-        const MTLPrimitiveTopologyClass topology = a.topology == Topology::Points  ? MTLPrimitiveTopologyClassPoint
-                                                   : a.topology == Topology::Lines ? MTLPrimitiveTopologyClassLine
-                                                                                   : MTLPrimitiveTopologyClassTriangle;
-        SetTargets(&mfx_velocity_, &mfx_depth_);
-        Encoder();
-        id<MTLRenderPipelineState> pso = Pipeline(*program, &layout, raster, true, true, topology);
-        if (!pso) return;
-        SetPipeline(pso);
-        BindConstants(0, vc_buffer, vc_offset);
-        BindConstants(1, dc_buffer_, dc_offset_);
-        for (int r = 0; r < 16; r++)
-            if ((a.regs >> r) & 1) BindVertexBuffer(layout.e[r].slot, vertices_.buffer, base[layout.e[r].slot], layout.e[r].stride);
-        BindViews(*program, views, 6, samplers, 6);
-        ApplyRaster(raster, SimpleState(s, kMStencilRef) & 255, nullptr);
-        const auto jitter = MfxJitter();
-        SetViewport({jitter[0], jitter[1], float(rt->w), float(rt->h)});
-        auto rect = RenderRect(*rt, DrawClip(s));
-        FinishScissor(rect, *rt, false);
-        SetScissor(rect);
-        Validate();
-        IssueGeometry(a);
-    }
     // the picture upscaled by the temporal scaler into mfx_t_out_, the viewport's size; false (nothing done) where
     // there is no motion for it (the spatial scaler is the next try)
     bool DrawMetalFxTemporal(Image& picture, const Viewport& vp) {
+        if (MfxOn()) MfxResolveVelocity(std::max(Pictures(), 1u) - 1);  // (the picture's draws wrote it, not yet finished)
         if (!MfxOn() || MfxSkip('t') || mfx_velocity_frame_ != frame_ || !HasTexture(mfx_velocity_) || !HasTexture(mfx_depth_r32_) ||
             picture.w != mfx_velocity_.w || picture.h != mfx_velocity_.h)
             return false;
@@ -4405,6 +4268,7 @@ private:
             const bool scales = MfxScales();
             if (scales && !DrawMetalFxTemporal(input, vp))
                 return MfxFgWhy("one picture: no motion or depth for the temporal scaler this frame (or the sizes differ)");
+            if (!scales) MfxResolveVelocity(0);
             if (!scales && (mfx_velocity_frame_ != frame_ || !HasTexture(mfx_velocity_) || !HasTexture(mfx_depth_r32_) ||
                             input.w != mfx_velocity_.w || input.h != mfx_velocity_.h))
                 return MfxFgWhy("one picture: no motion or depth this frame (or the sizes differ)");
@@ -4594,7 +4458,7 @@ private:
             // does, so its sharpness setting and the fade apply to both
             const bool temporal = app::Get().upscaler == "metalfx_temporal";
             const bool metalfx = temporal || app::Get().upscaler == "metalfx";
-            // the temporal scaler where the frame's motion was drawn (MotionPass), else the spatial one; a picture
+            // the temporal scaler where the frame's motion was written (MotionInDraw), else the spatial one; a picture
             // the game's frame generation kept, scaled at Present (MfxScaleKept)
             bool prescaled = mfx_fg_shown_ && mfx_fg_scales_ && (picture == &generated_[0] || picture == &generated_[1]);
             for (uint32_t k = 0; k < mfx_slot_out_.size(); k++)
@@ -4699,6 +4563,166 @@ private:
         }
         SetBucket(0);
         if (count) CountPicture();
+    }
+    // ---- MotionInDraw
+    bool MotionInDraw() override { return MfxOn() && !MfxSkip('m'); }
+    void DrawWas(bool paired, const Before& was) override {
+        was_in_ = &was;
+        was_paired_ = paired;
+    }
+    void MotionScale(uint32_t slot, float scale) override {
+        if (slot < mfx_vel_scale_.size()) mfx_vel_scale_[slot] = scale;
+    }
+    // a colour image cleared to (r, g)
+    void ClearTo(const Image& im, double r, double g) {
+        EndEncoder();
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = im.tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(r, g, 0, 0);
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[Cmd() renderCommandEncoderWithDescriptor:pass] endEncoding];
+    }
+    // the picture's velocity for a draw into rt: the frame's own target (a presented one at the frame's size), made at
+    // the picture's first draw and cleared to kNoVelocity; null where it can't be
+    Image* MfxVelocityFor(const State& s, const Image& rt) {
+        if (!interp::IsPresented(s.rt.data) || (mfx_vel_target_ && mfx_vel_target_ != s.rt.data)) return nullptr;
+        if (mfx_vel_frame_ != frame_) {
+            mfx_vel_frame_ = frame_;
+            mfx_vel_fresh_ = mfx_vel_live_ = false;
+            mfx_vel_target_ = 0;
+        }
+        if (!MfxTarget(mfx_velocity_, MTLPixelFormatRG16Float, rt.w, rt.h)) return nullptr;
+        if (!mfx_vel_fresh_) {
+            ClearTo(mfx_velocity_, kNoVelocity, kNoVelocity);
+            mfx_vel_fresh_ = true;
+            mfx_vel_cam_ = {};
+            mfx_vel_clean_ = mfx_vel_jumped_ = 0;
+        }
+        mfx_vel_live_ = true;
+        mfx_vel_target_ = s.rt.data;
+        mfx_velocity_frame_ = frame_;
+        return &mfx_velocity_;
+    }
+    // whether a draw moves of itself: a register or transform of it beside the camera's rows differs from the picture
+    // before's (a draw not found there is taken as standing in the world)
+    static bool DrawMoves(bool paired, const Before* was) {
+        if (!paired || !was) return false;
+        if (!was->xf.empty()) return true;
+        const int cam = g_view_constants.camera;
+        for (const auto& [r, v] : was->vsc)
+            if (cam < 0 || r < uint32_t(cam) || r >= uint32_t(cam) + 4) return true;
+        return false;
+    }
+    // the camera's rows now and as the picture before had them, from the first draw into the frame whose camera rows
+    // moved: what MfxResolveVelocity moves the pixels no draw wrote by (the title's camera block, tagged by the row
+    // after it)
+    void MfxNoteCamera(const State& s, const Before& was) {
+        const int cam = g_view_constants.camera;
+        if (cam < 0 || mfx_vel_cam_.have || was.vsc.empty() || size_t(cam) + 4 > s.vsc.size()) return;
+        const auto& tag = s.vsc[size_t(cam + 3)];
+        if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) return;
+        VelCamera c;
+        bool moved = false;
+        for (int i = 0; i < 3; i++) c.now[i] = c.was[i] = s.vsc[size_t(cam + i)];
+        for (const auto& [r, v] : was.vsc) {
+            if (r < uint32_t(cam) || r >= uint32_t(cam) + 3) continue;
+            c.was[r - uint32_t(cam)] = v;
+            moved = true;
+        }
+        if (!moved) return;
+        c.have = true;
+        mfx_vel_cam_ = c;
+    }
+    // b0 of a moving draw's vertex shader (MotionVertexGlsl): the registers now, those the picture before had, and the
+    // fixed function's transform then
+    bool MfxMotionConstants(const State& s, const Before& before, const ShaderChoice& sh, const DrawConstants& c,
+                            const GuestExtent& extent, id<MTLBuffer> __strong& buffer, uint32_t& offset) {
+        constexpr size_t kVc = sizeof(s.vsc.v), kWvp = sizeof(DrawConstants::wvp);
+        static std::vector<uint8_t> motion_vc;
+        motion_vc.resize(kVc * 2 + kWvp);
+        auto was = s.vsc.v;
+        for (const auto& [r, v] : before.vsc)
+            if (r < was.size()) was[r] = v;
+        float wvp[16];
+        std::memcpy(wvp, c.wvp, kWvp);
+        if (sh.fixed_transform && !before.xf.empty()) {
+            State& w = const_cast<State&>(s);  // the render thread's own, its matrices the picture before's meanwhile
+            std::vector<std::pair<uint32_t, std::array<float, 16>>> put;
+            for (const auto& [i, m] : before.xf) {
+                put.emplace_back(i, w.transforms[i]);
+                w.transforms[i] = m;
+            }
+            DrawConstants pc{};
+            FillTransformConstants(w, extent, pc);
+            for (const auto& [i, m] : put) w.transforms[i] = m;
+            std::memcpy(wvp, pc.wvp, kWvp);
+        }
+        std::memcpy(motion_vc.data(), s.vsc.data(), kVc);
+        std::memcpy(motion_vc.data() + kVc, was.data(), kVc);
+        std::memcpy(motion_vc.data() + kVc * 2, wvp, kWvp);
+        uint64_t generation = 0;
+        return PutConstants(motion_vc.data(), uint32_t(motion_vc.size()), buffer, offset, generation);
+    }
+    // the picture's velocity finished: the depth the 3D left in the form the scaler reads (mfx_depth_r32_), and the
+    // pixels no draw wrote (they still hold kNoVelocity) the camera's motion at the pixel's depth, or none where the
+    // camera's isn't known; all of it scaled by the picture's time against the picture shown before it (MotionScale)
+    void MfxResolveVelocity(uint32_t slot) {
+        if (!mfx_vel_live_) return;
+        mfx_vel_live_ = false;
+        slot = std::min<uint32_t>(slot, uint32_t(mfx_vel_scale_.size()) - 1);
+        const float scale = std::exchange(mfx_vel_scale_[slot], 1.0f);
+        SetBucket(1);
+        Begin();
+        if (mfx_z_ && (!mfx_kept_ || mfx_late_)) MfxKeepDepth();
+        const uint32_t w = mfx_velocity_.w, h = mfx_velocity_.h;
+        bool ok = mfx_kept_ && HasTexture(mfx_depth_) && mfx_depth_.w == w && mfx_depth_.h == h &&
+                  MfxTarget(mfx_depth_r32_, MTLPixelFormatR32Float, w, h) &&
+                  MfxTarget(mfx_vel_copy_, MTLPixelFormatRG16Float, w, h);
+        if (ok) {
+            static const char* const kDepthToColor = R"(#version 450
+layout(TEXB(0)) uniform texture2D depth;
+)" GPU_FS_BEGIN R"(
+void main() {
+    ivec2 size = textureSize(depth, 0);
+    frag = vec4(texelFetch(depth, min(ivec2(saturate(uv) * vec2(size)), size - 1), 0).x, 0.0, 0.0, 1.0);
+}
+)" GPU_FS_END R"(
+)";
+            MarkDepthRead(mfx_depth_.tex);
+            ok = FullScreenPass(kDepthToColor, "psmain", mfx_depth_r32_, ViewportOf(w, h), {mfx_depth_.view()}, {});
+        }
+        if (ok) {
+            CopyWhole(mfx_velocity_, mfx_vel_copy_);
+            float bp[kPassConstantFloats] = {};
+            bp[0] = scale;
+            const char* entry = "fill";
+            std::array<float, 12> d{};
+            if (mfx_vel_cam_.have && mfx_view_ok_ && !mfx_view_many_ && mfx_view_frame_ == frame_ &&
+                CameraMotion(mfx_vel_cam_.now, mfx_vel_cam_.was, d.data())) {
+                const auto &sc = mfx_vp_[0], &o = mfx_vp_[1], &x = mfx_pr_[0], &y = mfx_pr_[1];
+                bp[4] = float(guest_frame_.w), bp[5] = float(guest_frame_.h);
+                bp[6] = mfx_depth_ab_[0], bp[7] = mfx_depth_ab_[1];
+                bp[8] = sc[0], bp[9] = sc[1], bp[10] = o[0], bp[11] = o[1];
+                bp[12] = x[0], bp[13] = x[2], bp[14] = x[3];
+                bp[16] = y[1], bp[17] = y[2], bp[18] = y[3];
+                std::copy(d.begin(), d.end(), bp + 20);
+                entry = "resolve";
+            }
+            ok = FullScreenPass(kMotionCameraGlsl, entry, mfx_velocity_, ViewportOf(w, h),
+                                {mfx_vel_copy_.view(), mfx_depth_r32_.view()}, {bp, kPassConstantFloats});
+        }
+        // no depth kept of it: the scaler takes the picture as having no motion pass (its spatial fallback)
+        mfx_velocity_frame_ = ok ? frame_ : UINT64_MAX;
+        SetBucket(0);
+    }
+    // a picture of the frame's other than the last done: its velocity resolved and, for the kept ones, set aside
+    void MfxEndPicture(uint32_t slot) {
+        const bool drew = mfx_vel_live_;
+        MfxResolveVelocity(slot);
+        if (drew && mfx_velocity_frame_ == frame_) MfxKeepSlot(slot);
+        mfx_vel_fresh_ = mfx_vel_live_ = false;
+        mfx_vel_target_ = 0;
     }
     // a kept picture's motion pass done: its motion, depth and jitter set aside for its slot, for MfxScaleKept (the
     // next picture's pass makes or takes other targets)
@@ -5240,6 +5264,8 @@ public:
             mfx_hud_from_ = UINT32_MAX;
             mfx_dof_rekeep_ = false;
         }
+        // the frame cleared whole: what its velocity holds is of the picture that's gone
+        if (!hud_replay_ && (flags & kClearTarget) && !count && s.rt.data == mfx_vel_target_) mfx_vel_fresh_ = false;
         Image* rt = (flags & kClearTarget) ? Target(s.rt, false) : nullptr;
         Image* ds = (flags & (kClearZ | kClearStencil)) ? Target(s.zs, true) : nullptr;
         if (count && rects && rt && ds && (rt->w != ds->w || rt->h != ds->h)) {
@@ -5311,6 +5337,19 @@ public:
         Begin();
         draws_since_++;
         hud_.Reset();
+        // where the draw was in the picture before, as DrawWas said (a draw it didn't say for is new to the picture): a
+        // draw whose rows went past the interpolation's limit moves that far, unless the picture is a cut (they all
+        // jump): taken once most of what it has drawn before was found without a jump
+        static const Before kNoBefore;
+        const Before* was_in = std::exchange(was_in_, nullptr);
+        bool paired = std::exchange(was_paired_, false) && was_in;
+        if (paired && was_in->jumped) {
+            mfx_vel_jumped_++;
+            if (mfx_vel_clean_ < 8 || mfx_vel_clean_ < 8 * mfx_vel_jumped_) paired = false;
+        } else if (paired) {
+            mfx_vel_clean_++;
+        }
+        const Before& was = was_in ? *was_in : kNoBefore;
         auto step_start = PerfClock::now();
         auto step = [&](unsigned part) {
             driver_timing_[part] += PerfMs(step_start);
@@ -5367,6 +5406,36 @@ public:
         sh.shading = DrawShading(s, sh);
         const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
         StartFurOcclusion(s, shading, rt);
+        const bool multi = (!rt || rt->ms) && (!ds || ds->ms);
+        // the alpha above which a blended draw puts its depth in with a pass of its own after the color (not a
+        // tessellated draw's)
+        const float depth_alpha = a.topology == Topology::Patches ? 0.0f : DepthPassAlpha(s, start, count, indices, ds, shading);
+        // MotionInDraw: a 3D draw that writes depth writes its motion with it, a moving one its own, the rest the value
+        // that leaves it to the camera; fur's shells (and what has a depth pass of its own) in that pass. Not points,
+        // screen space draws, quads, nor into a multisampled target
+        Image* vel = nullptr;
+        bool vel_color = false, vel_depth = false, vel_moving = false;
+        if (rt && !multi && !hud_replay_ && (jittered || (mfx_vel_live_ && mfx_vel_frame_ == frame_)) && MotionInDraw() &&
+            rt->guest.w == guest_frame_.w && rt->guest.h == guest_frame_.h)
+            vel = MfxVelocityFor(s, *rt);
+        if (vel) {
+            const bool zen = s.rs[kRsZEnable] != 0;
+            if (jittered && zen && !sh.quad && a.topology != Topology::Points) {
+                const Raster& own = RasterOf(s, a, 0, 1);
+                vel_color = own.zen && own.zwrite && depth_alpha <= 0;
+                vel_depth = depth_alpha > 0;
+                // the vertex shader's second run needs its stage to hand it on: not tessellated, not screen space; and
+                // the shells a shading draws between and beyond its draw (drawn with the vertex constants alone) are the
+                // color pass's, which only a plain shading with none may make a moving draw
+                const bool shells = shading && (shading->between > 0 || shading->between_live || shading->between_of ||
+                                                shading->beyond_of);
+                vel_moving = DrawMoves(paired, &was) && a.topology != Topology::Patches && !(!sh.prog && a.pretransformed) &&
+                             (vel_depth || !shells);
+                if (!vel_color && !vel_depth) vel_moving = false;
+            }
+            MfxNoteCamera(s, was);
+        }
+        sh.motion = vel_color && vel_moving;
         // a point's vertex shader writes its size, any other's must not (Metal rejects the pipeline)
         const bool point_draw = a.topology == Topology::Points;
         auto [vit, new_vs] = vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ (point_draw ? 0x706F696E74ull : 0));
@@ -5408,6 +5477,7 @@ public:
         PixelKey pk = MakePixelKey(s, info);
         pk.quad = sh.quad;
         pk.shading = sh.shading;
+        if (vel_color) pk.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
         // Metal has no geometry shaders: a point sprite's pixel shader reads the point coordinate instead
         if (a.topology == Topology::Points && s.rs[kRsPointSpriteEnable]) pk.proj |= kProjPointSprite;
         auto [pit, new_ps] = pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)));
@@ -5417,7 +5487,6 @@ public:
         }
         Stage* ps = pit->second;
         if (!ps) return;
-        const bool multi = (!rt || rt->ms) && (!ds || ds->ms);
         Image* color_target = Attachment(rt, multi);
         Image* depth_target = Attachment(ds, multi);
         if ((rt && !color_target) || (ds && !depth_target)) return;
@@ -5426,16 +5495,29 @@ public:
         if (!program) return;
         Program* depth_program = nullptr;
         const Raster* depth_raster = nullptr;
-        if (const float alpha = tess.domain ? 0.0f : DepthPassAlpha(s, start, count, indices, ds, shading); alpha > 0) {
+        if (const float alpha = tess.domain ? 0.0f : depth_alpha; alpha > 0) {
             PixelKey key = pk;
             key.depth_pass = std::bit_cast<uint32_t>(alpha);
+            if (vel_depth) key.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
             auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
             if (added) {
                 it->second = CachedStage(PixelGlsl(key), "main", "ps_5_0");
                 RecordPixel(it->second, key);
             }
             if (it->second) {
-                depth_program = Link(vs, it->second);
+                // its own motion vertex stage where the draw moves (the color pass leaves the velocity to it)
+                Stage* depth_vs = vs;
+                if (vel_depth && vel_moving) {
+                    ShaderChoice zsh = sh;
+                    zsh.motion = true;
+                    auto [zit, new_zvs] = vertex_stages_.try_emplace(VertexKey(s, a, zsh) ^ (point_draw ? 0x706F696E74ull : 0));
+                    if (new_zvs) {
+                        const auto ve = MakeVertexEntry(s, a, zsh);
+                        zit->second = CachedStage(VertexGlsl(ve, DrawProgram(s, zsh)), "main", "vs_5_0");
+                    }
+                    depth_vs = zit->second;
+                }
+                depth_program = depth_vs ? Link(depth_vs, it->second) : nullptr;
                 if (depth_program) depth_raster = &RasterOf(s, a, vs->hash, samples, DepthPass::Depth);
             }
         }
@@ -5530,6 +5612,10 @@ public:
                 c.ext[i] = std::clamp(bias, -16.0f, 15.99f);
             }
         }
+        // a moving draw's vertex shader reads b0 as the registers now, those the picture before had, and its transform
+        id<MTLBuffer> mvc_buffer = nil;
+        uint32_t mvc_offset = 0;
+        if (vel_moving && !MfxMotionConstants(s, was, sh, c, extent, mvc_buffer, mvc_offset)) return;
         auto constants_start = PerfClock::now();
         if (!last_vsc_valid_ || vc_generation_ != uniforms_.generation ||
             std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc.v))) {
@@ -5554,7 +5640,8 @@ public:
             CapStep(rt);
             CaptureDraw(s, prim, start, count, indices, a, *vs, *ps, pk, rt, ds, t, c, sh);
         }
-        SetTargets(color_target, depth_target);
+        SetTargets(color_target, depth_target, vel);
+        want_vel_write_ = vel_color;
         Encoder();
         if (pass_samples_) NotePassDraw(vs->hash, ps->hash);
         bool made = false;
@@ -5563,7 +5650,7 @@ public:
         if (!pso) return;
         // a pipeline new to this run recorded for the warm-up, as the Vulkan renderer keys it
         const auto record = [&](const Stage* ps_stage, DepthPass pass, bool mask) {
-            if (tess.domain || point_draw || (color_target && want_color_.pixelFormat != kColorFormat)) return;
+            if (tess.domain || point_draw || want_vel_ || (color_target && want_color_.pixelFormat != kColorFormat)) return;
             const auto v = record_ids_.find(vs), p = record_ids_.find(ps_stage);
             if (v == record_ids_.end() || p == record_ids_.end()) return;
             PsoKey k = RasterKey(s, a, samples, pass, mask);
@@ -5592,13 +5679,16 @@ public:
         id<MTLRenderPipelineState> depth_pso = nullptr;
         if (depth_program) {
             bool depth_made = false;
+            want_vel_write_ = vel_depth;
             depth_pso = Pipeline(*depth_program, &layout, *depth_raster, color_target != nullptr,
                                  depth_target != nullptr, topology, &depth_made);
+            want_vel_write_ = vel_color;
             if (!depth_pso) depth_program = nullptr;
             else if (depth_made) record(depth_program->ps, DepthPass::Depth, false);
         }
         SetPipeline(pso);
-        BindConstants(0, vc_buffer_, vc_offset_);
+        if (vel_color && vel_moving) BindConstants(0, mvc_buffer, mvc_offset);
+        else BindConstants(0, vc_buffer_, vc_offset_);
         BindConstants(1, dc_buffer_, dc_offset_);
         for (int r = 0; r < 16; r++)
             if ((a.regs >> r) & 1) BindVertexBuffer(layout.e[r].slot, vertices_.buffer, base[layout.e[r].slot], layout.e[r].stride);
@@ -5647,6 +5737,7 @@ public:
         DrawFurShells(s, a, sh.shading, true);
         if (depth_program) {
             SetPipeline(depth_pso);
+            if (vel_depth && vel_moving) BindConstants(0, mvc_buffer, mvc_offset);
             BindViews(*depth_program, views, 6, samplers, 6);
             ApplyRaster(*depth_raster, stencil_ref, blend);
             IssueGeometry(a);
@@ -5851,24 +5942,9 @@ public:
         ApplyRenderScale();
         PollReports();
     }
-    // motion vectors for the temporal scaler (MotionPassMfx, DrawMotionMfx)
-    bool Motion() override { return MfxOn(); }
     void SetHudDraw(HudDraw draw, void* self) override {
         hud_draw_ = draw;
         hud_self_ = self;
-    }
-    // no motion pass running (no depth kept, the draws left out): the render thread need not work out each draw's
-    // constants before to have DrawMotion turn it away
-    bool MotionSkips(const State&) override { return !mfx_pass_ || MfxSkip('m'); }
-    void MotionPass(bool on, uint32_t slot) override {
-        Pool pool;
-        const bool drawn = mfx_pass_;
-        MotionPassMfx(on);
-        if (!on && drawn) MfxKeepSlot(slot);
-    }
-    void DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
-                    const uint8_t* indices) override {
-        DrawMotionMfx(s, before, prim, start, count, indices);
     }
     uint32_t Pictures() override {
         if (!queue_ || g_capture.load() || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) return 1;
@@ -5881,10 +5957,13 @@ public:
         KeepFirst(front);  // (what was left of the frame before shown first, scaled as it was)
         mfx_scaled_mask_ = 0;
         mfx_multi_frame_ = frame_;
+        // the frame's own picture is done: its velocity filled in and set aside for its slot (the last)
+        if (MotionInDraw()) MfxEndPicture(std::max(Pictures(), 1u) - 1);
     }
     void Between(const Surface& front, uint32_t pass) override {
         Pool pool;
         KeepBetween(front, pass);
+        if (MotionInDraw()) MfxEndPicture(pass - 1);  // (a picture drawn again, its slot the one before its number)
     }
     void AsDrawn(bool same) override { as_drawn_ = same; }
     void Uncounted() override { uncounted_ = true; }
