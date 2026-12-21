@@ -8321,9 +8321,9 @@ Image* VulkanBackend::VelocityFor(const State& s, Target& rt, bool ms) {
                m.velocity_ms->samples != VkSampleCountFlagBits(msaa_))) {
         if (m.velocity_ms) Retire(m.velocity_ms);
         m.velocity_ms = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = rt.res->w, .h = rt.res->h,
+                                  .samples = VkSampleCountFlagBits(msaa_),
                                   .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                  .samples = VkSampleCountFlagBits(msaa_)});
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT});
         if (!m.velocity_ms) return nullptr;
         vel_fresh_ = false;
     }
@@ -11158,6 +11158,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     if (sh.prog) EnsureProgramHash(s);
     sh.shading = DrawShading(s, sh);
     prog_scope.shading = sh.shading;
+    if (sh.shading && bound_vel_) {
+        const ProgramShading& vs = g_program_shading[sh.shading - 1];
+        interp::VelNote(vs.between || vs.between_live || vs.between_of || vs.beyond_of || vs.depth_alpha > 0 ? 1 : 2);
+    }
     // XBE_SILHOUETTE: a fur character's shells but the first of each run left out (a tail has no skin under its shells,
     // so its first shell is its shape): a shell is the draw whose x in top is above the one before it in its run, which
     // begins at a draw with x 0 or one that does not rise

@@ -1729,7 +1729,10 @@ void Presented(uint32_t data) {
     g_presented.push_back(data);
 }
 
+void VelFrame();  // XBE_VEL_TRACE's, with Previous
+
 void EndFrame(bool match) {
+    VelFrame();
     if (match) Match();
     if (Tracing()) {
         Frame& prev = g_frames[g_cur ^ 1];
@@ -2698,26 +2701,56 @@ bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi) {
 // (only the recorder writes the frame being drawn). A palette register that jumped is kept as the draw has it, as
 // Blend does a stale one (the draws' staleness is the recorder's to track, in its order); any other that jumped, a
 // draw that teleported, leaves the draw unpaired
-bool Previous(const State& s, const Tag& tag, Before& out) {
+thread_local uint32_t g_vel_reg = ~0u;  // XBE_VEL_TRACE: the register whose row jumped
+static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
     out.vsc.clear();
     out.xf.clear();
-    if (!tag.key || tag.group) return false;
+    if (!tag.key) return why = 1, false;
     if ((s.vs_handle & 1) && s.vs && !s.vs->program.empty()) EnsureProgramHash(s);
     const Frame& prev = g_frames[g_cur ^ 1];
-    const uint32_t* at = prev.tags.Find(tag.key);
-    if (!at || *at >= prev.snaps.size()) return false;
-    const Snap& o = prev.snaps[*at];
-    if (o.program != ProgramOf(s) || o.tag.extra_reads != tag.extra_reads) return false;
+    const Snap* partner = nullptr;
+    if (tag.group) {
+        // a group's draws (an effect's particles) come in another order each frame: the one of the frame before with
+        // the nearest values, among those of its program and target, as Match's Nearest has it
+        const auto it = prev.groups.find(tag.key);
+        if (it == prev.groups.end()) return why = 3, false;
+        const uint64_t program = ProgramOf(s);
+        const bool presented = std::find(g_presented.begin(), g_presented.end(), s.rt.data) != g_presented.end();
+        const uint64_t target = Mix(uint64_t(s.rt.format) << 32 | s.rt.size, presented ? 0 : s.rt.data);
+        float best = INFINITY;
+        for (const uint32_t i : it->second) {
+            if (i >= prev.snaps.size()) continue;
+            const Snap& c = prev.snaps[i];
+            if (c.program != program || c.tag.extra_reads != tag.extra_reads || c.parts[kTarget] != target) continue;
+            float d = 0;
+            if (c.reads) {
+                const std::array<float, 4>* x = prev.Values(c);
+                for (size_t j = 0; j < c.reads->regs.size(); j++) AddRel4(x[j].data(), s.vsc.v[c.reads->regs[j]].data(), 1.0f, d);
+            } else {
+                for (size_t m = 0; m < kXf; m++)
+                    for (size_t k = 0; k < 16; k += 4) AddRel4(&c.xf[m][k], &s.transforms[size_t(kTransforms[m])][k], 1.0f, d);
+            }
+            if (d < best) best = d, partner = &c;
+            if (d == 0) break;
+        }
+        if (!partner) return why = 4, false;
+    } else {
+        const uint32_t* at = prev.tags.Find(tag.key);
+        if (!at || *at >= prev.snaps.size()) return why = 3, false;
+        partner = &prev.snaps[*at];
+    }
+    const Snap& o = *partner;
+    if (o.program != ProgramOf(s) || o.tag.extra_reads != tag.extra_reads) return why = 4, false;
     // into the same target, as MakeKeys has it
     const bool back = std::find(g_presented.begin(), g_presented.end(), s.rt.data) != g_presented.end();
-    if (o.parts[kTarget] != Mix(uint64_t(s.rt.format) << 32 | s.rt.size, back ? 0 : s.rt.data)) return false;
+    if (o.parts[kTarget] != Mix(uint64_t(s.rt.format) << 32 | s.rt.size, back ? 0 : s.rt.data)) return why = 5, false;
     if (!o.reads) {
         for (size_t i = 0; i < kXf; i++) {
             const auto& a = o.xf[i];
             const auto& b = s.transforms[size_t(kTransforms[i])];
             if (std::memcmp(&a, &b, sizeof(a)) == 0) continue;
             float tmp[16];
-            if (!Lerp(a.data(), b.data(), 16, 0.0f, tmp, Reach16(a, b).data())) return false;
+            if (!Lerp(a.data(), b.data(), 16, 0.0f, tmp, Reach16(a, b).data())) return why = 6, false;
             out.xf.emplace_back(uint32_t(kTransforms[i]), a);
         }
         return true;
@@ -2757,7 +2790,8 @@ bool Previous(const State& s, const Tag& tag, Before& out) {
             }
             continue;
         }
-        return false;
+        g_vel_reg = r;
+        return why = 6, false;
     }
     for (size_t j = 0; j < n; j++) {
         if (keep[j] == 1) continue;
@@ -2768,6 +2802,87 @@ bool Previous(const State& s, const Tag& tag, Before& out) {
         if (std::memcmp(&v, &s.vsc.v[r], 16) != 0) out.vsc.emplace_back(uint32_t(r), v);
     }
     return true;
+}
+
+// XBE_VEL_TRACE=1: how the frame's own draws into a presented target found their partner in the frame before (Previous),
+// by why not, the program and where the title issued the draw from: what a motion that is the camera's alone is
+// made of, to find the draws no hook tags. Every kLogEvery frames, the biggest first
+namespace {
+struct VelKey {
+    int why;
+    uint64_t program;
+    uint32_t caller, source, walked, reg;
+    bool world;
+    bool operator<(const VelKey& o) const {
+        return std::tie(why, program, caller, source, walked, reg, world) <
+               std::tie(o.why, o.program, o.caller, o.source, o.walked, o.reg, o.world);
+    }
+};
+struct VelCount {
+    uint64_t draws = 0, verts = 0;
+    bool zwrite = false;
+    uint32_t object = 0;
+    int kind = 0;
+};
+std::map<VelKey, VelCount> g_vel;
+VelCount* g_vel_last = nullptr;
+uint64_t g_vel_frames = 0;
+bool VelTracing() {
+    static const bool on = [] {
+        const char* e = diag::Env("XBE_VEL_TRACE");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+void VelLog() {
+    static const char* const kWhy[] = {"paired", "untagged", "group", "tag not in the frame before", "program or reads differ",
+                                       "target differs", "constants jumped"};
+    uint64_t all = 0, by[7] = {};
+    std::vector<std::pair<VelKey, VelCount>> top(g_vel.begin(), g_vel.end());
+    for (const auto& [k, c] : top) all += c.verts, by[k.why] += c.verts;
+    LOGR("vel: %llu frames, %llu vertices a frame in the main target:", (unsigned long long)g_vel_frames,
+         (unsigned long long)(all / std::max<uint64_t>(g_vel_frames, 1)));
+    for (int i = 0; i < 7; i++)
+        if (by[i]) LOGR("vel:   %-28s %5.1f%%", kWhy[i], 100.0 * double(by[i]) / double(std::max<uint64_t>(all, 1)));
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second.verts > b.second.verts; });
+    int shown = 0;
+    for (const auto& [k, c] : top) {
+        if (!k.why || shown++ >= 14) continue;
+        LOGR("vel:   %s%s program %016llx caller %08X source %08X walked %08X object %08X%s, row c%d: %llu draws, %llu vertices a frame",
+             kWhy[k.why], c.kind == 1 ? ", fur shells" : c.kind == 2 ? ", shaded" : c.zwrite ? ", depth" : "", (unsigned long long)k.program, k.caller, k.source, k.walked, c.object,
+             k.world ? " (world)" : "", int(k.reg),
+             (unsigned long long)(c.draws / std::max<uint64_t>(g_vel_frames, 1)),
+             (unsigned long long)(c.verts / std::max<uint64_t>(g_vel_frames, 1)));
+    }
+    g_vel_last = nullptr;
+    g_vel.clear();
+    g_vel_frames = 0;
+}
+}  // namespace
+
+void VelFrame() {
+    if (VelTracing() && ++g_vel_frames >= 300) VelLog();
+}
+
+bool Previous(const State& s, const Tag& tag, Before& out, uint32_t vertices) {
+    int why = 0;
+    g_vel_reg = ~0u;
+    const bool found = PreviousWhy(s, tag, out, why);
+    if (VelTracing() && !g_passes && IsPresented(s.rt.data)) {
+        VelCount& c = g_vel[{why, ProgramOf(s), tag.caller, tag.source, tag.walked, why == 6 ? g_vel_reg : ~0u, tag.world}];
+        c.draws++;
+        c.verts += vertices;
+        c.zwrite = c.zwrite || s.rs[kRsZEnable];
+        c.object = tag.object;
+        g_vel_last = &c;
+    } else {
+        g_vel_last = nullptr;
+    }
+    return found;
+}
+
+void VelNote(int kind) {
+    if (g_vel_last) g_vel_last->kind = std::max(g_vel_last->kind, kind);
 }
 
 // the guest memory MoveVertices writes moved vertices to, and the vertex buffer headers that point at them; the

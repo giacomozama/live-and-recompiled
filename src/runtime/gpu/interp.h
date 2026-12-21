@@ -159,7 +159,10 @@ Blended At(uint32_t n, float t, uint32_t slot, State& s, Undo& undo);
 // registers and transforms of the draw that differ from the frame before's, the values they had (as Before has them).
 // False: no draw of the frame before is known under its tag, or it went somewhere else (jumped). Read on the render
 // thread, beside the recorder, from the frame before alone
-bool Previous(const State& s, const Tag& tag, Before& out);
+bool Previous(const State& s, const Tag& tag, Before& out, uint32_t vertices = 0);
+// XBE_VEL_TRACE: what the draw Previous just counted turned out to be (the backend's shading of it): fur shells (the
+// shading draws shells between its own, or fades them), kind 1, or another shading, kind 2
+void VelNote(int kind);
 // the frame's draw n stands still in the world: its program's registers as the draw it was found as had them, but for
 // [lo, hi) (the camera's), so its motion is the camera's alone (the motion pass leaves it to the camera's pass)
 bool Unmoved(uint32_t n, uint32_t lo, uint32_t hi);

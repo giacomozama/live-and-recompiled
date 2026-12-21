@@ -914,7 +914,7 @@ private:
                             auto draw_start = perf ? PerfClock::now() : PerfClock::time_point{};
                             // its motion against the frame before's, by its tag as the frame's own draw's was
                             if (in_draw_motion_) {
-                                const bool paired = interp::Previous(rs, c.tag, was_);
+                                const bool paired = interp::Previous(rs, c.tag, was_, c.c);
                                 inner_->DrawWas(paired, was_);
                             }
                             inner_->Draw(rs, c.a, start, c.c, c.d ? data : nullptr);
@@ -1402,7 +1402,7 @@ private:
                 interp::g_run_tag = c.tag;
                 // where the draw was in the frame before, by its tag: its motion is written as it is drawn
                 if (in_draw_motion_) {
-                    const bool paired = interp::Previous(state_, c.tag, was_);
+                    const bool paired = interp::Previous(state_, c.tag, was_, c.c);
                     inner_->DrawWas(paired, was_);
                 }
                 inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr);
