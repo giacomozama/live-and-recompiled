@@ -284,24 +284,6 @@ struct PipelineEntry {
     uint64_t ps_id;
     PsoKey k;
 };
-// the motion pass's in shaders.rec, zeroed before they are filled (their padding is hashed): its vertex shader
-// (MotionVertexGlsl, instanced: MotionInstancedGlsl over it), its pixel shader (PixelGlsl's motion, plain: without the
-// draw's discards) and its pipeline, the key as the motion pass made it and the viewports it takes
-struct MotionVertexEntry {
-    shader_record::VertexEntry v;
-    uint32_t instanced;
-    uint32_t pad;
-};
-struct MotionPixelEntry {
-    PixelKey pk;
-    uint32_t plain;
-};
-struct MotionPipelineEntry {
-    uint64_t vs_id;
-    uint64_t ps_id;
-    PsoKey k;
-    uint32_t viewports;
-};
 // the record layouts shaders.rec was written with; bump kRecordRevision when what a record makes changes meaning
 // 2: a draw keys no stage its pixel shader doesn't read (DrawTextures::kept, MakePixelKey); pipelines are kept by
 // PipelineKey

@@ -17,7 +17,7 @@
 
 namespace gpu::shader_record {
 
-// kMotion*: the motion pass's (MotionVertexEntry, MotionPixelEntry, MotionPipelineEntry in gpu/draw.h)
+// kMotion*: records of the motion pass the renderer no longer has: read and left alone (the shipped ones have them)
 enum Kind : uint8_t { kVertex = 1, kPixel = 2, kPipeline = 3, kMotionVertex = 4, kMotionPixel = 5, kMotionPipeline = 6 };
 
 // a vertex shader's inputs: VertexProgramGlsl's with a program, else FixedVertexGlsl's

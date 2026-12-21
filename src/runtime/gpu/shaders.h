@@ -369,18 +369,10 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 // vertex program microcode to GLSL, regs is the bit mask of v registers the draw supplies
 // decode: VertexDecode per register, 4 bits each, for elements the input assembler hands over raw
 // shading: a g_program_shading entry, 1 based, 0 none
-// motion: the motion pass's shader, which also runs the program on the constants the picture before had (cp, after c
+// motion: the draw's shader writing its motion too, which also runs the program on the constants the picture before had (cp, after c
 // in b0) and hands on both positions, for the pixel shader PixelGlsl makes with motion
 std::string VertexProgramGlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0,
                               uint32_t shading = 0, bool motion = false);
-// a motion shader of VertexProgramGlsl's made for all the frame's pictures in one instanced draw: instance i reads
-// its picture's registers and the picture before's from bank i of b0 (cb_, kMotionBank floats4 each: c then cp) and
-// goes to viewport i (SV_ViewportArrayIndex); empty for a shader it can't make so (the fixed function's transform)
-constexpr uint32_t kMotionBank = 384;
-std::string MotionInstancedGlsl(std::string motion_vs);
-// a motion vertex shader drawing into a layer of an array target (SV_RenderTargetArrayIndex): MotionInstancedGlsl's
-// the instance's, others the layer after mwvp in b0 (mlayer_c.x); empty for one it can't make so
-std::string MotionLayeredGlsl(std::string motion_vs, bool instanced);
 // a vertex program's shader for a run of draws in one state but for the registers it reads (the renderer's
 // constants runs): vertex v reads its draw's registers from rc (binding regs_binding, the draw's regs.size() float4s
 // at rv[v] * regs.size(), in regs' order), rv (binding draws_binding) its draw by vertex index; empty for a shader that

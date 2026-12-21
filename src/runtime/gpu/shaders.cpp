@@ -951,41 +951,6 @@ void NeedLayerExtension(std::string& s) {
 
 }  // namespace
 
-std::string MotionInstancedGlsl(std::string s) {
-    const std::string vc = "layout(CBUF(0)) uniform VC { vec4 c[192]; vec4 cp[192]; mat4 mwvp; };";
-    const size_t at_vc = s.find(vc), at_main = s.find("void main() {\n");
-    if (at_vc == std::string::npos || at_main == std::string::npos || s.find("v_mcur") == std::string::npos ||
-        s.find("mwvp", at_vc + vc.size()) != std::string::npos)
-        return {};
-    // the body's reads of c and cp (not pc[, tc[ and the like) into the instance's bank
-    std::string out;
-    out.reserve(s.size() + s.size() / 4);
-    auto ident = [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_'; };
-    for (size_t i = 0; i < s.size(); i++) {
-        if (i >= at_vc && i < at_vc + vc.size()) {
-            if (i == at_vc)
-                out += F("layout(CBUF(0)) uniform VC { vec4 cb_[%u]; };\nuint mbank_c = 0u, mbank_p = 192u;", kMotionBank * 4);
-            continue;
-        }
-        // after the bank's declaration: a shading's functions before main read c too
-        const bool start = i > at_vc && !ident(s[i - 1]);
-        if (start && s.compare(i, 2, "c[") == 0) {
-            out += "cb_[mbank_c + ";
-            i += 1;
-        } else if (start && s.compare(i, 3, "cp[") == 0) {
-            out += "cb_[mbank_p + ";
-            i += 2;
-        } else {
-            out += s[i];
-        }
-    }
-    s = std::move(out);
-    NeedLayerExtension(s);
-    AtMainStart(s, F("    mbank_c = uint(gl_InstanceIndex) * %uu;\n    mbank_p = mbank_c + 192u;\n    gl_ViewportIndex = gl_InstanceIndex;\n",
-                     kMotionBank));
-    return s;
-}
-
 std::string RunConstantsGlsl(const std::string& s, const std::vector<uint16_t>& regs, uint32_t regs_binding,
                              uint32_t draws_binding) {
     const std::string vc = "layout(CBUF(0)) uniform VC { vec4 c[192]; };";
@@ -1024,19 +989,6 @@ std::string RunConstantsGlsl(const std::string& s, const std::vector<uint16_t>& 
     // Mali-G715 a vertex read a draw far past the registers (the device lost, Lift Tunnel), so the draw is clamped to it
     AtMainStart(out, F("    rb = min(rv[uint(gl_VertexIndex) + 1u], rv[0]) * %uu;\n", uint32_t(regs.size())));
     return out;
-}
-
-std::string MotionLayeredGlsl(std::string s, bool instanced) {
-    if (s.find("v_mcur") == std::string::npos || s.find("void main() {\n") == std::string::npos) return {};
-    if (!instanced) {
-        const std::string vc = "vec4 cp[192]; mat4 mwvp; };";
-        const size_t at_vc = s.find(vc);
-        if (at_vc == std::string::npos) return {};
-        s.replace(at_vc, vc.size(), "vec4 cp[192]; mat4 mwvp; vec4 mlayer_c; };");
-    }
-    NeedLayerExtension(s);
-    AtMainStart(s, instanced ? "    gl_Layer = gl_InstanceIndex;\n" : "    gl_Layer = int(mlayer_c.x);\n");
-    return s;
 }
 
 uint64_t MatchProgramShading(const std::vector<uint32_t>& prog) {

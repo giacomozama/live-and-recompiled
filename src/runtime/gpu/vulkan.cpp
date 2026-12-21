@@ -1054,22 +1054,12 @@ public:
     void Pass() override {
         if (replay_) pass_serial_++;
     }
-    bool Motion() override;
     bool MotionInDraw() override;
     void MotionScale(uint32_t slot, float scale) override { vel_scale_[slot % kMaxGen] = scale; }
     void DrawWas(bool paired, const Before& was) override {
         was_in_ = &was;
         was_paired_ = paired;
     }
-    void MotionPass(bool on, uint32_t slot) override;
-    void DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
-                    const uint8_t* indices) override;
-    bool MotionSkips(const State& s) override;
-    bool MotionAll() override;
-    void MotionDepth() override;
-    void MotionPasses(bool on, const uint32_t* slots, uint32_t n) override;
-    void DrawMotionAt(uint32_t p, const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
-                      const uint8_t* indices) override;
     // XBE_INTERP_RECORD: the pictures shown, kept at the console's size w x h, and F4's saving of them
     void RecordPictures(const std::vector<Image*>& sources, const std::vector<std::string>& notes, uint32_t w, uint32_t h);
     void SaveRecorded();
@@ -1271,28 +1261,6 @@ private:
         }();
         return !off && (MotionWanted() || upscale_ || fg_on_);
     }
-    // The level's own geometry (interp::Tag::world) stands still in the world, so its motion is
-    // the camera's alone: one pass over the picture's depth writes that (the frame's camera and the picture before's
-    // from the first draw's constants), and the world's draws are not drawn again. What moves is drawn over it as
-    // before, tested equal to the depth it wrote. Not with more than one picture in a pass, a split screen, or a camera
-    // that cut to another place: those draw it all. XBE_MOTION_STATIC=0 draws it all always, to compare
-    static bool MotionStaticOn() {
-        static const bool on = [] {
-            const char* e = diag::Env("XBE_MOTION_STATIC");
-            return !(e && *e == '0');
-        }();
-        return on;
-    }
-    enum MotionCam : uint8_t { kCamUndecided, kCamPassed, kCamStill, kCamOff };
-    MotionCam motion_cam_ = kCamUndecided;
-    std::unordered_map<uint64_t, int> motion_shell_progs_;  // programs whose draws are fur shells: their top register
-    bool motion_shell_counted_ = false;  // MotionSkips took this draw's turn among the shells
-    bool MotionShellSkipped(const State& s, uint64_t hash, int top);
-    float motion_shell_x_ = 0;      // the last fur shell the pass saw, and its turn in its run (DrawMotion)
-    uint32_t motion_shell_i_ = 0;
-    bool motion_cam_told_ = false;  // this pass's decision logged (when it changed)
-    int motion_cam_why_ = 0;  // which test left the camera pass off (DecideMotionCamera's returns, in order), for the log
-    MotionCam DecideMotionCamera(const State& s, const Before& before);
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
     // the frame's 3D, jittered for a temporal upscaler; never its 2D or the passes over it (bound_rt_ bound), nor
@@ -2246,44 +2214,12 @@ private:
             if (cam < 0 || r < uint32_t(cam) || r >= uint32_t(cam) + 4) return true;
         return false;
     }
-    bool motion_pass_ = false;
-    uint32_t motion_slot_ = 0;
     Surface motion_rs_{}, motion_zs_{};
     bool motion_z_ = false;
     // 3D drawn onto the frame after its depth was kept (a character after a 2D draw among the 3D): kept again at the
     // next 2D draw onto the frame, or at the motion pass; blocked, the depth was cleared since it was kept, and what
     // comes after is drawn over that (a 3D HUD model), not the world
     bool motion_late_ = false, motion_blocked_ = false;
-    struct MotionShader {
-        const Spirv* code = nullptr;
-        ConstReads reads;  // the registers of c (and so of cp) it reads
-    };
-    std::unordered_map<uint64_t, MotionShader> motion_shaders_;
-    std::unordered_map<uint64_t, VkPipeline> motion_psos_;
-    // The frame's motion passes' draws by their place in a pass (motion_n_): what the first pass to draw one worked out,
-    // for the frame's other pictures' passes, which draw the same draws in the same state but for their constants
-    // (MotionSkips, DrawMotion). Good for the frame it was made in (present) while the ring holds its geometry (ring,
-    // ring_gen_: Begin counts each command buffer) and the sampler cache its samplers. skip: no motion pass draws it
-    // (by its state alone); reuse: a plain draw (tested equal to its own depth, its textures unread) kept whole
-    struct MotionKept {
-        uint64_t present = 0;
-        uint32_t ring = 0;
-        bool skip = false, reuse = false;
-        VkPipeline pso = VK_NULL_HANDLE;
-        DrawShaders sh;
-        PsoKey k;
-        DrawTextures stages;
-        ViewsAndSamplers views;
-        ConstReads reads;
-        GuestExtent size;
-        Geometry g;
-        // its draw constants (cb[1]) as the first pass uploaded them, for the frame's other passes: they come of the
-        // render states alone, but for the fixed function's transforms and a shading's registers (dc_kept false)
-        VkDescriptorBufferInfo dc{};
-        bool dc_kept = false;
-    };
-    std::vector<MotionKept> motion_kept_;
-    uint32_t motion_n_ = 0, ring_gen_ = 0;
     // A fur character's shells are one draw each of the same vertices and indices (a model's, 121 draws and three
     // quarters of a frame's vertices in the frontend bar), each copied into the upload ring on its own. A shell draw
     // (ProgramShading with a top register) takes the copy the shell before it made when its vertices and indices are
@@ -2303,81 +2239,18 @@ private:
         VkDeviceSize ioff = 0;
     } same_up_;
     bool shell_upload_ = false, shell_remember_ = false;  // the draw being recorded is a shell's (Draw), UploadVertexBuffers may share
-    MotionKept* MotionEntry(uint32_t n, bool make);
-    // the last draw this pass worked out to its end, for the next in its state (DrawMotion): what it was drawn with,
-    // and what of the draw decides that; motion_changed_ is MotionChanged's, taken by the next draw
-    struct MotionSame {
-        bool ok = false;
-        uint32_t prim = 0;
-        bool quad = false, tess = false, zwrite = false, pretransformed = false, inst = false, dc_kept = false;
-        Target* rt = nullptr;
-        DrawShaders sh;
-        ConstReads reads;
-        DrawTextures stages{};
-        PsoKey k;
-        VkPipeline pso = VK_NULL_HANDLE;
-        GuestExtent size{};
-        VkDescriptorBufferInfo dc{};
-        VkImageView view4 = VK_NULL_HANDLE, view5 = VK_NULL_HANDLE;
-        VkSampler smp4 = VK_NULL_HANDLE;
-    };
-    MotionSame motion_same_;
-    bool motion_changed_ = true;
-    void MotionChanged(bool any) override { motion_changed_ = any; }
-    void MotionTraceLog();
-    void DrawMotionKept(const State& s, const Before& before, MotionKept& e, Target* rt);
     // the frame's own draw serial (its pass_serial_) kept for drawing again, when its geometry is the one a assembles;
     // and kept geometry bound and drawn
-    const KeptOne* FrameDrawGeometry(uint32_t serial, const Assembled& a) const;
-    void DrawKeptGeometry(const Geometry& g);
     void BindKeptGeometry(const Geometry& g);
     void IssueKeptGeometry(const Geometry& g);
     static bool FurReuse();
-    static bool DrawConstantsKept();
-    static bool FrameDrawSetup();
-    // MotionAll's pass: each picture's place a layer of one velocity and one depth (its depth copied in, its velocity
-    // copied out to its slot's after), -1 for a picture without its depth kept; the draw's setup as the first picture
-    // with a place worked it out, for the others
-    bool motion_all_ = false;
-    uint32_t motion_all_n_ = 0, motion_all_first_ = 0, motion_all_w_ = 0;
-    uint32_t motion_all_places_ = 0, motion_all_last_ = 0;  // pictures with a place, the last of them
-    // one instanced draw for all the places (MotionInstancedGlsl): the device takes a viewport index from the vertex
-    // shader
-    bool motion_inst_ok_ = false;
-    // MotionAll's places are layers of one array target, the vertex shader picking its picture's (MotionLayeredGlsl):
-    // each picture drawn at its own origin, as its picture was. Side by side, the viewport moved a picture or two
-    // across left fewer bits for the jitter's fraction, a vertex now and then snapped to another sub-pixel and its
-    // depth no longer equal to the picture's: pixels without motion, DLSS's specks
-    bool motion_layer_ok_ = false;
-    uint32_t motion_layer_ = 0;  // the layer a motion draw that isn't instanced goes to (MotionConstants)
-    static bool MotionInstanced();
-    void WriteMotionBank(uint32_t place, const State& s, const Before& before, const ConstReads& reads);
-    void DrawMotionInstanced(const State& s);
-    int32_t motion_all_place_[kMaxGen + 1] = {};
-    uint32_t motion_all_slot_[kMaxGen + 1] = {};
-    ImageRef motion_all_vel_, motion_all_z_;
-    struct MotionCur {
-        bool ok = false;
-        VkPipeline pso = VK_NULL_HANDLE;
-        DrawShaders sh;
-        PsoKey k;
-        DrawTextures stages;
-        ConstReads reads;
-        GuestExtent size;
-        Geometry g;
-        Bindings b;
-        bool dc_kept = false;
-        Target* rt = nullptr;
-        bool inst = false;  // drawn once for all the places at the last, its banks in bank
-        Alloc bank{};
-    };
-    MotionCur motion_cur_;
     // the motion constants last uploaded (both banks and mwvp) and where, for a draw reading the same in its registers
     std::array<std::array<float, 4>, kConstRegs> mc_now_{}, mc_was_{};
     float mc_wvp_[16] = {};
     Alloc mc_last_{};
     bool mc_ok_ = false;
-    uint32_t mc_ring_ = 0, mc_layer_ = 0;
+    uint32_t mc_ring_ = 0;
+    uint32_t ring_gen_ = 0;
     std::array<std::array<float, 4>, kConstRegs> mc_tmp_{};
     ConstReads mc_reads_;  // the registers mc_now_ and mc_was_ hold
     void MotionConstants(const State& s, const Before& before, const DrawShaders& sh, const ConstReads& reads,
@@ -2678,7 +2551,7 @@ VulkanBackend::~VulkanBackend() {
         }
         if (f.pool) vkDestroyCommandPool(dev_, f.pool, nullptr);
     }
-    for (auto* m : {&psos_, &blit_psos_, &warm_.psos, &motion_psos_}) {
+    for (auto* m : {&psos_, &blit_psos_, &warm_.psos}) {
         for (auto& [key, p] : *m) {
             if (p) vkDestroyPipeline(dev_, p, nullptr);
         }
@@ -3044,18 +2917,6 @@ bool VulkanBackend::CreateDevice() {
     f.features.fillModeNonSolid = non_solid_;
     f.features.tessellationShader = tess_;
     f.features.occlusionQueryPrecise = precise_;
-    // the motion pass's instanced draw (MotionInstancedGlsl): a viewport for each picture, chosen by the vertex shader
-    if (core13_) {
-        VkPhysicalDeviceVulkan12Features h12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        VkPhysicalDeviceFeatures2 h{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &h12};
-        vkGetPhysicalDeviceFeatures2(phys_, &h);
-        motion_inst_ok_ = h.features.multiViewport && h12.shaderOutputViewportIndex;
-        motion_layer_ok_ = h12.shaderOutputLayer;
-        f12.shaderOutputLayer = motion_layer_ok_;
-        if (!motion_inst_ok_) LOGR("vulkan: no viewport index from vertex shaders, motion vectors drawn a picture at a time");
-        f.features.multiViewport = motion_inst_ok_;
-        f12.shaderOutputViewportIndex = motion_inst_ok_;
-    }
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
     // a portability implementation (MoltenVK) must be told the application knows it is one
     if (portability_) exts.push_back("VK_KHR_portability_subset");
@@ -3901,7 +3762,6 @@ void VulkanBackend::PassStamp(bool start) {
         pass_keys_[slot].push_back({a->w, a->h, uint32_t(a->format), c ? 0u : 1u, uint32_t(a->samples),
                                     draw_serial_ - (in_draw_ ? 1 : 0), in_draw_ ? draw_prog_ : 0,
                                     stamp_kind_    ? stamp_kind_
-                                    : motion_pass_ ? 3u
                                     : hud_replay_  ? 2u
                                     : replay_      ? 1u
                                                    : 0u});
@@ -5169,22 +5029,6 @@ void VulkanBackend::WarmShaders(const std::vector<const shader_record::Entry*>& 
             if (pk.shading > g_program_shading.size()) return;
             src = PixelGlsl(pk);
             profile = "ps_5_0";
-        } else if (e.kind == shader_record::kMotionVertex && e.bytes.size() == sizeof(MotionVertexEntry)) {
-            MotionVertexEntry mv;
-            std::memcpy(&mv, e.bytes.data(), sizeof(mv));
-            if (mv.v.shading > g_program_shading.size() || (mv.instanced && !motion_inst_ok_)) return;
-            auto p = programs.find(mv.v.program);
-            if (mv.v.program && p == programs.end()) return;
-            src = MotionVertexGlsl(mv.v, mv.v.program ? p->second : none);
-            if (mv.instanced) src = MotionInstancedGlsl(std::move(src));
-            if (motion_layer_ok_ && !src.empty()) src = MotionLayeredGlsl(std::move(src), mv.instanced);
-            if (src.empty()) return;
-        } else if (e.kind == shader_record::kMotionPixel && e.bytes.size() == sizeof(MotionPixelEntry)) {
-            MotionPixelEntry mp;
-            std::memcpy(&mp, e.bytes.data(), sizeof(mp));
-            if (mp.pk.shading > g_program_shading.size()) return;
-            src = PixelGlsl(mp.pk, true, !mp.plain);
-            profile = "ps_5_0";
         } else {
             return;
         }
@@ -5221,27 +5065,6 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
             }
         } tick;
         const shader_record::Entry& e = *list[i];
-        if (e.kind == shader_record::kMotionPipeline) {
-            // the motion pass's: its key as made, its shaders' hashes in it its own (MotionVertexSalt and the like)
-            if (e.bytes.size() != sizeof(MotionPipelineEntry)) return;
-            MotionPipelineEntry me;
-            std::memcpy(&me, e.bytes.data(), sizeof(me));
-            auto vs = made.find(me.vs_id);
-            auto ps = made.find(me.ps_id);
-            if (vs == made.end() || ps == made.end() || (me.viewports > 1 && !motion_inst_ok_)) return;
-            PsoKey k;
-            std::memcpy(&k, &me.k, sizeof(k));
-            VkPipeline pso =
-                CreateDrawPipeline(k, *vs->second.code, *ps->second.code, nullptr, nullptr, nullptr, me.viewports);
-            if (!pso) return;
-            std::lock_guard<std::mutex> lock(warm_.lock);
-            if (!warm_.psos.emplace(Hash(&k, sizeof(k)), pso).second) {
-                vkDestroyPipeline(dev_, pso, nullptr);
-                return;
-            }
-            n++;
-            return;
-        }
         if (e.bytes.size() != sizeof(PipelineEntry)) return;
         PipelineEntry p;
         std::memcpy(&p, e.bytes.data(), sizeof(p));
@@ -8230,8 +8053,6 @@ bool VulkanBackend::SmoothDepthOfField(const State& s) {
     return true;
 }
 
-bool VulkanBackend::Motion() { return MotionOn(); }
-
 // for an upscaler; XBE_JITTER=1 with XBE_MOTION_VIEW too, to see it without one
 // XBE_JITTER=0 turns it off under DLSS too, for finding what the jitter brings out
 bool VulkanBackend::Jittering() const {
@@ -8286,11 +8107,7 @@ void VulkanBackend::KeepMotionDepth(bool again) {
 // (each against the frame before's, scaled when it is read: MotionScale). Multisampled targets take a velocity of their
 // samples, whose first one ResolveVelocity reads
 bool VulkanBackend::MotionInDraw() {
-    static const bool off = [] {
-        const char* e = diag::Env("XBE_MOTION_DRAW");
-        return e && *e == '0';
-    }();
-    if (off || !MotionOn() || hud_replay_) return false;
+    if (!MotionOn() || hud_replay_) return false;
     if (msaa_ <= 1) return true;
     // multisampled: the velocity has the targets' samples, the first of them is the pixel's (as the depth's resolve)
     if (vel_ms_checked_ != msaa_) {
@@ -8446,947 +8263,6 @@ void VulkanBackend::ResolveVelocity(uint32_t slot) {
     bound_vel_ = nullptr;
 }
 
-void VulkanBackend::MotionPass(bool on, uint32_t slot) {
-    FlushRun();
-    EndRendering();
-    ForgetDrawCmd();
-    kept_.ok = false;
-    bound_rt_ = bound_ds_ = nullptr;
-    jitter_ = {};
-    // the 3D's viewport, not the last HUD element's place (g_hud_split): Draw resets it, the motion draws don't go
-    // through Draw. Left as the frame's last draw had it, a wide display's multiplayer HUD narrowed every motion draw
-    // to an element's place, its depth missed: motion only on the sky and a patch of ground (XBE_MOTION_TRACE)
-    hud_.Reset();
-    motion_layer_ = 0;
-    motion_pass_ = false;
-    motion_n_ = 0;
-    if (!on) return MotionTraceLog();
-    slot %= kMaxGen;
-    // a frame with no 2D after its 3D: its depth as it left it; one with 3D after the depth was kept, again
-    if (slot == pic_slot_ % kMaxGen) KeepMotionDepth(true);
-    MotionSlot& m = motion_[slot];
-    if (m.taken != presents_ + 1) return;
-    if (!m.velocity || m.velocity->w != m.depth->w || m.velocity->h != m.depth->h) {
-        if (m.velocity) Retire(m.velocity);
-        m.velocity = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = m.depth->w, .h = m.depth->h,
-                               .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});  // (NGX may copy it)
-        if (!m.velocity) return;
-    }
-    ClearWhole(*m.velocity);  // what no draw covers stood still
-    motion_pass_ = true;
-    motion_slot_ = slot;
-    motion_cam_ = kCamUndecided;
-    motion_cam_told_ = false;
-    motion_shell_x_ = 0, motion_shell_i_ = 0;
-    m.drawn = presents_ + 1;
-}
-
-// the first draw of a motion pass: whether the world's draws are left to the camera, and if the camera moved, the pass
-// that writes its motion over the velocity image the pass cleared
-VulkanBackend::MotionCam VulkanBackend::DecideMotionCamera(const State& s, const Before& before) {
-    auto Off = [&](int why) {
-        motion_cam_why_ = why;
-        return kCamOff;
-    };
-    const int cam = g_view_constants.camera;
-    const MotionSlot& m = motion_[motion_slot_];
-    const ViewCamera& vc = view_cam_[motion_slot_ % kMaxGen];
-    if (cam < 0) return Off(10);
-    if (!view_ok_) return Off(11);
-    if (many_views_) return Off(12);
-    if (!m.depth || !m.velocity) return Off(13);
-    if (vc.frame != presents_ + 1) return Off(14);
-    if (motion_all_ && motion_all_places_ != 1) return Off(15);
-    const auto& tag = s.vsc[size_t(cam + 3)];
-    if (tag[3] != 1.0f || tag[1] != 0.0f || tag[2] != 0.0f) {
-        static int shown = 0;
-        if (tag[3] != 0.0f && shown++ < 3) {
-            for (int i = 0; i < 6; i++) {
-                const auto& r = s.vsc[size_t(cam + i)];
-                LOGR("motion: camera c%d: %g %g %g %g", cam + i, r[0], r[1], r[2], r[3]);
-            }
-        }
-        return Off(2);
-    }
-    std::array<float, 4> now[3], was[3];
-    for (int i = 0; i < 3; i++) now[i] = was[i] = s.vsc[size_t(cam + i)];
-    for (const auto& [r, v] : before.vsc)
-        if (r >= uint32_t(cam) && r < uint32_t(cam) + 3) was[r - uint32_t(cam)] = v;
-    if (std::memcmp(now, was, sizeof(now)) == 0) return kCamStill;
-    float d[12];
-    if (!CameraMotion(now, was, d)) return Off(3);
-    Image& velocity = motion_all_ ? *motion_all_vel_ : *m.velocity;
-    if (velocity.w != m.depth->w || velocity.h != m.depth->h) return Off(4);
-    const auto &sc = view_vp_[0], &o = view_vp_[1], &x = view_pr_[0], &y = view_pr_[1];
-    float bp[32] = {};
-    bp[4] = float(guest_w_), bp[5] = float(guest_h_), bp[6] = vc.depth_to_view[0], bp[7] = vc.depth_to_view[1];
-    bp[8] = sc[0], bp[9] = sc[1], bp[10] = o[0], bp[11] = o[1];
-    bp[12] = x[0], bp[13] = x[2], bp[14] = x[3];
-    bp[16] = y[1], bp[17] = y[2], bp[18] = y[3];
-    std::copy(d, d + 12, bp + 20);
-    FlushRun();
-    EndRendering();
-    ForgetDrawCmd();
-    Transition(*m.depth, kRead);
-    const VkImageView views[3] = {m.depth->Sampled(), m.depth->Sampled(), VK_NULL_HANDLE};
-    Pass(kMotionCameraGlsl, "camera", VK_FORMAT_R16G16_SFLOAT, velocity, velocity.w, velocity.h, views, bp, -1, 32);
-    ForgetDrawCmd();
-    bound_rt_ = bound_ds_ = nullptr;
-    return kCamPassed;
-}
-
-namespace {
-
-// the motion pass's shaders' cache keys, apart from the draws' own; a pixel shader without the draw's discards apart
-// from one with them
-constexpr uint64_t kMotionVertexSalt = 0x6D6F74696F6E5653ull;
-constexpr uint64_t kMotionPixelSalt = 0x6D6F74696F6E5053ull;
-constexpr uint64_t kMotionPlainSalt = 0x6D6F74696F6E504Cull;
-constexpr uint64_t kMotionInstSalt = 0x6D6F74696F6E494Eull;
-constexpr uint32_t kCmpEqual = 0x202;      // D3DCMP_EQUAL
-constexpr uint32_t kCmpLessEqual = 0x203;  // D3DCMP_LESSEQUAL
-// a tessellated draw's motion, drawn without its tessellation: toward the eye by this much, so the ripples the
-// tessellation raised it by still pass (D3D's units: the depth's least step, and per its slope)
-constexpr int32_t kTessMotionBias = -2048;
-constexpr float kTessMotionSlope = -8;
-
-}  // namespace
-
-// The draw again into the slot's velocity, tested against its depth as the 3D left it: equal where the draw wrote
-// depth (the shaders are precise; a g_surface_depth surface's depth pass wrote it too), its own test where it didn't
-// (a sky behind everything), none where it tests none (a sky drawn first). Only the opaque 3D: what blends without
-// writing depth and points leave the motion of what's behind them. A tessellated draw (dynamic water) is drawn
-// without its tessellation, at or in front of what lies there, a little toward the eye: its whole surface takes its
-// motion, where its depth pass wrote the rippled surface and where that left the floor under it showing (along the
-// tiles' edges), which otherwise drew the floor's motion in lines across the water's none
-// XBE_MOTION_TRACE=1: where the motion passes' draws went, once a second: left out and why, drawn into another
-// target than the slot's depth was kept for, or drawn, with or without constants of the picture before that differ
-// from this one's (none: it can show no motion of its own)
-namespace {
-enum MotionWhy : uint8_t {
-    kMwNoPass, kMwKeptSkip, kMwKeptReuse, kMwPoints, kMwTessFlat, kMwBlended, kMwOtherTarget, kMwScreen, kMwQuad,
-    kMwNoShaders, kMwNoPipeline, kMwMoved, kMwStill, kMwCount
-};
-struct MotionTrace {
-    uint64_t why[kMwCount] = {};
-    uint64_t passes = 0, skips_asked = 0;
-    uint32_t other_rt = 0, other_slot_rt = 0;
-    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> programs;  // drawn: count, shell draws
-    std::chrono::steady_clock::time_point last{};
-};
-MotionTrace g_motion_trace;
-bool MotionTraceOn() {
-    static const bool on = [] {
-        const char* e = diag::Env("XBE_MOTION_TRACE");
-        return e && *e == '1';
-    }();
-    return on;
-}
-}  // namespace
-
-// a pass over: once a second, its counts a pass and where the depth it tests against came from
-void VulkanBackend::MotionTraceLog() {
-    if (!MotionTraceOn()) return;
-    MotionTrace& t = g_motion_trace;
-    t.passes++;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - t.last < std::chrono::seconds(1)) return;
-    t.last = now;
-    const double n = double(std::max<uint64_t>(t.passes, 1));
-    const auto w = [&](MotionWhy i) { return double(t.why[i]) / n; };
-    LOGR("motion: %.0f passes; a pass: drawn %.1f (%.1f with constants of the picture before that differ, %.1f with "
-         "none), left out: kept %.1f (and %.1f asked ahead), points %.1f, untested %.1f, blended %.1f, screen space "
-         "%.1f, quads %.1f; another target %.1f (last %08X, the slot's %08X), no shaders %.1f, no pipeline %.1f, kept "
-         "plain %.1f",
-         n, w(kMwMoved) + w(kMwStill), w(kMwMoved), w(kMwStill), w(kMwKeptSkip), double(t.skips_asked) / n,
-         w(kMwPoints), w(kMwTessFlat), w(kMwBlended), w(kMwScreen), w(kMwQuad), w(kMwOtherTarget), t.other_rt,
-         t.other_slot_rt, w(kMwNoShaders), w(kMwNoPipeline), w(kMwKeptReuse));
-    LOGR("motion: depth from %08X (target %08X); slots' targets %08X %08X %08X %08X, taken at %llu %llu %llu %llu, "
-         "picture %llu",
-         motion_zs_.data, motion_rs_.data, motion_[0].rt, motion_[1 % kMaxGen].rt, motion_[2 % kMaxGen].rt,
-         motion_[3 % kMaxGen].rt, (unsigned long long)motion_[0].taken, (unsigned long long)motion_[1 % kMaxGen].taken,
-         (unsigned long long)motion_[2 % kMaxGen].taken, (unsigned long long)motion_[3 % kMaxGen].taken,
-         (unsigned long long)presents_ + 1);
-    {
-        std::vector<std::pair<uint32_t, uint64_t>> top;
-        for (const auto& [h, c] : t.programs) top.emplace_back(c.first, h);
-        std::sort(top.rbegin(), top.rend());
-        std::string line;
-        for (size_t i = 0; i < top.size() && i < 8; i++) {
-            char b[64];
-            snprintf(b, sizeof(b), " %llX:%.1f(%.1f shaded)", (unsigned long long)top[i].second, top[i].first / n,
-                     t.programs[top[i].second].second / n);
-            line += b;
-        }
-        LOGR("motion: a pass's drawn draws by program:%s", line.c_str());
-    }
-    t = MotionTrace{};
-    t.last = now;
-}
-
-void VulkanBackend::DrawMotion(const State& s, const Before& before, uint32_t prim, uint32_t start, uint32_t count,
-                               const uint8_t* indices) {
-    const uint32_t n = motion_n_++;
-    MotionWhy why = kMwNoPass;
-    struct Count {
-        MotionWhy& w;
-        ~Count() {
-            if (MotionTraceOn()) g_motion_trace.why[w]++;
-        }
-    } count_why{why};
-    // the draw before's setup taken up only when it was worked out to its end and no state came between (MotionSame)
-    const bool same_in = !std::exchange(motion_changed_, true) && motion_same_.ok;
-    motion_same_.ok = false;
-    if (!motion_pass_ || !count) return;
-    if (MotionStaticOn()) {
-        // decided at the first draw into the slot's target: the draws before it (a shadow from the light, a character's
-        // lighting map) are another pass's, with constants of their own where the camera's should be
-        if (motion_cam_ == kCamUndecided) {
-            const Target* into = FindTarget(s.rt, false);
-            if (into && into->data == motion_[motion_slot_].rt) motion_cam_ = DecideMotionCamera(s, before);
-        }
-        if (motion_cam_ != kCamUndecided && !motion_cam_told_) {
-            motion_cam_told_ = true;
-            static MotionCam logged = kCamUndecided;
-            if (std::exchange(logged, motion_cam_) != motion_cam_)
-                LOGI("motion: the world's draws %s", motion_cam_ == kCamPassed  ? "left to the camera's pass"
-                                                     : motion_cam_ == kCamStill ? "left out, the camera still"
-                                                                                : "drawn, no camera pass");
-            static int told = -1;
-            if (motion_cam_ == kCamOff && std::exchange(told, motion_cam_why_) != motion_cam_why_)
-                LOGI("motion: no camera pass: reason %d", motion_cam_why_);
-        }
-        if (motion_cam_ == kCamOff && MotionTraceOn()) interp::Unmoved(n, 0, 0);  // the counts alone
-        if (motion_cam_ == kCamPassed || motion_cam_ == kCamStill) {
-            // the level's own geometry, or a prop or model whose every register but the camera's is as the draw it was
-            // found as had them (interp::Unmoved): its motion is the camera's. XBE_MOTION_PROPS=0: the world's alone
-            static const bool props = [] {
-                const char* e = diag::Env("XBE_MOTION_PROPS");
-                return !(e && *e == '0');
-            }();
-            const uint32_t cam = uint32_t(g_view_constants.camera);
-            if (interp::g_run_tag.world || (props && interp::Unmoved(n, cam, cam + 4))) {
-                why = kMwStill;
-                g_perf.motion_skipped++;
-                return;
-            }
-        }
-    }
-    MotionSlot& m = motion_[motion_slot_];
-    static const bool perf = diag::Perf();
-    const auto perf_t = perf ? PerfClock::now() : PerfClock::time_point{};
-    auto lap = perf_t;
-    auto step = [&](int i) {
-        if (perf) g_perf.ms_steps[i] += PerfLap(lap);
-    };
-    if (MotionKept* kept = MotionEntry(n, false)) {
-        if (kept->skip) {
-            g_perf.motion_skipped++;
-            why = kMwKeptSkip;
-            return;
-        }
-        if (kept->reuse) {
-            why = kMwKeptReuse;
-            Target* rt = FindTarget(s.rt, false);
-            if (rt && rt->data == m.rt) DrawMotionKept(s, before, *kept, rt);
-            if (perf) g_perf.motion_reused_ms += PerfMs(perf_t);
-            return;
-        }
-    }
-    // worked out the whole way: kept for the frame's other passes once it is known what they may take
-    MotionKept& e = *MotionEntry(n, true);
-    e.present = 0;
-    const auto skip = [&] {
-        e.present = presents_ + 1;
-        e.skip = true;
-        e.reuse = false;
-        g_perf.motion_skipped++;
-    };
-    why = kMwPoints;
-    if (prim == kPrimPoints || FixedSprite(s, prim)) return skip();
-    const bool tess = TessellatedDraw(s, prim);
-    PsoKey k;
-    std::memset(&k, 0, sizeof(k));
-    KeyBlend(s, k);
-    bool zen = s.rs[kRsZEnable] != 0;
-    bool zwrite = zen && SimpleState(s, kMZWriteEnable) != 0;
-    why = kMwTessFlat;
-    if (tess && !zen) return skip();
-    why = kMwBlended;
-    if (!tess && k.blend && !zwrite && !(zen && SurfaceDepth(s, start, count, indices))) return skip();
-    const bool writes_depth = zwrite;  // the title's own z write, before a blended surface's is taken for one
-    if (k.blend) zwrite = true;
-    Target* rt = FindTarget(s.rt, false);
-    why = kMwOtherTarget;
-    if (!rt || rt->data != m.rt) {  // the slot's target: another pass's may differ
-        if (MotionTraceOn()) {
-            g_motion_trace.other_rt = rt ? rt->data : 0;
-            g_motion_trace.other_slot_rt = m.rt;
-        }
-        return;
-    }
-    Assembled& a = asm_;
-    why = kMwScreen;
-    if (!AssembleDraw(s, prim, start, count, indices, a, false) || ScreenSpaceDraw(s, a)) return skip();
-    // the frame's own draw of it, kept for drawing again: its geometry, stage textures, draw constants and views are
-    // this draw's (the motion pass counts the frame's draws as it did)
-    const KeptOne* fr = FrameDrawGeometry(n + 1, a);
-    DrawShaders sh;
-    ConstReads reads;
-    bool inst = false;
-    DrawTextures stages{};
-    // a draw tested equal to the depth it wrote needs no discards of its own: the test passes only where it wrote. Its
-    // shading (super fur's strands, worked out a shell at a time) left out, the test can run before the pixel shader.
-    // Not a fur shell's (shell, below): its depth pass wrote only where it is nearly opaque
-    bool plain = zwrite || tess;
-    // ProgramShading::depth_alpha's shells (top's x above 0, as the frame's depth pass takes them): their depth went in
-    // only where a strand is at least depth_alpha opaque, so tested equal they drew motion on the strands' cores alone
-    // and the fringe kept the motion of what lies behind. Drawn with their own depth test and alpha test instead, as
-    // their color was
-    bool shell = false;
-    uint32_t shell_coarse = 0;  // its coarse shading bits (kWmaskCoarseWide / Tall)
-    VkPipeline pso_made = VK_NULL_HANDLE;
-    GuestExtent size;
-    DrawConstants c{};
-    Bindings b;
-    // in the state of the draw before it, which this pass worked out (MotionChanged: no state between them but
-    // constants and vertex sources): its shaders, stages, pipeline and draw constants. The draws the frame drew in the
-    // state before were worked out again each, some 480 a frame (1.45 ms) at the beach. XBE_MOTION_SAME=0: each worked
-    // out, to compare against
-    static const bool same_on = [] {
-        const char* e = diag::Env("XBE_MOTION_SAME");
-        return !(e && *e == '0');
-    }();
-    MotionSame& ms = motion_same_;
-    const bool quad_now = count <= kQuadVertices && !s.rs[kRsZEnable] && a.topology != Topology::Points;
-    // not a shading's (fur), whose registers pick its passes (as KeptConstants)
-    if (same_on && same_in && !ms.sh.shading && ms.prim == prim && ms.quad == quad_now && ms.rt == rt &&
-        ms.tess == tess && ms.zwrite == zwrite && ms.pretransformed == a.pretransformed) {
-        sh = ms.sh;
-        reads = ms.reads;
-        inst = ms.inst;
-        stages = ms.stages;
-        k = ms.k;
-        pso_made = ms.pso;
-        size = ms.size;
-        if (ms.dc_kept) {
-            b.cb[1] = ms.dc;
-            b.view[4] = ms.view4;
-            b.smp[4] = ms.smp4;
-            b.view[5] = ms.view5;
-        } else {
-            UploadConstants(s, sh, k, stages, size, c, b, false);
-        }
-        g_perf.motion_slow++;  // worked out, the draw before's setup taken (motion_same)
-        g_perf.motion_same++;
-    } else {
-        ClassifyShaders(s, a, count, sh);
-        why = kMwQuad;
-        if (sh.quad || (!sh.prog && a.pretransformed)) return skip();
-        if (sh.prog) EnsureProgramHash(s);
-        sh.shading = DrawShading(s, sh);
-        if (MotionTraceOn() && sh.prog) {
-            auto& pc = g_motion_trace.programs[s.vs->hash];
-            pc.first++;
-            if (sh.shading) pc.second++;
-        }
-        if (sh.shading && k.blend && writes_depth) {
-            const ProgramShading& ps = g_program_shading[sh.shading - 1];
-            shell = ps.depth_alpha > 0 && (ps.top < 0 || s.vsc[size_t(ps.top)][0] > 0);
-            if (shell) {
-                // thinned like MotionSkips does once this program is known (its draws are counted there)
-                motion_shell_progs_.emplace(s.vs->hash, ps.top);
-                if (!std::exchange(motion_shell_counted_, false) && MotionShellSkipped(s, s.vs->hash, ps.top))
-                    return skip();
-                plain = false;
-                // shaded as its color is: at Adaptive fur shading's rate, and the strands' alpha alone (their light
-                // is no use to a pass that writes only motion), which the pass ran in full (5249569)
-                const uint32_t r = ps.coarse && shading_rate_ ? FurRate() : 0;
-                shell_coarse = r >= 2 ? kWmaskCoarseWide | kWmaskCoarseTall : r ? kWmaskCoarseWide : 0;
-            }
-        }
-        g_perf.motion_slow++;
-        step(0);
-
-        uint64_t vkey = VertexKey(s, a, sh) ^ kMotionVertexSalt, hash;
-        auto vit = motion_shaders_.find(vkey);
-        // the shaders and pipelines as shaders.rec keeps them, for the next run to make ahead (WarmUp)
-        auto motion_vs = [&](bool instanced) {
-            MotionVertexEntry mv;
-            std::memset(&mv, 0, sizeof(mv));
-            mv.v = MakeVertexEntry(s, a, sh);
-            mv.instanced = instanced;
-            return mv;
-        };
-        if (vit == motion_shaders_.end()) {
-            const MotionVertexEntry mv = motion_vs(false);
-            std::string src = MotionVertexGlsl(mv.v, DrawProgram(s, sh));
-            if (motion_layer_ok_) src = MotionLayeredGlsl(std::move(src), false);
-            const Spirv* code = Compile(src, "main", "vs_5_0", hash);
-            if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
-            vit = motion_shaders_.emplace(vkey, MotionShader{code, ReadsOf(src)}).first;
-        }
-        sh.vs_code = vit->second.code;
-        reads = vit->second.reads;
-        // all the places in one draw: the program's shader made for it, when it can be
-        inst = motion_all_ && motion_all_places_ > 1 && motion_inst_ok_ && sh.prog && !sh.fixed_transform &&
-                    MotionInstanced();
-        uint64_t ikey = vkey ^ kMotionInstSalt;
-        if (inst) {
-            auto iit = motion_shaders_.find(ikey);
-            if (iit == motion_shaders_.end()) {
-                const MotionVertexEntry mv = motion_vs(true);
-                std::string src = MotionInstancedGlsl(MotionVertexGlsl(mv.v, DrawProgram(s, sh)));
-                if (!src.empty()) src = MotionLayeredGlsl(std::move(src), true);
-                const Spirv* code = src.empty() ? nullptr : Compile(src, "main", "vs_5_0", hash);
-                if (code) record_.Add(shader_record::kMotionVertex, &mv, sizeof(mv));
-                static bool told = false;
-                if (!code && !src.empty() && !std::exchange(told, true))
-                    LOGR("vulkan: a motion shader for all the pictures at once didn't compile, its draws go a picture at a "
-                         "time");
-                iit = motion_shaders_.emplace(ikey, MotionShader{code, reads}).first;
-            }
-            inst = iit->second.code != nullptr;
-            if (inst) sh.vs_code = iit->second.code;
-        }
-        step(1);
-
-        // the stages for its alpha tests and discards; the draw's targets are not bound
-        if (fr && FrameDrawSetup()) {
-            stages = fr->kept.stages;
-        } else {
-            draw_rt_ = draw_ds_ = nullptr;
-            stages.sampled = SampledStages(s);
-            stages.kept = ShadingStages(sh.shading);
-            for (int i = 0; i < 4; i++) stages.res[i] = BindTexture(s, i, stages);
-        }
-        step(2);
-        PixelKey pk = MakePixelKey(s, stages.info);
-        pk.shading = sh.shading;
-        if (shell) pk.depth_pass = kDepthPassAlphaOnly;
-        uint64_t pkey = Hash(&pk, sizeof(pk)) ^ (plain ? kMotionPlainSalt : kMotionPixelSalt);
-        auto pit = motion_shaders_.find(pkey);
-        MotionPixelEntry mp;
-        std::memset(&mp, 0, sizeof(mp));
-        mp.pk = pk;
-        mp.plain = plain;
-        if (pit == motion_shaders_.end()) {
-            std::string src = PixelGlsl(pk, true, !plain);
-            const Spirv* code = Compile(src, "main", "ps_5_0", hash);
-            if (code) record_.Add(shader_record::kMotionPixel, &mp, sizeof(mp));
-            pit = motion_shaders_.emplace(pkey, MotionShader{code, ReadsOf(src)}).first;
-        }
-        sh.ps_code = pit->second.code;
-        reads |= pit->second.reads;
-        why = kMwNoShaders;
-        if (!sh.vs_code || !sh.ps_code) return;
-        step(3);
-
-        // the pipeline, its shaders by their keys: the velocity as its colour, the depth tested and kept, no blend or
-        // stencil
-        BuildPipelineKey(s, a, inst ? ikey ^ (uint64_t(motion_all_places_) * 0x9E3779B97F4A7C15ull) : vkey, pkey, k);
-        KeyDepthStencil(s, a, k);
-        k.has_rt = k.has_ds = 1;
-        k.rtfmt = DXGI_FORMAT_R16G16_FLOAT;
-        k.samples = 1;
-        k.blend = k.src = k.dst = k.op = 0;
-        k.wmask = 0x3 | shell_coarse;
-        if (zwrite && !shell) k.zfunc = kCmpEqual;
-        if (tess) {
-            k.zen = 1;
-            k.zfunc = kCmpLessEqual;
-            k.zbias = kTessMotionBias;
-            k.zslope = kTessMotionSlope;
-        }
-        k.zwrite = 0;
-        k.sten = k.sfunc = k.smask = k.swmask = k.sfail = k.szfail = k.spass = 0;
-        const PsoKey pk_made = PipelineKey(k);  // k itself sets the dynamic state at the draw
-        auto [pso, fresh] = motion_psos_.try_emplace(Hash(&pk_made, sizeof(pk_made)), VK_NULL_HANDLE);
-        if (fresh) {
-            const uint32_t viewports = inst ? motion_all_places_ : 1;
-            const uint64_t h = Hash(&pk_made, sizeof(pk_made));
-            {
-                std::lock_guard<std::mutex> lock(warm_.lock);
-                auto w = warm_.psos.find(h);
-                if (w != warm_.psos.end()) {
-                    pso->second = w->second;
-                    warm_.psos.erase(w);
-                }
-            }
-            if (!pso->second) pso->second = CreateDrawPipeline(k, *sh.vs_code, *sh.ps_code, nullptr, nullptr, nullptr, viewports);
-            if (!pso->second) {
-                LOGE("vulkan: motion pipeline creation failed");
-            } else {
-                MotionPipelineEntry me;
-                std::memset(&me, 0, sizeof(me));
-                const MotionVertexEntry mv = motion_vs(inst);
-                me.vs_id = shader_record::Id(shader_record::kMotionVertex, &mv, sizeof(mv));
-                me.ps_id = shader_record::Id(shader_record::kMotionPixel, &mp, sizeof(mp));
-                std::memcpy(&me.k, &pk_made, sizeof(pk_made));
-                me.viewports = viewports;
-                record_.Add(shader_record::kMotionPipeline, &me, sizeof(me));
-            }
-        }
-        why = kMwNoPipeline;
-        if (!pso->second) return;
-        pso_made = pso->second;
-        step(4);
-
-        // the constants, then those the picture before had after them (cp), then its fixed function transform (mwvp)
-        SurfaceSize(s.rt, size.w, size.h);
-        // the frame's draw's: of the render states alone, and a shading's (fur) as the frame worked them out, with the
-        // field and screen views they go with; the fixed function's transforms are each picture's own
-        if (fr && FrameDrawSetup() && !sh.fixed_transform && fr->kept.plain == !sh.shading) {
-            b.cb[1] = fr->kept.b.cb[1];
-            b.view[4] = fr->kept.b.view[4];
-            b.smp[4] = fr->kept.b.smp[4];
-            b.view[5] = fr->kept.b.view[5];
-        } else {
-            UploadConstants(s, sh, k, stages, size, c, b, false);
-        }
-    }
-    step(5);
-    if (inst) {
-        // each place's bank, this picture's now, the others' as they come
-        motion_cur_.bank = Upload(size_t(motion_all_places_) * kMotionBank * 16);
-        motion_cur_.inst = true;
-        WriteMotionBank(uint32_t(motion_all_place_[motion_all_first_]), s, before, reads);
-        b.cb[0] = {motion_cur_.bank.buf, motion_cur_.bank.off, VkDeviceSize(motion_all_places_) * kMotionBank * 16};
-    } else {
-        motion_cur_.inst = false;
-        MotionConstants(s, before, sh, reads, c.wvp, size, b);
-    }
-    step(6);
-
-    if (motion_all_)
-        SetTargets(motion_all_vel_.get(), motion_all_z_.get());
-    else
-        SetTargets(m.velocity.get(), m.depth.get());
-    bound_rt_ = rt;  // the viewport's size, the velocity's
-    bound_ds_ = nullptr;
-    EnsureRendering();
-    if (pso_made != drawn_.pso) {
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pso_made);
-        drawn_.pso = pso_made;
-    }
-    SetDynamic(k);
-    SetTextureViewsAndSamplers(s, a, stages, b, fr && FrameDrawSetup() ? &fr->kept.filled : nullptr);
-    SetBlendFactorStencilRef(s);
-    if (inst) {
-        // bound now, drawn at the last place (DrawMotionInstanced)
-        if (fr)
-            BindKeptGeometry(fr->g);
-        else
-            BindGeometry(a);
-    } else {
-        jitter_ = Jitter(motion_slot_);
-        SetViewportScissor(s, size);
-        // the frame's own draw uploaded these vertices already
-        if (fr)
-            DrawKeptGeometry(fr->g);
-        else
-            DrawGeometry(a);
-    }
-    step(7);
-    if (perf) g_perf.motion_slow_ms += PerfMs(perf_t);
-    why = before.vsc.empty() && before.xf.empty() ? kMwStill : kMwMoved;
-    {
-        MotionSame& next = motion_same_;
-        next.ok = true;
-        next.prim = prim;
-        next.quad = quad_now;
-        next.rt = rt;
-        next.tess = tess;
-        next.zwrite = zwrite;
-        next.pretransformed = a.pretransformed;
-        next.sh = sh;
-        next.reads = reads;
-        next.inst = inst;
-        next.stages = stages;
-        next.k = k;
-        next.pso = pso_made;
-        next.size = size;
-        next.dc_kept = !sh.fixed_transform && !sh.shading && DrawConstantsKept();
-        next.dc = b.cb[1];
-        next.view4 = b.view[4];
-        next.smp4 = b.smp[4];
-        next.view5 = b.view[5];
-    }
-
-    // MotionAll's other pictures: this one's setup, their constants their own
-    if (motion_all_) {
-        MotionCur& mc = motion_cur_;
-        mc.ok = true;
-        mc.pso = pso_made;
-        mc.sh = sh;
-        mc.k = k;
-        mc.stages = stages;
-        mc.reads = reads;
-        mc.size = size;
-        mc.g = geom_;
-        mc.b = b;
-        mc.dc_kept = !sh.fixed_transform && DrawConstantsKept();
-        mc.rt = rt;
-    }
-
-    // a plain draw reads none of its textures: the frame's other passes take it whole, its constants made again. One
-    // with discards reads them, and they may be others by then (a target drawn again between the pictures)
-    e.present = presents_ + 1;
-    e.skip = false;
-    e.reuse = plain;
-    if (!plain) return;
-    e.ring = ring_gen_;
-    e.pso = pso_made;
-    e.sh = sh;
-    e.k = k;
-    e.stages = stages;
-    e.views = filled_;  // SetTextureViewsAndSamplers filled them for this draw
-    e.reads = reads;
-    e.size = size;
-    e.g = geom_;
-    e.dc = b.cb[1];
-    e.dc_kept = !sh.fixed_transform && !sh.shading && DrawConstantsKept();
-}
-
-// XBE_MOTION_INSTANCED=0: MotionAll's pass draws each place on its own, as before
-bool VulkanBackend::MotionInstanced() {
-    static const bool on = [] {
-        const char* e = diag::Env("XBE_MOTION_INSTANCED");
-        return !(e && *e == '0');
-    }();
-    return on;
-}
-
-// a place's bank of the instanced draw's constants: the registers its shaders read, as the picture has them and as the
-// picture before had them
-void VulkanBackend::WriteMotionBank(uint32_t place, const State& s, const Before& before, const ConstReads& reads) {
-    auto* now = reinterpret_cast<std::array<float, 4>*>(motion_cur_.bank.cpu + size_t(place) * kMotionBank * 16);
-    auto* was = now + kConstRegs;
-    for (size_t k = 0; k < reads.w.size(); k++)
-        for (uint64_t m = reads.w[k]; m; m &= m - 1) {
-            const size_t r = k * 64 + size_t(__builtin_ctzll(m));
-            now[r] = was[r] = s.vsc.v[r];
-        }
-    for (const auto& [r, v] : before.vsc)
-        if (r < kConstRegs && reads[r]) was[r] = v;
-}
-
-// the draw bound at the first place, once for every place: a viewport and scissor each, with its picture's jitter
-void VulkanBackend::DrawMotionInstanced(const State& s) {
-    const MotionCur& e = motion_cur_;
-    VkViewport vps[kMaxGen + 1];
-    VkRect2D scs[kMaxGen + 1];
-    bound_rt_ = e.rt;
-    bound_ds_ = nullptr;
-    for (uint32_t p = 0; p < motion_all_n_; p++) {
-        const int32_t place = motion_all_place_[p];
-        if (place < 0) continue;
-        jitter_ = Jitter(motion_all_slot_[p]);
-        ViewportScissorFor(s, e.size, vps[place], scs[place]);
-    }
-    EnsureRendering();
-    vkCmdSetViewport(cmd_, 0, motion_all_places_, vps);
-    vkCmdSetScissor(cmd_, 0, motion_all_places_, scs);
-    drawn_.view = false;  // viewport 0 is a place's now
-    const Geometry& g = e.g;
-    if (g.index_count)
-        vkCmdDrawIndexed(cmd_, g.index_count, motion_all_places_, 0, g.base_vertex, 0);
-    else
-        vkCmdDraw(cmd_, g.draw_count, motion_all_places_, 0, 0);
-}
-
-// XBE_MOTION_ALL=0: a motion pass for each picture, after it is drawn, as before
-bool VulkanBackend::MotionAll() {
-    static const bool on = [] {
-        const char* e = diag::Env("XBE_MOTION_ALL");
-        return !(e && *e == '0');
-    }();
-    return on && MotionOn() && motion_layer_ok_;
-}
-
-// the picture just drawn: its depth kept now if the 3D went on after it was kept (as MotionPass does for its slot)
-void VulkanBackend::MotionDepth() { KeepMotionDepth(true); }
-
-void VulkanBackend::MotionPasses(bool on, const uint32_t* slots, uint32_t n) {
-    FlushRun();
-    EndRendering();
-    ForgetDrawCmd();
-    kept_.ok = false;
-    bound_rt_ = bound_ds_ = nullptr;
-    jitter_ = {};
-    hud_.Reset();  // the 3D's viewport, as MotionPass
-    motion_pass_ = false;
-    motion_n_ = 0;
-    motion_cur_.ok = false;
-    if (!on) {
-        MotionTraceLog();
-        if (!motion_all_) return;
-        motion_all_ = false;
-        // each picture's velocity out to its slot's, where Upscale and the motion view take it
-        Image& all = *motion_all_vel_;
-        const uint32_t w = motion_all_w_, h = all.h;
-        Transition(all, kSrc);
-        for (uint32_t p = 0; p < motion_all_n_; p++) {
-            if (motion_all_place_[p] < 0) continue;
-            MotionSlot& m = motion_[motion_all_slot_[p]];
-            if (!m.velocity || m.velocity->w != w || m.velocity->h != h) {
-                if (m.velocity) Retire(m.velocity);
-                m.velocity = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = w, .h = h,
-                                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
-                if (!m.velocity) {
-                    motion_all_place_[p] = -1;
-                    continue;
-                }
-            }
-            Transition(*m.velocity, kDst);
-        }
-        Barrier();
-        for (uint32_t p = 0; p < motion_all_n_; p++) {
-            if (motion_all_place_[p] < 0) continue;
-            MotionSlot& m = motion_[motion_all_slot_[p]];
-            VkImageCopy r{};
-            r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, uint32_t(motion_all_place_[p]), 1};
-            r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            r.extent = {w, h, 1};
-            vkCmdCopyImage(cmd_, all.image, kSrc, m.velocity->image, kDst, 1, &r);
-            m.drawn = presents_ + 1;
-        }
-        return;
-    }
-    // the pictures with their depth kept, of one target and size, take a place each
-    n = std::min(n, kMaxGen);
-    motion_all_n_ = n;
-    uint32_t places = 0, rt = 0, w = 0, h = 0;
-    for (uint32_t p = 0; p < n; p++) {
-        const uint32_t slot = slots[p] % kMaxGen;
-        MotionSlot& m = motion_[slot];
-        motion_all_slot_[p] = slot;
-        motion_all_place_[p] = -1;
-        if (m.taken != presents_ + 1 || !m.depth) continue;
-        if (!places) {
-            rt = m.rt, w = m.depth->w, h = m.depth->h;
-            motion_all_first_ = p;
-        }
-        if (m.rt != rt || m.depth->w != w || m.depth->h != h) continue;
-        motion_all_place_[p] = int32_t(places++);
-        motion_all_last_ = p;
-    }
-    motion_all_places_ = places;
-    if (!places) return;
-    // a layer a place
-    if (!motion_all_vel_ || motion_all_vel_->w != w || motion_all_vel_->h != h || motion_all_vel_->layers != places ||
-        !motion_all_z_ || motion_all_z_->format != depth_fmt_) {
-        for (ImageRef* r : {&motion_all_vel_, &motion_all_z_})
-            if (*r) Retire(*r);
-        motion_all_vel_ = NewImage({.fmt = VK_FORMAT_R16G16_SFLOAT, .w = w, .h = h, .layers = places,
-                                    .type = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-                                    .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
-        motion_all_z_ = NewImage({.fmt = depth_fmt_, .w = w, .h = h, .layers = places,
-                                  .type = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
-                                  .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT});
-        if (!motion_all_vel_ || !motion_all_z_) return;
-    }
-    // each picture's depth into its place
-    for (uint32_t p = 0; p < n; p++)
-        if (motion_all_place_[p] >= 0) Transition(*motion_[motion_all_slot_[p]].depth, kSrc);
-    Transition(*motion_all_z_, kDst);
-    Barrier();
-    for (uint32_t p = 0; p < n; p++) {
-        if (motion_all_place_[p] < 0) continue;
-        Image& d = *motion_[motion_all_slot_[p]].depth;
-        VkImageCopy r{};
-        r.srcSubresource = {d.aspect, 0, 0, 1};
-        r.dstSubresource = {motion_all_z_->aspect, 0, uint32_t(motion_all_place_[p]), 1};
-        r.extent = {w, h, 1};
-        vkCmdCopyImage(cmd_, d.image, kSrc, motion_all_z_->image, kDst, 1, &r);
-    }
-    ClearWhole(*motion_all_vel_);  // what no draw covers stood still
-    motion_cam_ = kCamUndecided;
-    motion_all_w_ = w;
-    motion_all_ = true;
-    motion_pass_ = true;
-}
-
-// the draw for picture p of MotionAll's pass: the first picture with a place works it out (DrawMotion, counting the
-// draw), the others record it again with their constants, jitter and place
-void VulkanBackend::DrawMotionAt(uint32_t p, const State& s, const Before& before, uint32_t prim, uint32_t start,
-                                 uint32_t count, const uint8_t* indices) {
-    if (!motion_all_ || p >= motion_all_n_ || motion_all_place_[p] < 0) return;
-    motion_layer_ = uint32_t(motion_all_place_[p]);  // a draw that isn't instanced goes to its picture's layer
-    if (p == motion_all_first_) {
-        motion_cur_.ok = false;
-        motion_slot_ = motion_all_slot_[p];
-        DrawMotion(s, before, prim, start, count, indices);
-        return;
-    }
-    if (!motion_cur_.ok) return;
-    static const bool perf = diag::Perf();
-    auto lap = perf ? PerfClock::now() : PerfClock::time_point{};
-    const auto start_t = lap;
-    const MotionCur& e = motion_cur_;
-    if (e.inst) {
-        WriteMotionBank(uint32_t(motion_all_place_[p]), s, before, e.reads);
-        if (perf) g_perf.ms_steps[9] += PerfLap(lap);
-        if (p == motion_all_last_) DrawMotionInstanced(s);
-        if (perf) {
-            g_perf.ms_steps[10] += PerfLap(lap);
-            g_perf.motion_reused_ms += PerfMs(start_t);
-        }
-        g_perf.motion_reused++;
-        return;
-    }
-    DrawConstants c{};  // its wvp zero but for the fixed function's, whose transforms are this picture's
-    Bindings b = e.b;
-    if (!e.dc_kept) UploadConstants(s, e.sh, e.k, e.stages, e.size, c, b, false);
-    if (perf) g_perf.ms_steps[8] += PerfLap(lap);
-    MotionConstants(s, before, e.sh, e.reads, c.wvp, e.size, b);
-    if (perf) g_perf.ms_steps[9] += PerfLap(lap);
-    bound_rt_ = e.rt;
-    bound_ds_ = nullptr;
-    EnsureRendering();
-    if (e.pso != drawn_.pso) {
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, e.pso);
-        drawn_.pso = e.pso;
-    }
-    SetDynamic(e.k);
-    if (!drawn_.bound || !SameBytes(b, drawn_.b)) {
-        FlushRun();
-        PushRaw(b);
-        drawn_.b = b;
-        drawn_.bound = true;
-    }
-    jitter_ = Jitter(motion_all_slot_[p]);
-    SetViewportScissor(s, e.size);
-    SetBlendFactorStencilRef(s);
-    DrawKeptGeometry(e.g);
-    if (perf) {
-        g_perf.ms_steps[10] += PerfLap(lap);
-        g_perf.motion_reused_ms += PerfMs(start_t);
-    }
-    g_perf.motion_reused++;
-}
-
-// the frame's motion pass draw n as the first pass worked it out, null when that pass didn't or what it kept is gone
-// (another frame's, the ring started over, the sampler cache); make: the place for it, kept or not
-// XBE_MOTION_REUSE=0: nothing kept, every draw of every pass worked out the whole way, to compare against
-VulkanBackend::MotionKept* VulkanBackend::MotionEntry(uint32_t n, bool make) {
-    static const bool reuse = [] {
-        const char* e = diag::Env("XBE_MOTION_REUSE");
-        return !(e && *e == '0');
-    }();
-    if (!reuse && !make) return nullptr;
-    if (n >= motion_kept_.size()) {
-        if (!make) return nullptr;
-        motion_kept_.resize(size_t(n) + 1);
-    }
-    MotionKept& e = motion_kept_[n];
-    if (make) return &e;
-    if (e.present != presents_ + 1) return nullptr;
-    if (e.reuse && (e.ring != ring_gen_ || e.views.samplers_made != samplers_made_)) return nullptr;
-    return &e;
-}
-
-// the shells run outward (top's x grows, then starts over with the next piece): only every XBE_MOTION_SHELLS'th is
-// drawn (default 3; 1 draws them all). The base draws and the strands' tips left give the fringe its motion; a fur
-// character's shells were 200 of a pass's 316 draws. True: this one is left out
-bool VulkanBackend::MotionShellSkipped(const State& s, uint64_t, int top) {
-    static const uint32_t every = [] {
-        const char* e = diag::Env("XBE_MOTION_SHELLS");
-        return e && *e >= '1' && *e <= '9' ? uint32_t(*e - '0') : 3u;
-    }();
-    const float x = s.vsc[size_t(top)][0];
-    if (x <= motion_shell_x_) motion_shell_i_ = 0;
-    motion_shell_x_ = x;
-    return ++motion_shell_i_ % every != 0;
-}
-
-// Motion asks before working out a draw's constants: one the frame's first pass left out, or any while no pass draws
-bool VulkanBackend::MotionSkips(const State& s) {
-    if (!motion_pass_) return true;
-    motion_shell_counted_ = false;
-    const MotionKept* e = MotionEntry(motion_n_, false);
-    if (!e && !motion_shell_progs_.empty() && (s.vs_handle & 1) && s.vs && s.vs->hash) {
-        // a fur shell of the programs DrawMotion has met: its turn among the shells counted here, before its
-        // constants are worked out, and left out as DrawMotion would
-        auto it = motion_shell_progs_.find(s.vs->hash);
-        if (it != motion_shell_progs_.end()) {
-            if (MotionShellSkipped(s, s.vs->hash, it->second)) {
-                MotionKept& k = *MotionEntry(motion_n_, true);
-                k.present = presents_ + 1;
-                k.skip = true;
-                k.reuse = false;
-                motion_n_++;
-                g_perf.motion_skipped++;
-                return true;
-            }
-            motion_shell_counted_ = true;
-        }
-    }
-    if (!e && !motion_all_) {
-        // into another target than the slot's (a character's lighting map, a shadow from the light: some 600 a frame
-        // here): DrawMotion would leave it out at its target test, after its constants were blended for it
-        const Target* rt = FindTarget(s.rt, false);
-        if (!rt || rt->data != motion_[motion_slot_].rt) {
-            motion_n_++;
-            g_perf.motion_skipped++;
-            return true;
-        }
-    }
-    if (!e || !e->skip) return false;
-    motion_n_++;
-    g_perf.motion_skipped++;
-    if (MotionTraceOn()) g_motion_trace.skips_asked++;
-    return true;
-}
-
-// a kept plain draw in this pass: its pipeline, views and geometry as kept, its constants this picture's
-void VulkanBackend::DrawMotionKept(const State& s, const Before& before, MotionKept& e, Target* rt) {
-    MotionSlot& m = motion_[motion_slot_];
-    static const bool perf = diag::Perf();
-    auto lap = perf ? PerfClock::now() : PerfClock::time_point{};
-    DrawConstants c{};  // its wvp zero but for the fixed function's, which uploads them again
-    Bindings b;
-    if (e.dc_kept)
-        b.cb[1] = e.dc;
-    else
-        UploadConstants(s, e.sh, e.k, e.stages, e.size, c, b, false);
-    if (perf) g_perf.ms_steps[8] += PerfLap(lap);
-    MotionConstants(s, before, e.sh, e.reads, c.wvp, e.size, b);
-    if (perf) g_perf.ms_steps[9] += PerfLap(lap);
-    SetTargets(m.velocity.get(), m.depth.get());
-    bound_rt_ = rt;
-    bound_ds_ = nullptr;
-    EnsureRendering();
-    if (e.pso != drawn_.pso) {
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, e.pso);
-        drawn_.pso = e.pso;
-    }
-    SetDynamic(e.k);
-    for (int i = 0; i < 4; i++) {
-        b.view[i] = e.views.view[i];
-        b.smp[i] = e.views.smp[i];
-    }
-    if (!drawn_.bound || !SameBytes(b, drawn_.b)) {
-        PushRaw(b);
-        drawn_.b = b;
-        drawn_.bound = true;
-    }
-    jitter_ = Jitter(motion_slot_);
-    SetViewportScissor(s, e.size);
-    SetBlendFactorStencilRef(s);
-    DrawKeptGeometry(e.g);
-    if (perf) g_perf.ms_steps[10] += PerfLap(lap);
-    g_perf.motion_reused++;
-}
-
-void VulkanBackend::DrawKeptGeometry(const Geometry& g) {
-    BindKeptGeometry(g);
-    IssueKeptGeometry(g);
-}
-
 void VulkanBackend::BindKeptGeometry(const Geometry& g) {
     if (g.buffers) vkCmdBindVertexBuffers2(cmd_, 0, g.buffers, g.bufs, g.offs, g.sizes, g.strides);
     if (g.topo != drawn_.topo) {
@@ -9414,52 +8290,7 @@ bool VulkanBackend::FurReuse() {
     return on;
 }
 
-// XBE_MOTION_DC=0: every motion draw taken from the first pass fills and uploads its draw constants again
-bool VulkanBackend::DrawConstantsKept() {
-    static const bool on = [] {
-        const char* e = diag::Env("XBE_MOTION_DC");
-        return !(e && *e == '0');
-    }();
-    return on;
-}
-
-// XBE_MOTION_FRAME=0: a motion draw takes only the frame draw's geometry, its textures, constants and views its own
-bool VulkanBackend::FrameDrawSetup() {
-    static const bool on = [] {
-        const char* e = diag::Env("XBE_MOTION_FRAME");
-        return !(e && *e == '0');
-    }();
-    return on;
-}
-
-// kept_draws_ are in serial order; one there is still in the ring (a Submit that starts it over clears them), as
-// ReuseDraw takes them. Its inputs and counts must be a's: the motion pass's pipeline is made for a's layout.
-// XBE_MOTION_GEOMETRY=0: every motion draw worked out uploads its vertices again, to compare against
-const VulkanBackend::KeptOne* VulkanBackend::FrameDrawGeometry(uint32_t serial, const Assembled& a) const {
-    static const bool on = [] {
-        const char* e = diag::Env("XBE_MOTION_GEOMETRY");
-        return !(e && *e == '0');
-    }();
-    if (!on) return nullptr;
-    auto it = std::lower_bound(kept_draws_.begin(), kept_draws_.end(), serial,
-                               [](const KeptOne& o, uint32_t v) { return o.serial < v; });
-    if (it == kept_draws_.end() || it->serial != serial) return nullptr;
-    const KeptOne& r = *it;
-    const KeptDraw& k = r.kept;
-    if (k.regs != a.regs || k.decode != a.decode || k.topology != a.topology || k.strip != a.strip ||
-        k.pretransformed != a.pretransformed || r.g.index_count != a.index_count ||
-        r.g.draw_count != a.draw_count || r.g.base_vertex != a.base_vertex ||
-        r.g.topo != int(PrimitiveTopology(a)) || (a.index_count && !r.g.ib))
-        return nullptr;
-    for (int i = 0; i < 16; i++) {
-        if (!(a.regs >> i & 1)) continue;
-        const VertexElement &x = a.elements[size_t(i)], &y = k.elements[size_t(i)];
-        if (x.format != y.format || x.buffer != y.buffer || x.offset != y.offset) return nullptr;
-    }
-    return &r;
-}
-
-// the motion pass's cbuffer: the draw's registers (c), the picture before's (cp: before's over them) and the fixed
+// the motion draw's cbuffer: the draw's registers (c), the picture before's (cp: before's over them) and the fixed
 // function's transform as the picture before had it (mwvp, else the draw's own wvp). The last upload again when the
 // registers the shaders read and the transform are the same: the draws of one model share most of theirs
 void VulkanBackend::MotionConstants(const State& s, const Before& before, const DrawShaders& sh,
@@ -9486,18 +8317,14 @@ void VulkanBackend::MotionConstants(const State& s, const Before& before, const 
         for (const auto& [i, mtx] : put) w.transforms[i] = mtx;
         std::memcpy(pw, pc.wvp, kWvp);
     }
-    // the layer after mwvp (MotionLayeredGlsl's mlayer_c), for a shader drawing into an array target
-    const float layer[4] = {float(motion_layer_), 0, 0, 0};
-    const bool same = mc_ok_ && mc_ring_ == ring_gen_ && mc_layer_ == motion_layer_ && mc_reads_ == reads &&
+    const bool same = mc_ok_ && mc_ring_ == ring_gen_ && mc_reads_ == reads &&
                       reads.Same(s.vsc.data(), mc_now_.data()) && reads.Same(was.data(), mc_was_.data()) &&
                       std::memcmp(pw, mc_wvp_, kWvp) == 0;
     if (!same) {
-        mc_last_ = Upload(kVc * 2 + kWvp + sizeof(layer));
+        mc_last_ = Upload(kVc * 2 + kWvp);
         reads.Copy(mc_last_.cpu, s.vsc.data());
         reads.Copy(mc_last_.cpu + kVc, was.data());
         std::memcpy(mc_last_.cpu + kVc * 2, pw, kWvp);
-        std::memcpy(mc_last_.cpu + kVc * 2 + kWvp, layer, sizeof(layer));
-        mc_layer_ = motion_layer_;
         reads.Copy(mc_now_.data(), s.vsc.data());
         reads.Copy(mc_was_.data(), was.data());
         mc_reads_ = reads;
@@ -9505,7 +8332,7 @@ void VulkanBackend::MotionConstants(const State& s, const Before& before, const 
         mc_ok_ = true;
         mc_ring_ = ring_gen_;
     }
-    b.cb[0] = {mc_last_.buf, mc_last_.off, kVc * 2 + kWvp + sizeof(layer)};
+    b.cb[0] = {mc_last_.buf, mc_last_.off, kVc * 2 + kWvp};
 }
 
 // each picture with a motion pass drawn this frame through the view, in its place; then the last picture kept
@@ -11331,7 +10158,6 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     UploadConstants(s, sh, k, stages, size, c, b, !moving_color);
     Bindings bm = b;
     if (moving_color || moving_depth) {
-        motion_layer_ = 0;
         if (moving_color) MotionConstants(s, was, sh, sh.reads, c.wvp, size, b);
         if (moving_depth) MotionConstants(s, was, zsh_kept, zsh_kept.reads, c.wvp, size, bm);
     }
@@ -12895,10 +11721,9 @@ void VulkanBackend::ReportMemory() {
          "address %zu; late readbacks %zu %.1f MB; garbage %zu",
          textures_.size(), mb(tex_b), idle, lms, mb(lm_b), targets_.size(), mb(tgt_b), target_used_.size(), lates,
          mb(late_b), garbage);
-    LOGR("mem: vulkan pipelines %zu, motion %zu, blit %zu; shader blobs %zu, sources %zu, motion shaders %zu; samplers "
-         "%zu; program fields %zu; held %zu",
-         psos_.size(), motion_psos_.size(), blit_psos_.size(), blobs_.size(), shader_src_.size(),
-         motion_shaders_.size(), samplers_.size(), fields_.size(), held_.size());
+    LOGR("mem: vulkan pipelines %zu, blit %zu; shader blobs %zu, sources %zu; samplers %zu; program fields %zu; held %zu",
+         psos_.size(), blit_psos_.size(), blobs_.size(), shader_src_.size(), samplers_.size(), fields_.size(),
+         held_.size());
     VmaTotalStatistics st;
     vmaCalculateStatistics(vma_, &st);
     VmaBudget budget[VK_MAX_MEMORY_HEAPS];

@@ -457,9 +457,6 @@ vec2 camera() {
     if (q.z > -1.0) return vec2(0.0);
     return UvOf(q) - uv;
 }
-#if defined(XBE_ENTRY_camera)
-void main() { frag = vec4(camera(), 0.0, 0.0); }
-#endif
 // MotionInDraw: the draws that moved wrote their motion into the velocity (a), the rest left what the clear put there
 // (past 60000: no draw's), which is the camera's alone. resolve: as the camera moved, from the depth (b); fill: not
 // known, none
