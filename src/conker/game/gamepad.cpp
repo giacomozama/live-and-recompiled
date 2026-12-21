@@ -36,6 +36,8 @@
 // single player's alone, and the mouse takes the profile's invert (MatchInvert) in place of its own. The strength
 // (Rumble) applies in both: the game has no setting for it.
 bool gamepad::g_invert_aim[input::kPorts] = {};
+bool gamepad::g_invert_camera_x[input::kPorts] = {};
+bool gamepad::g_invert_camera_y[input::kPorts] = {};
 bool gamepad::g_aim_assist[input::kPorts] = {true, true, true, true};
 bool gamepad::g_vibration[input::kPorts] = {true, true, true, true};
 uint32_t gamepad::g_vibration_percent[input::kPorts] = {100, 100, 100, 100};
@@ -171,6 +173,32 @@ void gamepad::Turn(uint32_t actions, uint32_t turn, float pitch_was) {
             wf(turn + kPitchEased, rf(turn + kPitchEased) + (now - was));
         }
     }
+}
+
+namespace {
+// the actions struct's stick: x and y in 64ths, the pair 0x2F99A0 takes by the camera's settings (+0x14/+0x18, or
+// +0x1C/+0x20)
+void Negate(uint32_t actions, int which) {
+    constexpr uint32_t kStickX = 0x14, kStickY = 0x18, kOtherPair = 0x08;
+    for (uint32_t pair = 0; pair <= kOtherPair; pair += kOtherPair) {
+        if (which & 1) kernel::W32(actions + kStickX + pair, 0u - kernel::R32(actions + kStickX + pair));
+        if (which & 2) kernel::W32(actions + kStickY + pair, 0u - kernel::R32(actions + kStickY + pair));
+    }
+}
+}  // namespace
+
+int gamepad::InvertCamera(uint32_t actions) {
+    constexpr uint32_t kPlayer1Actions = 0x763260, kActionsSize = 0x1B0;
+    if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return 0;
+    const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
+    if (port >= uint32_t(input::kPorts)) return 0;
+    const int which = (g_invert_camera_x[port] ? 1 : 0) | (g_invert_camera_y[port] ? 2 : 0);
+    if (which) Negate(actions, which);
+    return which;
+}
+
+void gamepad::RestoreCamera(uint32_t actions, int flipped) {
+    if (flipped) Negate(actions, flipped);
 }
 
 X86_EXTERN_FUNC(__imp__sub_0004D1F0);

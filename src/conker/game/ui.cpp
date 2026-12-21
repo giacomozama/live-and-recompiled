@@ -1425,6 +1425,9 @@ void DrawController(int player) {
     Slider("camera_stick_y", &gamepad::g_look_stick_y_percent[player], kStickMin, gamepad::kLookYMax, kStickDefault);
     Hint("hint_camera_stick_speed");
     Slider("camera_dead_zone", &gamepad::g_look_stick_dead_zone[player], 0, kDeadZoneMax, kDeadZoneDefault);
+    Check("invert_camera_x", &gamepad::g_invert_camera_x[player]);
+    Check("invert_camera_y", &gamepad::g_invert_camera_y[player]);
+    Hint("hint_invert_camera", true);
     Check("aim_assist", &gamepad::g_aim_assist[player]);
     Hint("hint_aim_assist", true);
     WarningCard("hint_single_player_only_invert_aim", true);
@@ -1446,6 +1449,7 @@ void DrawMouse(int player) {
     Hint("hint_move_the_mouse_to_look", true);
     Slider("horizontal", &mouse::g_sensitivity[player], 10, 500, mouse::kDefaultSensitivity);
     Slider("vertical", &mouse::g_sensitivity_y[player], 10, 500, mouse::kDefaultSensitivity);
+    Check("invert_x", &mouse::g_invert_x[player]);
     WarningCard("hint_single_player_only_in_a", true);
     Check("invert_y", &mouse::g_invert_y[player]);
 }

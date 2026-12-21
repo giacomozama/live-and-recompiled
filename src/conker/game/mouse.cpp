@@ -40,6 +40,11 @@
 
 #include <cstring>
 
+// where 0x2F99A0 returns to when the weapon camera (0x2FB960) calls it: the aim
+namespace {
+constexpr uint32_t kWeaponTurnReturn = 0x2FBC10;
+}
+
 #if !defined(XBE_HEADLESS)
 
 #include <algorithm>
@@ -69,6 +74,7 @@ uint32_t g_sensitivity[input::kPorts] = {kDefaultSensitivity, kDefaultSensitivit
                                          kDefaultSensitivity};
 uint32_t g_sensitivity_y[input::kPorts] = {kDefaultSensitivity, kDefaultSensitivity, kDefaultSensitivity,
                                            kDefaultSensitivity};
+bool g_invert_x[input::kPorts] = {};
 bool g_invert_y[input::kPorts] = {};
 
 namespace {
@@ -527,7 +533,7 @@ std::atomic<uint32_t> g_turned_ret[kPorts] = {};
 // when the tank (0x2BAEC0, which calls 0x2F99A0 from 0x2BBB4F) last ran for a player, and when TankAim last saw
 // them aiming it; while they aim, the cameras' turns leave the motion alone and TankAim turns the aim (the driver
 // aims it, see there). Out of aim mode the mouse turns the cameras in the tank as anywhere.
-constexpr uint32_t kTankTurnReturn = 0x2BBB54, kWeaponTurnReturn = 0x2FBC10;
+constexpr uint32_t kTankTurnReturn = 0x2BBB54;
 std::atomic<int64_t> g_tank_us[kPorts] = {}, g_aim_us[kPorts] = {};
 constexpr int64_t kAimUs = 100000;
 
@@ -892,12 +898,13 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     if (!dx && !dy) return;
     LOG_FIRST(1, "mouse: look turns the camera");
     if (ret == kWeaponTurnReturn && dx) {
-        g_nudge_x[port].store(dx > 0 ? 1 : -1, std::memory_order_relaxed);
+        g_nudge_x[port].store((dx > 0) != g_invert_x[port] ? 1 : -1, std::memory_order_relaxed);
         g_nudge_us[port].store(Now(), std::memory_order_relaxed);
     }
 
     // counts into degrees: right lowers the yaw, up raises the pitch (as the stick does); raw y grows downward
-    const float yaw = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+    float yaw = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+    if (g_invert_x[port]) yaw = -yaw;
     float pitch = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
     if (InvertTurn(int(port))) pitch = -pitch;
     // the frame's turns, which come off the yaw and the pitch
@@ -992,7 +999,8 @@ void TankAim(uint32_t player) {
         if (fov > 0.0f && fov < kUnzoomedFov)
             zoom = std::pow(std::tan(fov * kHalfRadians) / std::tan(kUnzoomedFov * kHalfRadians), kZoomPower);
     }
-    const float yaw = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f * zoom;
+    float yaw = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f * zoom;
+    if (g_invert_x[port]) yaw = -yaw;
     float pitch = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f * zoom;
     if (InvertTurn(int(port))) pitch = -pitch;
     WF(cam + kYaw, RF(cam + kYaw) - yaw);
@@ -1118,8 +1126,9 @@ void Pad(int port, input::Pad& pad) {
         // counts into degrees; raw y grows downward
         float y = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
         if (!warp::Multiplayer() && g_invert_y[port]) y = -y;  // a match's stick takes the profile's invert
-        l.x.debt = std::clamp(l.x.debt + float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f,
-                              -l.x.max_debt, l.x.max_debt);
+        float x = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+        if (g_invert_x[port]) x = -x;
+        l.x.debt = std::clamp(l.x.debt + x, -l.x.max_debt, l.x.max_debt);
         l.y.debt = std::clamp(l.y.debt + y, -l.y.max_debt, l.y.max_debt);
         Pay(l.x, l.frame, resting);
         Pay(l.y, l.frame, resting);
@@ -1138,7 +1147,8 @@ void PhotoLook(int only, float& yaw, float& pitch) {
     for (int port = 0; port < kPorts; port++) {
         Motion& m = g_motion[port];
         if (g_look[port] && (only < 0 || port == only)) {
-            yaw += float(m.dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+            const float x = float(m.dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
+            yaw += g_invert_x[port] ? -x : x;
             // raw y grows downward
             const float y = float(-m.dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
             pitch += g_invert_y[port] ? -y : y;
@@ -1158,6 +1168,7 @@ uint32_t g_sensitivity[input::kPorts] = {kDefaultSensitivity, kDefaultSensitivit
                                          kDefaultSensitivity};
 uint32_t g_sensitivity_y[input::kPorts] = {kDefaultSensitivity, kDefaultSensitivity, kDefaultSensitivity,
                                            kDefaultSensitivity};
+bool g_invert_x[input::kPorts] = {};
 bool g_invert_y[input::kPorts] = {};
 
 void Message(void*, uint32_t, uintptr_t, intptr_t) {}
@@ -1218,9 +1229,12 @@ X86_FUNC(sub_002F99A0) {
     std::memcpy(&ret, base + ctx.esp, 4);
     float pitch_was = 0.0f;  // the pitch as the call begins, for the stick's speed (gamepad::Turn)
     if (mem::IsCommitted(turn + 0x40) && mem::IsCommitted(turn + 0x43)) std::memcpy(&pitch_was, base + turn + 0x40, 4);
+    // the camera's stick inverted; the weapon camera's is the aim, the game's Invert Aim's
+    const int flipped = ret != kWeaponTurnReturn ? gamepad::InvertCamera(actions) : 0;
     g_turn_actions = actions;
     __imp__sub_002F99A0(ctx, base);
     g_turn_actions = 0;
+    gamepad::RestoreCamera(actions, flipped);
     gamepad::Turn(actions, turn, pitch_was);  // the stick's turn at the player's camera speed, before the mouse's
     mouse::Turn(actions, turn, ret, player);
 }

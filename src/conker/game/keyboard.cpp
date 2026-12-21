@@ -390,6 +390,7 @@ void LoadMouse(const toml::table& t, int p) {
     mouse::g_look[p] = t["mouse_look"].value_or(mouse::g_look[p]);
     mouse::g_sensitivity[p] = t["mouse_sensitivity"].value_or(mouse::g_sensitivity[p]);
     mouse::g_sensitivity_y[p] = t["mouse_sensitivity_y"].value_or(mouse::g_sensitivity_y[p]);
+    mouse::g_invert_x[p] = t["mouse_invert_x"].value_or(mouse::g_invert_x[p]);
     mouse::g_invert_y[p] = t["mouse_invert_y"].value_or(mouse::g_invert_y[p]);
 }
 
@@ -397,6 +398,7 @@ void SaveMouse(toml::table& t, int p) {
     t.insert_or_assign("mouse_look", mouse::g_look[p]);
     t.insert_or_assign("mouse_sensitivity", int64_t(mouse::g_sensitivity[p]));
     t.insert_or_assign("mouse_sensitivity_y", int64_t(mouse::g_sensitivity_y[p]));
+    t.insert_or_assign("mouse_invert_x", mouse::g_invert_x[p]);
     t.insert_or_assign("mouse_invert_y", mouse::g_invert_y[p]);
 }
 
@@ -471,6 +473,8 @@ void Load(const void* table) {
         g_creep_percent[p] = std::clamp((*player)["creep_percent"].value_or(g_creep_percent[p]), kTiltMin, kTiltMax - kTiltGap);
         g_walk_percent[p] = std::clamp((*player)["walk_percent"].value_or(g_walk_percent[p]), g_creep_percent[p] + kTiltGap, kTiltMax);
         gamepad::g_invert_aim[p] = (*player)["invert_aim"].value_or(gamepad::g_invert_aim[p]);
+        gamepad::g_invert_camera_x[p] = (*player)["invert_camera_x"].value_or(gamepad::g_invert_camera_x[p]);
+        gamepad::g_invert_camera_y[p] = (*player)["invert_camera_y"].value_or(gamepad::g_invert_camera_y[p]);
         gamepad::g_aim_assist[p] = (*player)["aim_assist"].value_or(gamepad::g_aim_assist[p]);
         gamepad::g_vibration[p] = (*player)["vibration"].value_or(gamepad::g_vibration[p]);
         gamepad::g_vibration_percent[p] =
@@ -497,6 +501,8 @@ void Save(void* table) {
         if (!player) player = t.insert_or_assign(PlayerTable(p), toml::table{}).first->second.as_table();
         SaveMouse(*player, p);
         player->insert_or_assign("invert_aim", gamepad::g_invert_aim[p]);
+        player->insert_or_assign("invert_camera_x", gamepad::g_invert_camera_x[p]);
+        player->insert_or_assign("invert_camera_y", gamepad::g_invert_camera_y[p]);
         player->insert_or_assign("aim_assist", gamepad::g_aim_assist[p]);
         player->insert_or_assign("vibration", gamepad::g_vibration[p]);
         player->insert_or_assign("vibration_percent", int64_t(gamepad::g_vibration_percent[p]));

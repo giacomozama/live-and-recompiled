@@ -12,6 +12,10 @@ namespace gamepad {
 // [playerN] invert_aim: the right stick's up aims down while aiming (the game's Invert Aim; the camera and the mouse
 // keep theirs)
 extern bool g_invert_aim[input::kPorts];
+// [playerN] invert_camera_x, invert_camera_y: the camera's stick turns it the other way, in a match too (on top of
+// the profile's own invert there). Aiming keeps its own: the game's Invert Aim
+extern bool g_invert_camera_x[input::kPorts];
+extern bool g_invert_camera_y[input::kPorts];
 // [playerN] aim_assist: a multiplayer match's aim assist for the player's stick (mouse::AimAssist; the mouse never
 // gets it)
 extern bool g_aim_assist[input::kPorts];
@@ -41,6 +45,11 @@ void Sticks(int port, input::Pad& pad, bool southpaw);
 // 0x2F99A0's turn by the stick (actions, the camera's turn), after it has run and before the mouse is added: the
 // frame's turn scaled by the player's look_stick percents; pitch_was the turn's pitch (+0x40) as the call began
 void Turn(uint32_t actions, uint32_t turn, float pitch_was);
+
+// around 0x2F99A0: negates the steps it reads from the actions struct as invert_camera_x/_y ask, and returns which
+// (bit 0 x, bit 1 y); given that back after the call, it puts them as they were
+int InvertCamera(uint32_t actions);
+void RestoreCamera(uint32_t actions, int flipped);
 
 // GameInfo::rumble: a player's rumble at their vibration_percent, in a match too
 void Rumble(int port, uint16_t& left, uint16_t& right);

@@ -11,11 +11,12 @@
 namespace mouse {
 
 // per player, settings.toml [playerN] mouse_look, mouse_sensitivity (percent, horizontal), mouse_sensitivity_y
-// (percent, vertical) and mouse_invert_y; read live, so the menu applies them
+// (percent, vertical), mouse_invert_x and mouse_invert_y; read live, so the menu applies them
 extern bool g_look[input::kPorts];
 extern uint32_t g_sensitivity[input::kPorts];
 extern uint32_t g_sensitivity_y[input::kPorts];
 constexpr uint32_t kDefaultSensitivity = 100;  // both, and what the menu resets them to
+extern bool g_invert_x[input::kPorts];
 extern bool g_invert_y[input::kPorts];
 
 // posted to the game window when the setting changes off the window thread (WM_APP + 0x41); Message refreshes
