@@ -2393,6 +2393,7 @@ void Draw(double fps) {
     }
     // VR: where the controller's ray lands on the panel, a dot (the ray itself is a layer of its own)
     if (gpu::xr::PanelOn()) {
+        gpu::xr::SetAccent(ImGui::GetColorU32(ImGuiCol_CheckMark));  // the handle's dot is drawn outside this image
         const gpu::xr::PanelPointer p = gpu::xr::GetPanelPointer();
         if (p.on) {
             ImDrawList* dl = ImGui::GetForegroundDrawList();

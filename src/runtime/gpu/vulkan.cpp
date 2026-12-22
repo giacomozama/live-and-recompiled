@@ -1554,6 +1554,8 @@ private:
     int TakePanel(uint64_t& ready);
     void XrCopyPanel(VkCommandBuffer cmd, int image, uint32_t quad_image);
     void XrClearRay(VkCommandBuffer cmd, uint32_t ray_image);
+    void XrFillHandle(VkCommandBuffer cmd);
+    BufferRef handle_buf_;
     ImageRef panel_img_[3];
     std::atomic<int> panel_latest_{-1};  // the image last published, -1 none
     std::atomic<int> panel_busy_{-1};    // the one the presenter is copying from
@@ -12541,6 +12543,44 @@ void VulkanBackend::XrClearRay(VkCommandBuffer cmd, uint32_t ray_image) {
                          nullptr, 1, &b);
 }
 
+// the handle's picture: the CPU's pixels put in the stream (two updates of a staging buffer), copied into its image
+void VulkanBackend::XrFillHandle(VkCommandBuffer cmd) {
+    const VkImage dst = static_cast<VkImage>(xr::HandleImage());
+    uint32_t bytes = 0;
+    const uint8_t* px = dst ? xr::HandleFill(bytes) : nullptr;
+    if (!px || !bytes || bytes % 8 || bytes / 2 > 65536) return;
+    if (!handle_buf_ || handle_buf_->size < bytes)
+        handle_buf_ = NewBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    if (!handle_buf_) return;
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                         nullptr);
+    vkCmdUpdateBuffer(cmd, handle_buf_->buf, 0, bytes / 2, px);
+    vkCmdUpdateBuffer(cmd, handle_buf_->buf, bytes / 2, bytes / 2, px + bytes / 2);
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = kDst;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = dst;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    VkBufferImageCopy c{};
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.imageExtent = {xr::HandleWidth(), xr::HandleHeight(), 1};
+    vkCmdCopyBufferToImage(cmd, handle_buf_->buf, dst, kDst, 1, &c);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = kDst;
+    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+}
+
 template <class Draw>
 void VulkanBackend::RecordShot(uint32_t w, uint32_t h, const Draw& draw) {
     if (shot_buffer_ || !screenshot::Take()) return;
@@ -13093,7 +13133,10 @@ void VulkanBackend::XrPresent(XrJob& job) {
         XrDrawScreen(cmd, uint32_t(eye), *xr_color_[eye][bi], depth, picture, views[eye]);
     }
     if (panel_taken) XrCopyPanel(cmd, panel, panel_quad);
-    if (ray_taken) XrClearRay(cmd, ray_quad);
+    if (ray_taken) {
+        XrClearRay(cmd, ray_quad);
+        XrFillHandle(cmd);
+    }
     vkEndCommandBuffer(cmd);
     const auto after_record = now();
     // after the composition this picture was drawn from, which this thread made and submitted

@@ -110,6 +110,13 @@ uint32_t RayImageCount();
 void* RayImage(uint32_t index);
 bool AcquireRay(uint32_t& index);
 void RayFilled();
+// the grab handle's picture (with the ray's: AcquireRay takes both): its image, and its pixels to put in it
+void* HandleImage();
+const uint8_t* HandleFill(uint32_t& bytes);
+uint32_t HandleWidth();
+uint32_t HandleHeight();
+// the menu's accent colour, ABGR as ImGui packs it: the handle's dot takes it while the trigger is held
+void SetAccent(uint32_t abgr);
 
 // where a controller points on the panel, in its pixels; any thread
 struct PanelPointer {
