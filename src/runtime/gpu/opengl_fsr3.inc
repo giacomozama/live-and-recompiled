@@ -399,7 +399,7 @@ void main() { frag = mixed(); }
     // the end of a picture's 3D and its effects (PostEffects::ApplyPost): the upscaler runs over it
     void PostDone(Image& target) {
         fsr_composed_ = false;
-        if (!FsrAsked() || replaying_ || !inputs_.valid || !vel_resolved_ || target.depth || target.data != vel_target_ || !inputs_.depth) return;
+        if (!FsrAsked() || !inputs_.valid || !vel_resolved_ || target.depth || target.data != vel_target_ || !inputs_.depth) return;
         if (!fsr_prepared_ && !FsrPrepare()) {
             fsr_failed_ = true;
             g_fsr3_state = 2;
@@ -420,12 +420,17 @@ void main() { frag = mixed(); }
         }
         if (!ScratchColor(fsr_color_, target.w, target.h) || !ScratchColor(fsr_out_, ow, oh)) return;
         Blit(target, WholeImage(target), fsr_color_, WholeImage(fsr_color_), GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        const auto now = std::chrono::steady_clock::now();
-        const float ms = fsr_last_ == decltype(fsr_last_){} ? 16.7f
-                         : std::chrono::duration<float, std::milli>(now - fsr_last_).count();
-        fsr_last_ = now;
-        fsr_composed_ = FsrRun(fsr_color_, *inputs_.depth, inputs_, fsr_out_, reset || fsr_reset_, std::min(ms, 100.0f));
+        const float ms = fsr_picture_ms_;
+        fsr_composed_ = FsrRun(fsr_color_, *inputs_.depth, inputs_, fsr_out_, reset || fsr_reset_, ms);
         fsr_reset_ = false;
+    }
+    // a frame presented: the time each of the pictures it showed takes (a rate of frames, over their number)
+    void FsrFrameEnd() {
+        const auto now = std::chrono::steady_clock::now();
+        float ms = fsr_last_ == decltype(fsr_last_){} ? 16.7f : std::chrono::duration<float, std::milli>(now - fsr_last_).count();
+        ms /= float(std::max(Pictures(), 1u));
+        fsr_picture_ms_ = ms > 0 && ms < 1000 ? ms : 16.7f;
+        fsr_last_ = now;
     }
     // the finished picture (its 2D drawn): the upscaled 3D with the 2D laid over it, at the output's size
     void Compose(Image& picture) {
@@ -459,6 +464,7 @@ void main() { frag = mixed(); }
     uint32_t fsr_frame_index_ = 0;
     fsr3::Constants fsr_c_{};
     std::chrono::steady_clock::time_point fsr_last_{};
+    float fsr_picture_ms_ = 16.7f;
     Image fsr_color_, fsr_out_, fsr_final_;
     GLuint fsr_program_[fsr3::kPassCount] = {};
     std::vector<ComputeSampler> fsr_samplers_[fsr3::kPassCount];

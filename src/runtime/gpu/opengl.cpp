@@ -4281,7 +4281,8 @@ public:
         frame_++;
         shown_base_ += last_picture_ < 0 ? 1 : std::max(std::popcount(taken_), 1);
         replays_ = 0;
-        pic_slot_ = Pictures() - 1;  // the next frame's own picture is its last
+        pic_slot_ = vel_slot_ = Pictures() - 1;  // the next frame's own picture is its last
+        FsrFrameEnd();
         if (frame_ % 120 == 0) {
             for (auto it = textures_.begin(); it != textures_.end();)
                 if (it->second.frame + 120 < frame_) {
@@ -4324,7 +4325,7 @@ public:
         if (replaying_) serial_++;
     }
     void Replaying(bool on) override {
-        if (on) pic_slot_ = replays_++;  // a picture drawn again is its slot's until the next one starts
+        if (on) vel_slot_ = pic_slot_ = replays_++;  // a picture drawn again is its slot's until the next one starts
         serial_ = 0;
         kept_next_ = 0;
         as_drawn_ = uncounted_ = false;
