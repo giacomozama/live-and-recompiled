@@ -13236,11 +13236,23 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
     }
 }
 
+// where the eye is in the room: in the room the seat's setting (cm: right, up, towards the screen) moves the viewer
+// about the armchair, the room and screen staying put
+static const float* XrSeatedEye(const xr::EyeView& view, float* store) {
+    const app::Settings& set = app::Get();
+    if (!set.vr_room) return view.position;
+    store[0] = view.position[0] + float(set.vr_seat_x) * 0.01f;
+    store[1] = view.position[1] + float(set.vr_seat_base_y + set.vr_seat_y) * 0.01f;
+    store[2] = view.position[2] - float(set.vr_seat_z) * 0.01f;
+    return store;
+}
+
 // the theater screen's constants (kXrScreenGlsl's b1) for an eye: the screen as set (distance, width, curve, corner
 // radius), its height the picture's shape, the eye's pose and frustum folded into one matrix, depth as a perspective
 // projection's (what the runtime reads the depth image as, with nearZ and farZ)
 static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, float u0, float u1, bool srgb) {
     const app::Settings& set = app::Get();
+    float eye_store[3];
     float dist = float(set.vr_distance) / 100.0f, width = float(set.vr_screen_width) / 100.0f;
     // in the room the screen stays inside its walls, which the light was baked for at 3 m and 3.2 m across
     if (set.vr_room) dist = std::min(dist, 3.4f), width = std::min(width, 5.2f);
@@ -13250,6 +13262,7 @@ static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, 
     const float radius = curve > 0.0f ? dist / curve : 0.0f;
     const float corner = std::min(float(set.vr_corner_radius) / 100.0f * (hh * 2.0f), std::min(hw, hh));
     const float qx = view.orientation[0], qy = view.orientation[1], qz = view.orientation[2], qw = view.orientation[3];
+    const float* eye = XrSeatedEye(view, eye_store);
     // the eye's pose: local to world is R, p; world to view is R^T (world - p), R^T's rows R's columns
     const float r[3][3] = {
         {1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)},
@@ -13258,7 +13271,7 @@ static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, 
     float v[3][4];  // view = v * (point, 1)
     for (int a = 0; a < 3; a++) {
         for (int b = 0; b < 3; b++) v[a][b] = r[b][a];
-        v[a][3] = -(v[a][0] * view.position[0] + v[a][1] * view.position[1] + v[a][2] * view.position[2]);
+        v[a][3] = -(v[a][0] * eye[0] + v[a][1] * eye[1] + v[a][2] * eye[2]);
     }
     const float tl = std::tan(view.angleLeft), tr = std::tan(view.angleRight);
     const float tu = std::tan(view.angleUp), td = std::tan(view.angleDown);
@@ -13283,7 +13296,9 @@ static void XrRoomConstants(float* cb, const xr::EyeView& view, float aspect, bo
     const room::Light& lamp = scene.lights.empty() ? none : scene.lights[0];
     cb[16] = lamp.pos[0], cb[17] = lamp.pos[1], cb[18] = lamp.pos[2], cb[19] = lamp.color[3];
     cb[20] = lamp.color[0], cb[21] = lamp.color[1], cb[22] = lamp.color[2], cb[23] = 0.0f;
-    cb[24] = view.position[0], cb[25] = view.position[1], cb[26] = view.position[2];
+    float eye_store[3];
+    const float* eye = XrSeatedEye(view, eye_store);
+    cb[24] = eye[0], cb[25] = eye[1], cb[26] = eye[2];
     cb[27] = srgb ? 1.0f : 0.0f;
 }
 constexpr uint32_t kXrScreenVertices = 64 * 6;  // kSegments of the shader, two triangles each

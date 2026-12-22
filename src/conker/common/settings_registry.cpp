@@ -169,6 +169,34 @@ std::span<const app::Setting> Registry() {
             .max = 50,
         },
         {
+            .key = "vr_seat_x",
+            .storage = &s.vr_seat_x,
+            .def = 0,
+            .min = -60,
+            .max = 60,
+        },
+        {
+            .key = "vr_seat_y",
+            .storage = &s.vr_seat_y,
+            .def = 0,
+            .min = -40,
+            .max = 40,
+        },
+        {
+            .key = "vr_seat_base_y",  // not in the menu: the hands' lift sets it, the slider above biases it
+            .storage = &s.vr_seat_base_y,
+            .def = 0,
+            .min = -300,
+            .max = 300,
+        },
+        {
+            .key = "vr_seat_z",
+            .storage = &s.vr_seat_z,
+            .def = 0,
+            .min = -60,
+            .max = 60,
+        },
+        {
             .key = "vr_room",
             .storage = &s.vr_room,
             .def = false,

@@ -2981,6 +2981,10 @@ void Draw(double fps) {
                     Hint("hint_vr_corner_radius", true);
                     Check("vr_room", &s.vr_room);
                     Hint("hint_vr_room", true);
+                    if (s.vr_room) {
+                        SettingSlider("vr_seat_y", &s.vr_seat_y);
+                        Hint("hint_vr_seat", true);
+                    }
                 }
 
                 if (Section("stereo_3d")) {
