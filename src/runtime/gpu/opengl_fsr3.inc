@@ -451,6 +451,7 @@ void main() { frag = seed(); }
         hud_from_ = in_draw_ ? serial_ - 1 : ~0u;
         hud_frame_ = target.data;
         hud_depth_key_ = post_depth_;
+        HudRecordStart();
     }
     // XBE_HUD_NATIVE_TRACE=1: why a picture's HUD was or wasn't drawn again at the output's size (the first lines)
     template <class... A>
@@ -485,6 +486,118 @@ void main() { frag = seed(); }
         }
         Blit(depth, WholeImage(depth), out, WholeImage(out), GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
         return true;
+    }
+    // The HUD drawn again leaves out the draws into targets other than the frame's (the title's glow passes after the
+    // vignette) and the draws it keeps read those targets as the picture's own draw read them: the glow reuses its
+    // targets, so at the frame's Present they hold the last pass's, not what an earlier draw read. A draw of the HUD's
+    // that writes the frame or a depth, from the first on, takes a copy of each other target it reads, once for each
+    // time the target was written (as Vulkan's HudRecordDraw); the picture's copies go to its slot (HudKeepSnaps) and
+    // the draws drawn again read them (HudReads). XBE_HUD_REUSE=0: they read the targets as they stand
+    struct HudSnap {
+        uint32_t key = 0, idx = 0, ver = 0;  // the target's data, the first draw that read it so, its last write then
+        Image image;
+    };
+    struct HudKeepSet {
+        std::vector<HudSnap> snaps;
+        bool ok = false;
+    };
+    HudKeepSet hud_keep_[4];
+    const HudKeepSet* hud_keep_cur_ = nullptr;  // the slot HudReplay draws
+    std::vector<HudSnap> hud_snaps_;            // the picture's, so far
+    std::vector<Image> hud_pool_;               // copies free for the next pictures
+    std::unordered_map<uint32_t, uint32_t> hud_writes_;  // each other target's last write (a count), since the HUD began
+    uint32_t hud_wseq_ = 0, hud_draw_at_ = 0;
+    bool hud_recording_ = false, hud_snap_failed_ = false;
+    void HudDrawAt(uint32_t draw) override { hud_draw_at_ = draw; }
+    static bool HudReuseWanted() {
+        static const bool on = [] {
+            const char* e = diag::Env("XBE_HUD_REUSE");
+            return !(e && *e == '0');
+        }();
+        return on;
+    }
+    void HudPoolPut(std::vector<HudSnap>& from) {
+        for (HudSnap& sn : from) hud_pool_.push_back(std::move(sn.image));
+        from.clear();
+        while (hud_pool_.size() > 32) hud_pool_.erase(hud_pool_.begin());
+    }
+    // the picture's HUD starts (HudKeep): its copies start over
+    void HudRecordStart() {
+        HudPoolPut(hud_snaps_);
+        hud_writes_.clear();
+        hud_snap_failed_ = false;
+        hud_recording_ = HudReuseWanted();
+    }
+    // the picture done: its copies to its slot, the slot's last ones free again
+    void HudKeepSnaps(size_t slot) {
+        HudKeepSet& keep = hud_keep_[slot % 4];
+        HudPoolPut(keep.snaps);
+        keep.snaps = std::move(hud_snaps_);
+        hud_snaps_.clear();
+        keep.ok = hud_recording_ && !hud_snap_failed_;
+        if (!keep.ok) HudPoolPut(keep.snaps);
+        hud_recording_ = false;
+    }
+    // a draw of the picture from the HUD's first on, before it is made: the other targets it reads copied
+    // (kept: the draws drawn again make it, as they write the frame or a depth or nothing)
+    void HudReads(const State& s, Image* rt, Image* ds, StageTextures& t, View* views) {
+        if (hud_replay_) {
+            if (!hud_keep_cur_ || !hud_keep_cur_->ok) return;
+            for (int i = 0; i < 4; i++) {
+                Image* tx = t.images[i];
+                if (!tx || !t.is_rt[i] || tx->depth || tx->data == hud_rt_ || tx->data == hud_frame_) continue;
+                const HudSnap* best = nullptr;
+                for (const HudSnap& sn : hud_keep_cur_->snaps)
+                    if (sn.key == tx->data && sn.idx <= hud_draw_at_ && (!best || sn.idx > best->idx)) best = &sn;
+                if (!best) continue;
+                t.images[i] = const_cast<Image*>(&best->image);
+                views[i] = In(best->image);
+            }
+            return;
+        }
+        if (!hud_recording_ || !hud_pending_ || hud_from_ == ~0u || serial_ == 0 || serial_ - 1 < hud_from_) return;
+        const uint32_t idx = serial_ - 1;
+        const bool kept = rt ? rt->data == hud_frame_ : true;
+        if (kept && !hud_snap_failed_) {
+            const uint32_t sampled = SampledStages(s);
+            for (int i = 0; i < 4; i++) {
+                Image* tx = t.images[i];
+                if (!((sampled >> i) & 1) || !tx || !t.is_rt[i] || tx->depth || tx->data == hud_frame_ || tx == rt) continue;
+                auto wit = hud_writes_.find(tx->data);
+                const uint32_t ver = wit != hud_writes_.end() ? wit->second : ~0u;
+                bool have = false;
+                for (auto sit = hud_snaps_.rbegin(); sit != hud_snaps_.rend() && !have; ++sit)
+                    have = sit->key == tx->data && sit->ver == ver;
+                if (have) continue;
+                if (!Resolve(*tx)) {
+                    hud_snap_failed_ = true;
+                    break;
+                }
+                HudSnap sn;
+                sn.key = tx->data;
+                sn.idx = idx;
+                sn.ver = ver;
+                for (auto pit = hud_pool_.begin(); pit != hud_pool_.end(); ++pit)
+                    if (pit->w == tx->w && pit->h == tx->h) {
+                        sn.image = std::move(*pit);
+                        hud_pool_.erase(pit);
+                        break;
+                    }
+                if (!sn.image.tex) {
+                    sn.image.w = tx->w;
+                    sn.image.h = tx->h;
+                    sn.image.guest = tx->guest;
+                    sn.image.data = tx->data;
+                    if (!CreateTargetImage(sn.image)) {
+                        hud_snap_failed_ = true;
+                        break;
+                    }
+                }
+                Blit(*tx, WholeImage(*tx), sn.image, WholeImage(sn.image), GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                hud_snaps_.push_back(std::move(sn));
+            }
+        }
+        if (rt && rt->data != hud_frame_) hud_writes_[rt->data] = ++hud_wseq_;
     }
     // a picture's HUD to draw again
     struct HudSlot {
@@ -523,10 +636,12 @@ void main() { frag = seed(); }
         hud_rt_ = frame.data;
         hud_zs_ = z.data;
         const uint32_t serial = serial_;
+        hud_keep_cur_ = &hud_keep_[size_t(&hs - hud_slot_) % 4];
         hud_replay_ = true;
         std::fill(std::begin(hud_count_), std::end(hud_count_), 0u);
         const bool drawn = hud_draw_(hud_self_, slot, hs.from, hs.total, false);
         hud_replay_ = false;
+        hud_keep_cur_ = nullptr;
         serial_ = serial;
         stand(z, hs.depth);
         stand(frame, fsr_hud_);
@@ -571,6 +686,7 @@ void main() { frag = seed(); }
     }
     // the finished picture (its 2D drawn): the upscaled 3D with the 2D laid over it, at the output's size
     void Compose(Image& picture) {
+        HudKeepSnaps(vel_slot_ % 4);
         fg_hud_keep_ = false;
         if (!fsr_composed_) {
             FgComposeHud();

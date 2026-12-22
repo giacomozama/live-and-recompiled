@@ -3815,6 +3815,7 @@ public:
         Begin();
         Image* rt = (flags & kClearTarget) ? Target(s.rt, false) : nullptr;
         Image* ds = (flags & (kClearZ | kClearStencil)) ? Target(s.zs, true) : nullptr;
+        if (rt && hud_recording_ && !hud_replay_ && rt->data != hud_frame_) hud_writes_[rt->data] = ++hud_wseq_;
         if (hud_replay_) {
             // the HUD drawn again: the frame's colour is the upscaled picture, only its depth is cleared (the 3D's kept)
             if (ds && ds->data != hud_zs_) ds = nullptr;
@@ -3993,6 +3994,7 @@ public:
         View views[6]{};
         GLuint samplers[6]{};
         ReadStageTextures(s, rt, ds, target, t, views);
+        HudReads(s, rt, ds, t, views);
         const uint32_t sampled = SampledStages(s);
         for (int i = 0; i < 4; i++)
             if ((sampled >> i) & 1) samplers[i] = Sampler(s, i, info[i].shadow != 0, clamp, smooth_[i], lod_[i]);
