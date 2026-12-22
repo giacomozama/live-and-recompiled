@@ -36,6 +36,18 @@ struct Bind {
 };
 static_assert(sizeof(Bind) == 8);
 
+// a compute shader of the FSR 3.1 upscaler (fsr3_passes.h; Vulkan SPIR-V with one descriptor set) as GLSL 4.30: its
+// sampled images each paired with the sampler they were read through at a texture unit of their own (t the image's
+// binding, linear the sampler's: the shader's 31, else 30 or none), its storage images at image units from 0 in the
+// order of their bindings (binding: the shader's); uniform and storage blocks keep their bindings
+struct ComputeSampler {
+    uint8_t t, linear, unit, pad;
+};
+struct ComputeImage {
+    uint8_t binding, unit;
+};
+bool ComputeToDriverGlsl(const std::vector<uint32_t>& spirv, uint32_t version, std::string& glsl,
+                         std::vector<ComputeSampler>& samplers, std::vector<ComputeImage>& images, std::string& err);
 // glslang started, once for the process (any thread, before SourceToDriverGlsl)
 void GlslInit();
 // the GLSL source as GLSL of #version version, any thread: SPIR-V (glsl::Compile, the cross bindings) through SPIRV-Cross. Each separate texture and sampler pair becomes one sampler

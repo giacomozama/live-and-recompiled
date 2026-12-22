@@ -7,6 +7,7 @@
 #include <glslang/Public/ShaderLang.h>
 #include <spirv_glsl.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -160,6 +161,46 @@ bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* p
             for (size_t at = 0; (at = glsl.find(emit, at)) != std::string::npos; at += fixup.size() + emit.size())
                 glsl.insert(at, fixup);
         }
+    } catch (const std::exception& e) {
+        err = std::string("SPIRV-Cross: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool ComputeToDriverGlsl(const std::vector<uint32_t>& spirv, uint32_t version, std::string& glsl,
+                         std::vector<ComputeSampler>& samplers, std::vector<ComputeImage>& images, std::string& err) {
+    constexpr uint32_t kLinearSampler = 31;  // fsr3.cpp's kBindLinear (the point sampler's is 30)
+    try {
+        spirv_cross::CompilerGLSL c(spirv);
+        auto o = c.get_common_options();
+        o.version = version;
+        o.es = false;
+        o.vulkan_semantics = false;
+        o.enable_420pack_extension = false;  // 4.30 has binding layouts
+        c.set_common_options(o);
+        const auto resources = c.get_shader_resources();
+        images.clear();
+        uint32_t unit = 0;
+        std::vector<std::pair<uint32_t, spirv_cross::ID>> storage;
+        for (const auto& r : resources.storage_images) storage.emplace_back(c.get_decoration(r.id, spv::DecorationBinding), r.id);
+        std::sort(storage.begin(), storage.end());
+        for (const auto& [binding, id] : storage) {
+            c.set_decoration(id, spv::DecorationBinding, unit);
+            images.push_back({uint8_t(binding), uint8_t(unit++)});
+        }
+        const uint32_t dummy = c.build_dummy_sampler_for_combined_images();
+        c.build_combined_image_samplers();
+        samplers.clear();
+        unit = 0;
+        for (const auto& r : c.get_combined_image_samplers()) {
+            const uint32_t t = c.get_decoration(r.image_id, spv::DecorationBinding);
+            const bool linear = !(dummy && r.sampler_id == dummy) && c.get_decoration(r.sampler_id, spv::DecorationBinding) == kLinearSampler;
+            c.set_decoration(r.combined_id, spv::DecorationBinding, unit);
+            c.set_name(r.combined_id, "u" + std::to_string(unit) + "_" + std::to_string(r.combined_id));
+            samplers.push_back({uint8_t(t), uint8_t(linear), uint8_t(unit++), 0});
+        }
+        glsl = c.compile();
     } catch (const std::exception& e) {
         err = std::string("SPIRV-Cross: ") + e.what();
         return false;

@@ -174,8 +174,11 @@ private:
         self.CpuWrite(*picture);
         self.FinishPicture(*picture, slot);
         auto& copy = generated_[slot];
-        if (!self.ScratchColor(copy, picture->w, picture->h)) return;
-        self.CopyPicture(*picture, copy);
+        // a backend with a temporal upscaler keeps the picture it made, at the output's size
+        Image* kept = picture;
+        if constexpr (requires { self.UpscaledPicture(*picture); }) kept = &self.UpscaledPicture(*picture);
+        if (!self.ScratchColor(copy, kept->w, kept->h)) return;
+        self.CopyPicture(*kept, copy);
         copy.fur_frame = picture->fur_frame;
         taken_ |= 1u << slot;
     }

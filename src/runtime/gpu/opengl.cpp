@@ -21,6 +21,7 @@
 #include <ctime>
 #include <deque>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -43,6 +44,7 @@
 #include "gpu/draw_steps.h"
 #include "gpu/frame_pictures.h"
 #include "gpu/dxgi_formats.h"
+#include "gpu/fsr3_passes.h"
 #include "gpu/fsr_glsl.h"
 #include "gpu/hud_split.h"
 #include "gpu/interp.h"
@@ -80,7 +82,8 @@ namespace {
     X(GetQueryObjectuiv) X(QueryCounter) X(GetQueryObjectui64v) X(Flush) X(FenceSync) X(ClientWaitSync) X(DeleteSync) X(ClipControl) X(DebugMessageCallback) \
     X(BufferStorage) X(GetActiveUniform) X(GetUniformLocation) X(Uniform1i) X(GetActiveUniformBlockName)            \
     X(UniformBlockBinding) X(Finish) X(GetProgramBinary) X(ProgramBinary) X(ProgramParameteri)         \
-    X(GenProgramPipelines) X(BindProgramPipeline) X(UseProgramStages) X(DrawBuffers) X(ColorMaski) X(Disablei)
+    X(GenProgramPipelines) X(BindProgramPipeline) X(UseProgramStages) X(DrawBuffers) X(ColorMaski) X(Disablei) \
+    X(DispatchCompute) X(BindImageTexture) X(MemoryBarrier) X(ClearBufferuiv)
 namespace gl {
 #define XBE_GL_DECLARE(name) decltype(&::gl##name) name = nullptr;
 XBE_GL_FUNCTIONS(XBE_GL_DECLARE)
@@ -108,7 +111,8 @@ bool Load() {
     if (!name && std::strcmp(#name, "ClipControl") && std::strcmp(#name, "ViewportIndexedf") &&                       \
         std::strcmp(#name, "DebugMessageCallback") && std::strcmp(#name, "BufferStorage") &&                               \
         std::strcmp(#name, "GetProgramBinary") && std::strcmp(#name, "ProgramBinary") &&               \
-        std::strcmp(#name, "ColorMaski") && std::strcmp(#name, "Disablei")) {                                                                  \
+        std::strcmp(#name, "ColorMaski") && std::strcmp(#name, "Disablei") && std::strcmp(#name, "DispatchCompute") &&  \
+        std::strcmp(#name, "BindImageTexture") && std::strcmp(#name, "MemoryBarrier") && std::strcmp(#name, "ClearBufferuiv")) {                                                                  \
         LOGE("opengl: gl%s missing", #name);                                                                           \
         ok = false;                                                                                                    \
     }
@@ -2891,7 +2895,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         d.wrap_s = address(unit(t[kTssAddressU]));
         d.wrap_t = address(unit(t[kTssAddressV]));
         d.wrap_r = address(t[kTssAddressW]);
-        d.bias = std::clamp(Bits(t[kTssMipLodBias]), -16.0f, 15.99f);
+        d.bias = std::clamp(Bits(t[kTssMipLodBias]) + fsr_bias_, -16.0f, 15.99f);
         d.min_lod = float(t[kTssMaxMipLevel] ? t[kTssMaxMipLevel] + lod : 0);
         d.max_lod = mips ? 1000.0f : 0.0f;
         d.max_lod = std::max(d.max_lod, d.min_lod);
@@ -3119,7 +3123,8 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         }
         const auto vp = PictureViewport();
         if (picture && picture->tex && !picture->depth && picture->samples == 1) {
-            if (!app::Get().fsr || !DrawFsr(*picture, screen_, vp)) {
+            // an upscaled picture is at the screen's size: FSR 1 has nothing to do over it
+            if (!app::Get().fsr || picture == &fsr_final_ || !DrawFsr(*picture, screen_, vp)) {
                 const float constants[4] = {g_fade.load(), float(app::Get().gamma) / 220.0f,
                                             float(app::Get().brightness) / 100.0f, 0};
                 Pass(blit_ps_, screen_, vp, {picture->view()}, constants, sizeof(constants));
@@ -3260,6 +3265,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     bool PausePictures() const override { return true; }
     void FinishPicture(Image& image) {
         FinishPost(image);
+        Compose(image);
         Resolve(image);
         ResetView();
         ResetMotion();
@@ -3359,8 +3365,9 @@ public:
             generated_ = {};
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
-                              &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_})
+                              &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_, &fsr_color_, &fsr_out_, &fsr_final_})
                 *im = Image{};
+            FsrDestroy();
             Release();
             SDL_GL_DestroyContext(context_);
         }
@@ -3383,7 +3390,7 @@ public:
         const bool debug = diag::Env("XBE_GL_DEBUG") != nullptr;
                 SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, kGlEs ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, debug ? SDL_GL_CONTEXT_DEBUG_FLAG : 0);
-        for (int minor : {2, 1, 0}) {
+        for (int minor : {6, 5, 4, 3, 2, 1, 0}) {  // the newest first: FSR 3.1's compute shaders want 4.3
             if (minor < kGlMinor) break;  // ES 3.2: geometry and tessellation shaders
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, kGlMajor);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, minor);
@@ -3427,6 +3434,21 @@ public:
         s3tc_ = has("GL_EXT_texture_compression_s3tc");
         anisotropic_ = has("GL_EXT_texture_filter_anisotropic") || has("GL_ARB_texture_filter_anisotropic");
         glsl_version_ = since(2) ? 420 : since(1) ? 410 : 400;
+        {
+            // FSR 3.1 runs as compute shaders over image units: GL 4.3 (not ES here yet), its calls there
+            GLint images = 0;
+            if (since(3)) gl::GetIntegerv(GL_MAX_IMAGE_UNITS, &images);
+#ifdef __ANDROID__
+            fsr_gl_ok_ = false;
+#else
+            const char* off = diag::Env("XBE_GL_FSR3");
+            fsr_gl_ok_ = since(3) && images >= 8 && gl::DispatchCompute && gl::BindImageTexture && gl::MemoryBarrier &&
+                         gl::ClearBufferuiv && gl::ColorMaski && gl::Disablei && gl::DrawBuffers && gl::ViewportIndexedf &&
+                         !(off && *off == '0');
+#endif
+            if (fsr_gl_ok_) g_fsr3_state = 1;
+            else LOGR("opengl: no FSR 3.1 here (GL %d.%d, %d image units)", major, minor, images);
+        }
 #ifdef __ANDROID__
         // what 4.x has and ES 3.2 too
         pack420_ = stencil_texturing_ = true;
@@ -3533,12 +3555,12 @@ public:
     }
     // ---- the upscaler's inputs (FSR 3.1, as vulkan.cpp has them): the jitter each picture's 3D is drawn with, and
     // its camera and depth. XBE_JITTER=1 with XBE_MOTION_VIEW shows the jitter without an upscaler
-    static bool Jittering() {
+    bool Jittering() const {
         static const bool on = [] {
             const char* e = diag::Env("XBE_JITTER");
-            return e && *e && *e != '0' && MotionWanted();
+            return e && *e && *e != '0';
         }();
-        return on && gl::ViewportIndexedf;  // a viewport in whole pixels has none to move
+        return (on || fsr_want_) && MotionWanted() && gl::ViewportIndexedf;  // a viewport in whole pixels has none to move
     }
     static float Halton(uint32_t i, uint32_t b) {
         float f = 1, r = 0;
@@ -3600,6 +3622,7 @@ public:
     uint32_t pic_slot_ = 0, replays_ = 0;  // the picture being drawn: its place among the frame's, and the redraws so far
     uint64_t shown_base_ = 0;              // the pictures shown before this frame's
     uint32_t jitter_phases_ = 16;          // Jitter's cycle
+#include "gpu/opengl_fsr3.inc"
 
     // ---- MotionInDraw (Backend): each 3D draw into the frame writes its motion as a second colour attachment, into the
     // picture's velocity (RG16F at the picture's size, UV units, the picture before's position less this one's, y
@@ -3610,12 +3633,12 @@ public:
     // program again on the constants the picture before had. A picture drawn again writes its own, against the frame
     // before's and scaled by its time (MotionScale). Not multisampled targets: the temporal upscalers it is for take MSAA off.
     // XBE_MOTION=1, or XBE_MOTION_VIEW=1 to see it, turns it on until an upscaler asks for it
-    static bool MotionWanted() {
+    bool MotionWanted() const {
         static const bool on = [] {
             const char* e = diag::Env("XBE_MOTION");
             return (e && *e && *e != '0') || MotionView() != 0;
         }();
-        return on;
+        return on || fsr_want_;
     }
     static int MotionView() {
         static const int view = [] {
@@ -4205,8 +4228,10 @@ public:
         PacePictures();
         {
             PerfScope timing{g_perf.present};
+            FsrSettings();
             GpuMarkKind(kGpuPasses);
-            ShowFrame(image);
+            ShowFrame(image ? &UpscaledPicture(*image) : image);
+            fsr_final_ready_ = false;
             EndShadingFrame();
             PollReports();
             ApplyRenderScale();

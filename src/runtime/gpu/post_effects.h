@@ -234,7 +234,12 @@ protected:
         if (inserted) it->second = PositionWSource(s.vs->program);
         return it->second;
     }
+    // the effects, then the upscaler over the picture's 3D with them (a backend that has one)
     void ApplyPost(Image& target) {
+        ApplyEffects(target);
+        if constexpr (requires { Backend().PostDone(target); }) Backend().PostDone(target);
+    }
+    void ApplyEffects(Image& target) {
         post_done_ = true;
         Self& self = Backend();
         ResolveMotion(target);

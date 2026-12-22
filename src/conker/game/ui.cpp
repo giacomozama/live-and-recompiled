@@ -3102,7 +3102,7 @@ void Draw(double fps) {
                     s.smaa = true;
                 }
                 // FSR 3.1 of the Vulkan renderer's runs: its quality and sharpening rows
-                bool fsr3_runs = pick == 2 && fsr3_state != 0 && !NotVulkan();
+                bool fsr3_runs = pick == 2 && fsr3_state != 0;
                 // MetalFX's temporal scaler chosen (and not failed): it anti-aliases and sets the render size. From the
                 // setting, so the rows follow a change at once (the renderer's flags wait for a frame shown)
                 const auto metalfx_temporal = [&] {
@@ -3122,7 +3122,7 @@ void Draw(double fps) {
 #else
                     const bool dlss_can = up_pending ? vk : dlss_state == 1;
 #endif
-                    const bool fsr3_can = up_pending ? vk : fsr3_state == 1 && !NotVulkan();
+                    const bool fsr3_can = up_pending ? vk : fsr3_state == 1;  // OpenGL says 1 when it has compute shaders
                     const uint32_t greyed = (pick != 3 && !dlss_can ? 8u : 0u) | (pick != 2 && !fsr3_can ? 4u : 0u);
                     // MetalFX's spatial scaler: the Metal renderer's own, listed there alone
                     const bool metalfx = MetalRows();
@@ -3175,7 +3175,7 @@ void Draw(double fps) {
                               : dlss_state == 1 ? "hint_dlss_renders_fewer_pixels_and"
                                                 : "hint_dlss_needs_an_nvidia_rtx";
                     else if (pick == 2)
-                        why = NotVulkan()             ? NoVulkan()
+                        why = NotVulkan() && fsr3_state != 1 && fsr3_state != 2 ? NoVulkan()
                               : fsr3_state == 2   ? "hint_fsr_3_failed_to_start"
                               : fsr3_state == 1   ? "hint_dlss_renders_fewer_pixels_and"
                                                   : "hint_fsr_3_needs_more_of_the_gpu";
@@ -3193,7 +3193,7 @@ void Draw(double fps) {
                                                 : "hint_upscaling_none";
                     Hint(why, true);
                     dlss = pick == 3;
-                    fsr3_runs = pick == 2 && fsr3_state != 0 && !NotVulkan();
+                    fsr3_runs = pick == 2 && fsr3_state != 0;
                     if (fsr3_runs) {
                         int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
                         if (Segmented("fsr3_quality", &quality,
@@ -3204,9 +3204,9 @@ void Draw(double fps) {
                             SettingSlider("render", &s.upscaler_percent);
                             Hint("hint_the_size_the_game_is", true);
                         }
-                        SettingSlider("dlss_sharpness", &s.dlss_sharpness);
-                        Hint("hint_rcas_sharpening_over_fsr_3", true);
-                        if (s.dlss_sharpness > 0) {
+                        if (!NotVulkan()) SettingSlider("dlss_sharpness", &s.dlss_sharpness);  // the Vulkan present's RCAS
+                        if (!NotVulkan()) Hint("hint_rcas_sharpening_over_fsr_3", true);
+                        if (s.dlss_sharpness > 0 && !NotVulkan()) {
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
                             Hint("hint_how_much_of_fsr_s", true);
                         }
