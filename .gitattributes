@@ -1,2 +1,4 @@
 # batch files need CRLF: cmd.exe misreads labels in LF files
 *.bat text eol=crlf
+# vendored FFX sources are patched as text (gpu/fsr3_fg_shaders.cpp): CRLF from core.autocrlf would break the matches
+src/runtime/gpu/ffx/** text eol=lf

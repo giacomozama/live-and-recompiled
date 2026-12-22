@@ -1516,7 +1516,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                               {"2D R32F", Host::R32F, GL_TEXTURE_2D},     {"2D R16", Host::R16Unorm, GL_TEXTURE_2D},
                               {"cube BGRA8", Host::BGRA8, GL_TEXTURE_CUBE_MAP}, {"cube BC1", Host::BC1, GL_TEXTURE_CUBE_MAP},
                               {"cube BC3", Host::BC3, GL_TEXTURE_CUBE_MAP}, {"3D BGRA8", Host::BGRA8, GL_TEXTURE_3D}};
-        std::vector<uint8_t> zeros(64 * 64 * 16);
+        std::vector<uint8_t> zeros(32 * 32 * 32 * 4);  // the largest level: a 32x32x32 BGRA8 volume (BC blocks and the rest are smaller)
         for (const Kind& k : kinds) {
             const HostFormat fmt = GlFormat(k.host);
             if (!fmt.internal || (fmt.compressed && (!s3tc_ || k.target == GL_TEXTURE_3D))) continue;
