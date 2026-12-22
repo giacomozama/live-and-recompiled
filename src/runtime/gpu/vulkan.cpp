@@ -12827,10 +12827,10 @@ static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, 
     }
     const float tl = std::tan(view.angleLeft), tr = std::tan(view.angleRight);
     const float tu = std::tan(view.angleUp), td = std::tan(view.angleDown);
-    const float near = xr::kNear, far = xr::kFar;
+    const float near_plane = xr::kNear, far_plane = xr::kFar;  // not near and far: windows.h has macros of those names
     const float ax = 2.0f / (tr - tl), cx = (tr + tl) / (tr - tl);
     const float ay = 2.0f / (tu - td), cy = (tu + td) / (tu - td);
-    const float za = far / (near - far), zb = far * near / (near - far);
+    const float za = far_plane / (near_plane - far_plane), zb = far_plane * near_plane / (near_plane - far_plane);
     for (int c = 0; c < 4; c++) {
         cb[0 + c] = ax * v[0][c] + cx * v[2][c];  // x
         cb[4 + c] = ay * v[1][c] + cy * v[2][c];  // y
