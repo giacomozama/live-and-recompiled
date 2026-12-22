@@ -3204,9 +3204,9 @@ void Draw(double fps) {
                             SettingSlider("render", &s.upscaler_percent);
                             Hint("hint_the_size_the_game_is", true);
                         }
-                        if (!NotVulkan()) SettingSlider("dlss_sharpness", &s.dlss_sharpness);  // the Vulkan present's RCAS
-                        if (!NotVulkan()) Hint("hint_rcas_sharpening_over_fsr_3", true);
-                        if (s.dlss_sharpness > 0 && !NotVulkan()) {
+                        SettingSlider("dlss_sharpness", &s.dlss_sharpness);
+                        Hint("hint_rcas_sharpening_over_fsr_3", true);
+                        if (s.dlss_sharpness > 0) {
                             SettingSlider("fur_sharpness", &s.fur_sharpness);
                             Hint("hint_how_much_of_fsr_s", true);
                         }

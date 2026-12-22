@@ -3123,8 +3123,11 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         }
         const auto vp = PictureViewport();
         if (picture && picture->tex && !picture->depth && picture->samples == 1) {
-            // an upscaled picture is at the screen's size: FSR 1 has nothing to do over it
-            if (!app::Get().fsr || picture == &fsr_final_ || !DrawFsr(*picture, screen_, vp)) {
+            // an upscaled picture (the frame's, or a kept one) is at the upscaler's output size: RCAS at its sharpness,
+            // no EASU
+            const bool upscaled = fsr_want_ && fsr_size_.w && picture->w == fsr_size_.out_w && picture->h == fsr_size_.out_h;
+            const bool sharpened = upscaled ? app::Get().dlss_sharpness > 0 : app::Get().fsr;
+            if (!sharpened || !DrawFsr(*picture, screen_, vp, false, upscaled ? app::Get().dlss_sharpness / 100.0f : -1.0f)) {
                 const float constants[4] = {g_fade.load(), float(app::Get().gamma) / 220.0f,
                                             float(app::Get().brightness) / 100.0f, 0};
                 Pass(blit_ps_, screen_, vp, {picture->view()}, constants, sizeof(constants));

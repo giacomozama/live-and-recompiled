@@ -346,15 +346,17 @@ protected:
     // no second upscale pass, RCAS reads it through the linear sampler at the output's pixels (a bilinear step up,
     // sharpened, in one pass)
     template <class Screen, class Viewport>
-    bool DrawFsr(Image& picture, Screen&& screen, const Viewport& viewport, bool already_scaled = false) {
+    bool DrawFsr(Image& picture, Screen&& screen, const Viewport& viewport, bool already_scaled = false,
+                 float upscaled_sharpness = -1.0f) {
         Self& self = Backend();
         const auto& set = app::Get();
         const auto [screen_w, screen_h] = Self::ViewportSize(viewport);
         const uint32_t width = self.RenderSize(screen_w), height = self.RenderSize(screen_h);
+        // upscaled_sharpness: the picture came out of a temporal upscaler: that sharpness (its alpha the fur mark)
         const float fur_sharpening = picture.fur_frame != UINT64_MAX ? set.fur_sharpness / 100.0f : 1.0f;
         const bool sgsr = set.upscaler == "sgsr1";
         Image* source = &picture;
-        float sharpening = set.fsr_sharpness / 100.0f;
+        float sharpening = upscaled_sharpness >= 0 ? upscaled_sharpness : set.fsr_sharpness / 100.0f;
         if (!already_scaled && (picture.w < width || picture.h < height)) {
             const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
             const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;

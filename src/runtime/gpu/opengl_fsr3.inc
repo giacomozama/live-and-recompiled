@@ -50,7 +50,8 @@ vec4 mixed() {
     vec3 u = SAMPLE_LOD(up, ls, uv, 0.0).rgb;
     vec3 a = SAMPLE_LOD(now, ls, uv, 0.0).rgb;
     vec3 b = SAMPLE_LOD(was, ls, uv, 0.0).rgb;
-    return vec4(mix(u, a, saturate(length(a - b) * 16.0)), 1.0);
+    // alpha: the fur mark the picture drew (RCAS leaves what it marks soft)
+    return vec4(mix(u, a, saturate(length(a - b) * 16.0)), SAMPLE_LOD(now, ls, uv, 0.0).a);
 }
 #if defined(XBE_ENTRY_mix)
 void main() { frag = mixed(); }
