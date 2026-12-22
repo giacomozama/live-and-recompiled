@@ -3059,11 +3059,9 @@ void Draw(double fps) {
                     const app::Settings& now = app::Get();
                     if (now.frame_generation > 1 && app::PastRefresh(now)) {
                         int timing = s.picture_timing_exact ? 1 : 0;
-                        ImGui::BeginDisabled(NotVulkan());
                         if (Segmented("picture_timing", &timing, {"lighter", "exact"}))
                             s.picture_timing_exact = timing == 1;
-                        ImGui::EndDisabled();
-                        Hint(NotVulkan() ? NoVulkan() : "hint_above_the_refresh_rate_lighter", true);
+                        Hint("hint_above_the_refresh_rate_lighter", true);
                     }
                     // the pictures between frames fewer while they keep the game from its rate (VulkanBackend::AutoInterp)
                     if (app::kAdaptiveInterp && now.frame_generation > 1) {

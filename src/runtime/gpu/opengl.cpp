@@ -4207,7 +4207,7 @@ public:
             gpu_draws_[kind]++;
             gpu_verts_[kind] += a.index_count ? a.index_count : a.draw_count;
         }
-        DrawFurShells(s, a, sh.shading, false);
+        if (!light_ || replaying_) DrawFurShells(s, a, sh.shading, false);  // a frame drawn light: none, as Vulkan's
         Query q;
         if (!replaying_ && SimpleState(s, kMCountEnable)) {
             q = std::make_shared<SampleQuery>();
@@ -4220,7 +4220,7 @@ public:
             gl::EndQuery(GL_SAMPLES_PASSED);
             counted_.push_back(std::move(q));
         }
-        DrawFurShells(s, a, sh.shading, true);
+        if (!light_ || replaying_) DrawFurShells(s, a, sh.shading, true);
         if (depth_program) {
             SetProgram(depth_program->id);
             BindViews(*depth_program, views, 6, samplers, 6);
@@ -4245,6 +4245,7 @@ public:
         CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
+        light_ = false;  // foreseen again at the end for the next frame
         HoldCandidate();
         struct Hold {
             OpenGLBackend* self;
@@ -4284,6 +4285,7 @@ public:
             ApplyRenderScale();
             CheckWarmUp();
         }
+        light_ = LightAhead();
         if (diag::Perf()) {
             GpuFrameEnd();
             LogPerf();
@@ -4373,6 +4375,23 @@ public:
         return n;
     }
     double step_next_ = 1.0;
+    // the frame being drawn is drawn light: in step with the refresh no picture time falls on its own (the next frame's
+    // times are known at this one's Present), so it is never shown and fur's shells between and beyond the game's are
+    // left out of it; its pictures drawn again have them. XBE_GEN_LIGHT=0 draws every frame whole
+    bool Light() const override { return light_; }
+    bool LightAhead() {
+        static const bool off = [] {
+            const char* e = diag::Env("XBE_GEN_LIGHT");
+            return e && *e == '0';
+        }();
+        const double r = off || fg_want_ ? 0 : InStepRate();
+        if (r <= 0 || Pictures() <= 1) return false;
+        float t[kMostPictures];
+        double next = step_next_;
+        const uint32_t n = StepTimes(next, 1.0 / r, std::min(Pictures(), kMostPictures), t);
+        return n && t[n - 1] < 1.0f;
+    }
+    bool light_ = false;
     // the frame's own picture is the last place, shown unless no picture time falls on it (the last time short of 1)
     void Keep(const Surface& front, bool own) override {
         Current();
