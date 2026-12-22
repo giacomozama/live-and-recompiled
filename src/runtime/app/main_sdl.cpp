@@ -1217,7 +1217,7 @@ void UiNewFrame() {
     }
     // the controller's ray on the panel as a mouse: where it points, the trigger as the left button (a pull shorter than
     // a frame still clicks), a thumbstick as the wheel
-    static bool pointer_down = false, held = false, scrolling = false;
+    static bool pointer_down = false, held = false, scrolling = false, was_panel = false;
     static float held_x = 0.0f, held_y = 0.0f;
     static uint32_t pulls_seen = 0;
     if (panel) {
@@ -1264,9 +1264,12 @@ void UiNewFrame() {
         if (p.on && std::fabs(p.scroll) > 0.0f) io.AddMouseWheelEvent(0.0f, p.scroll * 8.0f * io.DeltaTime);
     } else {
         if (pointer_down) io.AddMouseButtonEvent(0, false);
+        // the ray's last spot is not the screen's pointer: without this the arrow stays where the ray left the panel
+        if (was_panel) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         pointer_down = held = scrolling = false;
         touch::SetFingerScroll(false);
     }
+    was_panel = panel;
 }
 
 #ifdef __ANDROID__
