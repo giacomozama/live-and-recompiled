@@ -96,7 +96,7 @@ std::span<const app::Setting> Registry() {
         },
 #endif
 
-        // stereoscopic 3D (gpu/stereo.h): "off", "sbs", "sbs_full", "over_under", "over_under_full" or "leiasr"
+        // stereoscopic 3D (gpu/stereo.h): "off", "sbs", "sbs_full", "over_under", "over_under_full", "leiasr" or "anaglyph"
         {
             .key = "stereo_output",
             .storage = &s.stereo_output,

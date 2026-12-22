@@ -31,6 +31,8 @@ enum class Output : uint8_t {
     kOverUnder,       // half height each
     kOverUnderFull,   // an output twice as high
     kLeiaSr,          // woven by the LeiaSR runtime (Acer SpatialLabs, Samsung Odyssey 3D)
+    kAnaglyph,        // red and cyan, for glasses on any display
+    kWiggle,          // not a setting: XBE_STEREO_WIGGLE=1 turns any output but off into this, one eye with each picture
 };
 inline constexpr struct {
     const char* key;
@@ -42,6 +44,7 @@ inline constexpr struct {
     {"over_under", Output::kOverUnder},
     {"over_under_full", Output::kOverUnderFull},
     {"leiasr", Output::kLeiaSr},
+    {"anaglyph", Output::kAnaglyph},
 };
 Output Parse(const std::string& key);  // kOff for a name it doesn't know
 // the setting's output, kOff with a renderer that can't (Supported)

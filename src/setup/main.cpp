@@ -1363,7 +1363,7 @@ const char kOptions[] =
     "  --unsigned         with --android: leave the APK unsigned, to sign with apksigner\n"
     "  --stereo OUTPUT    with --launcher, start the game in stereoscopic 3D, which it then keeps as its setting: off,\n"
     "                     sbs, sbs_full (side by side, half or full width), over_under, over_under_full, leiasr\n"
-    "                     (Acer SpatialLabs, Samsung Odyssey 3D). In the window, the choice it starts with\n"
+    "                     (Acer SpatialLabs, Samsung Odyssey 3D), anaglyph (red-cyan glasses). In the window, the choice it starts with\n"
     "  --root DIR         the folder the game folder is in by default\n"
 #ifdef _WIN32
     "                     (default: Setup's own folder)\n"
@@ -1406,7 +1406,7 @@ int main(int argc, char** argv) {
             opt.stereo = argv[++i];
             if (std::none_of(std::begin(setup::kStereo), std::end(setup::kStereo),
                              [&](const setup::Stereo& o) { return opt.stereo == o.key; })) {
-                std::fprintf(stderr, "setup: --stereo takes off, sbs, sbs_full, over_under, over_under_full or leiasr\n");
+                std::fprintf(stderr, "setup: --stereo takes off, sbs, sbs_full, over_under, over_under_full, leiasr or anaglyph\n");
                 return 2;
             }
         }

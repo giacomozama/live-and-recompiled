@@ -37,7 +37,11 @@ Output Parse(const std::string& key) {
 Output Wanted() {
     // VR theater mode's screen is the two eyes side by side at their own width, whatever the monitor's setting says
     if (xr::Active()) return Output::kSideBySideFull;
-    return g_supported.load(std::memory_order_relaxed) ? Parse(app::Get().stereo_output) : Output::kOff;
+    if (!g_supported.load(std::memory_order_relaxed)) return Output::kOff;
+    const Output o = Parse(app::Get().stereo_output);
+    // a test of the depth with no glasses: whichever output is set, the eyes' pictures one after the other
+    static const bool wiggle = diag::Env("XBE_STEREO_WIGGLE") != nullptr;
+    return wiggle && o != Output::kOff ? Output::kWiggle : o;
 }
 
 float EyeShareX(Output o) { return o == Output::kSideBySide || o == Output::kSideBySideFull ? 0.5f : 1.0f; }

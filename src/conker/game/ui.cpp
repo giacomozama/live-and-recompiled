@@ -1273,7 +1273,7 @@ bool Check(const char* label, bool* v) {
 
 void StereoCombo(const char* label, app::Settings& s) {
     static const char* const kNames[] = {"off",        "stereo_sbs",             "stereo_sbs_full",
-                                         "stereo_over_under", "stereo_over_under_full", "stereo_leiasr"};
+                                         "stereo_over_under", "stereo_over_under_full", "stereo_leiasr", "stereo_anaglyph"};
     static_assert(std::size(kNames) == std::size(gpu::stereo::kOutputs));
     const int at = int(gpu::stereo::Parse(s.stereo_output));
     if (!ImGui::BeginCombo(label[0] == '#' ? label : Beside(label), T(kNames[at]))) return;
@@ -2965,6 +2965,7 @@ void Draw(double fps) {
                          : out == gpu::stereo::Output::kSideBySideFull   ? "hint_stereo_sbs_full"
                          : out == gpu::stereo::Output::kOverUnderFull    ? "hint_stereo_over_under_full"
                          : out == gpu::stereo::Output::kLeiaSr           ? "hint_stereo_leiasr"
+                         : out == gpu::stereo::Output::kAnaglyph         ? "hint_stereo_anaglyph"
                                                                          : "hint_stereo_output", true);
                     if (out == gpu::stereo::Output::kLeiaSr && can) {
                         if (const int state = gpu::stereo::g_sr_state.load(); state == 2) WarningCard("hint_stereo_sr_no_display");

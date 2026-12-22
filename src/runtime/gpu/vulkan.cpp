@@ -329,6 +329,33 @@ void main() { frag = ps(); }
 )" GPU_FS_END R"(
 )";
 
+// stereoscopic 3D with no 3D display: the two eyes' pictures (t0 the left, t1 the right, each a rectangle of its
+// texture: b1 the left's, the right's, then the mode) into one. 0 red-cyan glasses; 1 and 2 stand in for a lenticular
+// display's weave, as a test of the weaver's plumbing: columns of one eye and the other, or slanted stripes
+const char* kStereoMixGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 lrect; vec4 rrect; vec4 opts; };
+layout(TEXB(0)) uniform texture2D left;
+layout(TEXB(1)) uniform texture2D right;
+layout(SMPB(0)) uniform sampler ls;
+)" GPU_FS_BEGIN R"(
+vec4 ps() {
+    vec3 l = SAMPLE_LOD(left, ls, lrect.xy + uv * lrect.zw, 0.0).rgb;
+    vec3 r = SAMPLE_LOD(right, ls, rrect.xy + uv * rrect.zw, 0.0).rgb;
+    int mode = int(opts.x);
+    if (mode == 0) {
+        // the left eye's green and blue make the red (less of the red, which the filter would pass to the wrong eye
+        // alone: a red object would show in one eye only), the right eye's green and blue the rest
+        return vec4(0.7 * l.g + 0.3 * l.b, r.g, r.b, 1.0);
+    }
+    float phase = mode == 1 ? gl_FragCoord.x : gl_FragCoord.x + gl_FragCoord.y * (1.0 / 3.0);
+    return vec4(fract(phase * 0.5) < 0.5 ? l : r, 1.0);
+}
+#if defined(XBE_ENTRY_ps)
+void main() { frag = ps(); }
+#endif
+)" GPU_FS_END R"(
+)";
+
 const char* kDepthGlsl = R"(#version 450
 layout(TEXB(0)) uniform texture2D img;
 layout(SMPB(1)) uniform sampler ps;
@@ -1235,6 +1262,8 @@ private:
               const VkImageView src[3], const float* p, float blend, uint32_t floats = 8,
               VkImageView src3 = VK_NULL_HANDLE, VkSampler smp3 = VK_NULL_HANDLE, const VkRect2D* box = nullptr);
     VkPipeline EnsurePassPipeline(const char* glsl, const char* entry, VkFormat rtv, float blend);
+    // the two eyes into the rendering target, as kStereoMixGlsl's mode says (each a rectangle of its view)
+    void MixEyes(Image& target, VkImageView left, VkImageView right, const float lrect[4], const float rrect[4], int mode);
     // the VR screen's: the eye picture on the screen's clip corners, with a depth attachment when there is one
     VkPipeline EnsureXrScreenPipeline(VkFormat color, VkFormat depth);
     // the effects over the 3D picture (kPostGlsl): once a frame, at the first screen space draw onto the frame-sized
@@ -2299,6 +2328,9 @@ private:
     void DropSrFramebuffers();
     void DropSrWeaver();
     void WeaveSr(Image& in, Image& bb, uint32_t bi);
+    // XBE_SR_FAKE=1 (columns) or 2 (slanted stripes): a weaver of this renderer's own for a PC with no LeiaSR runtime or
+    // display, to run the weaver's whole path: the side by side picture, the swap chain's framebuffers, the pass
+    bool FakeWeave(uint64_t framebuffer);
 #endif
     void DropSwapChain();
     void SetUiFormat();
@@ -3804,9 +3836,29 @@ void VulkanBackend::SetUiFormat() {
 #if defined(__linux__) && !defined(__ANDROID__)
 // LeiaSR's weaver for the window (gpu/sr_present.h), made once while the setting stays on and kept across swap chains;
 // false when the runtime or the device can't, why in the log, and not asked again until the setting is turned off
+namespace {
+// what XBE_SR_FAKE puts in the runtime's place: always a display, and the weave a callback of the renderer's own
+class FakeWeaver final : public LeiaWeaver {
+public:
+    explicit FakeWeaver(std::function<bool(uint64_t)> weave) : weave_(std::move(weave)) {}
+    bool Display() override { return true; }
+    bool Weave(void*, uint64_t, int32_t, int32_t, int32_t, uint64_t framebuffer, int32_t, int32_t, int32_t) override {
+        return weave_(framebuffer);
+    }
+
+private:
+    std::function<bool(uint64_t)> weave_;
+};
+}  // namespace
+
 bool VulkanBackend::StartSrWeaver() {
     if (srw_) return true;
     if (srw_failed_) return false;
+    if (diag::Env("XBE_SR_FAKE")) {
+        srw_ = std::make_unique<FakeWeaver>([this](uint64_t fb) { return FakeWeave(fb); });
+        LOGR("leiasr: XBE_SR_FAKE: the renderer's own stand-in weaves, no runtime is used");
+        return true;
+    }
     srw_failed_ = true;
     bool wayland = false;
     const uint64_t window = app::LinuxWindow(&wayland);
@@ -3896,6 +3948,27 @@ void VulkanBackend::DropSrWeaver() {
     srw_pass_fmt_ = VK_FORMAT_UNDEFINED;
     if (srw_pool_) vkDestroyCommandPool(dev_, srw_pool_, nullptr);
     srw_pool_ = VK_NULL_HANDLE;
+}
+
+// the fake weave into the image the framebuffer was made of (SrFramebuffers), from srw_in_: the one the weaver would
+// have been given. False where either isn't there, as a weaver that refused
+bool VulkanBackend::FakeWeave(uint64_t framebuffer) {
+    const auto it = std::find(srw_fbs_.begin(), srw_fbs_.end(), reinterpret_cast<VkFramebuffer>(uintptr_t(framebuffer)));
+    if (it == srw_fbs_.end() || !srw_in_) return false;
+    const size_t bi = size_t(it - srw_fbs_.begin());
+    if (bi >= bb_.size()) return false;
+    Image& bb = *bb_[bi];
+    static const int mode = [] {
+        const int m = std::atoi(diag::Env("XBE_SR_FAKE"));
+        return m == 2 ? 2 : 1;
+    }();
+    static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+    static constexpr float kLeft[4] = {0, 0, 0.5f, 1}, kRight[4] = {0.5f, 0, 0.5f, 1};
+    BeginClearedRendering(bb, kBlack);
+    SetViewport(0, 0, float(bb.w), float(bb.h));
+    SetScissor(0, 0, int32_t(bb.w), int32_t(bb.h));
+    MixEyes(bb, srw_in_->view, srw_in_->view, kLeft, kRight, mode);
+    return true;
 }
 
 // the picture of both eyes (in, side by side) woven into swap chain image bi for the 3D display, left ready to show;
@@ -5484,6 +5557,14 @@ VkPipeline VulkanBackend::EnsureXrScreenPipeline(VkFormat color, VkFormat depth)
                                               .samples = 1,
                                               .ds = depth != VK_FORMAT_UNDEFINED ? 1 : 0});
     return pso;
+}
+
+void VulkanBackend::MixEyes(Image& target, VkImageView left, VkImageView right, const float lrect[4], const float rrect[4],
+                            int mode) {
+    const float c[12] = {lrect[0], lrect[1], lrect[2], lrect[3], rrect[0], rrect[1], rrect[2], rrect[3], float(mode)};
+    Alloc cb = Upload(kPassCbBytes);
+    std::memcpy(cb.cpu, c, sizeof(c));
+    DrawFullScreen(EnsurePassPipeline(kStereoMixGlsl, "ps", target.format, -1), cb, {left, right, VK_NULL_HANDLE, VK_NULL_HANDLE});
 }
 
 // a full screen pass into target: src are t0 to t2, p's floats (8 unless said) are b1, blend >= 0 blends by that factor
@@ -12636,6 +12717,28 @@ void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr
     if (!StereoOn()) return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
     if (!RenderEyePictures(left, right, fsr, mask, right_mask))
         return DrawFrame(left, bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, fsr, mask);
+    if (stereo_out_ == stereo::Output::kAnaglyph) {  // both eyes over the whole image, as red and cyan
+        static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+        static constexpr float kAll[4] = {0, 0, 1, 1};
+        BeginClearedRendering(bb, kBlack);
+        SetViewport(0, 0, float(bb.w), float(bb.h));
+        SetScissor(0, 0, int32_t(bb.w), int32_t(bb.h));
+        MixEyes(bb, eye_pics_[0]->view, eye_pics_[right ? 1 : 0]->view, kAll, kAll, 0);
+        Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return;
+    }
+    if (stereo_out_ == stereo::Output::kWiggle) {  // one eye over the whole image, the other with the next picture
+        static constexpr VkClearColorValue kBlack{{0, 0, 0, 1}};
+        static constexpr float kAll[4] = {0, 0, 1, 1};
+        static uint32_t shown = 0;
+        const bool second = (shown++ & 1) != 0;
+        BeginClearedRendering(bb, kBlack);
+        SetViewport(0, 0, float(bb.w), float(bb.h));
+        SetScissor(0, 0, int32_t(bb.w), int32_t(bb.h));
+        Blit(eye_pics_[second && right ? 1 : 0]->view, kAll, {.rtv = bb.format});
+        Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return;
+    }
     // the eyes side by side into the swap chain image, or on Linux into the weaver's picture of both
     Image* out = &bb;
 #if defined(__linux__) && !defined(__ANDROID__)

@@ -55,6 +55,7 @@ constexpr Stereo kStereo[] = {
     {"over_under", "Over-under (half height)"},
     {"over_under_full", "Over-under (full height)"},
     {"leiasr", "LeiaSR display (Acer SpatialLabs, Samsung Odyssey 3D)"},
+    {"anaglyph", "Red-cyan glasses (any display)"},
 };
 
 // the default of every choice but the game: the working folder, the game folder (game) and the APK's (android)
