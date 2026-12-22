@@ -2820,6 +2820,9 @@ void Draw(double fps) {
                 // VR theater mode: the headset shows the game; the window is a plain one, and the monitor's mode, display and
                 // resolution are not what the picture is made at (the VR screen's own rows are below)
                 const bool vr = gpu::xr::Active();
+                // stereoscopic 3D on a monitor (the renderer's, as the setting is now): its pictures between the game's
+                // frames are the game's own (VR makes them with FSR 3), and then FSR 3 and DLSS don't upscale
+                const bool screen_3d = !vr && VulkanRows() && gpu::stereo::Parse(s.stereo_output) != gpu::stereo::Output::kOff;
                 if (Section("display")) {
 #ifndef __ANDROID__  // a phone's game is always the whole screen
                     int mode = int(s.display_mode);
@@ -3079,7 +3082,7 @@ void Draw(double fps) {
                         // game's, CorrectSettings)
                         const int fg_state = gpu::g_fsr3_fg_state.load();
                         const bool vk = VulkanRows();
-                        const bool fsr_runs = fg_pending ? vk : fg_state == 1;  // OpenGL says 1 when it has compute shaders
+                        const bool fsr_runs = (fg_pending ? vk : fg_state == 1) && !screen_3d;  // OpenGL says 1 when it has compute shaders
                         // DLSS's is NGX's, in the DLSS module (an NVIDIA GPU with the module beside the game), and
                         // makes as many pictures between as the GPU allows (known once NGX has been asked)
                         const int dg_state = gpu::g_dlssg_state.load();
@@ -3089,14 +3092,16 @@ void Draw(double fps) {
                         const bool dlss_runs = !fg_pending && dg_state == 1 && !NotVulkan() && dlss_fits;
 #else
                         // (VR theater mode makes its pictures between with FSR 3's alone)
-                        const bool dlss_runs = !vr && (fg_pending ? vk : dg_state == 1 && !NotVulkan() && dlss_fits);
+                        const bool dlss_runs = !vr && !screen_3d && (fg_pending ? vk : dg_state == 1 && !NotVulkan() && dlss_fits);
 #endif
                         const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
+                        const char* fsr_label = screen_3d && !fsr_runs && gen != 1 ? "generator_fsr3_3d" : "generator_fsr3";
 #if defined(__ANDROID__) || defined(__APPLE__)  // no DLSS there: the game's own pictures or FSR 3's
                         if (gen == 2) gen = 0;
-                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3"}, greyed & 2u))
+                        if (Segmented("frame_generation", &gen, {"generator_game", fsr_label}, greyed & 2u))
                             s.frame_generator = gen == 1 ? "fsr3" : "game";
                         Hint(gen == 1 ? (fg_pending && !vk ? NoVulkanRows()
+                                         : screen_3d      ? "hint_generator_3d"
                                          : fg_pending     ? "hint_restart_the_game_for_this"
                                          : fg_state == 2  ? "hint_generator_fsr3_failed"
                                                           : "hint_generator_fsr3")
@@ -3108,6 +3113,8 @@ void Draw(double fps) {
                         if (!dlss_runs && gen != 2) {
                             if (vr) {
                                 dlss_label = "generator_dlss_vr";
+                            } else if (screen_3d) {
+                                dlss_label = "generator_dlss_3d";
                             } else if (!vk) {
                                 dlss_label = "generator_dlss_vulkan";
                             } else if (dg_state != 1) {
@@ -3117,9 +3124,10 @@ void Draw(double fps) {
                                 dlss_label = dlss_name;
                             }
                         }
-                        if (Segmented("frame_generation", &gen, {"generator_game", "generator_fsr3", dlss_label}, greyed))
+                        if (Segmented("frame_generation", &gen, {"generator_game", fsr_label, dlss_label}, greyed))
                             s.frame_generator = gen == 2 ? "dlss" : gen == 1 ? "fsr3" : "game";
                         Hint(gen != 0 && fg_pending ? (vk ? "hint_restart_the_game_for_this" : NoVulkanRows())
+                             : gen != 0 && screen_3d ? "hint_generator_3d"
                              : gen == 2 ? (NotVulkan()           ? NoVulkan()
                                            : !dlss_fits      ? "hint_generator_dlss_limit"
                                            : dg_state == 1   ? "hint_generator_dlss"
@@ -3266,6 +3274,7 @@ void Draw(double fps) {
                               : dlss_state == 2 ? "hint_dlss_failed_to_start_on"
                                                 : "hint_upscaling_none";
                     Hint(why, true);
+                    if (screen_3d && (pick == 2 || pick == 3) && s.frame_generation > 1) WarningCard("hint_upscaler_3d");
                     dlss = pick == 3;
                     fsr3_runs = pick == 2 && fsr3_state != 0;
                     if (fsr3_runs) {
