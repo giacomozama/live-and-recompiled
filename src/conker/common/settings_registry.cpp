@@ -703,14 +703,14 @@ std::span<const app::Setting> Registry() {
             .key = "character_draw_distance",
             .storage = &characters::g_draw_distance,
             .def = 1,
-            .min = 0,
-            .max = 4,
             .presets = {
                 .low = 1,
                 .medium = 1,
                 .high = 2,
                 .ultra = 0,
             },
+            .min = 0,
+            .max = 4,
         },
         // far players animate every frame (hooks.cpp)
         {
