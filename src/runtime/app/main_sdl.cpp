@@ -1176,8 +1176,6 @@ void UiNewFrame() {
         io.DisplaySize = ImVec2(float(gpu::xr::kPanelWidth), float(gpu::xr::kPanelHeight));
         io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
         io.MouseDrawCursor = false;  // the controller's ray and a dot where it lands (Draw, ui.cpp)
-        static bool logged = false;
-        if (!std::exchange(logged, true)) LOGR("overlay: the menu laid out %ux%u on the VR panel", gpu::xr::kPanelWidth, gpu::xr::kPanelHeight);
     } else if (gpu::xr::Active()) {
         // VR theater mode: the overlay is laid out at the screen's own size, the picture's shape at the VR resolution's
         // height, whatever the render scale makes the picture (laid out on that, the menu followed the render scale's

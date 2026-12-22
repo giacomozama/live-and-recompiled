@@ -13565,14 +13565,6 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, Ima
     Image& base = flat && mask && flat->w == current.w && flat->h == current.h ? *flat : current;
     {
         // what each eye's generator is given, told when it changes
-        static uint32_t last_state[2] = {~0u, ~0u};
-        const uint32_t state = (flat ? 1u : 0u) | (mask ? 2u : 0u) | (&base == flat ? 4u : 0u);
-        if (eye < 2 && last_state[eye] != state) {
-            last_state[eye] = state;
-            LOGR("frame generation: VR eye %u: 3D copy %s, 2D mask %s, generator reads %s", eye,
-                 flat ? (flat->w == current.w && flat->h == current.h ? "kept" : "another size") : "none",
-                 mask ? "kept" : "none", &base == flat ? "the 3D alone" : "the whole picture");
-        }
     }
     if (eye > 1 || !xr_fg_gen_[eye] || !xr_fg_made_[eye][0]) return false;
     // this eye's own depth and vectors when its pass was drawn this picture (StashMotion), else the slot's
@@ -13658,14 +13650,6 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, Ima
     Image& two_d = drawn && mask && drawn->w == mask->w && drawn->h == mask->h ? *drawn : current;
     const bool mix = made && mask && mask->w == two_d.w && mask->h == two_d.h;
     {
-        static std::array<std::array<uint32_t, 5>, 2> told{};
-        const std::array<uint32_t, 5> now{made, mix, mask ? mask->w : 0, mask ? mask->h : 0, two_d.w};
-        if (eye < 2 && told[eye] != now) {
-            told[eye] = now;
-            LOGR("frame generation: VR eye %u: generated %s, 2D laid back %s (mask %ux%u, 2D from a %ux%u picture, "
-                 "generated at %ux%u)", eye, made ? "yes" : "no", mix ? "yes" : "no", mask ? mask->w : 0,
-                 mask ? mask->h : 0, two_d.w, two_d.h, dw, dh);
-        }
     }
     // what came after the picture's first copy (the 2D, a title's glow, the passes after it) drawn again over each
     // picture made, at the output's size, as the monitor's (FrameGenerate): the generator reads the 3D before any of
@@ -13682,14 +13666,6 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, Ima
     }
     const bool split = mix && !hud.whole;
     {
-        static std::array<std::array<uint32_t, 3>, 2> told_hud{};
-        const std::array<uint32_t, 3> now{native, split, hud.first};
-        if (eye < 2 && told_hud[eye] != now) {
-            told_hud[eye] = now;
-            LOGR("frame generation: VR eye %u: the 2D %s (HUD kept %d, from draw %u of %u, whole %d, first copy only %d: %s)",
-                 eye, native ? "drawn again over each picture made" : split ? "laid over by the mask" : "left out",
-                 hud.ok, hud.from, hud.total, hud.whole, hud.first, hud.lost ? hud.lost : "");
-        }
     }
     for (uint32_t k = 0; k < between; k++) {
         Image& out = *xr_fg_out_[out_slot][eye][k];

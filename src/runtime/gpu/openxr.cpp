@@ -653,7 +653,6 @@ void PollInput() {
                     g_grab_off[1] = off.y;
                     g_grab_off[2] = off.z;
                     g_grab_len = t;
-                    LOGR("openxr: the menu panel taken by its handle");
                 }
                 if (g_grab) {
                     const Vec3 tip = Of(aim[hand].position) + Rotate(aim[hand].orientation, {0, 0, -1}) * g_grab_len;
