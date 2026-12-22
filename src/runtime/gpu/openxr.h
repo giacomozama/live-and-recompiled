@@ -110,11 +110,6 @@ uint32_t RayImageCount();
 void* RayImage(uint32_t index);
 bool AcquireRay(uint32_t& index);
 void RayFilled();
-// the menu button over the left controller, shown while the menu is shut: its picture is the handle's image (HandleImage,
-// HandleFill), taken here when no panel is (false: no button this frame); ButtonFilled once it is submitted. Poking it
-// with the right controller counts as a menu press
-bool AcquireButton();
-void ButtonFilled();
 // the grab handle's picture (with the ray's: AcquireRay takes both): its image, and its pixels to put in it
 void* HandleImage();
 const uint8_t* HandleFill(uint32_t& bytes);

@@ -13405,16 +13405,13 @@ void VulkanBackend::XrPresent(XrJob& job) {
     int panel = -1;
     uint64_t panel_ready = 0;
     uint32_t panel_quad = 0;
-    bool panel_taken = false, ray_taken = false, button_taken = false;
+    bool panel_taken = false, ray_taken = false;
     uint32_t ray_quad = 0;
     if (xr::PanelWanted() && xr::PanelReady() && (panel = TakePanel(panel_ready)) >= 0) {
         auto lock = XrQueueGuard();
         panel_taken = xr::AcquirePanel(panel_quad);
         if (!panel_taken) panel_busy_.store(-1);
         else ray_taken = xr::AcquireRay(ray_quad);
-    } else if (!xr::PanelWanted()) {
-        auto lock = XrQueueGuard();
-        button_taken = xr::AcquireButton();
     }
     VkCommandBuffer cmd = xr_presenter_.cmd;
     // the frame before this one is done with the pool (its fence was waited on), and a one-time command buffer may not
@@ -13441,7 +13438,6 @@ void VulkanBackend::XrPresent(XrJob& job) {
         XrClearRay(cmd, ray_quad);
         XrFillHandle(cmd);
     }
-    if (button_taken) XrFillHandle(cmd);
     vkEndCommandBuffer(cmd);
     const auto after_record = now();
     // after the composition this picture was drawn from, which this thread made and submitted
@@ -13466,7 +13462,6 @@ void VulkanBackend::XrPresent(XrJob& job) {
     const bool submitted = submit_result == VK_SUCCESS;
     if (submitted && panel_taken) xr::PanelFilled();  // the layer is added when the frame ends
     if (submitted && ray_taken) xr::RayFilled();
-    if (submitted && button_taken) xr::ButtonFilled();
     if (!submitted) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1, std::memory_order_relaxed) < 8)

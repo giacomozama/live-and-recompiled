@@ -134,13 +134,6 @@ bool g_handle_acquired = false, g_handle_filled = false;
 uint32_t g_handle_cur = 0;
 bool g_handle_hot = false, g_handle_down = false;  // the ray is on the handle (or has hold of it), the trigger held
 float g_handle_x = 0.0f, g_handle_y = 0.0f;        // where, in its picture's pixels
-// the menu button: a round button floating over the left controller while the menu is shut, pressed by poking it with
-// the right one. It takes the handle's swapchain (the panel and the handle are never up with it)
-constexpr uint32_t kButtonTex = 90;  // the picture's side, in the handle's image
-constexpr float kButtonSize = 0.2f;
-constexpr float kButtonAt[3] = {-0.9f, -0.1f, -0.25f};  // in the tracking space, whose origin is the seat: to its left
-bool g_btn_valid = false, g_btn_hot = false, g_btn_mode = false;  // shown this frame, the ray on it, drawn as the button
-XrPosef g_btn_pose{{0, 0, 0, 1}, {0, 0, 0}};
 std::atomic<uint32_t> g_accent{0xFFFFFFFFu};       // the menu's accent, ABGR as ImGui packs it
 
 // the controllers' actions: pointing (aim pose), the trigger and select (the click), a thumbstick or trackpad (scroll),
@@ -588,7 +581,6 @@ XrQuaternionf FromBasis(Vec3 x, Vec3 y, Vec3 z);
 void PollInput() {
     g_ray_valid = false;
     g_handle_hot = g_handle_down = false;
-    g_btn_valid = g_btn_hot = false;
     if (!g_in.ready) return;
     PanelPointer now;
     static bool down_before[2] = {}, menu_before = false;
@@ -637,29 +629,6 @@ void PollInput() {
             }
             if (menu && !menu_before) g_menu_presses.fetch_add(1);
             menu_before = menu;
-            // the menu button: hung in the room on the viewer's left, out of sight until the head is turned to it, shot with
-            // a controller's ray and its trigger (the hands are not tracked for it: hand tracking has its own gestures)
-            if (!g_panel_wanted.load()) {
-                const Vec3 at{kButtonAt[0], kButtonAt[1], kButtonAt[2]};
-                Vec3 z = Vec3{0.0f, kButtonAt[1], 0.0f} - at;  // turned to the seat, upright
-                z = z * (1.0f / std::sqrt(Dot(z, z)));
-                const Vec3 x = Cross({0, 1, 0}, z), y = Cross(z, x);
-                g_btn_pose.orientation = FromBasis(x, y, z);
-                g_btn_pose.position = {at.x, at.y, at.z};
-                g_btn_valid = true;
-                for (int i = 0; i < 2; i++) {
-                    if (!tracked[i]) continue;
-                    const Vec3 o = Of(aim[i].position), d = Rotate(aim[i].orientation, {0, 0, -1});
-                    const float denom = Dot(d, z);
-                    if (std::fabs(denom) < 1e-4f) continue;
-                    const float t = Dot(at - o, z) / denom;
-                    if (t <= 0.0f) continue;
-                    const Vec3 off = o + d * t - at;
-                    if (Dot(off, off) > kButtonSize * kButtonSize * 0.3f) continue;  // a little wider than the disc
-                    g_btn_hot = true;
-                    if (down[i] && !down_before[i]) g_menu_presses.fetch_add(1);
-                }
-            }
             // both hands lifted above the head for three seconds seat the viewer where the head is now (the cosy room's
             // seat: the head's place, becomes the armchair's; the height setting biases its height)
             {
@@ -768,55 +737,8 @@ void ReleasePanel() {
 // The handle's picture, premultiplied 8 bit RGBA/BGRA: a pill, faint until the ray is on it, with the pointer's dot
 const uint8_t* HandlePixels(uint32_t& bytes) {
     static std::vector<uint8_t> px(size_t(kHandleTexW) * kHandleTexH * 4);
-    // what each of the swapchain's images holds of the button: 0 nothing, else the state's key. The button hardly ever
-    // changes, so an image that already has it is left alone (no raster, no upload), which kept the frame under budget
-    static uint64_t held[16] = {};
-    static uint64_t made = 0;  // the key px holds
     bytes = uint32_t(px.size());
     const bool bgr = g_color_format == 44 || g_color_format == 50;  // B8G8R8A8
-    if (g_btn_mode) {
-        const uint64_t key = (uint64_t(g_accent.load()) << 8) | (g_btn_hot ? 3u : 1u) | (bgr ? 4u : 0u);
-        if (g_handle_cur < 16) {
-            if (held[g_handle_cur] == key) return nullptr;
-            held[g_handle_cur] = key;
-        }
-        if (made == key) return px.data();
-        made = key;
-        // the menu button: a dark disc with a light rim and three bars, in the accent while a finger is near
-        const uint32_t acc = g_accent.load();
-        const float ar = float(acc & 255) / 255.0f, ag = float((acc >> 8) & 255) / 255.0f,
-                    ab = float((acc >> 16) & 255) / 255.0f;
-        std::fill(px.begin(), px.end(), uint8_t(0));
-        const float c = float(kButtonTex) * 0.5f;
-        for (uint32_t y = 0; y < kButtonTex; y++)
-            for (uint32_t x = 0; x < kButtonTex; x++) {
-                const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
-                const float d = std::sqrt((fx - c) * (fx - c) + (fy - c) * (fy - c));
-                const float disc = std::clamp(0.5f - (d - (c - 1.0f)), 0.0f, 1.0f);
-                const float rim = disc * std::clamp(0.5f + (d - (c - 6.0f)), 0.0f, 1.0f);
-                float bars = 0.0f;
-                for (int k = -1; k <= 1; k++) {
-                    const float bx = std::clamp(0.5f - (std::fabs(fx - c) - 19.0f), 0.0f, 1.0f);
-                    const float by = std::clamp(0.5f - (std::fabs(fy - (c + float(k) * 15.0f)) - 3.5f), 0.0f, 1.0f);
-                    bars = std::max(bars, bx * by);
-                }
-                const float fr = g_btn_hot ? ar : 0.92f, fg = g_btn_hot ? ag : 0.92f, fb = g_btn_hot ? ab : 0.92f;
-                float a = 0.88f * disc, r = 0.10f * a, g = r, b = r;  // the dark disc, premultiplied
-                r = fr * rim + r * (1.0f - rim), g = fg * rim + g * (1.0f - rim), b = fb * rim + b * (1.0f - rim);
-                a = rim + a * (1.0f - rim);
-                r = 0.95f * bars + r * (1.0f - bars), g = 0.95f * bars + g * (1.0f - bars),
-                b = 0.95f * bars + b * (1.0f - bars);
-                a = bars + a * (1.0f - bars);
-                uint8_t* o = &px[(size_t(y) * kHandleTexW + x) * 4];
-                o[bgr ? 2 : 0] = uint8_t(std::clamp(r, 0.0f, 1.0f) * 255.0f + 0.5f);
-                o[1] = uint8_t(std::clamp(g, 0.0f, 1.0f) * 255.0f + 0.5f);
-                o[bgr ? 0 : 2] = uint8_t(std::clamp(b, 0.0f, 1.0f) * 255.0f + 0.5f);
-                o[3] = uint8_t(std::clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f);
-            }
-        return px.data();
-    }
-    made = 0;
-    if (g_handle_cur < 16) held[g_handle_cur] = 0;
     const float alpha = g_handle_hot ? 0.95f : 0.40f, grey = 0.90f;
     const uint32_t accent = g_accent.load();
     const float ar = float(accent & 255) / 255.0f, ag = float((accent >> 8) & 255) / 255.0f,
@@ -1224,7 +1146,6 @@ bool AcquireRay(uint32_t& index) {
     }
     g_ray_acquired = true;
     g_ray_filled = false;
-    g_btn_mode = false;
     index = taken;
     // the handle's picture goes with the ray's: no ray, no handle
     if (g_handle != XR_NULL_HANDLE && !g_handle_images.empty() && g_acquireSwapchainImage(g_handle, &acquire, &taken) == XR_SUCCESS) {
@@ -1238,31 +1159,6 @@ bool AcquireRay(uint32_t& index) {
         }
     }
     return true;
-}
-
-// the menu button's picture, in the handle's image: taken when no panel is up (false: no button this frame)
-bool AcquireButton() {
-    if (g_handle == XR_NULL_HANDLE || g_handle_images.empty() || !g_btn_valid || g_panel_acquired || g_handle_acquired)
-        return false;
-    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wait.timeout = XR_INFINITE_DURATION;
-    uint32_t taken = 0;
-    if (g_acquireSwapchainImage(g_handle, &acquire, &taken) != XR_SUCCESS) return false;
-    if (g_waitSwapchainImage(g_handle, &wait) != XR_SUCCESS) {
-        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        g_releaseSwapchainImage(g_handle, &release);
-        return false;
-    }
-    g_handle_acquired = true;
-    g_handle_filled = false;
-    g_handle_cur = taken;
-    g_btn_mode = true;
-    return true;
-}
-
-void ButtonFilled() {
-    if (g_handle_acquired && g_btn_mode) g_handle_filled = true;
 }
 
 void RayFilled() {
@@ -1431,7 +1327,6 @@ void EndFrame(uint32_t) {
     const bool panel = g_panel_acquired && g_panel_filled;
     const bool ray_drawn = panel && g_ray_acquired && g_ray_filled;
     const bool handle_drawn = ray_drawn && g_handle_acquired && g_handle_filled;
-    const bool button_drawn = !panel && g_btn_mode && g_handle_acquired && g_handle_filled;
     ReleasePanel();
     if (g_image_acquired) {
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1505,12 +1400,6 @@ void EndFrame(uint32_t) {
         handle.pose.position = {at.x, at.y, at.z};
         handle.size = {kHandleBoxW, kHandleBoxH};
     }
-    // the menu button, over the left controller (the handle's image, its first 90 px)
-    XrCompositionLayerQuad button = ray;
-    button.subImage.swapchain = g_handle;
-    button.subImage.imageRect.extent = {int32_t(kButtonTex), int32_t(kButtonTex)};
-    button.pose = g_btn_pose;
-    button.size = {kButtonSize, kButtonSize};
     const XrCompositionLayerBaseHeader* layers[4] = {
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection),
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad),
@@ -1524,9 +1413,6 @@ void EndFrame(uint32_t) {
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = g_frame.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    if (button_drawn) {
-        layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&button);
-    }
     end.layerCount = layer_count;
     end.layers = layers;
     XrResult r = g_endFrame(g_session, &end);
@@ -1545,7 +1431,7 @@ void Stop() {
     g_image_acquired = false;
     g_panel_acquired = g_panel_filled = g_panel_placed = false;
     g_ray_acquired = g_ray_filled = g_ray_valid = false;
-    g_handle_acquired = g_handle_filled = g_grab = g_btn_valid = g_btn_mode = false;
+    g_handle_acquired = g_handle_filled = g_grab = false;
     if (g_handle != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_handle);
     g_handle = XR_NULL_HANDLE;
     g_handle_images.clear();
@@ -1628,8 +1514,6 @@ uint32_t RayImageCount() { return 0; }
 void* RayImage(uint32_t) { return nullptr; }
 bool AcquireRay(uint32_t&) { return false; }
 void RayFilled() {}
-bool AcquireButton() { return false; }
-void ButtonFilled() {}
 void* HandleImage() { return nullptr; }
 const uint8_t* HandleFill(uint32_t& bytes) { bytes = 0; return nullptr; }
 void SetAccent(uint32_t) {}
