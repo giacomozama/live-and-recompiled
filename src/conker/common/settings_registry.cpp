@@ -698,6 +698,20 @@ std::span<const app::Setting> Registry() {
                 .ultra = true,
             },
         },
+        // how many times farther characters show, 0 however far (hooks.cpp)
+        {
+            .key = "character_draw_distance",
+            .storage = &characters::g_draw_distance,
+            .def = 1,
+            .min = 0,
+            .max = 4,
+            .presets = {
+                .low = 1,
+                .medium = 1,
+                .high = 2,
+                .ultra = 0,
+            },
+        },
         // far players animate every frame (hooks.cpp)
         {
             .key = "character_smooth_animation",

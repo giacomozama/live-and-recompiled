@@ -644,6 +644,22 @@ void ConkerCharacterLod(X86Context& ctx, uint8_t* base) {
     if (characters::g_max_lod) ctx.ebx = 0;
 }
 
+// 0x80DA0 (ebp a character in [0x84A5F8], ebx the view) hides a character out of a view's sight: outside its frustum at
+// once, and past the character's range, [+0xCA], by fading it out (its opacity in the view, [+0xC7 + view], 25 of 255
+// a tick), and in again as it is back within it. The range is its model's own in the table 0x2B34D0 reads (3000 for
+// most that have one), or its spawn's (0x2B4150), 2000 to 9000 in the story's levels, whose far plane is at 150000: a
+// character walked up to popped in in plain view. 0 is no range at all, which the game itself takes through cutscenes
+// ([0x76EC82], [0x76F0E0]). characters::g_draw_distance is times the range, 0 none. The menus (levels 29 and 70,
+// where 0x2B4150 gives everyone 1000) keep theirs.
+uint32_t characters::g_draw_distance = 1;
+
+// [[hook]] at 0x80DD9, the range just read into ecx
+void ConkerCharacterRange(X86Context& ctx, uint8_t* base) {
+    (void)base;
+    const uint32_t level = kernel::R32(0x7FA1F8);
+    if (level != 29 && level != 70) ctx.ecx *= characters::g_draw_distance;
+}
+
 // A weapon's locators (0x1A81B0: eax the player, ebx the place out, the locator's index in the names at 0x6B8CF8:
 // the barrel, its base, the cartridge, its base, the laser sight) are its model's nodes placed by the weapon's bone
 // matrices in the level's space ([[weapon+0xC4]]+0xC, 64 bytes a bone, rows x y z then the place; v' = v M), the
