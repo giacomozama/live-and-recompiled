@@ -44,6 +44,7 @@
 #include "gpu/draw_steps.h"
 #include "gpu/frame_pictures.h"
 #include "gpu/dxgi_formats.h"
+#include "gpu/fsr3_fg_passes.h"
 #include "gpu/fsr3_passes.h"
 #include "gpu/fsr_glsl.h"
 #include "gpu/hud_split.h"
@@ -3373,6 +3374,7 @@ public:
                 *im = Image{};
             for (HudSlot& hs : hud_slot_) hs.out = Image{}, hs.color = Image{}, hs.depth = Image{};
             FsrDestroy();
+            FgDestroy();
             Release();
             SDL_GL_DestroyContext(context_);
         }
@@ -3451,7 +3453,7 @@ public:
                          gl::ClearBufferuiv && gl::ColorMaski && gl::Disablei && gl::DrawBuffers && gl::ViewportIndexedf &&
                          !(off && *off == '0');
 #endif
-            if (fsr_gl_ok_) g_fsr3_state = 1;
+            if (fsr_gl_ok_) g_fsr3_state = 1, g_fsr3_fg_state = 1;
             else LOGR("opengl: no FSR 3.1 here (GL %d.%d, %d image units)", major, minor, images);
         }
 #ifdef __ANDROID__
@@ -3628,6 +3630,7 @@ public:
     uint64_t shown_base_ = 0;              // the pictures shown before this frame's
     uint32_t jitter_phases_ = 16;          // Jitter's cycle
 #include "gpu/opengl_fsr3.inc"
+#include "gpu/opengl_fsr3_fg.inc"
 
     // ---- MotionInDraw (Backend): each 3D draw into the frame writes its motion as a second colour attachment, into the
     // picture's velocity (RG16F at the picture's size, UV units, the picture before's position less this one's, y
@@ -3643,7 +3646,7 @@ public:
             const char* e = diag::Env("XBE_MOTION");
             return (e && *e && *e != '0') || MotionView() != 0;
         }();
-        return on || fsr_want_;
+        return on || fsr_want_ || fg_want_;
     }
     static int MotionView() {
         static const int view = [] {
@@ -4251,6 +4254,7 @@ public:
         Image* image = FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image);
         HudPass();  // the HUD drawn again at the output's size over the upscaled pictures
+        FgFrame(image);  // FSR 3's picture between, kept with the frame's own
         pause_keep_ = false;  // no 3D on the frame: nothing kept, the pause writes nothing back
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
@@ -4346,6 +4350,8 @@ public:
     }
     uint32_t Pictures() override {
         if (!context_ || g_capture.load() || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) return 1;
+        FgSettings();
+        if (fg_want_) return 1;  // FSR 3 makes the picture between (FgFrame): the frame is drawn once
         return PicturesWanted();
     }
     // own is always true here: no frame is drawn light (Light) and the last picture time is the frame's own

@@ -10,11 +10,8 @@
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 1
 #include <vk_mem_alloc.h>
 
-#include <SPIRV/GlslangToSpv.h>
-#include <glslang/Public/ResourceLimits.h>
-#include <glslang/Public/ShaderLang.h>
-
 #include "gpu/fsr3_fg.h"
+#include "gpu/fsr3_fg_passes.h"
 
 #include <algorithm>
 #include <array>
@@ -29,223 +26,15 @@
 
 namespace gpu::fsr3 {
 
-struct SourceFile {
-    const char* path;
-    const char* text;
-    size_t size;
-};
-extern const SourceFile kSources[];  // xbe_ffx_sources.cpp, made from src/runtime/gpu/ffx by CMake
-extern const size_t kSourceCount;
-
+// the shaders: gpu/fsr3_fg_shaders.cpp's
 namespace {
 
-const SourceFile* FindSource(const std::string& path) {
-    for (size_t i = 0; i < kSourceCount; i++)
-        if (path == kSources[i].path) return &kSources[i];
-    return nullptr;
-}
+using Binding = FgBinding;
 
-enum Module { kFi, kOf };
-
-// FfxFrameInterpolation's and FfxOpticalflow's passes, in the order of their files
-enum Pass {
-    kFiReconstructAndDilate,
-    kFiSetup,
-    kFiReconstructPreviousDepth,
-    kFiGameMotionVectorField,
-    kFiGameVectorFieldPyramid,
-    kFiOpticalFlowVectorField,
-    kFiDisocclusionMask,
-    kFiInterpolate,  // pipelineFiScfi
-    kFiInpaintingPyramid,
-    kFiInpainting,
-    kOfPrepareLuma,
-    kOfLumaPyramid,
-    kOfScdHistogram,
-    kOfScdDivergence,
-    kOfCompute,
-    kOfFilter,
-    kOfScale,
-    kPassCount
-};
-
-struct PassInfo {
-    const char* label;
-    const char* file;
-    Module module;
-};
-
-constexpr PassInfo kPasses[kPassCount] = {
-    {"reconstruct_and_dilate", "passes/ffx_frameinterpolation_reconstruct_and_dilate_pass.glsl", kFi},
-    {"setup", "passes/ffx_frameinterpolation_setup_pass.glsl", kFi},
-    {"reconstruct_previous_depth", "passes/ffx_frameinterpolation_reconstruct_previous_depth_pass.glsl", kFi},
-    {"game_motion_vector_field", "passes/ffx_frameinterpolation_game_motion_vector_field_pass.glsl", kFi},
-    {"game_vector_field_pyramid",
-     "passes/ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid_pass.glsl", kFi},
-    {"optical_flow_vector_field", "passes/ffx_frameinterpolation_optical_flow_vector_field_pass.glsl", kFi},
-    {"disocclusion_mask", "passes/ffx_frameinterpolation_disocclusion_mask_pass.glsl", kFi},
-    {"interpolate", "passes/ffx_frameinterpolation_pass.glsl", kFi},
-    {"inpainting_pyramid", "passes/ffx_frameinterpolation_compute_inpainting_pyramid_pass.glsl", kFi},
-    {"inpainting", "passes/ffx_frameinterpolation_inpainting_pass.glsl", kFi},
-    {"of_prepare_luma", "passes/ffx_opticalflow_prepare_luma_pass.glsl", kOf},
-    {"of_luma_pyramid", "passes/ffx_opticalflow_compute_luminance_pyramid_pass.glsl", kOf},
-    {"of_scd_histogram", "passes/ffx_opticalflow_generate_scd_histogram_pass.glsl", kOf},
-    {"of_scd_divergence", "passes/ffx_opticalflow_compute_scd_divergence_pass.glsl", kOf},
-    {"of_compute", "passes/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl", kOf},
-    {"of_filter", "passes/ffx_opticalflow_filter_optical_flow_pass_v5.glsl", kOf},
-    {"of_scale", "passes/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.glsl", kOf},
-};
-
-// the permutation AMD's backend would pick here: SDR color, motion vectors at the render size and without the jitter,
-// depth 0 near
-constexpr const char* kPreamble =
-    "#define FFX_GPU 1\n"
-    "#define FFX_GLSL 1\n"
-    "#define FFX_FRAMEINTERPOLATION_OPTION_LOW_RES_MOTION_VECTORS 1\n"
-    "#define FFX_FRAMEINTERPOLATION_OPTION_JITTERED_MOTION_VECTORS 0\n"
-    "#define FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH 0\n";
-
-// the samplers' binding, past every pass's own (AMD's is 1000, Patched): pushed with each pass's other descriptors
+// the samplers' binding, past every pass's own (AMD's is 1000, patched there to this): pushed with each pass's other descriptors
 constexpr uint32_t kBindSampler = 30;
-
-// the frame interpolation callbacks header with two declarations changed: the output's format given (AMD's leaves it
-// to shaderStorageImageWriteWithoutFormat) and the sampler's binding within a push descriptor set's reach. And the
-// inpainting pyramid's levels write-only but mip 5, the one SPD reads back: the loader's switch over all 13 (kept, the
-// optimizer being off) made each a read_write texture in Metal, and MoltenVK's pipeline of the game vector field
-// pyramid failed (-3) on macOS
-const std::string* PatchedFi() {
-    static const std::string text = [] {
-        const SourceFile* f = FindSource("frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h");
-        if (!f) return std::string();
-        std::string s(f->text, f->size);
-        const std::pair<const char*, const char*> edits[] = {
-            {"FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT /* app controlled format */)",
-             "FFX_FRAMEINTERPOLATION_BIND_UAV_OUTPUT, rgba8)"},
-            {"binding = 1000)", "binding = 30)"},
-        };
-        for (const auto& [from, to] : edits) {
-            const size_t at = s.find(from);
-            if (at == std::string::npos) {
-                LOGE("fsr3 frame generation: the callbacks header has no '%s'", from);
-                return std::string();
-            }
-            s.replace(at, std::strlen(from), to);
-        }
-        // every level's declaration but mip 5's (coherent) uniform image2D
-        const std::string decl = "rgba16f)           uniform image2D  rw_inpainting_pyramid";
-        const std::string wo = "rgba16f) writeonly uniform image2D  rw_inpainting_pyramid";
-        int n = 0;
-        for (size_t at = s.find(decl); at != std::string::npos; at = s.find(decl, at + wo.size()), n++)
-            s.replace(at, decl.size(), wo);
-        const std::string loads = "        LOAD(0);\n        LOAD(1);\n        LOAD(2);\n        LOAD(3);\n        LOAD(4);\n"
-                                  "        LOAD(5);\n        LOAD(6);\n        LOAD(7);\n        LOAD(8);\n        LOAD(9);\n"
-                                  "        LOAD(10);\n        LOAD(11);\n        LOAD(12);\n";
-        const size_t at = s.find(loads);
-        if (n != 12 || at == std::string::npos) {
-            LOGE("fsr3 frame generation: the callbacks header's inpainting pyramid isn't as expected (%d levels)", n);
-            return std::string();
-        }
-        s.replace(at, loads.size(), "        LOAD(5);\n");
-        return s;
-    }();
-    return text.empty() ? nullptr : &text;
-}
-
-// #include "..." from the embedded files: beside the includer, then from ffx/ (the SDK's -I)
-class Includer : public glslang::TShader::Includer {
-public:
-    IncludeResult* includeSystem(const char* name, const char* from, size_t) override { return Find(name, from); }
-    IncludeResult* includeLocal(const char* name, const char* from, size_t) override { return Find(name, from); }
-    void releaseInclude(IncludeResult* r) override { delete r; }
-
-private:
-    IncludeResult* Find(const char* name, const char* from) {
-        std::string dir = from ? from : "";
-        const size_t slash = dir.rfind('/');
-        dir = slash == std::string::npos ? "" : dir.substr(0, slash + 1);
-        for (const std::string& path : {dir + name, std::string(name)}) {
-            const SourceFile* f = FindSource(path);
-            if (!f) continue;
-            if (path == "frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h") {
-                const std::string* p = PatchedFi();
-                if (!p) return nullptr;
-                return new IncludeResult(f->path, p->data(), p->size(), nullptr);
-            }
-            if (const std::string* p = PatchedShared(path)) return new IncludeResult(f->path, p->data(), p->size(), nullptr);
-            return new IncludeResult(f->path, f->text, f->size, nullptr);
-        }
-        return nullptr;
-    }
-};
-
-// what a pass binds: its FFX_*_BIND_{SRV,UAV,CB}_<name> defines, 'S', 'U' or 'C' with the name
-struct Binding {
-    uint32_t binding;
-    char kind;
-    std::string name;
-    bool buffer;  // a storage buffer (the counters)
-};
-
-std::vector<Binding> ParseBindings(const SourceFile& f, Module m) {
-    const std::string prefix = m == kFi ? "#define FFX_FRAMEINTERPOLATION_BIND_" : "#define FFX_OPTICALFLOW_BIND_";
-    std::vector<Binding> out;
-    const std::string text(f.text, f.size);
-    size_t at = 0;
-    while (at < text.size()) {
-        size_t end = text.find('\n', at);
-        if (end == std::string::npos) end = text.size();
-        const std::string line = text.substr(at, end - at);
-        at = end + 1;
-        if (line.compare(0, prefix.size(), prefix) != 0) continue;
-        const char* p = line.c_str() + prefix.size();
-        char kind = 0;
-        if (!std::strncmp(p, "SRV_", 4)) kind = 'S';
-        else if (!std::strncmp(p, "UAV_", 4)) kind = 'U';
-        else if (!std::strncmp(p, "CB_", 3)) kind = 'C';
-        if (!kind) continue;
-        p += kind == 'C' ? 3 : 4;
-        const char* q = p;
-        while (*q && *q != ' ' && *q != '\t') q++;
-        Binding b;
-        b.kind = kind;
-        b.name.assign(p, q);
-        b.binding = uint32_t(std::strtoul(q, nullptr, 10));
-        b.buffer = kind != 'C' && b.name == "COUNTERS";
-        out.push_back(std::move(b));
-    }
-    return out;
-}
-
-bool Compile(const SourceFile& f, Module m, std::vector<uint32_t>& spv, std::string& err) {
-    glslang::TShader sh(EShLangCompute);
-    const char* text = f.text;
-    const int len = int(f.size);
-    const char* name = f.path;
-    sh.setStringsWithLengthsAndNames(&text, &len, &name, 1);
-    sh.setPreamble(kPreamble);
-    (void)m;
-    sh.setEnvInput(glslang::EShSourceGlsl, EShLangCompute, glslang::EShClientVulkan, 100);
-    sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
-    sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
-    const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
-    Includer inc;
-    if (!sh.parse(GetDefaultResources(), 450, false, msgs, inc)) {
-        err = sh.getInfoLog();
-        return false;
-    }
-    glslang::TProgram prog;
-    prog.addShader(&sh);
-    if (!prog.link(msgs)) {
-        err = prog.getInfoLog();
-        return false;
-    }
-    glslang::SpvOptions opt;
-    opt.disableOptimizer = true;
-    spv.clear();
-    glslang::GlslangToSpv(*prog.getIntermediate(EShLangCompute), spv, &opt);
-    if (spv.empty()) err = "no SPIR-V";
-    return !spv.empty();
-}
+// the passes the Vulkan renderer runs (FgPass's, but the OpenGL renderer's second halves of the pyramids)
+constexpr int kPassCount = kFgGamePyramidUpper;
 
 struct Tex {
     VkImage image = VK_NULL_HANDLE;
@@ -261,66 +50,7 @@ constexpr VkFormat kStorageFormats[] = {VK_FORMAT_R8_UINT,         VK_FORMAT_R8_
                                         VK_FORMAT_R16G16_SINT,     VK_FORMAT_R16G16_SFLOAT,  VK_FORMAT_R16G16B16A16_SFLOAT,
                                         VK_FORMAT_R32_SFLOAT,      VK_FORMAT_R32_UINT,       VK_FORMAT_R8G8B8A8_UNORM};
 
-// cbFI (FrameInterpolationConstants), std140 as the C struct packs
-struct FiConstants {
-    int32_t render_size[2];
-    int32_t display_size[2];
-    float display_size_rcp[2];
-    float camera_near;
-    float camera_far;
-    int32_t upscaler_target_size[2];
-    int32_t mode;
-    int32_t reset;
-    float device_to_view_depth[4];
-    float delta_time;
-    int32_t hud_less_attached_factor;
-    int32_t distortion_field_size[2];
-    float optical_flow_scale[2];
-    int32_t optical_flow_block_size;
-    uint32_t dispatch_flags;
-    int32_t max_render_size[2];
-    int32_t optical_flow_half_res_mode;
-    int32_t num_instances;
-    int32_t interpolation_rect_base[2];
-    int32_t interpolation_rect_size[2];
-    float debug_bar_color[3];
-    uint32_t back_buffer_transfer_function;
-    float min_max_luminance[2];
-    float tan_half_fov;
-    float interpolation_factor;  // the picture's place between the two, 0.5 the SDK's (patched into its shaders)
-    float jitter[2];
-    float motion_vector_scale[2];
-};
-static_assert(sizeof(FiConstants) == 176);
-
-// cbInpaintingPyramid
-struct PyramidConstants {
-    uint32_t mips;
-    uint32_t num_work_groups;
-    uint32_t work_group_offset[2];
-};
-
-// cbOF (OpticalflowConstants) and cbOF_SPD (OpticalFlowSpdConstants)
-struct OfConstants {
-    int32_t input_luma_resolution[2];
-    uint32_t pyramid_level;
-    uint32_t pyramid_level_count;
-    int32_t frame_index;
-    uint32_t back_buffer_transfer_function;
-    float min_max_luminance[2];
-};
-struct OfSpdConstants {
-    uint32_t mips;
-    uint32_t num_work_groups;
-    uint32_t work_group_offset[2];
-    uint32_t num_work_group_optical_flow_input_pyramid;
-    uint32_t pad[3];
-};
-
 constexpr uint32_t kRingSlots = 512;  // constant buffer slots: far more than are ever in flight
-constexpr uint32_t kOfLevels = 7;     // OpticalFlowMaxPyramidLevels (the passes run all of them)
-constexpr uint32_t kHistogramBins = 256, kHistogramsPerDim = 3, kHistogramShifts = 3;
-constexpr uint32_t kPyramidMips = 13;  // the inpainting pyramid's UAV declarations
 
 // one thing a pass binds: a view in a layout, a constant buffer's slot, or a storage buffer
 struct Slot {
@@ -431,17 +161,11 @@ struct FrameGenerator::State {
         sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
         if (vkCreateSampler(dev, &sci, nullptr, &linear) != VK_SUCCESS) return false;
         for (int p = 0; p < kPassCount; p++) {
-            const PassInfo& info = kPasses[p];
-            const SourceFile* f = FindSource(info.file);
-            if (!f) {
-                LOGE("fsr3 frame generation: %s isn't in the executable", info.file);
-                return false;
-            }
-            binds[p] = ParseBindings(*f, info.module);
+            binds[p] = FgBindings(p);
             std::vector<uint32_t> spv;
             std::string err;
-            if (!Compile(*f, info.module, spv, err)) {
-                LOGE("fsr3 frame generation: %s: %s", info.label, err.c_str());
+            if (!CompileFgPass(p, false, spv, err)) {
+                LOGE("fsr3 frame generation: %s: %s", FgPassName(p), err.c_str());
                 return false;
             }
             std::vector<VkDescriptorSetLayoutBinding> b;
@@ -476,7 +200,7 @@ struct FrameGenerator::State {
             const VkResult r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipes[p]);
             vkDestroyShaderModule(dev, mod, nullptr);
             if (r != VK_SUCCESS) {
-                LOGE("fsr3 frame generation: %s: pipeline not made (%d)", info.label, int(r));
+                LOGE("fsr3 frame generation: %s: pipeline not made (%d)", FgPassName(p), int(r));
                 return false;
             }
         }
@@ -534,7 +258,7 @@ struct FrameGenerator::State {
     // dummy image stands in for a sampled one)
     Timer timer;  // Run's Generate's, for the passes it dispatches
 
-    bool Dispatch(VkCommandBuffer cmd, Pass pass, const Slots& slots, uint32_t x, uint32_t y, uint32_t z = 1) {
+    bool Dispatch(VkCommandBuffer cmd, int pass, const Slots& slots, uint32_t x, uint32_t y, uint32_t z = 1) {
         const std::vector<Binding>& bs = binds[pass];
         std::array<VkDescriptorImageInfo, 40> images{};
         std::array<VkDescriptorBufferInfo, 8> buffers{};
@@ -549,7 +273,7 @@ struct FrameGenerator::State {
             w.descriptorCount = 1;
             if (b.kind == 'C' || b.buffer) {
                 if (it == slots.end()) {
-                    LOGE("fsr3 frame generation: %s has nothing for %s", kPasses[pass].label, key.c_str());
+                    LOGE("fsr3 frame generation: %s has nothing for %s", FgPassName(pass), key.c_str());
                     return false;
                 }
                 w.descriptorType =
@@ -563,7 +287,7 @@ struct FrameGenerator::State {
                 } else if (b.kind == 'S') {
                     s.view = dummy.view;
                 } else {
-                    LOGE("fsr3 frame generation: %s has nothing for %s", kPasses[pass].label, key.c_str());
+                    LOGE("fsr3 frame generation: %s has nothing for %s", FgPassName(pass), key.c_str());
                     return false;
                 }
                 w.descriptorType = b.kind == 'S' ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -581,7 +305,7 @@ struct FrameGenerator::State {
         n++;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[pass]);
         vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[pass], 0, n, writes.data());
-        timer(kPasses[pass].label);
+        timer(FgPassName(pass));
         vkCmdDispatch(cmd, std::max(x, 1u), std::max(y, 1u), std::max(z, 1u));
         timer(nullptr);
         // the next pass reads what this one wrote
@@ -875,7 +599,7 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
     // ffxFrameInterpolationPrepare: the depth and motion dilated, the depth carried to the frame before
     clear(s.recon_prev, far_depth);
     after_clears();
-    ok = ok && s.Dispatch(cmd, kFiReconstructAndDilate, fi_slots, render_x, render_y);
+    ok = ok && s.Dispatch(cmd, kFgReconstructAndDilate, fi_slots, render_x, render_y);
 
     // ffxOpticalflowContextDispatch over the current picture
     const bool of_reset = reset;
@@ -920,14 +644,14 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
     // OF PrepareLuma, over two pixels a thread in 16x16 groups
     {
         const uint32_t x = (((dw + 1) / 2) + 15) / 16, y = (((dh + 1) / 2) + 15) / 16;
-        ok = ok && s.Dispatch(cmd, kOfPrepareLuma, of_slots, x, y);
+        ok = ok && s.Dispatch(cmd, kFgOfPrepareLuma, of_slots, x, y);
     }
-    ok = ok && s.Dispatch(cmd, kOfLumaPyramid, of_slots, luma_spd.groups_x, luma_spd.groups_y);
+    ok = ok && s.Dispatch(cmd, kFgOfLumaPyramid, of_slots, luma_spd.groups_x, luma_spd.groups_y);
     {  // the scene change detection: a histogram of the luma, then how far it is from the one before
         const uint32_t strata_w = (dw / 4) / kHistogramsPerDim;
-        ok = ok && s.Dispatch(cmd, kOfScdHistogram, of_slots, (strata_w + 31) / 32, 16,
+        ok = ok && s.Dispatch(cmd, kFgOfScdHistogram, of_slots, (strata_w + 31) / 32, 16,
                               kHistogramsPerDim * kHistogramsPerDim);
-        ok = ok && s.Dispatch(cmd, kOfScdDivergence, of_slots, kHistogramsPerDim * kHistogramsPerDim, kHistogramShifts);
+        ok = ok && s.Dispatch(cmd, kFgOfScdDivergence, of_slots, kHistogramsPerDim * kHistogramsPerDim, kHistogramShifts);
     }
     {  // the search from the coarsest level down
         std::array<std::pair<uint32_t, uint32_t>, kOfLevels> sizes;
@@ -949,18 +673,18 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
             {  // the search
                 const uint32_t lw = std::max(dw >> level, 1u), lh = std::max(dh >> level, 1u);
                 const uint32_t x = (((lw + 3) / 4) * 16 + 63) / 64, y = (lh + 15) / 16;
-                ok = ok && s.Dispatch(cmd, kOfCompute, level_slots, x, y);
+                ok = ok && s.Dispatch(cmd, kFgOfCompute, level_slots, x, y);
             }
             {  // the filter: its result at the last level the one the interpolation reads
                 level_slots["S:OPTICAL_FLOW_PREVIOUS"] = Image(flow_a[level].view);
                 level_slots["U:OPTICAL_FLOW"] = Image(level == 0 ? s.flow_vector.view : flow_b[level].view);
-                ok = ok && s.Dispatch(cmd, kOfFilter, level_slots, (sizes[level].first + 15) / 16,
+                ok = ok && s.Dispatch(cmd, kFgOfFilter, level_slots, (sizes[level].first + 15) / 16,
                                       (sizes[level].second + 3) / 4);
             }
             if (level > 0) {  // scaled up into the next level
                 level_slots["S:OPTICAL_FLOW"] = Image(flow_b[level].view);
                 level_slots["U:OPTICAL_FLOW_NEXT_LEVEL"] = Image(flow_b[level - 1].view);
-                ok = ok && s.Dispatch(cmd, kOfScale, level_slots, (sizes[level - 1].first + 3) / 4,
+                ok = ok && s.Dispatch(cmd, kFgOfScale, level_slots, (sizes[level - 1].first + 3) / 4,
                                       (sizes[level - 1].second + 3) / 4);
             }
         }
@@ -969,7 +693,7 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
 
     // ffxFrameInterpolationDispatch, once for each picture between: the same two pictures, their flow and the
     // dilated depth and motion, the interpolation at k/(count+1) of the way from the previous to the current
-    auto pyramid = [&](const Slots& base, uint32_t w, uint32_t h, Pass pass) {
+    auto pyramid = [&](const Slots& base, uint32_t w, uint32_t h, int pass) {
         const SpdSetup spd = Spd(w, h);
         PyramidConstants pc{};
         pc.mips = spd.mips;
@@ -988,17 +712,17 @@ bool FrameGenerator::Run(VkCommandBuffer cmd, const Generate& g) {
             clear(s.recon_interp, far_depth);
             after_clears();
         }
-        ok = ok && s.Dispatch(cmd, kFiSetup, pic_slots, render_x, render_y);
+        ok = ok && s.Dispatch(cmd, kFgSetup, pic_slots, render_x, render_y);
         if (!reset) {
-            ok = ok && s.Dispatch(cmd, kFiReconstructPreviousDepth, pic_slots, render_x, render_y);
-            ok = ok && s.Dispatch(cmd, kFiGameMotionVectorField, pic_slots, render_x, render_y);
-            ok = ok && pyramid(pic_slots, rw, rh, kFiGameVectorFieldPyramid);
-            ok = ok && s.Dispatch(cmd, kFiOpticalFlowVectorField, pic_slots, flow_x, flow_y);
-            ok = ok && s.Dispatch(cmd, kFiDisocclusionMask, pic_slots, render_x, render_y);
+            ok = ok && s.Dispatch(cmd, kFgReconstructPreviousDepth, pic_slots, render_x, render_y);
+            ok = ok && s.Dispatch(cmd, kFgGameMotionVectorField, pic_slots, render_x, render_y);
+            ok = ok && pyramid(pic_slots, rw, rh, kFgGameVectorFieldPyramid);
+            ok = ok && s.Dispatch(cmd, kFgOpticalFlowVectorField, pic_slots, flow_x, flow_y);
+            ok = ok && s.Dispatch(cmd, kFgDisocclusionMask, pic_slots, render_x, render_y);
         }
-        ok = ok && s.Dispatch(cmd, kFiInterpolate, pic_slots, display_x, display_y);
-        ok = ok && pyramid(pic_slots, dw, dh, kFiInpaintingPyramid);
-        ok = ok && s.Dispatch(cmd, kFiInpainting, pic_slots, display_x, display_y);
+        ok = ok && s.Dispatch(cmd, kFgInterpolate, pic_slots, display_x, display_y);
+        ok = ok && pyramid(pic_slots, dw, dh, kFgInpaintingPyramid);
+        ok = ok && s.Dispatch(cmd, kFgInpainting, pic_slots, display_x, display_y);
     }
 
     // the output for whatever reads it next (the renderer's own barrier moves its layout)

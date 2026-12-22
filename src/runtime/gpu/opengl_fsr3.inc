@@ -404,6 +404,7 @@ void main() { frag = seed(); }
     // the end of a picture's 3D and its effects (PostEffects::ApplyPost): the upscaler runs over it
     void PostDone(Image& target) {
         fsr_composed_ = false;
+        FgNote(target);
         if (!FsrAsked() || !inputs_.valid || !vel_resolved_ || target.depth || target.data != vel_target_ || !inputs_.depth) return;
         if (!fsr_prepared_ && !FsrPrepare()) {
             fsr_failed_ = true;

@@ -386,7 +386,7 @@ else()
 endif()
 # FSR 3.1's upscaler and frame generation shaders (src/runtime/gpu/ffx, AMD's FidelityFX SDK, MIT) as text in the
 # executable, each by its path under ffx/ and ending in a 0: the Vulkan renderer compiles them with glslang when FSR 3.1
-# is first asked for (gpu/fsr3.cpp, gpu/fsr3_fg.cpp)
+# is first asked for (gpu/fsr3.cpp, gpu/fsr3_fg_shaders.cpp)
 set(XBE_FFX_DIR ${XBE_ROOT_DIR}/src/runtime/gpu/ffx)
 file(GLOB_RECURSE XBE_FFX_FILES CONFIGURE_DEPENDS ${XBE_FFX_DIR}/*.h ${XBE_FFX_DIR}/*.glsl)
 list(SORT XBE_FFX_FILES)
@@ -426,6 +426,9 @@ set(XBE_VULKAN_INCLUDES ${vulkan_headers_SOURCE_DIR}/include ${volk_SOURCE_DIR})
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_DEFINITIONS IMGUI_IMPL_VULKAN_USE_VOLK COMPILE_OPTIONS -Wno-nullability-completeness)
+# the frame generation's shaders compiled (gpu/fsr3_fg_shaders.cpp), without any Vulkan: glslang's headers alone
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg_shaders.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include")
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES};${vma_SOURCE_DIR}/include;${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include"
     COMPILE_OPTIONS -Wno-nullability-completeness)

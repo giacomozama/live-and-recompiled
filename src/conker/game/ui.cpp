@@ -3006,7 +3006,7 @@ void Draw(double fps) {
                         // game's, CorrectSettings)
                         const int fg_state = gpu::g_fsr3_fg_state.load();
                         const bool vk = VulkanRows();
-                        const bool fsr_runs = fg_pending ? vk : fg_state == 1 && !NotVulkan();
+                        const bool fsr_runs = fg_pending ? vk : fg_state == 1;  // OpenGL says 1 when it has compute shaders
                         // DLSS's is NGX's, in the DLSS module (an NVIDIA GPU with the module beside the game), and
                         // makes as many pictures between as the GPU allows (known once NGX has been asked)
                         const int dg_state = gpu::g_dlssg_state.load();
@@ -3048,7 +3048,7 @@ void Draw(double fps) {
                                            : !dlss_fits      ? "hint_generator_dlss_limit"
                                            : dg_state == 1   ? "hint_generator_dlss"
                                                              : "hint_generator_dlss_failed")
-                             : gen == 1 ? (NotVulkan()           ? NoVulkan()
+                             : gen == 1 ? (NotVulkan() && fg_state != 1 && fg_state != 2 ? NoVulkan()
                                            : fg_state == 2   ? "hint_generator_fsr3_failed"
                                                              : "hint_generator_fsr3")
                                         : "hint_generator_game", true);
@@ -3096,7 +3096,7 @@ void Draw(double fps) {
                 bool dlss = pick == 3;
                 // FSR frame generation runs the motion pass, which tests depth a sample at a time: no MSAA with it
                 // (VulkanBackend::WantSamples), SMAA instead of the MSAA chosen
-                const bool fsr_fg = s.frame_generator == "fsr3" && s.frame_generation > 1 && gpu::g_fsr3_fg_state.load() == 1 && !NotVulkan();
+                const bool fsr_fg = s.frame_generator == "fsr3" && s.frame_generation > 1 && gpu::g_fsr3_fg_state.load() == 1;
                 if (fsr_fg && s.msaa >= 2) {
                     s.msaa = 1;
                     s.smaa = true;
