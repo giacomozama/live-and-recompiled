@@ -486,6 +486,49 @@ void main() {
 )" GPU_FS_END R"(
 )";
 
+// XBE_MOTION_VIEW: a picture's motion vectors (t1, UV units) over it (t0), against the picture shown before it (t2).
+// size: picture width and height; opts: the view, then the jitter of the picture before less this one's, in UV units.
+// View 1 colours the motion by its direction, fully at 8 pixels or more, over the picture in grey; 2 takes the picture
+// before along the motion and shows in red where this one is outside the colours of its 3x3 there (a jittered
+// picture's edges land a sub-pixel apart, which that takes in; right motion: red only where the picture itself
+// changed, light, particles, things uncovered); 3 does the same without the motion, to compare 2 with
+inline const char* kMotionViewGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 size; vec4 opts; };
+layout(TEXB(0)) uniform texture2D now;
+layout(TEXB(1)) uniform texture2D mv;
+layout(TEXB(2)) uniform texture2D before;
+layout(SMPB(0)) uniform sampler ls;
+layout(SMPB(1)) uniform sampler ps;
+)" GPU_FS_BEGIN R"(
+vec4 view() {
+    vec2 v = SAMPLE_LOD(mv, ps, uv, 0.0).xy;
+    vec3 c = SAMPLE_LOD(now, ps, uv, 0.0).rgb;
+    float grey = dot(c, vec3(0.3, 0.59, 0.11)) * 0.6;
+    if (opts.x < 1.5) {
+        vec2 px = v * size.xy;
+        float len = length(px);
+        vec3 dir = vec3(0.5 + 0.5 * px / max(len, 1e-6), 0.5 - 0.5 * px.x / max(len, 1e-6));
+        return vec4(mix(vec3(grey), dir, saturate(len / 8.0)), 1.0);
+    }
+    vec2 at = uv + opts.yz + (opts.x < 2.5 ? v : vec2(0.0));
+    // against the box of the picture before's 3x3 there: a jittered picture's edges fall a sub-pixel apart each time,
+    // which the box takes in, so red is the picture before missed by more than a pixel, or changed
+    vec3 lo = vec3(1e9), hi = vec3(-1e9);
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            vec3 b = SAMPLE_LOD(before, ps, at + vec2(float(x), float(y)) / size.xy, 0.0).rgb;
+            lo = min(lo, b);
+            hi = max(hi, b);
+        }
+    vec3 off = max(lo - c, vec3(0.0)) + max(c - hi, vec3(0.0));
+    return vec4(mix(vec3(grey), vec3(1.0, 0.0, 0.0), saturate(length(off) * 4.0)), 1.0);
+}
+#if defined(XBE_ENTRY_view)
+void main() { frag = view(); }
+#endif
+)" GPU_FS_END R"(
+)";
+
 // outlines round the marked objects (g_outlines, ApplyPost after the motion blur, before SMAA smooths them): the
 // picture (t0), the stencil (t1) whose top two bits hold each pixel's mark (d3d::OutlineMark: 1 green, 2 red, 3
 // light blue), and the depth (t2); STENCIL_GREEN: the stencil read from its second channel (D3D11). An unmarked

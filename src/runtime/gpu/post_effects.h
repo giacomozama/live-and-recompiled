@@ -65,16 +65,26 @@ protected:
         Self& self = Backend();
         if constexpr (requires { self.KeepPause(target); }) self.KeepPause(target);
     }
+    // a backend that writes the motion as it draws (MotionInDraw) needs the frame's view and depth, to fill in the
+    // pixels no draw wrote by the camera's motion (ResolveMotion)
+    bool MotionKept() {
+        if constexpr (requires { Backend().MotionKept(); }) return Backend().MotionKept();
+        else return false;
+    }
+    void ResolveMotion(Image& target) {
+        if constexpr (requires { Backend().ResolveMotion(target); }) Backend().ResolveMotion(target);
+    }
     bool PostWanted() {
         const auto& set = app::Get();
-        return PauseKeeping() || SmaaOn() || set.film_grain || set.chromatic_aberration ||
+        return PauseKeeping() || MotionKept() || SmaaOn() || set.film_grain || set.chromatic_aberration ||
                (set.ambient_occlusion && g_view_constants.viewport >= 0) ||
                (set.motion_blur && g_view_constants.camera >= 0) || g_outlines.load(std::memory_order_relaxed);
     }
     void TrackView(const State& s, const Image* depth) {
         const auto& set = app::Get();
         const auto& vc = g_view_constants;
-        if ((!set.ambient_occlusion && !set.motion_blur && !g_outlines.load(std::memory_order_relaxed)) || !depth ||
+        if ((!set.ambient_occlusion && !set.motion_blur && !g_outlines.load(std::memory_order_relaxed) && !MotionKept()) ||
+            !depth ||
             vc.viewport < 0 || vc.projection < 0 || !(s.vs_handle & 1) || !s.rs[kRsZEnable] || !s.zscale)
             return;
         const std::array<float, 4> vp[] = {s.vsc[size_t(vc.viewport)], s.vsc[size_t(vc.viewport + 1)]};
@@ -218,6 +228,7 @@ protected:
     void ApplyPost(Image& target) {
         post_done_ = true;
         Self& self = Backend();
+        ResolveMotion(target);
         const auto& set = app::Get();
         const bool grade = set.film_grain || set.chromatic_aberration;
         const bool smaa = SmaaOn();
@@ -266,6 +277,7 @@ protected:
     }
     // a picture about to be shown: the effects run over it, if no 2D drawn over the frame had them run
     void FinishPost(Image& image) {
+        ResolveMotion(image);
         if (post_done_ || post_target_ != ResourceKey(image.data, false)) return;
         if (PostWanted()) ApplyPost(image);
         KeepPauseAfterPost(image);

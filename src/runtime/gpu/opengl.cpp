@@ -20,7 +20,9 @@
 #include <cmath>
 #include <ctime>
 #include <deque>
+#include <array>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -78,7 +80,7 @@ namespace {
     X(GetQueryObjectuiv) X(QueryCounter) X(GetQueryObjectui64v) X(Flush) X(FenceSync) X(ClientWaitSync) X(DeleteSync) X(ClipControl) X(DebugMessageCallback) \
     X(BufferStorage) X(GetActiveUniform) X(GetUniformLocation) X(Uniform1i) X(GetActiveUniformBlockName)            \
     X(UniformBlockBinding) X(Finish) X(GetProgramBinary) X(ProgramBinary) X(ProgramParameteri)         \
-    X(GenProgramPipelines) X(BindProgramPipeline) X(UseProgramStages)
+    X(GenProgramPipelines) X(BindProgramPipeline) X(UseProgramStages) X(DrawBuffers) X(ColorMaski) X(Disablei)
 namespace gl {
 #define XBE_GL_DECLARE(name) decltype(&::gl##name) name = nullptr;
 XBE_GL_FUNCTIONS(XBE_GL_DECLARE)
@@ -105,7 +107,8 @@ bool Load() {
 #define XBE_GL_CHECK(name)                                                                                             \
     if (!name && std::strcmp(#name, "ClipControl") && std::strcmp(#name, "ViewportIndexedf") &&                       \
         std::strcmp(#name, "DebugMessageCallback") && std::strcmp(#name, "BufferStorage") &&                               \
-        std::strcmp(#name, "GetProgramBinary") && std::strcmp(#name, "ProgramBinary")) {                                                                  \
+        std::strcmp(#name, "GetProgramBinary") && std::strcmp(#name, "ProgramBinary") &&               \
+        std::strcmp(#name, "ColorMaski") && std::strcmp(#name, "Disablei")) {                                                                  \
         LOGE("opengl: gl%s missing", #name);                                                                           \
         ok = false;                                                                                                    \
     }
@@ -763,6 +766,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     bool last_vsc_valid_ = false, last_dc_valid_ = false;
     uint32_t vc_offset_ = 0, dc_offset_ = 0;
     std::unordered_map<uint64_t, GLuint> framebuffers_;
+    std::map<std::array<GLuint, 3>, GLuint> vel_framebuffers_;  // VelocityFramebuffer's, by colour, depth, velocity
     std::unordered_map<uint64_t, Raster> rasters_;
     std::unordered_map<uint64_t, GLuint> samplers_;
     // the GL state as last set (Set*): what is set again only when it differs
@@ -773,6 +777,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         GLenum src = 0, dst = 0, src_alpha = 0, dst_alpha = 0, op = 0, op_alpha = 0;
         float blend_color[4]{};
         uint8_t mask = 0;
+        int vel_mask = -1;  // the velocity attachment's colour mask (VelocityMask), -1 not known
         bool zwrite = false;
         GLenum zfunc = 0, sfunc = 0, sfail = 0, szfail = 0, spass = 0, front = 0, polygon = 0;
         uint32_t sref = 0, smask = 0, swmask = 0;
@@ -1678,6 +1683,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         if (!bound_.valid || bound_.mask != color) {
             gl::ColorMask(color & 1, (color >> 1) & 1, (color >> 2) & 1, (color >> 3) & 1);
             bound_.mask = color;
+            bound_.vel_mask = -1;  // every attachment's
         }
         if (!bound_.valid || bound_.zwrite != depth) {
             gl::DepthMask(depth);
@@ -1814,6 +1820,26 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         framebuffers_.emplace(key, fbo);
         return fbo;
     }
+    // the frame's colour and depth with the picture's velocity beside the colour (MotionInDraw), drawn into together
+    GLuint VelocityFramebuffer(GLuint color, GLuint depth, GLuint velocity) {
+        const std::array<GLuint, 3> key{color, depth, velocity};
+        auto it = vel_framebuffers_.find(key);
+        if (it != vel_framebuffers_.end()) return it->second;
+        GLuint fbo = 0;
+        g_perf.targets++;
+        gl::GenFramebuffers(1, &fbo);
+        gl::BindFramebuffer(GL_FRAMEBUFFER, fbo);
+        bound_.draw_fbo = bound_.read_fbo = fbo;
+        gl::FramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, color, 0);
+        gl::FramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, velocity, 0);
+        if (depth) gl::FramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, depth, 0);
+        const GLenum buffers[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        gl::DrawBuffers(2, buffers);
+        const GLenum status = gl::CheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) LOG_FIRST(8, "opengl: velocity framebuffer incomplete (0x%X)", unsigned(status));
+        vel_framebuffers_.emplace(key, fbo);
+        return fbo;
+    }
     GLuint FramebufferOf(const Image& im) { return im.depth ? Framebuffer(0, im.tex.get()) : Framebuffer(im.tex.get(), 0); }
     void Forget(GLuint tex) {
         for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
@@ -1822,6 +1848,16 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 if (bound_.read_fbo == it->second) bound_.read_fbo = ~0u;
                 gl::DeleteFramebuffers(1, &it->second);
                 it = framebuffers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = vel_framebuffers_.begin(); it != vel_framebuffers_.end();) {
+            if (it->first[0] == tex || it->first[1] == tex || it->first[2] == tex) {
+                if (bound_.draw_fbo == it->second) bound_.draw_fbo = ~0u;
+                if (bound_.read_fbo == it->second) bound_.read_fbo = ~0u;
+                gl::DeleteFramebuffers(1, &it->second);
+                it = vel_framebuffers_.erase(it);
             } else {
                 ++it;
             }
@@ -3226,9 +3262,13 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         FinishPost(image);
         Resolve(image);
         ResetView();
+        ResetMotion();
     }
     // what FramePictures asks of a backend
-    void FinishPicture(Image& image, uint32_t /*slot*/) { FinishPicture(image); }
+    void FinishPicture(Image& image, uint32_t slot) {
+        vel_slot_ = slot;
+        FinishPicture(image);
+    }
     void CopyPicture(const Image& source, Image& destination) {
         Blit(source, WholeImage(source), destination, WholeImage(destination), GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
@@ -3491,6 +3531,175 @@ public:
             gl::ClearBufferfv(GL_COLOR, 0, black);
         }
     }
+    // ---- MotionInDraw (Backend): each 3D draw into the frame writes its motion as a second colour attachment, into the
+    // picture's velocity (RG16F at the picture's size, UV units, the picture before's position less this one's, y
+    // down). It is cleared at the picture's first draw to a value past 60000 that says no draw's: a draw that stands
+    // still, or moves as the camera does, writes that value too where it writes depth, so what it covers lets go of a
+    // moving draw's motion under it, and ResolveMotion fills those pixels from the depth and the camera's rows. A
+    // moving draw (DrawWas: found in the picture before) takes the motion variant of its vertex shader, which runs the
+    // program again on the constants the picture before had. A picture drawn again writes its own, against the frame
+    // before's and scaled by its time (MotionScale). Not multisampled targets: the temporal upscalers it is for take MSAA off.
+    // XBE_MOTION=1, or XBE_MOTION_VIEW=1 to see it, turns it on until an upscaler asks for it
+    static bool MotionWanted() {
+        static const bool on = [] {
+            const char* e = diag::Env("XBE_MOTION");
+            return (e && *e && *e != '0') || MotionView() != 0;
+        }();
+        return on;
+    }
+    static int MotionView() {
+        static const int view = [] {
+            const char* e = diag::Env("XBE_MOTION_VIEW");
+            return e ? std::clamp(std::atoi(e), 0, 3) : 0;
+        }();
+        return view;
+    }
+    bool MotionInDraw() override {
+        return MotionWanted() && gl::ColorMaski && gl::Disablei && gl::DrawBuffers && samples_ <= 1;
+    }
+    // the velocity of a picture's draws is against the frame before's, at the picture's time; scale is its share of the
+    // way to the picture shown before it (slots as Keep and Between number them)
+    void MotionScale(uint32_t slot, float scale) override { vel_scale_[slot % 8] = scale; }
+    bool MotionKept() { return MotionInDraw(); }  // PostEffects: the view and depth the fill needs
+    void DrawWas(bool paired, const Before& was) override {
+        was_in_ = &was;
+        was_paired_ = paired;
+    }
+    // whether a draw moves of itself: a register or transform of it beside the camera's rows differs from the picture
+    // before's (a draw not found there is taken as standing in the world)
+    static bool DrawMoves(bool paired, const Before* was) {
+        if (!paired || !was) return false;
+        if (!was->xf.empty()) return true;
+        const int cam = g_view_constants.camera;
+        for (const auto& [r, v] : was->vsc)
+            if (cam < 0 || r < uint32_t(cam) || r >= uint32_t(cam) + 4) return true;
+        return false;
+    }
+    static constexpr float kNoVelocity = 65504.0f;
+    // a half float image of two channels of this size, made anew only when the size changes
+    bool VelocityTexture(Image& im, uint32_t w, uint32_t h) {
+        if (im.tex && im.w == w && im.h == h) return true;
+        Image next;
+        next.w = w;
+        next.h = h;
+        next.target = GL_TEXTURE_2D;
+        next.tex = Tex(NewTexture(GL_TEXTURE_2D));
+        gl::TexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, GLsizei(w), GLsizei(h), 0, GL_RG, GL_HALF_FLOAT, nullptr);
+        Complete(GL_TEXTURE_2D, 1);
+        im = std::move(next);
+        return true;
+    }
+    // the velocity a draw into rt writes, when it is the frame's own picture: made and cleared at the picture's first
+    // draw (and again when the frame clears the target whole), null when the draw writes none
+    Image* VelocityFor(const State& s, const Image& rt) {
+        if (rt.guest.w != guest_frame_.w || rt.guest.h != guest_frame_.h || vel_resolved_ ||
+            !interp::IsPresented(s.rt.data) || (vel_target_ && vel_target_ != rt.data))
+            return nullptr;
+        if (!velocity_.tex || velocity_.w != rt.w || velocity_.h != rt.h) {
+            if (!VelocityTexture(velocity_, rt.w, rt.h)) return nullptr;
+            vel_fresh_ = false;
+        }
+        if (!vel_fresh_) {
+            SetDrawFbo(Framebuffer(velocity_.tex.get(), 0));
+            Neutral();
+            const float none[4] = {kNoVelocity, kNoVelocity, 0, 0};
+            gl::ClearBufferfv(GL_COLOR, 0, none);
+            vel_fresh_ = true;
+        }
+        vel_target_ = rt.data;  // the image's (virtual address), as ResolveMotion's target has it
+        return &velocity_;
+    }
+    // the velocity attachment's mask for the draw about to be issued, its blending off: written where the draw's pixel
+    // shader writes it, else left as it is
+    void VelocityMask(bool write) {
+        const int mask = write ? 3 : 0;
+        if (bound_.vel_mask != mask) {
+            gl::ColorMaski(1, write, write, GL_FALSE, GL_FALSE);
+            bound_.vel_mask = mask;
+        }
+        if (bound_.blend) gl::Disablei(GL_BLEND, 1);
+    }
+    // the picture's 3D is done (its effects start, or it is shown): the pixels no draw wrote take the camera's motion
+    // at their depth, else none
+    void ResolveMotion(Image& target) {
+        if (!vel_fresh_ || vel_resolved_ || !vel_target_ || target.depth || target.data != vel_target_) return;
+        vel_resolved_ = true;
+        if (velocity_.w != target.w || velocity_.h != target.h || !VelocityTexture(velocity_copy_, target.w, target.h))
+            return;
+        Blit(velocity_, WholeImage(velocity_), velocity_copy_, WholeImage(velocity_copy_), GL_COLOR_BUFFER_BIT,
+             GL_NEAREST);
+        Image* depth = PostDepth(target);
+        float params[kPassConstantFloats] = {};
+        const char* entry = "fill";
+        float path[12];
+        if (depth && camera_seen_ && previous_camera_seen_ &&
+            ((camera_frame_ - previous_camera_frame_) & 0xFFFFFF) == 1 && CameraMotion(camera_, previous_camera_, path)) {
+            const auto view = ViewParams(target, 1.0f, 0.0f);
+            std::copy(view.begin(), view.end(), params);
+            std::copy(std::begin(path), std::end(path), params + 20);
+            entry = "resolve";
+        }
+        // the picture's time against the picture shown before it (MotionScale): 1 for the frame's own
+        params[0] = vel_scale_[vel_slot_ % 8];
+        vel_scale_[vel_slot_ % 8] = 1.0f;
+        const View copy = velocity_copy_.view();
+        if (!FullScreenPass(kMotionCameraGlsl, entry, velocity_, ViewportOf(target.w, target.h),
+                            {copy, depth ? depth->view() : copy}, params))
+            return;
+        if (MotionView() == 1) {
+            // XBE_MOTION_VIEW=1: the motion coloured by its direction over the picture in grey
+            Image* now = Snapshot(target);
+            const float view[8] = {float(target.w), float(target.h), 0, 0, 1, 0, 0, 0};
+            if (now && FullScreenPass(kMotionViewGlsl, "view", target, ViewportOf(target.w, target.h),
+                                      {now->view(), velocity_.view(), now->view()}, view))
+                MarkWritten(target);
+        }
+    }
+    // the picture's velocity forgotten for the next picture
+    void ResetMotion() {
+        vel_target_ = 0;
+        vel_fresh_ = vel_resolved_ = false;
+    }
+    // the motion block a moving draw's vertex shader reads as b0 (kMotionVc): the draw's registers, those the picture
+    // before had (its found draw's over the draw's own), and the fixed function's transform as the picture before had it
+    bool MotionConstants(const State& s, const Before& was, const ShaderChoice& sh, const DrawConstants& c,
+                         GuestExtent size) {
+        constexpr size_t kVc = sizeof(s.vsc.v);
+        constexpr size_t kWvp = sizeof(DrawConstants::wvp);
+        motion_block_.resize(kVc * 2 + kWvp);
+        uint8_t* block = motion_block_.data();
+        std::memcpy(block, s.vsc.data(), kVc);
+        std::memcpy(block + kVc, s.vsc.data(), kVc);
+        auto* before = reinterpret_cast<std::array<float, 4>*>(block + kVc);
+        for (const auto& [r, v] : was.vsc)
+            if (r < s.vsc.size()) before[r] = v;
+        float wvp[16];
+        std::memcpy(wvp, c.wvp, kWvp);
+        if (sh.fixed_transform && !was.xf.empty()) {
+            // the render thread's own state, its matrices the picture before's for the time it takes to work it out
+            State& w = const_cast<State&>(s);
+            std::vector<std::pair<uint32_t, std::array<float, 16>>> put;
+            for (const auto& [i, mtx] : was.xf) {
+                put.emplace_back(i, w.transforms[i]);
+                w.transforms[i] = mtx;
+            }
+            DrawConstants pc{};
+            FillTransformConstants(w, size, pc);
+            for (const auto& [i, mtx] : put) w.transforms[i] = mtx;
+            std::memcpy(wvp, pc.wvp, kWvp);
+        }
+        std::memcpy(block + kVc * 2, wvp, kWvp);
+        return Constants(0, block, uint32_t(motion_block_.size()), &vc_offset_);
+    }
+    Image velocity_, velocity_copy_;
+    std::vector<uint8_t> motion_block_;
+    const Before* was_in_ = nullptr;  // DrawWas: where the next draw was in the picture before
+    bool was_paired_ = false;
+    uint32_t vel_target_ = 0;                           // the presented target the picture's velocity belongs to
+    bool vel_fresh_ = false, vel_resolved_ = false;     // cleared since the picture began; filled in
+    float vel_scale_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t vel_slot_ = 0;  // the picture being finished (FinishPicture's slot)
+
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override {
         PerfScope timing{g_perf.clear};
@@ -3537,6 +3746,10 @@ public:
         }
         if (rt) MarkWritten(*rt, multi);
         if (ds) MarkWritten(*ds, multi);
+        // MotionInDraw: the frame's colour cleared whole, the picture starts over: its velocity is cleared at its next draw
+        if (rt && (flags & kClearTarget) && !partial && vel_target_ && rt->data == vel_target_ && !vel_resolved_ &&
+            s.viewport.x == 0 && s.viewport.y == 0 && s.viewport.w >= rt->guest.w && s.viewport.h >= rt->guest.h)
+            vel_fresh_ = false;
     }
     void Draw(const State& original, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         PerfScope timing{g_perf.draw};
@@ -3546,6 +3759,9 @@ public:
         if (!context_) return;
         Begin();
         hud_.Reset();
+        // MotionInDraw: where the draw was in the picture before (a draw DrawWas wasn't told of is new to the picture)
+        const Before* was = std::exchange(was_in_, nullptr);
+        const bool paired = std::exchange(was_paired_, false) && was;
         auto step_start = PerfClock::now();
         auto step = [&](unsigned part) {
             (replaying_ ? replay_timing_ : driver_timing_)[part] += PerfMs(step_start);
@@ -3587,6 +3803,26 @@ public:
         sh.shading = DrawShading(s, sh);
         const ProgramShading* shading = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
         StartFurOcclusion(s, shading, rt);
+        // MotionInDraw: a 3D draw that writes depth writes its motion with it (in the pass that writes its depth: its
+        // own, or the one after its colour where fur's shells and surfaces have one), a moving one its own, the rest
+        // the value that leaves it to the camera. Not points, screen space draws, quads
+        const float depth_alpha = DepthPassAlpha(s, start, count, indices, ds, shading);
+        Image* velocity = nullptr;
+        bool vel_color = false, vel_depth = false, vel_moving = false;
+        if (rt && MotionInDraw()) velocity = VelocityFor(s, *rt);
+        if (velocity && s.rs[kRsZEnable] && !sh.quad && a.topology != Topology::Points &&
+            !ScreenSpace(s, a, sh.prog ? PosW(s) : kPosWUnknown)) {
+            vel_color = SimpleState(s, kMZWriteEnable) && depth_alpha <= 0;
+            vel_depth = depth_alpha > 0;
+            // the vertex shader's second run needs its stage to hand it on: not tessellated, not screen space; and the
+            // shells a shading draws between and beyond its draw (drawn with the vertex constants alone) are the colour
+            // pass's, which only a plain shading with none may make a moving draw
+            const bool shells = shading && (shading->between > 0 || shading->between_live || shading->between_of ||
+                                            shading->beyond_of);
+            vel_moving = DrawMoves(paired, was) && a.topology != Topology::Patches && !(!sh.prog && a.pretransformed) &&
+                         (vel_depth || !shells) && (vel_color || vel_depth);
+        }
+        sh.motion = vel_color && vel_moving;
         Stage *hull = nullptr, *domain = nullptr;
         if (a.topology == Topology::Patches && shading) {
             auto [it, inserted] = tessellation_.try_emplace(sh.shading);
@@ -3600,14 +3836,17 @@ public:
         }
         // without glClipControl a vertex stage differs when tessellation or the points' geometry stage follows it
         const bool vs_last = !hull && a.topology != Topology::Points;
-        auto [vit, new_vs] =
-            vertex_stages_.try_emplace(VertexKey(s, a, sh) ^ (!clip_control_ && vs_last ? kFlipKey : 0));
-        if (new_vs) {
-            const auto ve = MakeVertexEntry(s, a, sh);
-            vit->second = CachedStage(VertexGlsl(ve, DrawProgram(s, sh)), "main", "vs_5_0", vs_last);
-            if (vit->second) RecordVertex(ve, s, sh.prog);
-        }
-        Stage* vs = vit->second;
+        auto vertex_stage = [&](const ShaderChoice& choice) -> Stage* {
+            auto [vit, new_vs] =
+                vertex_stages_.try_emplace(VertexKey(s, a, choice) ^ (!clip_control_ && vs_last ? kFlipKey : 0));
+            if (new_vs) {
+                const auto ve = MakeVertexEntry(s, a, choice);
+                vit->second = CachedStage(VertexGlsl(ve, DrawProgram(s, choice)), "main", "vs_5_0", vs_last);
+                if (vit->second) RecordVertex(ve, s, choice.prog);
+            }
+            return vit->second;
+        };
+        Stage* vs = vertex_stage(sh);
         if (!vs) return;
         step(2);
         const bool clamp = UnitTexcoords(s, a);
@@ -3629,6 +3868,7 @@ public:
         PixelKey pk = MakePixelKey(s, info);
         pk.quad = sh.quad;
         pk.shading = sh.shading;
+        if (vel_color) pk.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
         auto [pit, new_ps] = pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)));
         if (new_ps) {
             pit->second = CachedStage(PixelGlsl(pk), "main", "ps_5_0");
@@ -3636,7 +3876,7 @@ public:
         }
         Stage* ps = pit->second;
         if (!ps) return;
-        const bool multi = (!rt || rt->ms) && (!ds || ds->ms);
+        const bool multi = (!rt || rt->ms) && (!ds || ds->ms) && !velocity;
         Image* color_target = Attachment(rt, multi);
         Image* depth_target = Attachment(ds, multi);
         if ((rt && !color_target) || (ds && !depth_target)) return;
@@ -3647,16 +3887,25 @@ public:
         if (!program) return;
         Program* depth_program = nullptr;
         const Raster* depth_raster = nullptr;
-        if (const float alpha = DepthPassAlpha(s, start, count, indices, ds, shading); alpha > 0) {
+        if (const float alpha = depth_alpha; alpha > 0) {
             PixelKey key = pk;
             key.depth_pass = std::bit_cast<uint32_t>(alpha);
+            key.proj &= ~(kProjVelMoves | kProjVelStill);
+            if (vel_depth) key.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
+            // the pass that writes the depth hands on the picture before's position when it writes the draw's motion
+            Stage* depth_vs = vs;
+            if (vel_depth && vel_moving) {
+                ShaderChoice moving = sh;
+                moving.motion = true;
+                depth_vs = vertex_stage(moving);
+            }
             auto [it, added] = pixel_stages_.try_emplace(Hash(&key, sizeof(key)));
             if (added) {
                 it->second = CachedStage(PixelGlsl(key), "main", "ps_5_0");
                 RecordPixel(it->second, key);
             }
-            if (it->second) {
-                depth_program = Link({vs, hull, domain, geometry, it->second});
+            if (it->second && depth_vs) {
+                depth_program = Link({depth_vs, hull, domain, geometry, it->second});
                 if (depth_program) depth_raster = &RasterOf(s, a, vs->hash, samples, DepthPass::Depth);
             }
         }
@@ -3747,11 +3996,15 @@ public:
         }
         auto constants_start = PerfClock::now();
         const uint64_t store = uniforms_.generation;
-        Reserve(uniforms_, 2 * uint32_t(sizeof(s.vsc.v) + sizeof(c) + ubo_align_));
+        const uint32_t motion_bytes = vel_moving ? uint32_t(2 * sizeof(s.vsc.v) + sizeof(c.wvp) + ubo_align_) : 0;
+        Reserve(uniforms_, 2 * uint32_t(sizeof(s.vsc.v) + sizeof(c) + ubo_align_) + 2 * motion_bytes);
         if (uniforms_.generation != store) last_vsc_valid_ = last_dc_valid_ = false;  // both written to the new store
         // the fixed function's shaders read no vertex register (the draw's matrices and lights are in b1): its draws
         // leave the block as it is, once one has been bound (a program draw or a shading reads it)
-        if (!sh.prog && !sh.shading && vsc_bound_) {
+        if (sh.motion) {
+            // a moving draw's vertex shader has the picture before's constants beside its own
+            if (!MotionConstants(s, *was, sh, c, extent)) return;
+        } else if (!sh.prog && !sh.shading && vsc_bound_) {
             vsc_skips_++;
         } else if (uint32_t span = VertexSpan(s, sh);
                    !last_vsc_valid_ || span > last_vsc_span_ ||
@@ -3773,14 +4026,17 @@ public:
         }
         g_perf.d_consts += PerfMs(constants_start);
         step(6);
-        SetDrawFbo(Framebuffer(color_target ? color_target->tex.get() : 0,
-                               depth_target ? depth_target->tex.get() : 0));
+        SetDrawFbo(velocity ? VelocityFramebuffer(color_target->tex.get(), depth_target ? depth_target->tex.get() : 0,
+                                                  velocity->tex.get())
+                            : Framebuffer(color_target ? color_target->tex.get() : 0,
+                                          depth_target ? depth_target->tex.get() : 0));
         SetProgram(program->id);
         BindViews(*program, views, 6, samplers, 6);
         float blend[4];
         Color(SimpleState(s, kMBlendColor), blend);
         const uint32_t stencil_ref = SimpleState(s, kMStencilRef) & 255;
         ApplyRaster(raster, stencil_ref, blend);
+        if (velocity) VelocityMask(vel_color);
         // Shared GLSL already applies the Xbox viewport; the host viewport covers the entire target.
         Viewport vp{0, 0, float(target.w), float(target.h)};
         // g_hud_split's remap: the target narrowed to the draw's place, the scissor with it
@@ -3829,6 +4085,11 @@ public:
             SetProgram(depth_program->id);
             BindViews(*depth_program, views, 6, samplers, 6);
             ApplyRaster(*depth_raster, stencil_ref, blend);
+            if (velocity) {
+                VelocityMask(vel_depth);
+                // the shells drawn between left the plain block bound: the motion block again
+                if (vel_depth && vel_moving && !MotionConstants(s, *was, sh, c, extent)) return;
+            }
             IssueGeometry(a);
         }
         step(8);
