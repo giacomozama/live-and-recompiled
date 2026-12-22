@@ -114,6 +114,15 @@ bool g_panel_placed = false;     // presenter thread: the pose below is where th
 XrPosef g_panel_pose = {{0, 0, 0, 1}, {0, 0, 0}};
 float g_panel_w = 1.5f;          // the placed panel's width, metres
 bool g_panel_acquired = false, g_panel_filled = false;
+// the controller's ray: a thin quad layer from the hand to where it meets the panel, its own tiny swapchain (cleared
+// white by the presenter)
+constexpr uint32_t kRaySize = 8;
+XrSwapchain g_ray = XR_NULL_HANDLE;
+std::vector<XrSwapchainImageVulkanKHR> g_ray_images;
+bool g_ray_valid = false;  // presenter thread: the hand points somewhere the ray can be drawn
+float g_ray_origin[3] = {}, g_ray_dir[3] = {};
+float g_ray_len = 1.5f;
+bool g_ray_acquired = false, g_ray_filled = false;
 
 // the controllers' actions: pointing (aim pose), the trigger and select (the click), a thumbstick or trackpad (scroll),
 // and the menu button. Each has a subaction path per hand
@@ -509,7 +518,7 @@ void SetUpInput() {
 }
 
 // Where a ray from the controller meets the panel, in the panel's pixels; false if it points away from it or off it
-bool HitPanel(const XrPosef& aim, float& px, float& py) {
+bool HitPanel(const XrPosef& aim, float& px, float& py, float* distance = nullptr) {
     const Vec3 origin = Of(aim.position), dir = Rotate(aim.orientation, {0, 0, -1});
     const Vec3 center = Of(g_panel_pose.position), normal = Rotate(g_panel_pose.orientation, {0, 0, 1});
     const float denom = Dot(dir, normal);
@@ -522,11 +531,13 @@ bool HitPanel(const XrPosef& aim, float& px, float& py) {
     if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return false;
     px = u * float(kPanelWidth);
     py = v * float(kPanelHeight);
+    if (distance) *distance = t;
     return true;
 }
 
 // After xrWaitFrame, once a frame: the controllers' state at the frame's display time
 void PollInput() {
+    g_ray_valid = false;
     if (!g_in.ready) return;
     PanelPointer now;
     static bool down_before[2] = {}, menu_before = false;
@@ -581,8 +592,18 @@ void PollInput() {
             now.tracked = tracked[hand];
             now.scroll = std::clamp(scroll, -1.0f, 1.0f);
             if (now.tracked && g_panel_placed) {
-                now.on = HitPanel(aim[hand], now.x, now.y);
+                float t = 0.0f;
+                now.on = HitPanel(aim[hand], now.x, now.y, &t);
                 now.down = down[hand];
+                const Vec3 o = Of(aim[hand].position), d = Rotate(aim[hand].orientation, {0, 0, -1});
+                g_ray_origin[0] = o.x + d.x * 0.03f;  // from just in front of the hand
+                g_ray_origin[1] = o.y + d.y * 0.03f;
+                g_ray_origin[2] = o.z + d.z * 0.03f;
+                g_ray_dir[0] = d.x;
+                g_ray_dir[1] = d.y;
+                g_ray_dir[2] = d.z;
+                g_ray_len = std::max(now.on ? t - 0.03f : 1.5f, 0.05f);
+                g_ray_valid = true;
             }
             std::lock_guard lock(g_pointer_lock);
             now.presses = g_pointer.presses;
@@ -600,10 +621,45 @@ void PollInput() {
 }
 
 void ReleasePanel() {
-    if (!g_panel_acquired) return;
     XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    g_releaseSwapchainImage(g_panel, &release);
+    if (g_panel_acquired) g_releaseSwapchainImage(g_panel, &release);
     g_panel_acquired = false;
+    if (g_ray_acquired) g_releaseSwapchainImage(g_ray, &release);
+    g_ray_acquired = false;
+}
+
+// The ray's quad: from the hand along the pointing direction, as wide as a finger's edge, turned to face the head
+// about its own length
+bool PlaceRay(XrPosef& pose, XrExtent2Df& size) {
+    const Vec3 o{g_ray_origin[0], g_ray_origin[1], g_ray_origin[2]}, d{g_ray_dir[0], g_ray_dir[1], g_ray_dir[2]};
+    const Vec3 mid = o + d * (g_ray_len * 0.5f);
+    const Vec3 head = (Of(g_views[0].pose.position) + Of(g_views[1].pose.position)) * 0.5f;
+    const Vec3 h = head - mid;
+    Vec3 n = h - d * Dot(h, d);
+    const float nl = std::sqrt(Dot(n, n));
+    if (nl < 1e-3f) return false;  // looking along the ray
+    n = n * (1.0f / nl);
+    const Vec3 y = Cross(n, d);  // the columns d, y, n: a rotation
+    const float m00 = d.x, m10 = d.y, m20 = d.z, m01 = y.x, m11 = y.y, m21 = y.z, m02 = n.x, m12 = n.y, m22 = n.z;
+    XrQuaternionf q;
+    const float trace = m00 + m11 + m22;
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q = {(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s};
+    } else if (m00 > m11 && m00 > m22) {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        q = {0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s};
+    } else if (m11 > m22) {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        q = {(m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s};
+    } else {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        q = {(m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s};
+    }
+    pose.orientation = q;
+    pose.position = {mid.x, mid.y, mid.z};
+    size = {g_ray_len, 0.003f};
+    return true;
 }
 
 }  // namespace
@@ -863,6 +919,12 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
             LOGR("openxr: menu panel swapchain %ux%u, %zu images", kPanelWidth, kPanelHeight, g_panel_images.size());
         }
     }
+    if (!g_panel_images.empty() &&
+        !MakeSwapchain(g_ray, int64_t(color), kRaySize, kRaySize,
+                       XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT, g_ray_images, 1)) {
+        LOGR("openxr: no swapchain for the controller's ray: the pointer is a dot on the panel alone");
+        g_ray_images.clear();
+    }
     g_color_format = color;
     g_depth_format = g_have_depth ? depth : 0;
     madeWidth = g_render_w;
@@ -909,6 +971,30 @@ bool AcquirePanel(uint32_t& index) {
 }
 
 void PanelFilled() { g_panel_filled = true; }
+
+uint32_t RayImageCount() { return uint32_t(g_ray_images.size()); }
+void* RayImage(uint32_t index) { return index < g_ray_images.size() ? g_ray_images[index].image : nullptr; }
+
+bool AcquireRay(uint32_t& index) {
+    if (g_ray == XR_NULL_HANDLE || g_ray_images.empty() || !g_ray_valid || !g_panel_acquired || g_ray_acquired)
+        return false;
+    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = XR_INFINITE_DURATION;
+    uint32_t taken = 0;
+    if (g_acquireSwapchainImage(g_ray, &acquire, &taken) != XR_SUCCESS) return false;
+    if (g_waitSwapchainImage(g_ray, &wait) != XR_SUCCESS) {
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        g_releaseSwapchainImage(g_ray, &release);
+        return false;
+    }
+    g_ray_acquired = true;
+    g_ray_filled = false;
+    index = taken;
+    return true;
+}
+
+void RayFilled() { g_ray_filled = true; }
 
 PanelPointer GetPanelPointer() {
     std::lock_guard lock(g_pointer_lock);
@@ -1064,6 +1150,7 @@ bool AcquireImage(uint32_t& index) {
 void EndFrame(uint32_t) {
     if (!g_frame_begun) return;
     const bool panel = g_panel_acquired && g_panel_filled;
+    const bool ray_drawn = panel && g_ray_acquired && g_ray_filled;
     ReleasePanel();
     if (g_image_acquired) {
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1116,14 +1203,24 @@ void EndFrame(uint32_t) {
     quad.subImage.imageArrayIndex = 0;
     quad.pose = g_panel_pose;
     quad.size = {g_panel_w, g_panel_w * 9.0f / 16.0f};
-    const XrCompositionLayerBaseHeader* layers[2] = {
+    XrCompositionLayerQuad ray{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    ray.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    ray.space = g_space;
+    ray.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    ray.subImage.swapchain = g_ray;
+    ray.subImage.imageRect.offset = {0, 0};
+    ray.subImage.imageRect.extent = {int32_t(kRaySize), int32_t(kRaySize)};
+    ray.subImage.imageArrayIndex = 0;
+    const bool with_ray = ray_drawn && PlaceRay(ray.pose, ray.size);
+    const XrCompositionLayerBaseHeader* layers[3] = {
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection),
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad),
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ray),
     };
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = g_frame.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end.layerCount = panel ? 2 : 1;
+    end.layerCount = panel ? (with_ray ? 3 : 2) : 1;
     end.layers = layers;
     XrResult r = g_endFrame(g_session, &end);
     if (r != XR_SUCCESS) LOG_FIRST(8, "openxr: xrEndFrame failed (%d)", int(r));
@@ -1140,11 +1237,15 @@ void Stop() {
     g_frame_begun = false;
     g_image_acquired = false;
     g_panel_acquired = g_panel_filled = g_panel_placed = false;
+    g_ray_acquired = g_ray_filled = g_ray_valid = false;
     g_panel_wanted = g_panel_on = false;
     DestroyInput();
     if (g_panel != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_panel);
     g_panel = XR_NULL_HANDLE;
     g_panel_images.clear();
+    if (g_ray != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_ray);
+    g_ray = XR_NULL_HANDLE;
+    g_ray_images.clear();
     if (g_depth != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_depth);
     g_depth = XR_NULL_HANDLE;
     if (g_color != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_color);
@@ -1212,6 +1313,10 @@ uint32_t PanelImageCount() { return 0; }
 void* PanelImage(uint32_t) { return nullptr; }
 bool AcquirePanel(uint32_t&) { return false; }
 void PanelFilled() {}
+uint32_t RayImageCount() { return 0; }
+void* RayImage(uint32_t) { return nullptr; }
+bool AcquireRay(uint32_t&) { return false; }
+void RayFilled() {}
 PanelPointer GetPanelPointer() { return {}; }
 bool TakeMenuPress() { return false; }
 void Stop() {}

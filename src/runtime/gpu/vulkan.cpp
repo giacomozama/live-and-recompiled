@@ -1553,6 +1553,7 @@ private:
     void PublishPanel();
     int TakePanel(uint64_t& ready);
     void XrCopyPanel(VkCommandBuffer cmd, int image, uint32_t quad_image);
+    void XrClearRay(VkCommandBuffer cmd, uint32_t ray_image);
     ImageRef panel_img_[3];
     std::atomic<int> panel_latest_{-1};  // the image last published, -1 none
     std::atomic<int> panel_busy_{-1};    // the one the presenter is copying from
@@ -12516,6 +12517,30 @@ void VulkanBackend::XrCopyPanel(VkCommandBuffer cmd, int image, uint32_t quad_im
                          nullptr, 1, &b);
 }
 
+// the controller's ray: its tiny image all one light grey, premultiplied (the same in every channel)
+void VulkanBackend::XrClearRay(VkCommandBuffer cmd, uint32_t ray_image) {
+    const VkImage dst = static_cast<VkImage>(xr::RayImage(ray_image));
+    if (!dst) return;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = kDst;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = dst;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    const VkClearColorValue grey{{0.85f, 0.85f, 0.85f, 0.85f}};
+    vkCmdClearColorImage(cmd, dst, kDst, &grey, 1, &b.subresourceRange);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = kDst;
+    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+}
+
 template <class Draw>
 void VulkanBackend::RecordShot(uint32_t w, uint32_t h, const Draw& draw) {
     if (shot_buffer_ || !screenshot::Take()) return;
@@ -13039,11 +13064,13 @@ void VulkanBackend::XrPresent(XrJob& job) {
     int panel = -1;
     uint64_t panel_ready = 0;
     uint32_t panel_quad = 0;
-    bool panel_taken = false;
+    bool panel_taken = false, ray_taken = false;
+    uint32_t ray_quad = 0;
     if (xr::PanelWanted() && xr::PanelReady() && (panel = TakePanel(panel_ready)) >= 0) {
         auto lock = XrQueueGuard();
         panel_taken = xr::AcquirePanel(panel_quad);
         if (!panel_taken) panel_busy_.store(-1);
+        else ray_taken = xr::AcquireRay(ray_quad);
     }
     VkCommandBuffer cmd = xr_presenter_.cmd;
     // the frame before this one is done with the pool (its fence was waited on), and a one-time command buffer may not
@@ -13066,6 +13093,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         XrDrawScreen(cmd, uint32_t(eye), *xr_color_[eye][bi], depth, picture, views[eye]);
     }
     if (panel_taken) XrCopyPanel(cmd, panel, panel_quad);
+    if (ray_taken) XrClearRay(cmd, ray_quad);
     vkEndCommandBuffer(cmd);
     const auto after_record = now();
     // after the composition this picture was drawn from, which this thread made and submitted
@@ -13088,6 +13116,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     }
     const bool submitted = submit_result == VK_SUCCESS;
     if (submitted && panel_taken) xr::PanelFilled();  // the layer is added when the frame ends
+    if (submitted && ray_taken) xr::RayFilled();
     if (!submitted) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1, std::memory_order_relaxed) < 8)

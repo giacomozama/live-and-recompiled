@@ -104,6 +104,12 @@ void* PanelImage(uint32_t index);
 // frame, no layer). PanelFilled once the copy is submitted; EndFrame releases the image and adds the layer
 bool AcquirePanel(uint32_t& index);
 void PanelFilled();
+// the controller's ray, a thin quad over the panel: its swapchain's images (cleared white by the presenter), taken the
+// same way after AcquirePanel (false: no ray this frame)
+uint32_t RayImageCount();
+void* RayImage(uint32_t index);
+bool AcquireRay(uint32_t& index);
+void RayFilled();
 
 // where a controller points on the panel, in its pixels; any thread
 struct PanelPointer {

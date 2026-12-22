@@ -2391,6 +2391,16 @@ void Draw(double fps) {
             Show(Tab::Last);
         }
     }
+    // VR: where the controller's ray lands on the panel, a dot (the ray itself is a layer of its own)
+    if (gpu::xr::PanelOn()) {
+        const gpu::xr::PanelPointer p = gpu::xr::GetPanelPointer();
+        if (p.on) {
+            ImDrawList* dl = ImGui::GetForegroundDrawList();
+            const float r = p.down ? 7.0f : 10.0f;
+            dl->AddCircleFilled(ImVec2(p.x, p.y), r + 2.5f, IM_COL32(0, 0, 0, 170), 24);
+            dl->AddCircleFilled(ImVec2(p.x, p.y), r, p.down ? ImGui::GetColorU32(ImGuiCol_CheckMark) : IM_COL32(255, 255, 255, 255), 24);
+        }
+    }
     PadFrame(g_open.load(), g_quit.load());
     const bool open = g_open.load();
     const bool quit = g_quit.load();
