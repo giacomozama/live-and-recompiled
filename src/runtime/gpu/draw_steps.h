@@ -161,8 +161,15 @@ protected:
         if (!ds || !s.rs[kRsZEnable] || !SimpleState(s, kMBlendEnable)) return 0;
         const bool depth_write = SimpleState(s, kMZWriteEnable) != 0;
         if (depth_write && shading && shading->depth_alpha > 0 && ShellsAbove(s, *shading)) return shading->depth_alpha;
+        if (!depth_write && shading && shading->surface_alpha > 0) return shading->no_velocity ? 0 : shading->surface_alpha;
         if (!depth_write && SurfaceDepth(s, start, count, indices)) return g_surface_depth.alpha;
         return 0;
+    }
+    // no_velocity (barbed wire): no pass of its own; the colour pass writes the depth where the wire is not faint, so
+    // the nearer strand wins whatever order the triangles come in. Its alpha, 0 for another draw
+    float WireAlpha(const State& s, const Image* ds, const ProgramShading* shading) {
+        if (!ds || !s.rs[kRsZEnable] || !SimpleState(s, kMBlendEnable) || SimpleState(s, kMZWriteEnable)) return 0;
+        return shading && shading->no_velocity ? shading->surface_alpha : 0;
     }
     // the fog constants of the last draw with the chip's fog on, kept for the frame after; zero once a frame had none
     // (each backend's Present calls this)

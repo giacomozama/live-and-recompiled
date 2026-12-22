@@ -132,6 +132,9 @@ struct ProgramShading {
     // under it) write their depth in a pass of their own after the color, where the output's alpha reaches
     // surface_alpha, so what the title draws after them under the surface (fur shells) stays under it
     float surface_alpha = 0;
+    // no_velocity: the depth pass of a surface_alpha draw writes the camera's motion at its depth, never the draw's own
+    // (barbed wire: the paired vertices gave it a wrong motion, and the upscalers ghosted it)
+    bool no_velocity = false;
     const char* also[3] = {};
     const char* without = nullptr;
     const char* pre = "";

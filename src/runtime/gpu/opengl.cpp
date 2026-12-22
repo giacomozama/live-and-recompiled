@@ -461,7 +461,7 @@ struct Raster {
     bool wire = false;
     float zslope = 0, zbias = 0;
 };
-enum class DepthPass { Original, Color, Depth };
+enum class DepthPass { Original, Color, Depth, Wire };
 
 struct SampleQuery {
     GLuint query = 0;
@@ -2957,7 +2957,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         KeyDepthStencil(s, a, k);
         KeyRasterizer(s, a, k);
         if (fur_mask && (k.wmask & 7)) k.wmask |= 8 | kWmaskAlphaMax;
-        if (pass != DepthPass::Original) k.zwrite = pass == DepthPass::Depth;
+        if (pass != DepthPass::Original) k.zwrite = pass == DepthPass::Depth || pass == DepthPass::Wire;
         if (pass == DepthPass::Depth) k.blend = k.wmask = k.sten = 0;
         k.vs = k.regs = 0;  // what the state takes alone
         auto [it, added] = rasters_.try_emplace(Hash(&k, sizeof(k)));
@@ -3945,11 +3945,12 @@ public:
         // the value that leaves it to the camera. Not points, screen space draws, quads
         const bool flat = ScreenSpace(s, a, sh.prog ? PosW(s) : kPosWUnknown);
         const float depth_alpha = DepthPassAlpha(s, start, count, indices, ds, shading);
+        const float wire_alpha = WireAlpha(s, ds, shading);
         Image* velocity = nullptr;
         bool vel_color = false, vel_depth = false, vel_moving = false;
         if (rt && MotionInDraw() && !hud_replay_) velocity = VelocityFor(s, *rt);
         if (velocity && s.rs[kRsZEnable] && !sh.quad && a.topology != Topology::Points && !flat) {
-            vel_color = SimpleState(s, kMZWriteEnable) && depth_alpha <= 0;
+            vel_color = (SimpleState(s, kMZWriteEnable) || wire_alpha > 0) && depth_alpha <= 0;
             vel_depth = depth_alpha > 0;
             // the vertex shader's second run needs its stage to hand it on: not tessellated, not screen space; and the
             // shells a shading draws between and beyond its draw (drawn with the vertex constants alone) are the colour
@@ -3957,7 +3958,7 @@ public:
             const bool shells = shading && (shading->between > 0 || shading->between_live || shading->between_of ||
                                             shading->beyond_of);
             vel_moving = DrawMoves(paired, was) && a.topology != Topology::Patches && !(!sh.prog && a.pretransformed) &&
-                         (vel_depth || !shells) && (vel_color || vel_depth);
+                         (vel_depth || !shells) && (vel_color || vel_depth) && wire_alpha <= 0;
         }
         sh.motion = vel_color && vel_moving;
         Stage *hull = nullptr, *domain = nullptr;
@@ -4006,6 +4007,7 @@ public:
         pk.quad = sh.quad;
         pk.shading = sh.shading;
         if (vel_color) pk.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
+        if (wire_alpha > 0) pk.depth_pass = std::bit_cast<uint32_t>(wire_alpha);
         auto [pit, new_ps] = pixel_stages_.try_emplace(Hash(&pk, sizeof(pk)));
         if (new_ps) {
             pit->second = CachedStage(PixelGlsl(pk), "main", "ps_5_0");
@@ -4048,7 +4050,8 @@ public:
         }
         const bool fur_mask = rt && shading && shading->unsharpened && (app::Get().fsr || DepthOfFieldLately());
         const Raster& raster =
-            RasterOf(s, a, vs->hash, samples, depth_program ? DepthPass::Color : DepthPass::Original, fur_mask);
+            RasterOf(s, a, vs->hash, samples,
+                     depth_program ? DepthPass::Color : wire_alpha > 0 ? DepthPass::Wire : DepthPass::Original, fur_mask);
         step(4);
         auto record_start = PerfClock::now();
         uint32_t base[16]{};

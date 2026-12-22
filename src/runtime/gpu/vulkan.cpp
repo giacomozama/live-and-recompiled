@@ -10074,7 +10074,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // What pass writes the draw's depth: its own, or with ProgramShading::depth_alpha (or a g_surface_depth surface)
     // the depth pass after it, which then writes the velocity too; the keys the passes are made by are the draw's
     const ProgramShading* zps = sh.shading ? &g_program_shading[sh.shading - 1] : nullptr;
-    float zalpha = 0;
+    float zalpha = 0, wire_alpha = 0;
     int surface = -1;  // g_surface_depth's answer for the draw, -1 not asked
     bool vel_color = false, vel_depth = false, vel_moving = false;
     {
@@ -10084,14 +10084,18 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         if (zps && zps->depth_alpha > 0 && probe.blend && probe.zen && probe.zwrite &&
             (zps->top < 0 || s.vsc[size_t(zps->top)][0] > 0))
             zalpha = zps->depth_alpha;
-        else if (zps && zps->surface_alpha > 0 && probe.blend && probe.zen && !probe.zwrite)
-            zalpha = zps->surface_alpha;
+        else if (zps && zps->surface_alpha > 0 && probe.blend && probe.zen && !probe.zwrite) {
+            // no_velocity (barbed wire): no pass of its own; the color pass writes the depth where the wire is, so
+            // the nearer strand wins whatever order the triangles come in (a pass after left the far ones above)
+            if (zps->no_velocity) wire_alpha = zps->surface_alpha;
+            else zalpha = zps->surface_alpha;
+        }
         else if (probe.blend && probe.zen && !probe.zwrite && (surface = SurfaceDepth(s, start, count, indices)))
             zalpha = g_surface_depth.alpha;
         // MotionInDraw: a 3D draw that writes depth writes its motion with it, a moving one its own, the rest the
         // value that leaves it to the camera. Not points, screen space draws, quads
         if (bound_vel_ && probe.zen && !sh.quad && a.topology != Topology::Points && !ScreenSpaceDraw(s, a)) {
-            vel_color = probe.zwrite && zalpha <= 0;
+            vel_color = (probe.zwrite || wire_alpha > 0) && zalpha <= 0;
             vel_depth = zalpha > 0;
             // the vertex shader's second run needs its stage to hand it on: not tessellated, not screen space; and the
             // shells a shading draws between and beyond its draw (drawn with bindings of the vertex constants alone)
@@ -10100,6 +10104,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
             vel_moving = DrawMoves(paired, &was) && a.topology != Topology::Patches &&
                          !(!sh.prog && a.pretransformed) && (vel_depth || !shells);
             if (!vel_color && !vel_depth) vel_moving = false;
+            if (wire_alpha > 0) vel_moving = false;
         }
     }
     if (bound_vel_) NoteCamera(s, was);
@@ -10121,6 +10126,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     pk.quad = sh.quad;
     pk.shading = sh.shading;
     if (vel_color) pk.proj |= vel_moving ? kProjVelMoves : kProjVelStill;
+    if (wire_alpha > 0) pk.depth_pass = std::bit_cast<uint32_t>(wire_alpha);
     // without a geometry shader a point sprite's pixel shader reads the point coordinate, which only points may
     if (g_point_size && a.topology == Topology::Points && s.rs[kRsPointSpriteEnable]) pk.proj |= kProjPointSprite;
     sh.pkey = Hash(&pk, sizeof(pk));
@@ -10132,6 +10138,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
     KeyShadingBlend(sh.shading, k);
+    if (wire_alpha > 0) k.zwrite = 1;
     // the velocity beside the colour (MotionInDraw), written where this pass writes it
     if (bound_vel_) k.wmask |= kWmaskVel | (vel_color ? kWmaskVelWrite : 0);
     // ProgramShading::depth_alpha: the depth goes in a pass of its own after the color, where it isn't faint; and so

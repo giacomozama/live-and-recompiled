@@ -102,8 +102,13 @@ constexpr uint64_t kFlamesKey = 0xb347ea7d32eeff62ull; // Level\Multiplayer\flam
 constexpr uint64_t kPuffKey = 0x222ae2770b26e443ull;   // globaleffects/dusty_inta, the gas's and smoke's puffs
 // shared_background/MPBeach_barbedwire, on stage 1 of the beaches' barbed wire (stage 0 its lightmap): the level's
 // blended pass draws it without writing depth (capture 154226_0, draws 0289-0294), so the volumes, marched to the
-// depth's surfaces, went on through it and covered it; while they are on it writes its depth where it is solid
+// depth's surfaces, went on through it and covered it, and fur shells behind it drew over it; it now always writes
+// its depth where it is solid (in its colour pass, ProgramShading::no_velocity). Some draws (capture 033837_0, draws 0267-0269) have it on stage 0 with no lightmap, so both stages are taken
 constexpr uint64_t kWireKey = 0x615a8d44a1aee30eull;
+// the beach's coiled wire, the tube itself (capture 034949_0, draw 0361: 512x256 strands on black), no name known
+constexpr uint64_t kWireKeyCoil = 0x1cfcbc957bf6dcc6ull;
+// the wire's depth is not an explosions matter: the fur shells behind it test against it too, so it is always on
+bool g_wire_on = true;
 constexpr float kGridX = 4, kGridY = 8;
 constexpr float kLife = 3.4f;       // seconds a blast is drawn
 // a frag grenade's blast wave's reach, in level units: grenade_alert.cpp's kNear, the range its warning shows at (the
@@ -2178,7 +2183,12 @@ void explosions::Init() {
     gpu::g_program_shading.push_back({.on = &g_hide_flames, .post = kHidePost, .texture_key = kFlamesKey,
                                       .texture_stage = 1});
     gpu::g_program_shading.push_back({.on = &g_hide_puffs, .post = kHidePost, .texture_key = kPuffKey});
-    gpu::g_program_shading.push_back({.on = &g_on, .surface_alpha = 0.5f, .texture_key = kWireKey, .texture_stage = 1});
+    gpu::g_program_shading.push_back({.on = &g_wire_on, .surface_alpha = 0.004f, .no_velocity = true,
+                                      .texture_key = kWireKey, .texture_stage = 1});
+    gpu::g_program_shading.push_back({.on = &g_wire_on, .surface_alpha = 0.004f, .no_velocity = true,
+                                      .texture_key = kWireKey, .texture_stage = 0});
+    gpu::g_program_shading.push_back({.on = &g_wire_on, .surface_alpha = 0.004f, .no_velocity = true,
+                                      .texture_key = kWireKeyCoil, .texture_stage = 0});
     gpu::g_program_shading.push_back({.on = &g_on, .vs = kFlareHideVs, .fill = FlareZones, .functions = kMudFunctions,
                                       .post = kMudPost, .flag = &g_hide_flares, .texture_key = kMudKey,
                                       .texture_stage = 2});
