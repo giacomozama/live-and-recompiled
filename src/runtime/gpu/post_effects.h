@@ -11,9 +11,11 @@
 //   HdrHighlights and KeepHdrWorld
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "app/app.h"
 #include "gpu/backend.h"
@@ -102,6 +104,13 @@ protected:
         post_depth_ = ResourceKey(depth->data, true);
         post_zscale_ = s.zscale;
         view_ok_ = true;
+        // the camera for a temporal upscaler: depth = A + B / distance (as the occlusion takes it), across: ndc = x row .
+        // p / distance, so view x / distance = ndc / x[0] (the rows' offsets left out)
+        if constexpr (requires { Backend().NoteViewCamera(std::declval<const float (&)[4]>()); }) {
+            const float d[4] = {(vp[1][2] - vp[0][2] * pr[2][2]) / s.zscale, vp[0][2] * pr[2][3] / s.zscale,
+                                1.0f / std::fabs(pr[0][0]), 1.0f / std::fabs(pr[1][1])};
+            Backend().NoteViewCamera(d);
+        }
 
         if (vc.camera < 0) return;
         const auto& tag = s.vsc[size_t(vc.camera + 3)];

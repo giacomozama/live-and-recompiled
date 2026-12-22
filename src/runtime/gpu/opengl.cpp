@@ -3531,6 +3531,76 @@ public:
             gl::ClearBufferfv(GL_COLOR, 0, black);
         }
     }
+    // ---- the upscaler's inputs (FSR 3.1, as vulkan.cpp has them): the jitter each picture's 3D is drawn with, and
+    // its camera and depth. XBE_JITTER=1 with XBE_MOTION_VIEW shows the jitter without an upscaler
+    static bool Jittering() {
+        static const bool on = [] {
+            const char* e = diag::Env("XBE_JITTER");
+            return e && *e && *e != '0' && MotionWanted();
+        }();
+        return on && gl::ViewportIndexedf;  // a viewport in whole pixels has none to move
+    }
+    static float Halton(uint32_t i, uint32_t b) {
+        float f = 1, r = 0;
+        for (; i; i /= b) {
+            f /= float(b);
+            r += f * float(i % b);
+        }
+        return r;
+    }
+    // each picture shown takes the next point of Halton's (2, 3) in a cycle of jitter_phases_, within half a pixel each
+    // way, in render pixels, x right and y down
+    std::array<float, 2> Jitter(uint32_t slot) const {
+        if (!Jittering()) return {};
+        const uint32_t i = uint32_t((shown_base_ + slot) % jitter_phases_) + 1;
+        return {Halton(i, 2) - 0.5f, Halton(i, 3) - 0.5f};
+    }
+    // the frame's 3D, jittered; never its 2D, a target not of the frame's size, or a HUD draw (g_hud_split)
+    std::array<float, 2> DrawJitter(bool flat, const Image* rt, bool hud) const {
+        if (flat || hud || !rt || rt->guest.w != guest_frame_.w || rt->guest.h != guest_frame_.h) return {};
+        return Jitter(pic_slot_);
+    }
+    // the camera a picture's 3D draws had (PostEffects::TrackView): depth turns into the view as distance =
+    // [1] / (depth - [0]), across, ndc x and y (y up) times [2] and [3] times distance, in units of 0.01 m
+    struct ViewCamera {
+        float depth_to_view[4] = {};
+        uint64_t frame = 0;  // frame_ + 1 it was seen in
+    };
+    void NoteViewCamera(const float (&d)[4]) {
+        ViewCamera& cam = view_cam_[pic_slot_ % 8];
+        std::copy(d, d + 4, cam.depth_to_view);
+        cam.frame = frame_ + 1;
+        view_cam_last_ = cam;
+    }
+    // what a temporal upscaler is given for a picture, filled in with its motion (ResolveMotion): its depth as the
+    // 3D left it, its motion, the jitter its draws took and its camera: the picture's own, else the latest one's,
+    // else none (valid false)
+    struct UpscalerInputs {
+        bool valid = false;
+        Image* depth = nullptr;
+        Image* motion = nullptr;
+        std::array<float, 2> jitter{};
+        float depth_to_view[4] = {};
+        float meters_per_unit = 0.01f;
+    };
+    UpscalerInputs Inputs(uint32_t slot, Image* depth) const {
+        UpscalerInputs in;
+        const ViewCamera& own = view_cam_[slot % 8];
+        const ViewCamera* cam = own.frame == frame_ + 1 ? &own : view_cam_last_.frame ? &view_cam_last_ : nullptr;
+        if (!depth || !cam) return in;
+        in.valid = true;
+        in.depth = depth;
+        in.motion = const_cast<Image*>(&velocity_);
+        in.jitter = Jitter(slot);
+        std::copy(cam->depth_to_view, cam->depth_to_view + 4, in.depth_to_view);
+        return in;
+    }
+    UpscalerInputs inputs_;  // the picture last resolved (ResolveMotion)
+    ViewCamera view_cam_[8], view_cam_last_;
+    uint32_t pic_slot_ = 0, replays_ = 0;  // the picture being drawn: its place among the frame's, and the redraws so far
+    uint64_t shown_base_ = 0;              // the pictures shown before this frame's
+    uint32_t jitter_phases_ = 16;          // Jitter's cycle
+
     // ---- MotionInDraw (Backend): each 3D draw into the frame writes its motion as a second colour attachment, into the
     // picture's velocity (RG16F at the picture's size, UV units, the picture before's position less this one's, y
     // down). It is cleared at the picture's first draw to a value past 60000 that says no draw's: a draw that stands
@@ -3629,6 +3699,7 @@ public:
         Blit(velocity_, WholeImage(velocity_), velocity_copy_, WholeImage(velocity_copy_), GL_COLOR_BUFFER_BIT,
              GL_NEAREST);
         Image* depth = PostDepth(target);
+        inputs_ = Inputs(vel_slot_, depth);
         float params[kPassConstantFloats] = {};
         const char* entry = "fill";
         float path[12];
@@ -3806,12 +3877,12 @@ public:
         // MotionInDraw: a 3D draw that writes depth writes its motion with it (in the pass that writes its depth: its
         // own, or the one after its colour where fur's shells and surfaces have one), a moving one its own, the rest
         // the value that leaves it to the camera. Not points, screen space draws, quads
+        const bool flat = ScreenSpace(s, a, sh.prog ? PosW(s) : kPosWUnknown);
         const float depth_alpha = DepthPassAlpha(s, start, count, indices, ds, shading);
         Image* velocity = nullptr;
         bool vel_color = false, vel_depth = false, vel_moving = false;
         if (rt && MotionInDraw()) velocity = VelocityFor(s, *rt);
-        if (velocity && s.rs[kRsZEnable] && !sh.quad && a.topology != Topology::Points &&
-            !ScreenSpace(s, a, sh.prog ? PosW(s) : kPosWUnknown)) {
+        if (velocity && s.rs[kRsZEnable] && !sh.quad && a.topology != Topology::Points && !flat) {
             vel_color = SimpleState(s, kMZWriteEnable) && depth_alpha <= 0;
             vel_depth = depth_alpha > 0;
             // the vertex shader's second run needs its stage to hand it on: not tessellated, not screen space; and the
@@ -4047,6 +4118,9 @@ public:
             vp.y = hud_.shift_y * float(target.h) / float(std::max<uint32_t>(target.guest.h, 1));  // a slot's place (kHudSlot)
             vp.h = float(target.h) * hud_.scale_y;
         }
+        const auto jitter = DrawJitter(flat, rt, hud);
+        vp.x += jitter[0];
+        vp.y += jitter[1];
         SetViewport(vp);
         auto rect = RenderRect(target, DrawClip(s));
         FinishScissor(rect, target, hud);
@@ -4180,6 +4254,9 @@ public:
             r->frame_bytes = 0;
         }
         frame_++;
+        shown_base_ += last_picture_ < 0 ? 1 : std::max(std::popcount(taken_), 1);
+        replays_ = 0;
+        pic_slot_ = Pictures() - 1;  // the next frame's own picture is its last
         if (frame_ % 120 == 0) {
             for (auto it = textures_.begin(); it != textures_.end();)
                 if (it->second.frame + 120 < frame_) {
@@ -4222,6 +4299,7 @@ public:
         if (replaying_) serial_++;
     }
     void Replaying(bool on) override {
+        if (on) pic_slot_ = replays_++;  // a picture drawn again is its slot's until the next one starts
         serial_ = 0;
         kept_next_ = 0;
         as_drawn_ = uncounted_ = false;
