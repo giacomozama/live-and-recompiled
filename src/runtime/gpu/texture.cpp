@@ -296,16 +296,7 @@ void ExtendMagentaPadding(const TextureDesc& d) {
         const bool c0 = b[0] == 0x1F && b[1] == 0xF8, c1 = b[2] == 0x1F && b[3] == 0xF8;
         return c0 && (c1 || idx == 0);
     };
-    static bool logged = false;
-    if (!magenta(kCols - 1, kRows - 1) || !magenta(kCols - 1, 0)) {
-        if (!logged) {
-            logged = true;
-            const uint8_t* b = block(kCols - 1, 0);
-            LOGR("texture: 1024x512 DXT1 corner block %02X%02X%02X%02X %02X%02X%02X%02X, not the logo's padding", b[0], b[1],
-                 b[2], b[3], b[4], b[5], b[6], b[7]);
-        }
-        return;
-    }
+    if (!magenta(kCols - 1, kRows - 1) || !magenta(kCols - 1, 0)) return;
     uint32_t w = kCols, h = kRows;
     while (w > 1 && magenta(w - 1, 0)) w--;
     while (h > 1 && magenta(0, h - 1)) h--;
@@ -313,7 +304,6 @@ void ExtendMagentaPadding(const TextureDesc& d) {
     for (uint32_t y = 0; y < kRows; y++)
         for (uint32_t x = 0; x < kCols; x++)
             if (x >= w || y >= h) std::memcpy(block(x, y), block(std::min(x, w - 1), std::min(y, h - 1)), kBlock);
-    LOGR("texture: the logo's magenta padding past %ux%u blocks made its edge", w, h);
     std::lock_guard<std::mutex> lock(g_dirty_lock);
     g_dirty[d.data] = ++g_epoch;
 }
