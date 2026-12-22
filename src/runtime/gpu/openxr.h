@@ -79,6 +79,45 @@ uint32_t ContentHeight();
 // where it is nearest the viewer's gaze (the frusta of the frame last located); 0 when not known
 float ScreenPixelsAcross(float width, float distance);
 
+// The F1 menu as a floating panel (a quad layer over the screen) and the controllers that point at it. The menu is laid
+// out kPanelWidth x kPanelHeight, drawn by the backend into its own image and copied by the presenter into the quad's
+// swapchain image each XR frame; the screen then shows the game alone. The panel is placed in front of the gaze as it
+// is asked for, and stays there until it is let go.
+inline constexpr uint32_t kPanelWidth = 1920;
+inline constexpr uint32_t kPanelHeight = 1080;
+
+// any thread: the menu (or its prompt) is up and wants the panel (the game's, from where it holds the game)
+void SetPanelWanted(bool wanted);
+bool PanelWanted();
+// the quad's swapchain is made (false without a session, or a runtime that gave none)
+bool PanelReady();
+// the render thread: this frame's overlay is laid out on the panel and drawn into the backend's image for it, not onto
+// the screen's pictures
+void SetPanelOn(bool on);
+bool PanelOn();
+// the panel's distance from the viewer and its width, metres; the height is 9/16 of it
+void SetPanelSize(float distance, float width);
+// the quad swapchain's images (VkImage), the size of the panel; null past the count
+uint32_t PanelImageCount();
+void* PanelImage(uint32_t index);
+// the presenter, after BeginFrame: take the quad's next image to copy the panel into (false: the panel isn't shown this
+// frame, no layer). PanelFilled once the copy is submitted; EndFrame releases the image and adds the layer
+bool AcquirePanel(uint32_t& index);
+void PanelFilled();
+
+// where a controller points on the panel, in its pixels; any thread
+struct PanelPointer {
+    bool tracked = false;  // a controller is pointing at all
+    bool on = false;       // its ray is on the panel
+    float x = 0.0f, y = 0.0f;
+    bool down = false;     // the trigger is held
+    uint32_t presses = 0;  // triggers pulled on the panel, counted: a tap shorter than a frame still shows
+    float scroll = 0.0f;   // the thumbsticks' push up (+) or down, -1 to 1
+};
+PanelPointer GetPanelPointer();
+// the menu button of a controller was pressed since the last call (each press once)
+bool TakeMenuPress();
+
 void Stop();
 
 }  // namespace gpu::xr

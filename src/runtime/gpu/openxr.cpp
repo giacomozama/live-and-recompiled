@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -66,6 +67,20 @@ PFN_xrWaitFrame g_waitFrame = nullptr;
 PFN_xrBeginFrame g_beginFrame = nullptr;
 PFN_xrEndFrame g_endFrame = nullptr;
 PFN_xrDestroyInstance g_destroyInstance = nullptr;
+// the controllers (loaded apart: a runtime without them leaves the screen as it was, the panel unpointed)
+PFN_xrStringToPath g_stringToPath = nullptr;
+PFN_xrCreateActionSet g_createActionSet = nullptr;
+PFN_xrDestroyActionSet g_destroyActionSet = nullptr;
+PFN_xrCreateAction g_createAction = nullptr;
+PFN_xrSuggestInteractionProfileBindings g_suggestBindings = nullptr;
+PFN_xrAttachSessionActionSets g_attachActionSets = nullptr;
+PFN_xrCreateActionSpace g_createActionSpace = nullptr;
+PFN_xrSyncActions g_syncActions = nullptr;
+PFN_xrGetActionStateBoolean g_getBoolean = nullptr;
+PFN_xrGetActionStateFloat g_getFloat = nullptr;
+PFN_xrGetActionStateVector2f g_getVector2f = nullptr;
+PFN_xrGetActionStatePose g_getPose = nullptr;
+PFN_xrLocateSpace g_locateSpace = nullptr;
 
 XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
@@ -89,6 +104,31 @@ XrView g_views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
 uint32_t g_view_count = 0;
 
 uint32_t g_acquired_color = 0, g_acquired_depth = 0;
+
+// the menu panel: a quad layer of its own, one array layer, kPanelWidth x kPanelHeight
+XrSwapchain g_panel = XR_NULL_HANDLE;
+std::vector<XrSwapchainImageVulkanKHR> g_panel_images;
+std::atomic<bool> g_panel_wanted{false}, g_panel_on{false};
+std::atomic<float> g_panel_distance{1.2f}, g_panel_width{1.5f};
+bool g_panel_placed = false;     // presenter thread: the pose below is where the panel hangs
+XrPosef g_panel_pose = {{0, 0, 0, 1}, {0, 0, 0}};
+float g_panel_w = 1.5f;          // the placed panel's width, metres
+bool g_panel_acquired = false, g_panel_filled = false;
+
+// the controllers' actions: pointing (aim pose), the trigger and select (the click), a thumbstick or trackpad (scroll),
+// and the menu button. Each has a subaction path per hand
+struct Input {
+    XrActionSet set = XR_NULL_HANDLE;
+    XrAction aim = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE, select = XR_NULL_HANDLE, stick = XR_NULL_HANDLE,
+             menu = XR_NULL_HANDLE;
+    XrPath hand[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrSpace aim_space[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    bool ready = false;
+} g_in;
+std::mutex g_pointer_lock;
+PanelPointer g_pointer;
+std::atomic<uint32_t> g_menu_presses{0};
+uint32_t g_menu_seen = 0;
 
 bool g_enabled = false;       // --vr, until the runtime says it can't
 bool g_instance_ready = false;
@@ -236,7 +276,7 @@ bool PickFormats(int& color, int& depth, bool& haveDepth) {
 }
 
 bool MakeSwapchain(XrSwapchain& out, int64_t format, uint32_t w, uint32_t h, XrSwapchainUsageFlags usage,
-                   std::vector<XrSwapchainImageVulkanKHR>& images) {
+                   std::vector<XrSwapchainImageVulkanKHR>& images, uint32_t layers = 2) {
     XrSwapchainCreateInfo create{XR_TYPE_SWAPCHAIN_CREATE_INFO};
     create.usageFlags = usage;
     create.format = format;
@@ -244,7 +284,7 @@ bool MakeSwapchain(XrSwapchain& out, int64_t format, uint32_t w, uint32_t h, XrS
     create.width = w;
     create.height = h;
     create.faceCount = 1;
-    create.arraySize = 2;  // an eye each
+    create.arraySize = layers;  // an eye each for the screen
     create.mipCount = 1;
     XrResult r = g_createSwapchain(g_session, &create, &out);
     if (r != XR_SUCCESS && usage != XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) {
@@ -272,6 +312,298 @@ bool MakeSwapchain(XrSwapchain& out, int64_t format, uint32_t w, uint32_t h, XrS
         return false;
     }
     return true;
+}
+
+// ---- the panel and the controllers
+
+struct Vec3 {
+    float x, y, z;
+};
+Vec3 operator+(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+Vec3 operator-(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+Vec3 operator*(Vec3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vec3 Cross(Vec3 a, Vec3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+Vec3 Of(const XrVector3f& v) { return {v.x, v.y, v.z}; }
+// q rotates v
+Vec3 Rotate(const XrQuaternionf& q, Vec3 v) {
+    const Vec3 u{q.x, q.y, q.z};
+    const Vec3 t = Cross(u, v) * 2.0f;
+    return v + t * q.w + Cross(u, t);
+}
+// q's inverse (a unit quaternion's conjugate) rotates v
+Vec3 RotateBack(const XrQuaternionf& q, Vec3 v) { return Rotate({-q.x, -q.y, -q.z, q.w}, v); }
+
+// the panel hung in front of the gaze, upright: at the head's height a little lower, turned to face it
+void PlacePanel() {
+    const Vec3 a = Of(g_views[0].pose.position), b = Of(g_views[1].pose.position);
+    const Vec3 head = (a + b) * 0.5f;
+    const Vec3 forward = Rotate(g_views[0].pose.orientation, {0, 0, -1});
+    float len = std::sqrt(forward.x * forward.x + forward.z * forward.z);
+    // looking straight up or down: the way the head's top points says where the gaze would be level
+    Vec3 flat = len > 0.2f ? Vec3{forward.x / len, 0, forward.z / len} : Vec3{0, 0, -1};
+    if (len <= 0.2f) {
+        const Vec3 up = Rotate(g_views[0].pose.orientation, {0, 1, 0});
+        const float ul = std::sqrt(up.x * up.x + up.z * up.z);
+        if (ul > 0.05f) flat = forward.y < 0 ? Vec3{up.x / ul, 0, up.z / ul} : Vec3{-up.x / ul, 0, -up.z / ul};
+    }
+    const float distance = g_panel_distance.load();
+    g_panel_w = g_panel_width.load();
+    const float yaw = std::atan2(-flat.x, -flat.z);  // R_y(yaw) takes (0, 0, -1) to flat
+    g_panel_pose.orientation = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+    g_panel_pose.position = {head.x + flat.x * distance, head.y - 0.08f, head.z + flat.z * distance};
+    g_panel_placed = true;
+    LOGR("openxr: the menu panel hung %.2f m ahead, %.2f m wide", double(distance), double(g_panel_w));
+}
+
+XrPath PathOf(const char* s) {
+    XrPath p = XR_NULL_PATH;
+    if (g_stringToPath(g_instance, s, &p) != XR_SUCCESS) return XR_NULL_PATH;
+    return p;
+}
+
+bool LoadInputFns() {
+    return Load(g_instance, "xrStringToPath", g_stringToPath) &&
+           Load(g_instance, "xrCreateActionSet", g_createActionSet) &&
+           Load(g_instance, "xrDestroyActionSet", g_destroyActionSet) &&
+           Load(g_instance, "xrCreateAction", g_createAction) &&
+           Load(g_instance, "xrSuggestInteractionProfileBindings", g_suggestBindings) &&
+           Load(g_instance, "xrAttachSessionActionSets", g_attachActionSets) &&
+           Load(g_instance, "xrCreateActionSpace", g_createActionSpace) &&
+           Load(g_instance, "xrSyncActions", g_syncActions) &&
+           Load(g_instance, "xrGetActionStateBoolean", g_getBoolean) &&
+           Load(g_instance, "xrGetActionStateFloat", g_getFloat) &&
+           Load(g_instance, "xrGetActionStateVector2f", g_getVector2f) &&
+           Load(g_instance, "xrGetActionStatePose", g_getPose) && Load(g_instance, "xrLocateSpace", g_locateSpace);
+}
+
+void DestroyInput() {
+    for (XrSpace& space : g_in.aim_space) {
+        if (space != XR_NULL_HANDLE && g_destroySpace) g_destroySpace(space);
+        space = XR_NULL_HANDLE;
+    }
+    if (g_in.set != XR_NULL_HANDLE && g_destroyActionSet) g_destroyActionSet(g_in.set);
+    g_in = {};
+}
+
+// The actions and what a controller's controls are bound to them, for the profiles a headset's runtime may know: each
+// that it doesn't is just left out. Called once the session is made, before it runs.
+void SetUpInput() {
+    if (!LoadInputFns()) {
+        LOGR("openxr: no input calls: the menu stays on the screen");
+        return;
+    }
+    XrActionSetCreateInfo set{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::strcpy(set.actionSetName, "menu");
+    std::strcpy(set.localizedActionSetName, "Menu");
+    if (g_createActionSet(g_instance, &set, &g_in.set) != XR_SUCCESS) {
+        LOGR("openxr: no action set: the menu stays on the screen");
+        g_in.set = XR_NULL_HANDLE;
+        return;
+    }
+    g_in.hand[0] = PathOf("/user/hand/left");
+    g_in.hand[1] = PathOf("/user/hand/right");
+    auto make = [&](XrAction& out, const char* name, const char* localized, XrActionType type) {
+        XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+        info.actionType = type;
+        std::strcpy(info.actionName, name);
+        std::strcpy(info.localizedActionName, localized);
+        info.countSubactionPaths = 2;
+        info.subactionPaths = g_in.hand;
+        return g_createAction(g_in.set, &info, &out) == XR_SUCCESS;
+    };
+    if (!make(g_in.aim, "aim", "Aim", XR_ACTION_TYPE_POSE_INPUT) ||
+        !make(g_in.trigger, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT) ||
+        !make(g_in.select, "select", "Select", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+        !make(g_in.stick, "scroll", "Scroll", XR_ACTION_TYPE_VECTOR2F_INPUT) ||
+        !make(g_in.menu, "menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT)) {
+        LOGR("openxr: the actions could not be made: the menu stays on the screen");
+        DestroyInput();
+        return;
+    }
+    struct Bind {
+        XrAction action;
+        std::string path;
+    };
+    auto suggest = [&](const char* profile, const std::vector<Bind>& binds) {
+        std::vector<XrActionSuggestedBinding> list;
+        for (const Bind& b : binds) {
+            const XrPath path = PathOf(b.path.c_str());
+            if (path != XR_NULL_PATH) list.push_back({b.action, path});
+        }
+        XrInteractionProfileSuggestedBinding info{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        info.interactionProfile = PathOf(profile);
+        info.countSuggestedBindings = uint32_t(list.size());
+        info.suggestedBindings = list.data();
+        const XrResult r = info.interactionProfile == XR_NULL_PATH ? XR_ERROR_PATH_INVALID
+                                                                    : g_suggestBindings(g_instance, &info);
+        if (r != XR_SUCCESS) LOGR("openxr: no bindings for %s (%d)", profile, int(r));
+    };
+    // the same aim and trigger on every profile; what scrolls and what opens the menu differs
+    auto hands = [&](std::vector<Bind>& v, XrAction action, const char* tail) {
+        for (const char* hand : {"/user/hand/left/input/", "/user/hand/right/input/"})
+            v.push_back({action, std::string(hand) + tail});
+    };
+    {
+        std::vector<Bind> b;
+        hands(b, g_in.aim, "aim/pose");
+        hands(b, g_in.select, "select/click");
+        hands(b, g_in.menu, "menu/click");
+        suggest("/interaction_profiles/khr/simple_controller", b);
+    }
+    {
+        std::vector<Bind> b;
+        hands(b, g_in.aim, "aim/pose");
+        hands(b, g_in.trigger, "trigger/value");
+        hands(b, g_in.stick, "thumbstick");
+        b.push_back({g_in.menu, "/user/hand/left/input/menu/click"});
+        b.push_back({g_in.menu, "/user/hand/left/input/y/click"});
+        suggest("/interaction_profiles/oculus/touch_controller", b);
+    }
+    {
+        std::vector<Bind> b;
+        hands(b, g_in.aim, "aim/pose");
+        hands(b, g_in.trigger, "trigger/value");
+        hands(b, g_in.stick, "thumbstick");
+        b.push_back({g_in.menu, "/user/hand/left/input/b/click"});
+        b.push_back({g_in.menu, "/user/hand/right/input/b/click"});
+        suggest("/interaction_profiles/valve/index_controller", b);
+    }
+    {
+        std::vector<Bind> b;
+        hands(b, g_in.aim, "aim/pose");
+        hands(b, g_in.trigger, "trigger/value");
+        hands(b, g_in.stick, "trackpad");
+        hands(b, g_in.menu, "menu/click");
+        suggest("/interaction_profiles/htc/vive_controller", b);
+    }
+    {
+        std::vector<Bind> b;
+        hands(b, g_in.aim, "aim/pose");
+        hands(b, g_in.trigger, "trigger/value");
+        hands(b, g_in.stick, "thumbstick");
+        hands(b, g_in.menu, "menu/click");
+        suggest("/interaction_profiles/microsoft/motion_controller", b);
+    }
+    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attach.countActionSets = 1;
+    attach.actionSets = &g_in.set;
+    if (g_attachActionSets(g_session, &attach) != XR_SUCCESS) {
+        LOGR("openxr: the actions could not be attached: the menu stays on the screen");
+        DestroyInput();
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        info.action = g_in.aim;
+        info.subactionPath = g_in.hand[i];
+        info.poseInActionSpace.orientation.w = 1.0f;
+        if (g_createActionSpace(g_session, &info, &g_in.aim_space[i]) != XR_SUCCESS) {
+            LOGR("openxr: no aim space for a hand: the menu stays on the screen");
+            DestroyInput();
+            return;
+        }
+    }
+    g_in.ready = true;
+    LOGR("openxr: controllers bound (aim, trigger, thumbstick, menu button)");
+}
+
+// Where a ray from the controller meets the panel, in the panel's pixels; false if it points away from it or off it
+bool HitPanel(const XrPosef& aim, float& px, float& py) {
+    const Vec3 origin = Of(aim.position), dir = Rotate(aim.orientation, {0, 0, -1});
+    const Vec3 center = Of(g_panel_pose.position), normal = Rotate(g_panel_pose.orientation, {0, 0, 1});
+    const float denom = Dot(dir, normal);
+    if (std::fabs(denom) < 1e-4f) return false;
+    const float t = Dot(center - origin, normal) / denom;
+    if (t <= 0.0f) return false;
+    const Vec3 local = RotateBack(g_panel_pose.orientation, origin + dir * t - center);
+    const float height = g_panel_w * 9.0f / 16.0f;
+    const float u = local.x / g_panel_w + 0.5f, v = 0.5f - local.y / height;
+    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return false;
+    px = u * float(kPanelWidth);
+    py = v * float(kPanelHeight);
+    return true;
+}
+
+// After xrWaitFrame, once a frame: the controllers' state at the frame's display time
+void PollInput() {
+    if (!g_in.ready) return;
+    PanelPointer now;
+    static bool down_before[2] = {}, menu_before = false;
+    static int hand = 1;  // the right until the left's trigger is the one pulled
+    if (g_state == XR_SESSION_STATE_FOCUSED) {
+        XrActiveActionSet active{g_in.set, XR_NULL_PATH};
+        XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+        sync.countActiveActionSets = 1;
+        sync.activeActionSets = &active;
+        if (g_syncActions(g_session, &sync) == XR_SUCCESS) {
+            bool tracked[2] = {}, down[2] = {};
+            XrPosef aim[2] = {};
+            bool menu = false;
+            float scroll = 0.0f;
+            for (int i = 0; i < 2; i++) {
+                XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
+                get.subactionPath = g_in.hand[i];
+                get.action = g_in.trigger;
+                XrActionStateFloat trigger{XR_TYPE_ACTION_STATE_FLOAT};
+                if (g_getFloat(g_session, &get, &trigger) == XR_SUCCESS && trigger.isActive)
+                    down[i] = trigger.currentState > (down_before[i] ? 0.4f : 0.6f);
+                get.action = g_in.select;
+                XrActionStateBoolean select{XR_TYPE_ACTION_STATE_BOOLEAN};
+                if (g_getBoolean(g_session, &get, &select) == XR_SUCCESS && select.isActive && select.currentState)
+                    down[i] = true;
+                get.action = g_in.menu;
+                XrActionStateBoolean button{XR_TYPE_ACTION_STATE_BOOLEAN};
+                if (g_getBoolean(g_session, &get, &button) == XR_SUCCESS && button.isActive && button.currentState)
+                    menu = true;
+                get.action = g_in.stick;
+                XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
+                if (g_getVector2f(g_session, &get, &stick) == XR_SUCCESS && stick.isActive &&
+                    std::fabs(stick.currentState.y) > 0.2f)
+                    scroll += stick.currentState.y;
+                get.action = g_in.aim;
+                XrActionStatePose pose{XR_TYPE_ACTION_STATE_POSE};
+                if (g_getPose(g_session, &get, &pose) == XR_SUCCESS && pose.isActive) {
+                    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+                    if (g_locateSpace(g_in.aim_space[i], g_space, g_frame.predictedDisplayTime, &loc) == XR_SUCCESS &&
+                        (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+                        (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+                        tracked[i] = true;
+                        aim[i] = loc.pose;
+                    }
+                }
+            }
+            if (menu && !menu_before) g_menu_presses.fetch_add(1);
+            menu_before = menu;
+            for (int i = 0; i < 2; i++)
+                if (down[i] && !down_before[i]) hand = i;
+            if (!tracked[hand] && tracked[1 - hand]) hand = 1 - hand;
+            now.tracked = tracked[hand];
+            now.scroll = std::clamp(scroll, -1.0f, 1.0f);
+            if (now.tracked && g_panel_placed) {
+                now.on = HitPanel(aim[hand], now.x, now.y);
+                now.down = down[hand];
+            }
+            std::lock_guard lock(g_pointer_lock);
+            now.presses = g_pointer.presses;
+            if (now.on && down[hand] && !down_before[hand]) now.presses++;
+            g_pointer = now;
+            down_before[0] = down[0];
+            down_before[1] = down[1];
+            return;
+        }
+    }
+    std::lock_guard lock(g_pointer_lock);
+    now.presses = g_pointer.presses;
+    g_pointer = now;
+    down_before[0] = down_before[1] = false;
+}
+
+void ReleasePanel() {
+    if (!g_panel_acquired) return;
+    XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    g_releaseSwapchainImage(g_panel, &release);
+    g_panel_acquired = false;
 }
 
 }  // namespace
@@ -467,6 +799,7 @@ bool StartSession(void* vkInstance, void* vkPhysicalDevice, void* vkDevice, uint
         Stop();
         return false;
     }
+    SetUpInput();
     g_active = true;
     LOGR("openxr: session made (queue family %u)", queueFamily);
     return true;
@@ -518,6 +851,18 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
             g_depth_images.clear();
         }
     }
+    // the menu's panel in the screen's own format (its image is copied into this, a bitwise copy of the same channels)
+    if (g_in.ready) {
+        if (!MakeSwapchain(g_panel, int64_t(color), kPanelWidth, kPanelHeight,
+                           XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+                               XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT,
+                           g_panel_images, 1)) {
+            LOGR("openxr: no swapchain for the menu panel: the menu stays on the screen");
+            g_panel_images.clear();
+        } else {
+            LOGR("openxr: menu panel swapchain %ux%u, %zu images", kPanelWidth, kPanelHeight, g_panel_images.size());
+        }
+    }
     g_color_format = color;
     g_depth_format = g_have_depth ? depth : 0;
     madeWidth = g_render_w;
@@ -528,6 +873,52 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
     LOGR("openxr: screen swapchain %ux%u, %u images, color %d, depth %d%s", g_render_w, g_render_h, imageCount,
          g_color_format, g_depth_format, g_have_depth ? "" : " (none)");
     g_screen = true;
+    return true;
+}
+
+void SetPanelWanted(bool wanted) { g_panel_wanted = wanted; }
+bool PanelWanted() { return g_panel_wanted.load(); }
+bool PanelReady() { return g_panel != XR_NULL_HANDLE && g_in.ready && !g_panel_images.empty(); }
+void SetPanelOn(bool on) { g_panel_on = on; }
+bool PanelOn() { return g_panel_on.load(); }
+void SetPanelSize(float distance, float width) {
+    g_panel_distance = distance;
+    g_panel_width = width;
+}
+uint32_t PanelImageCount() { return uint32_t(g_panel_images.size()); }
+void* PanelImage(uint32_t index) { return index < g_panel_images.size() ? g_panel_images[index].image : nullptr; }
+
+bool AcquirePanel(uint32_t& index) {
+    if (!PanelReady() || !g_frame_begun || !g_image_acquired || !g_panel_placed || !g_panel_wanted.load() ||
+        g_panel_acquired)
+        return false;
+    XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = XR_INFINITE_DURATION;
+    uint32_t taken = 0;
+    if (g_acquireSwapchainImage(g_panel, &acquire, &taken) != XR_SUCCESS) return false;
+    if (g_waitSwapchainImage(g_panel, &wait) != XR_SUCCESS) {
+        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        g_releaseSwapchainImage(g_panel, &release);
+        return false;
+    }
+    g_panel_acquired = true;
+    g_panel_filled = false;
+    index = taken;
+    return true;
+}
+
+void PanelFilled() { g_panel_filled = true; }
+
+PanelPointer GetPanelPointer() {
+    std::lock_guard lock(g_pointer_lock);
+    return g_pointer;
+}
+
+bool TakeMenuPress() {
+    const uint32_t now = g_menu_presses.load();
+    if (now == g_menu_seen) return false;
+    g_menu_seen = now;
     return true;
 }
 
@@ -580,6 +971,12 @@ bool BeginFrame() {
             if (!(f.angleRight > f.angleLeft && f.angleUp > f.angleDown)) g_view_count = 0;
         }
     }
+    if (g_panel_wanted.load()) {
+        if (!g_panel_placed && g_view_count == 2) PlacePanel();
+    } else {
+        g_panel_placed = false;
+    }
+    PollInput();
     static bool logged_period = false;
     if (!logged_period && g_frame.predictedDisplayPeriod > 0) {
         logged_period = true;
@@ -666,6 +1063,8 @@ bool AcquireImage(uint32_t& index) {
 
 void EndFrame(uint32_t) {
     if (!g_frame_begun) return;
+    const bool panel = g_panel_acquired && g_panel_filled;
+    ReleasePanel();
     if (g_image_acquired) {
         XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         g_releaseSwapchainImage(g_color, &release);
@@ -706,13 +1105,25 @@ void EndFrame(uint32_t) {
     projection.space = g_space;
     projection.viewCount = 2;
     projection.views = views;
-    const XrCompositionLayerBaseHeader* layers[1] = {
+    // the menu's panel over the screen: premultiplied (the overlay is drawn over transparent), in front of both eyes
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    quad.space = g_space;
+    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad.subImage.swapchain = g_panel;
+    quad.subImage.imageRect.offset = {0, 0};
+    quad.subImage.imageRect.extent = {int32_t(kPanelWidth), int32_t(kPanelHeight)};
+    quad.subImage.imageArrayIndex = 0;
+    quad.pose = g_panel_pose;
+    quad.size = {g_panel_w, g_panel_w * 9.0f / 16.0f};
+    const XrCompositionLayerBaseHeader* layers[2] = {
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection),
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad),
     };
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = g_frame.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end.layerCount = 1;
+    end.layerCount = panel ? 2 : 1;
     end.layers = layers;
     XrResult r = g_endFrame(g_session, &end);
     if (r != XR_SUCCESS) LOG_FIRST(8, "openxr: xrEndFrame failed (%d)", int(r));
@@ -728,6 +1139,12 @@ void EndFrame(uint32_t) {
 void Stop() {
     g_frame_begun = false;
     g_image_acquired = false;
+    g_panel_acquired = g_panel_filled = g_panel_placed = false;
+    g_panel_wanted = g_panel_on = false;
+    DestroyInput();
+    if (g_panel != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_panel);
+    g_panel = XR_NULL_HANDLE;
+    g_panel_images.clear();
     if (g_depth != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_depth);
     g_depth = XR_NULL_HANDLE;
     if (g_color != XR_NULL_HANDLE && g_destroySwapchain) g_destroySwapchain(g_color);
@@ -785,6 +1202,18 @@ float ScreenPixelsAcross(float, float) { return 0.0f; }
 bool AcquireImage(uint32_t&) { return false; }
 uint32_t DepthImageIndex() { return 0; }
 void EndFrame(uint32_t) {}
+void SetPanelWanted(bool) {}
+bool PanelWanted() { return false; }
+bool PanelReady() { return false; }
+void SetPanelOn(bool) {}
+bool PanelOn() { return false; }
+void SetPanelSize(float, float) {}
+uint32_t PanelImageCount() { return 0; }
+void* PanelImage(uint32_t) { return nullptr; }
+bool AcquirePanel(uint32_t&) { return false; }
+void PanelFilled() {}
+PanelPointer GetPanelPointer() { return {}; }
+bool TakeMenuPress() { return false; }
 void Stop() {}
 
 }  // namespace gpu::xr

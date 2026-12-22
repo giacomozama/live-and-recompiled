@@ -1169,7 +1169,16 @@ void UiNewFrame() {
     // where the pointer's window coordinates land on the overlay
     float mouse_x = ox, mouse_y = oy;
     const ImVec2 fb = io.DisplayFramebufferScale;
-    if (gpu::xr::Active()) {
+    // VR: the menu on its floating panel (the backend draws the overlay into an image of the panel's own size), laid out
+    // one layout unit to a pixel. The window's pointer means nothing there: the controllers' ray is the pointer (below)
+    const bool panel = gpu::xr::PanelOn();
+    if (panel) {
+        io.DisplaySize = ImVec2(float(gpu::xr::kPanelWidth), float(gpu::xr::kPanelHeight));
+        io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+        io.MouseDrawCursor = true;
+        static bool logged = false;
+        if (!std::exchange(logged, true)) LOGR("overlay: the menu laid out %ux%u on the VR panel", gpu::xr::kPanelWidth, gpu::xr::kPanelHeight);
+    } else if (gpu::xr::Active()) {
         // VR theater mode: the overlay is laid out at the screen's own size, the picture's shape at the VR resolution's
         // height, whatever the render scale makes the picture (laid out on that, the menu followed the render scale's
         // percentage), and the frame buffer scale carries it into the picture. The window's own size is not the
@@ -1201,8 +1210,32 @@ void UiNewFrame() {
         if (e.EventId <= seen) continue;
         seen = e.EventId;
         if (e.Type != ImGuiInputEventType_MousePos || e.MousePos.PosX == -FLT_MAX) continue;
+        if (panel) {
+            e.MousePos.PosX = e.MousePos.PosY = -FLT_MAX;
+            continue;
+        }
         e.MousePos.PosX *= mouse_x;
         e.MousePos.PosY *= mouse_y;
+    }
+    // the controller's ray on the panel as a mouse: where it points, the trigger as the left button (a pull shorter than
+    // a frame still clicks), a thumbstick as the wheel
+    static bool pointer_down = false;
+    static uint32_t pulls_seen = 0;
+    if (panel) {
+        const gpu::xr::PanelPointer p = gpu::xr::GetPanelPointer();
+        io.AddMousePosEvent(p.on ? p.x : -FLT_MAX, p.on ? p.y : -FLT_MAX);
+        if (p.presses != std::exchange(pulls_seen, p.presses) && !pointer_down) {
+            io.AddMouseButtonEvent(0, true);
+            pointer_down = true;
+        }
+        if (pointer_down && !p.down) {
+            io.AddMouseButtonEvent(0, false);
+            pointer_down = false;
+        }
+        if (p.on && std::fabs(p.scroll) > 0.0f) io.AddMouseWheelEvent(0.0f, p.scroll * 8.0f * io.DeltaTime);
+    } else if (pointer_down) {
+        io.AddMouseButtonEvent(0, false);
+        pointer_down = false;
     }
 }
 

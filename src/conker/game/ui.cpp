@@ -297,6 +297,8 @@ void DrawWindowFrame(float fade) {
 // the game is held while the menu or the prompt is up (kernel::Hold), but for a multiplayer match, which runs on for
 // the other players (Draw lets go or holds again as a match starts or ends under the menu)
 void Hold() {
+    // VR: the menu and its prompt hang as a panel in front of the viewer, a controller pointing at it
+    gpu::xr::SetPanelWanted(g_open.load() || g_quit.load());
     input::HoldRumble(g_open.load() || g_quit.load());
     kernel::Hold((g_open.load() || g_quit.load()) && !warp::Multiplayer());
 }
@@ -2379,6 +2381,16 @@ void Draw(double fps) {
     grenade_alert::Draw();  // a match's grenade nearby icons
     menus::DrawClickable();  // the multiplayer menu's tap targets
     menus::DrawPopupHover();  // the popup button under the cursor
+    // VR: a controller's menu button opens or shuts the menu, as F1 does
+    if (gpu::xr::TakeMenuPress()) {
+        if (g_open.load() || g_quit.load()) {
+            g_quit.store(false);
+            SetOpen(false);
+            app::Post(mouse::kRefresh);
+        } else {
+            Show(Tab::Last);
+        }
+    }
     PadFrame(g_open.load(), g_quit.load());
     const bool open = g_open.load();
     const bool quit = g_quit.load();

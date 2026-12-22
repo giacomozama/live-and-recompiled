@@ -1543,6 +1543,23 @@ private:
     bool shot_wait_ = false;  // this picture is not the one to take (an in-between one comes first)
     void BuildUi();
     void DrawUi();
+    // VR: the F1 menu on a floating panel (xr::kPanelWidth x kPanelHeight, a quad layer over the screen). While it is
+    // up the overlay is laid out on the panel and drawn into one of these images by the frame thread, once a frame
+    // (RecordPanel), then the presenter copies the latest into the quad's swapchain image on each of its XR frames.
+    // The screen's pictures carry no overlay meanwhile (DrawUi). Three images: the one being drawn, the latest, and the
+    // one the presenter is copying from.
+    bool PanelImagesReady();
+    void RecordPanel();
+    void PublishPanel();
+    int TakePanel(uint64_t& ready);
+    void XrCopyPanel(VkCommandBuffer cmd, int image, uint32_t quad_image);
+    ImageRef panel_img_[3];
+    std::atomic<int> panel_latest_{-1};  // the image last published, -1 none
+    std::atomic<int> panel_busy_{-1};    // the one the presenter is copying from
+    std::atomic<uint64_t> panel_ready_{0};  // the timeline value its drawing is submitted with, or a later one
+    int panel_pending_ = -1;             // drawn in the command buffer being recorded, published once it is submitted
+    bool panel_on_ = false;              // the overlay is on the panel this frame
+    bool panel_pass_ = false;            // DrawUi is drawing the panel
     void QueuePresent(uint32_t bi);
     void ShowHeld();
     void CarryHeld();
@@ -12381,6 +12398,17 @@ VkExtent2D VulkanBackend::UpscaleExtent() const {
 // the overlay, once a frame: each of the frame's pictures draws it (DrawUi)
 void VulkanBackend::BuildUi() {
     std::lock_guard lock(app::UiLock());
+    // VR: the menu goes on its panel while it is up (the presenter's path only: it is what copies the panel in)
+    panel_on_ = xr::Active() && xr_presenter_.started && xr::PanelReady() && xr::PanelWanted() && PanelImagesReady();
+    xr::SetPanelOn(panel_on_);
+    if (panel_on_) {
+        // a little nearer than the screen, about 60 degrees across
+        const float screen = float(app::Get().vr_distance) / 100.0f;
+        const float distance = std::clamp(screen * 0.75f, 0.8f, 2.2f);
+        xr::SetPanelSize(distance, distance * 1.2f);
+    } else {
+        panel_latest_.store(-1);
+    }
     app::UiNewFrame();
     // the window's size is known now. Glyphs a size needs for the first time go up from the first DrawUi, which waits
     // for the queue to go idle
@@ -12394,9 +12422,98 @@ void VulkanBackend::BuildUi() {
 }
 
 void VulkanBackend::DrawUi() {
+    if (panel_on_ && !panel_pass_) return;  // the menu is on its panel, not on the screen's pictures
     std::lock_guard lock(app::UiLock());
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd_);
     ForgetDrawCmd();
+}
+
+bool VulkanBackend::PanelImagesReady() {
+    if (panel_img_[0] && panel_img_[0]->format == ui_fmt_) return true;
+    for (ImageRef& im : panel_img_) {
+        if (im) Retire(std::exchange(im, nullptr));
+        im = NewImage({.fmt = ui_fmt_, .w = xr::kPanelWidth, .h = xr::kPanelHeight,
+                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+        if (!im) {
+            LOG_FIRST(2, "openxr: the menu panel's images could not be made: the menu stays on the screen");
+            for (ImageRef& other : panel_img_) other = nullptr;
+            return false;
+        }
+    }
+    panel_latest_.store(-1);
+    return true;
+}
+
+// the overlay drawn into the next of the panel's images, in the command buffer being recorded
+void VulkanBackend::RecordPanel() {
+    panel_pending_ = -1;
+    if (!panel_on_) return;
+    const int busy = panel_busy_.load(), latest = panel_latest_.load();
+    int pick = -1;
+    for (int k = 0; k < 3 && pick < 0; k++)
+        if (k != busy && k != latest) pick = k;
+    if (pick < 0) return;
+    static constexpr VkClearColorValue kClear{{0, 0, 0, 0}};  // premultiplied: what the overlay leaves is see-through
+    Image& im = *panel_img_[pick];
+    BeginClearedRendering(im, kClear);
+    panel_pass_ = true;
+    DrawUi();
+    panel_pass_ = false;
+    Transition(im, kSrc);  // the presenter copies from it as it is
+    panel_pending_ = pick;
+}
+
+// once the commands holding the panel are submitted: the presenter may take it, after the timeline value it waits for
+void VulkanBackend::PublishPanel() {
+    if (panel_pending_ < 0) return;
+    panel_ready_.store(fence_value_);
+    panel_latest_.store(panel_pending_);
+    panel_pending_ = -1;
+}
+
+// the presenter: the latest panel image, held (panel_busy_) until it is done with it; -1 when there is none
+int VulkanBackend::TakePanel(uint64_t& ready) {
+    int idx = panel_latest_.load();
+    while (idx >= 0) {
+        panel_busy_.store(idx);
+        const int again = panel_latest_.load();  // the frame thread picks by what it reads here and above
+        if (again == idx) break;
+        idx = again;
+    }
+    if (idx < 0) {
+        panel_busy_.store(-1);
+        return -1;
+    }
+    ready = panel_ready_.load();
+    return idx;
+}
+
+// the presenter's commands: the panel image into the quad layer's, in the layout the runtime takes it back in
+void VulkanBackend::XrCopyPanel(VkCommandBuffer cmd, int image, uint32_t quad_image) {
+    const VkImage dst = static_cast<VkImage>(xr::PanelImage(quad_image));
+    if (!dst || image < 0 || !panel_img_[image]) return;
+    const Image& src = *panel_img_[image];
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = kDst;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = dst;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    VkImageCopy r{};
+    r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {xr::kPanelWidth, xr::kPanelHeight, 1};
+    vkCmdCopyImage(cmd, src.image, kSrc, dst, kDst, 1, &r);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    b.oldLayout = kDst;
+    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;  // as the runtime hands it over and takes it back
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
 }
 
 template <class Draw>
@@ -12918,6 +13035,16 @@ void VulkanBackend::XrPresent(XrJob& job) {
         if (bi < xr_color_[eye].size()) xr_color_[eye][bi]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (di < xr_depth_[eye].size()) xr_depth_[eye][di]->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
+    // the menu's panel, when it is up: its latest picture, to copy into the quad layer's image
+    int panel = -1;
+    uint64_t panel_ready = 0;
+    uint32_t panel_quad = 0;
+    bool panel_taken = false;
+    if (xr::PanelWanted() && xr::PanelReady() && (panel = TakePanel(panel_ready)) >= 0) {
+        auto lock = XrQueueGuard();
+        panel_taken = xr::AcquirePanel(panel_quad);
+        if (!panel_taken) panel_busy_.store(-1);
+    }
     VkCommandBuffer cmd = xr_presenter_.cmd;
     // the frame before this one is done with the pool (its fence was waited on), and a one-time command buffer may not
     // be begun again until it is reset
@@ -12926,6 +13053,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
         LOGE("openxr: the VR picture's commands could not begin; the image as it came is shown");
+        panel_busy_.store(-1);
         auto lock = XrQueueGuard();
         xr::EndFrame(bi);
         return;
@@ -12937,16 +13065,18 @@ void VulkanBackend::XrPresent(XrJob& job) {
         if (!picture) continue;
         XrDrawScreen(cmd, uint32_t(eye), *xr_color_[eye][bi], depth, picture, views[eye]);
     }
+    if (panel_taken) XrCopyPanel(cmd, panel, panel_quad);
     vkEndCommandBuffer(cmd);
     const auto after_record = now();
     // after the composition this picture was drawn from, which this thread made and submitted
     VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    uint64_t ready = job.ready;
+    // (the panel's picture was drawn with a frame that may be a later one than this picture's: its value too)
+    uint64_t ready = panel_taken ? std::max(job.ready, panel_ready) : job.ready;
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
-    ts.waitSemaphoreValueCount = job.ready ? 1 : 0;
+    ts.waitSemaphoreValueCount = ready ? 1 : 0;
     ts.pWaitSemaphoreValues = &ready;
-    si.waitSemaphoreCount = job.ready ? 1 : 0;
+    si.waitSemaphoreCount = ready ? 1 : 0;
     si.pWaitSemaphores = &timeline_;
     si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1;
@@ -12957,6 +13087,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         submit_result = vkQueueSubmit(xr_queue_ ? xr_queue_ : queue_, 1, &si, xr_presenter_.fence);
     }
     const bool submitted = submit_result == VK_SUCCESS;
+    if (submitted && panel_taken) xr::PanelFilled();  // the layer is added when the frame ends
     if (!submitted) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -12983,6 +13114,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
         vkWaitForFences(dev_, 1, &xr_presenter_.fence, VK_TRUE, UINT64_MAX);
         vkResetFences(dev_, 1, &xr_presenter_.fence);
     }
+    panel_busy_.store(-1);  // the copy is done: the frame thread may draw over that image again
     const auto after_fence = now();
     // once every 2 s, with XBE_PERF: the pictures a second actually handed over and where their time went.
     // A picture should take the display's 8.3 ms; the phase that is over that is the one holding the rest back
@@ -14841,6 +14973,7 @@ void VulkanBackend::Present(const Surface& front) {
         BeginCommands(f.present[i]);
         auto at = [i](const std::vector<Image*>& v) { return i < v.size() ? v[i] : nullptr; };
         shot_wait_ = i + 1 < pictures.size();
+        if (xr_show && i == 0) RecordPanel();
         if (xr_show) {
             // VR: the picture composed into a slot here and handed over; the presenter draws it into the headset's
             // image on the display's frame, so this tick's drawing is not held back by that wait
@@ -14987,6 +15120,7 @@ void VulkanBackend::Present(const Surface& front) {
         held_.back().value = fence_value_;
         held_.back().made = std::chrono::steady_clock::now();
     }
+    PublishPanel();  // the loop's submissions are in: the presenter may take the panel drawn with them
     if (AcquireTrace())
         LOGR("acquire trace: present %llu: %zu pictures, pictures a frame %u, %zu held after, %s; submitted %llu (main "
              "%llu), GPU done %llu, images %s",
@@ -15071,6 +15205,7 @@ void VulkanBackend::Redisplay(bool blur) {
     }
     if (got) {
         BeginCommands(f.present[0]);
+        if (xr_show) RecordPanel();
         auto blurred = [&](const ImageRef& from, int eye) -> Image* {
             if (!from) return nullptr;
             Transition(*from, kRead);  // a remade target copied its picture out of it
@@ -15116,6 +15251,7 @@ void VulkanBackend::Redisplay(bool blur) {
             shown = 1;
         }
     }
+    PublishPanel();
     frame_++;
     ResetFrame();
     pics_drawn_ += shown;
