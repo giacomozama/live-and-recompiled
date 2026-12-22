@@ -47,3 +47,6 @@ docs/
 # redrawn HUD art: rasters are built from the SVGs (tools/graphics/hud_art.py)
 /src/conker/common/hud_art/art.inc
 /src/conker/common/hud_art/**/*.png
+
+# the free glb asset packs the VR room is baked from (tools/graphics/room_pack.py)
+/3dmodels/
