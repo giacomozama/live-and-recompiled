@@ -3902,6 +3902,7 @@ public:
             bool& flag;
             ~InDraw() { flag = false; }
         } in_draw{in_draw_};
+        const DrawKeys draw_keys;  // the textures' keys worked out once for the draw
         hud_.Reset();
         // MotionInDraw: where the draw was in the picture before (a draw DrawWas wasn't told of is new to the picture)
         const Before* was = std::exchange(was_in_, nullptr);

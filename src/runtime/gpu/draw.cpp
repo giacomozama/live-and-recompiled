@@ -206,7 +206,25 @@ namespace {
 // the pack key of the draw's texture on a stage, 0 without one: worked out once per texture's bytes, kept by address
 // and checked again by its dirty epoch and a sample of its bytes (the title loads another texture in a freed one's
 // place)
+thread_local uint64_t g_key_scope = 0;  // the draw whose keys are kept (DrawKeys), 0: none
+struct KeptKey {
+    uint64_t scope = 0, key = 0;
+    uint32_t handle = 0;
+};
+thread_local KeptKey g_kept_keys[4];
+
+uint64_t StageKeyWork(const State& s, uint32_t stage);
+
 uint64_t StageKey(const State& s, uint32_t stage) {
+    if (!g_key_scope || stage >= 4) return StageKeyWork(s, stage);
+    KeptKey& m = g_kept_keys[stage];
+    if (m.scope == g_key_scope && m.handle == uint32_t(s.textures[stage])) return m.key;
+    const uint64_t key = StageKeyWork(s, stage);
+    m = {g_key_scope, key, uint32_t(s.textures[stage])};
+    return key;
+}
+
+uint64_t StageKeyWork(const State& s, uint32_t stage) {
     TextureDesc d;
     if (stage >= 4 || !s.textures[stage] || !Describe(s.textures[stage], d) || d.linear || d.cube || d.depth != 1)
         return 0;
@@ -246,6 +264,12 @@ uint64_t StageKey(const State& s, uint32_t stage) {
 }
 
 }  // namespace
+
+DrawKeys::DrawKeys() {
+    static thread_local uint64_t n = 0;
+    g_key_scope = ++n;
+}
+DrawKeys::~DrawKeys() { g_key_scope = 0; }
 
 // the entries of g_program_shading the draw's vertex program matches (a bit each, on or not)
 static uint64_t ProgramShadingMask(const State& s) {

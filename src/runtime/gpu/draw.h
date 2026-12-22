@@ -425,6 +425,15 @@ void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c);
 // the draw's triangles are drawn as patches: its program's g_program_shading entry tessellates, and is on;
 // before the draw is assembled (the shaders are chosen after)
 bool TessellatedDraw(const State& s, uint32_t prim);
+// while one is alive on a thread, the texture keys StageKey works out (a hash of the texture's bytes, for the entries by
+// texture, the watches and the tessellation test) are kept for that draw: the same stage's texture is asked for several
+// times in a draw. One a draw, in the backend's Draw
+struct DrawKeys {
+    DrawKeys();
+    ~DrawKeys();
+    DrawKeys(const DrawKeys&) = delete;
+    DrawKeys& operator=(const DrawKeys&) = delete;
+};
 // hands a draw of a g_program_watch entry's program to it, ahead of everything else the draw does
 void WatchDraw(const State& s, uint32_t start, uint32_t count, const uint8_t* indices);
 // g_surface_depth takes the draw (one that blends and tests depth but doesn't write it): its depth goes after it
