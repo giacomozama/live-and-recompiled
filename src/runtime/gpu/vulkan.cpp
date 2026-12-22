@@ -1325,14 +1325,13 @@ private:
     // it; the sub-pixel offset of a picture slot's 3D draws (Jittering), in host pixels; the debug views
     // (XBE_MOTION_VIEW) over the pictures Present shows, their slots beside them
     void KeepMotionDepth(bool again = false);
-    // XBE_MOTION=0: none under DLSS either (no motion pass, nor what it keeps), for finding what they bring out.
-    // None in 3D: what reads it is off there, and a draw moved to an eye isn't moving
+    // XBE_MOTION=0: none under DLSS either (no motion pass, nor what it keeps), for finding what they bring out
     bool MotionOn() const {
         static const bool off = [] {
             const char* e = diag::Env("XBE_MOTION");
             return e && *e == '0';
         }();
-        return !off && !StereoOn() && (MotionWanted() || upscale_ || fg_on_);
+        return !off && (MotionWanted() || upscale_ || fg_on_);
     }
     bool Jittering() const;
     std::array<float, 2> Jitter(uint32_t slot) const;
