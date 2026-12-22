@@ -1304,7 +1304,7 @@ private:
         hud_start_.counted = hud_start_.ok = false;
         // a frame not tracked leaves none to find draws in; its draws are matched to the frame before's only for
         // drawing again (the motion written as it was drawn found them by their tags)
-        interp::EndFrame(gen || !in_draw_motion_);
+        interp::EndFrame(matching_ && (gen || !in_draw_motion_));
         frame_over_ = true;
     }
 
