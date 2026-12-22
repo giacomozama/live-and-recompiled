@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "app/app.h"
+#define XBE_FG_WITHOUT_FRAMES 1
 #include "gpu/fsr3_fg_passes.h"
 #include "gpu/opengl_glsl.h"
 
@@ -163,10 +164,6 @@ public:
     void SetDrawFbo(GLuint fbo) { gl::BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo); }
     void Neutral() {}
     void Invalidate() { bound_ = Bound{}; }
-    // (what FgFrame and FgNote ask of the rest of the renderer: not run here)
-    bool ScratchColor(Image&, uint32_t, uint32_t) { return false; }
-    void CopyPicture(const Image&, Image&) {}
-    bool HudDepthKept(Image&, const Image&, uint32_t, uint32_t) { return false; }
     bool fsr_gl_ok_ = true, fsr_final_ready_ = false, vel_resolved_ = false;
     float fsr_picture_ms_ = 16.7f;
     uint32_t vel_target_ = 0;

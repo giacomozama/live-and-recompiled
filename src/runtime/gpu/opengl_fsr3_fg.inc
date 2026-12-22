@@ -190,7 +190,7 @@
             fg_fbo_ = 0;
         }
         fg_prepared_ = false;
-        for (Image* im : {&fg_prev_, &fg_depth_, &fg_out_[0], &fg_out_[1], &fg_out_[2]}) *im = Image{};
+        for (Image* im : {&fg_prev_, &fg_depth_, &fg_3d_, &fg_out_[0], &fg_out_[1], &fg_out_[2]}) *im = Image{};
     }
 
     // what a pass binds: a texture (a level of it, as a storage image in its format), or a constant buffer
@@ -485,8 +485,9 @@
         return s;
     }
 
-    // the end of a picture's 3D and its effects (PostDone, before the upscaler): its depth and motion kept for the
-    // picture between, as ResolveMotion left them
+#ifndef XBE_FG_WITHOUT_FRAMES  // (tools/test/opengl-fsr3-fg-test.cpp runs the passes without the renderer's frames)
+    // the end of a picture's 3D and its effects (PostDone, after the upscaler): its depth and motion kept for the
+    // pictures between, as ResolveMotion left them
     void FgNote(Image& target) {
         fg_noted_ = false;
         if (!fg_want_ || !inputs_.valid || !vel_resolved_ || target.depth || target.data != vel_target_ || !inputs_.depth ||
@@ -498,27 +499,77 @@
         fg_in_.depth = &fg_depth_;
         fg_target_ = target.data;
         fg_noted_ = true;
+        // the 3D alone, as the picture will be (the upscaler's output, else the target): the pictures are made from it
+        // and the HUD drawn over them, so the HUD is never in the motion the generator follows
+        if (HudWanted() && hud_draw_) {
+            const Image& source = fsr_composed_ ? fsr_out_ : target;
+            fg_base_ok_ = source.tex && ScratchColor(fg_3d_, source.w, source.h);
+            if (fg_base_ok_) {
+                CopyPicture(source, fg_3d_);
+                fg_3d_.fur_frame = source.fur_frame;
+                // (an upscaled picture's HUD was kept by the upscaler; else it is kept for the pictures made alone)
+                if (!fsr_composed_) HudKeep(target, target.w, target.h);
+            }
+        }
+    }
+    // Compose, for a picture the upscaler didn't make: the HUD's draws kept for the pictures made from the 3D alone
+    void FgComposeHud() {
+        if (!fg_noted_ || !fg_base_ok_ || !hud_pending_) return;
+        const uint32_t total = std::exchange(hud_total_set_, false) ? hud_total_ : serial_;
+        if (hud_unsafe_ || hud_from_ == ~0u || hud_from_ >= total) return;
+        HudSlot& hs = hud_slot_[vel_slot_ % 4];
+        hs.pending = false;  // (the picture itself is whole already: nothing for HudPass)
+        hs.from = hud_from_;
+        hs.total = total;
+        hs.frame = hud_frame_;
+        hs.depth_key = hud_depth_key_;
+        fg_hud_keep_ = true;
+        fg_hud_slot_ = vel_slot_ % 4;
+    }
+    // the picture made from the 3D alone given the frame's HUD: drawn again over it at the output's size, else the
+    // frame's own 2D laid over it where it differs from the 3D (as the upscaler's Compose)
+    bool FgWithHud(Image& made, const Image& cur, const Image& base, Image& destination) {
+        if (fg_hud_keep_ && hud_draw_ && base.tex) {
+            HudSlot& hs = hud_slot_[fg_hud_slot_];
+            if (HudReplay(hs, 0, made, base) && ScratchColor(destination, cur.w, cur.h)) {
+                CopyPicture(fsr_hud_, destination);
+                return true;
+            }
+        }
+        if (!ScratchColor(destination, cur.w, cur.h)) return false;
+        const float px[4] = {};
+        return FullScreenPass(kUpscaleMixGlsl, "mix", destination, ViewportOf(destination.w, destination.h),
+                              {made.view(), cur.view(), base.view()}, px);
     }
     // the picture between this frame's and the last's made, the frame's kept pictures set for the schedule: those
     // made, the frame's own last (Present, after the HUD at the output's size and before the frame is shown)
     void FgFrame(Image* image) {
         const bool noted = std::exchange(fg_noted_, false);
+        const bool base_ok = std::exchange(fg_base_ok_, false);
+        const bool hud_kept = std::exchange(fg_hud_keep_, false);
         if (!fg_want_ || !image || last_picture_ >= 0 || image->depth || image->samples != 1 || !image->tex) return;
         Image& cur = fsr_final_ready_ ? fsr_final_ : *image;
         if (!cur.tex || cur.depth) return;
         uint32_t count = std::clamp(app::Get().frame_generation, 2u, 1 + fsr3::kFgMaxBetween);
         if (app::Vsync(app::Get())) count = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, count);
         const uint32_t between = count - 1;
+        // the 3D alone when it was kept at the picture's size (HUD drawn over what is made), else the whole picture
+        // (its HUD ghosts)
+        const bool apart = noted && base_ok && fg_3d_.tex && fg_3d_.w == cur.w && fg_3d_.h == cur.h;
+        Image& base = apart ? fg_3d_ : cur;
+        fg_hud_keep_ = hud_kept;
         const bool had = fg_prev_.tex && fg_prev_.w == cur.w && fg_prev_.h == cur.h;
         bool made = false;
         if (had && noted && fg_target_ == image->data && fg_depth_.tex && fg_depth_.w <= cur.w && fg_depth_.h <= cur.h)
-            made = FgGenerate(cur, between);
+            made = FgGenerate(base, between);
         // the frame's picture kept for the next, whether or not this one made a picture
         const bool kept = ScratchColor(fg_prev_, cur.w, cur.h);
-        if (kept) CopyPicture(cur, fg_prev_);
+        if (kept) CopyPicture(base, fg_prev_);
         fg_reset_ = !made || !kept;
         for (uint32_t k = 0; k < between; k++) {
-            if (made) {
+            if (made && apart) {
+                if (!FgWithHud(fg_out_[k], cur, base, generated_[k])) return;
+            } else if (made) {
                 std::swap(generated_[k], fg_out_[k]);
             } else if (ScratchColor(generated_[k], cur.w, cur.h)) {
                 CopyPicture(cur, generated_[k]);  // its own again
@@ -533,6 +584,7 @@
         taken_ = (1u << count) - 1;
         last_picture_ = int(between);
         fsr_final_ready_ = false;
+        fg_hud_keep_ = false;
     }
     bool FgGenerate(Image& cur, uint32_t between) {
         if (!fg_prepared_ && !FgPrepare()) {
@@ -555,6 +607,7 @@
                      fg_in_.meters_per_unit, fsr_picture_ms_, fg_reset_);
     }
 
+#endif
     struct FgSizes {
         uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
     } fg_size_;
@@ -563,13 +616,16 @@
     bool fg_prepared_ = false, fg_failed_ = false;
     bool fg_reset_ = true;           // no picture before this one
     bool fg_noted_ = false;          // the picture's depth and motion kept (FgNote)
+    bool fg_base_ok_ = false;        // and its 3D alone (fg_3d_)
+    bool fg_hud_keep_ = false;       // and the HUD's draws, in hud_slot_[fg_hud_slot_] (FgComposeHud, Compose)
+    uint32_t fg_hud_slot_ = 0;
     uint32_t fg_target_ = 0, fg_frame_index_ = 0;
     uint64_t fg_dispatches_ = 0;
     uint32_t fg_cb_next_ = 0;
     UpscalerInputs fg_in_;
     fsr3::FiConstants fg_fi_{};
     fsr3::OfConstants fg_of_{};
-    Image fg_prev_, fg_depth_;
+    Image fg_prev_, fg_depth_, fg_3d_;
     Image fg_out_[fsr3::kFgMaxBetween];
     GLuint fg_program_[fsr3::kFgPassCount] = {};
     std::vector<ComputeSampler> fg_samplers_[fsr3::kFgPassCount];
