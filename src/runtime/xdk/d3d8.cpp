@@ -686,6 +686,7 @@ bool g_outlines_again = false;  // d3d::OutlinesAgain, for the next draw's tag (
 // d3d::MoveWhole's, for the next draw's tag (TagOfDraw); id 0 none
 uint32_t g_move_id = 0;
 float g_move_x = 0, g_move_y = 0;
+bool g_hud_span = false;  // d3d::HudSpan
 
 gpu::interp::Tag TagOfDraw() {
     gpu::interp::Tag t;
@@ -701,6 +702,7 @@ gpu::interp::Tag TagOfDraw() {
     if (!g_hud_scopes.empty()) t.hud_mode = g_hud_scopes.back().second;
     t.outlines = std::exchange(g_outlines_again, false);
     t.screen_2d = std::exchange(g_screen_2d, false);
+    t.hud_span = g_hud_span;
     t.move_id = std::exchange(g_move_id, 0u);
     t.move_x = g_move_x, t.move_y = g_move_y;
     if (!g_tag.piece) return t;
@@ -1106,6 +1108,12 @@ void d3d::HideDraws(bool on) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Walk(Dev(kDevPush));
     g_hide = on;
+}
+
+void d3d::HudSpan(bool on) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Walk(Dev(kDevPush));
+    g_hud_span = on;
 }
 
 void d3d::OutlinesAgain() {

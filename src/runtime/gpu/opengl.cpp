@@ -2347,6 +2347,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     bool HdrHighlights() const { return false; }
     void KeepHdrWorld(Image&) {}
     void Fill(const Image& im, const std::vector<uint8_t>& px, uint32_t pitch) {
+        if (hud_pending_ && im.data == hud_frame_) hud_unsafe_ = true;
         gl::ActiveTexture(kEditUnit);
         gl::BindTexture(GL_TEXTURE_2D, im.tex.get());
         gl::PixelStorei(GL_UNPACK_ROW_LENGTH, GLint(pitch / 4));
@@ -3368,8 +3369,9 @@ public:
             generated_ = {};
             recorded_.clear();
             for (Image* im : {&post_edges_, &post_weights_, &post_blend_, &fsr_easu_, &occlusion_, &occlusion_blur_,
-                              &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_, &fsr_color_, &fsr_out_, &fsr_final_})
+                              &motion_blur_, &outline_, &screen_, &smaa_area_, &smaa_search_, &native_color_, &fsr_color_, &fsr_out_, &fsr_final_, &fsr_hud_})
                 *im = Image{};
+            for (HudSlot& hs : hud_slot_) hs.out = Image{}, hs.color = Image{}, hs.depth = Image{};
             FsrDestroy();
             Release();
             SDL_GL_DestroyContext(context_);
@@ -3582,7 +3584,7 @@ public:
     }
     // the frame's 3D, jittered; never its 2D, a target not of the frame's size, or a HUD draw (g_hud_split)
     std::array<float, 2> DrawJitter(bool flat, const Image* rt, bool hud) const {
-        if (flat || hud || !rt || rt->guest.w != guest_frame_.w || rt->guest.h != guest_frame_.h) return {};
+        if (flat || hud || hud_replay_ || !rt || rt->guest.w != guest_frame_.w || rt->guest.h != guest_frame_.h) return {};
         return Jitter(pic_slot_);
     }
     // the camera a picture's 3D draws had (PostEffects::TrackView): depth turns into the view as distance =
@@ -3754,6 +3756,7 @@ public:
     }
     // the picture's velocity forgotten for the next picture
     void ResetMotion() {
+        hud_pending_ = hud_total_set_ = false;
         vel_target_ = 0;
         vel_fresh_ = vel_resolved_ = false;
     }
@@ -3804,6 +3807,15 @@ public:
         Begin();
         Image* rt = (flags & kClearTarget) ? Target(s.rt, false) : nullptr;
         Image* ds = (flags & (kClearZ | kClearStencil)) ? Target(s.zs, true) : nullptr;
+        if (hud_replay_) {
+            // the HUD drawn again: the frame's colour is the upscaled picture, only its depth is cleared (the 3D's kept)
+            if (ds && ds->data != hud_zs_) ds = nullptr;
+            rt = nullptr;
+            if (!ds) return;
+            flags &= kClearZ | kClearStencil;
+        } else if (hud_pending_ && rt && rt->data == hud_frame_) {
+            hud_unsafe_ = true;
+        }
         if (count && rects && rt && ds && (rt->w != ds->w || rt->h != ds->h)) {
             Clear(s, count, rects, flags & kClearTarget, color, z, stencil);
             Clear(s, count, rects, flags & (kClearZ | kClearStencil), color, z, stencil);
@@ -3855,6 +3867,11 @@ public:
         g_perf.verts += count;
         if (!context_) return;
         Begin();
+        in_draw_ = true;
+        struct InDraw {
+            bool& flag;
+            ~InDraw() { flag = false; }
+        } in_draw{in_draw_};
         hud_.Reset();
         // MotionInDraw: where the draw was in the picture before (a draw DrawWas wasn't told of is new to the picture)
         const Before* was = std::exchange(was_in_, nullptr);
@@ -3870,7 +3887,7 @@ public:
         if (!uncounted) serial_++;
         const bool as_drawn = std::exchange(as_drawn_, false) && replaying_ && !uncounted;
         if (!reports_.empty() && (++poll_draws_ & 31) == 0) PollReports();
-        if (!replaying_) WatchDraw(s, start, count, indices);
+        if (!replaying_ && !hud_replay_) WatchDraw(s, start, count, indices);
         auto assembly_start = PerfClock::now();
         const bool patches = TessellatedDraw(s, prim);
         Assembled& a = assembled_;
@@ -3890,7 +3907,22 @@ public:
         Image* rt = nullptr;
         Image* ds = nullptr;
         bool hud = false;
-        if (!DrawTargets(s, a, start, count, indices, rt, ds, hud)) return;
+        if (hud_replay_) hud_count_[0]++;
+        if (!DrawTargets(s, a, start, count, indices, rt, ds, hud)) {
+            if (hud_replay_) hud_count_[1]++;
+            return;
+        }
+        // the HUD drawn again at the output's size: only what is drawn into the frame (and its depth)
+        if (hud_replay_ && (rt ? rt->data != hud_rt_ : ds->data != hud_zs_)) {
+            hud_count_[2]++;
+            return;
+        }
+        if (hud_replay_) {
+            hud_count_[3]++;
+            hud_count_[4] += hud;
+            hud_size_ = rt ? rt->w : 0;
+        }
+        if (hud_replay_ && ds && ds->data != hud_zs_) ds = nullptr;
         const Image& target = rt ? *rt : *ds;
         step(1);
         ShaderChoice sh;
@@ -3907,7 +3939,7 @@ public:
         const float depth_alpha = DepthPassAlpha(s, start, count, indices, ds, shading);
         Image* velocity = nullptr;
         bool vel_color = false, vel_depth = false, vel_moving = false;
-        if (rt && MotionInDraw()) velocity = VelocityFor(s, *rt);
+        if (rt && MotionInDraw() && !hud_replay_) velocity = VelocityFor(s, *rt);
         if (velocity && s.rs[kRsZEnable] && !sh.quad && a.topology != Topology::Points && !flat) {
             vel_color = SimpleState(s, kMZWriteEnable) && depth_alpha <= 0;
             vel_depth = depth_alpha > 0;
@@ -4035,7 +4067,7 @@ public:
                 if (!Put(indices_, a.index_src, index_bytes, 16, index_offset_)) return;
                 index_type_ = a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
             }
-            if (!replaying_ && !uncounted && keep_geometry_) {
+            if (!replaying_ && !hud_replay_ && !uncounted && keep_geometry_) {
                 KeptGeometry& k = kept_geometry_.emplace_back();
                 k.serial = serial_;
                 k.vertex_store = vertices_.generation;
@@ -4200,6 +4232,8 @@ public:
         PerfScope timing{g_perf.copy};
         if (!context_) return;
         Begin();
+        // a copy into the frame's own colour would be lost from the HUD drawn again at the output's size
+        if (hud_pending_ && mem::VirtualFromPhysical(dst.data) == hud_frame_) hud_unsafe_ = true;
         CopySurfaces(src, dst, count, rects, points);
     }
     void Present(const Surface& front) override {
@@ -4216,6 +4250,7 @@ public:
         Begin();
         Image* image = FrontPicture(front);
         if (image && last_picture_ < 0) FinishPicture(*image);
+        HudPass();  // the HUD drawn again at the output's size over the upscaled pictures
         pause_keep_ = false;  // no 3D on the frame: nothing kept, the pause writes nothing back
         if (g_record_dump.exchange(false)) SaveRecorded();
         if (interp::Recording()) {
@@ -4329,6 +4364,7 @@ public:
     }
     void Replaying(bool on) override {
         if (on) vel_slot_ = pic_slot_ = replays_++;  // a picture drawn again is its slot's until the next one starts
+        if (!on && replaying_) hud_total_ = serial_, hud_total_set_ = true;  // its draws, for the HUD drawn again
         serial_ = 0;
         kept_next_ = 0;
         as_drawn_ = uncounted_ = false;

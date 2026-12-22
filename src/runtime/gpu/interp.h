@@ -54,6 +54,9 @@ struct Tag {
     // d3d::Screen2D: a screen overlay that reads the frame's grab (the vignette), 2D though it samples a target: it
     // starts the HUD of a frame generation picture instead of staying in the 3D that is interpolated
     bool screen_2d = false;
+    // d3d::HudSpan: drawn inside the game's HUD or menus, whether or not g_hud_split scopes them (where the 2D of a frame
+    // starts for a backend that draws it again at the output's size)
+    bool hud_span = false;
     // hardware constant registers under 64 the draw reads beyond its program's own list (ProgramReads): a draw watch
     // that weights vertices to registers below the program's palette, reached by a negative a0 (Conker's hoodie
     // cords and zipper pull), so the in-between pictures blend them with the rest

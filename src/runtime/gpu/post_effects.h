@@ -20,6 +20,7 @@
 #include "app/app.h"
 #include "gpu/backend.h"
 #include "gpu/draw.h"
+#include "gpu/interp.h"
 #include "gpu/fsr_glsl.h"
 #include "gpu/post_glsl.h"
 #include "gpu/targets.h"
@@ -306,6 +307,9 @@ protected:
     void TrackPost(const State& state, const Assembled& assembled, bool program, Image* target, Image* depth) {
         Self& self = Backend();
         if (!target || post_done_ || (!PostWanted() && !self.HdrHighlights())) return;
+        // the HUD drawn again at the output's size is over a picture whose effects are done
+        if constexpr (requires { self.hud_replay_; })
+            if (self.hud_replay_) return;
         const int w_source = program ? PosW(state) : kPosWUnknown;
         const auto key = ResourceKey(target->data, false);
         const bool flat = ScreenSpace(state, assembled, w_source);
@@ -326,14 +330,20 @@ protected:
             if (uses_frame && it != self.targets_.end()) ApplyOcclusion(it->second);
         }
         if (target->guest.w != self.guest_frame_.w || target->guest.h != self.guest_frame_.h) return;
-        if (!flat) {
+        // a draw of the game's HUD or menus onto the 3D's target (d3d::HudSpan) starts the 2D as a screen-space one does:
+        // some are drawn as models, and the frame's 3D never ended before them (a backend that draws the HUD again at
+        // the output's size, HudAtSpan)
+        bool hud_span = false;
+        if constexpr (requires { self.HudAtSpan(); })
+            hud_span = !flat && post_target_ == key && interp::g_run_tag.hud_span;
+        if (!flat && !hud_span) {
             post_target_ = key;
             TrackView(state, depth);
             return;
         }
         if (post_target_ != key) return;
         TextureDesc texture;
-        if (state.textures[0] && Describe(state.textures[0], texture) &&
+        if (!hud_span && state.textures[0] && Describe(state.textures[0], texture) &&
             self.targets_.count(ResourceKey(texture.data, Format(texture.format).depth)))
             return;
         ApplyPost(*target);

@@ -91,6 +91,11 @@ protected:
     }
     // the color and depth targets drawn into (false: neither), and whether g_hud_split narrows the draw: a HUD draw
     // onto the frame, to its place
+    // the draw is one the frame had again, or the HUD at the output's size (a backend that draws it)
+    static bool HudReplaying(Self& self) {
+        if constexpr (requires { self.hud_replay_; }) return self.replaying_ || self.hud_replay_;
+        else return self.replaying_;
+    }
     bool DrawTargets(const State& s, const Assembled& a, uint32_t start, uint32_t count, const uint8_t* indices,
                      Image*& rt, Image*& ds, bool& hud) {
         Self& self = Backend();
@@ -101,7 +106,7 @@ protected:
         if (rt) self.CpuWrite(*rt);
         self.hud_.host_x = self.output_scale_.x, self.hud_.host_y = self.output_scale_.y;
         hud = rt && self.hud_.Place(s, a, start, count, indices, self.PosW(s), rt->guest.w, rt->guest.h,
-                                    self.guest_frame_.w, self.guest_frame_.h, self.replaying_);
+                                    self.guest_frame_.w, self.guest_frame_.h, HudReplaying(self));
         // a HUD draw left out (kHudSlot's hidden box)
         if (hud && self.hud_.hide) {
             self.hud_.Reset();

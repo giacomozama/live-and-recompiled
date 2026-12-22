@@ -53,8 +53,12 @@ vec4 mixed() {
     // alpha: the fur mark the picture drew (RCAS leaves what it marks soft)
     return vec4(mix(u, a, saturate(length(a - b) * 16.0)), SAMPLE_LOD(now, ls, uv, 0.0).a);
 }
+// the upscaled 3D alone, the fur mark of the 3D before the 2D in its alpha: what the HUD is drawn again over
+vec4 seed() { return vec4(SAMPLE_LOD(up, ls, uv, 0.0).rgb, SAMPLE_LOD(was, ls, uv, 0.0).a); }
 #if defined(XBE_ENTRY_mix)
 void main() { frag = mixed(); }
+#elif defined(XBE_ENTRY_seed)
+void main() { frag = seed(); }
 #endif
 )" GPU_FS_END R"(
 )";
@@ -424,6 +428,122 @@ void main() { frag = mixed(); }
         const float ms = fsr_picture_ms_;
         fsr_composed_ = FsrRun(fsr_color_, *inputs_.depth, inputs_, fsr_out_, reset || fsr_reset_, ms);
         fsr_reset_ = false;
+        // the HUD drawn again at the output's size (HudPass, at the frame's Present): the draws from the first one after
+        // the 3D, over the upscaled picture, the 3D's depth as it stands now scaled up for them to test against
+        hud_pending_ = false;
+        if (fsr_composed_ && HudWanted() && HudDepthKept(hud_slot_[pic_slot_ % 4].depth, *inputs_.depth, ow, oh)) {
+            hud_pending_ = true;
+            hud_unsafe_ = false;
+            hud_from_ = in_draw_ ? serial_ - 1 : ~0u;
+            hud_frame_ = target.data;
+            hud_depth_key_ = post_depth_;
+        }
+        HudTrace("hud native: picture upscaled, slot %u: %s, from draw %d (%s)", pic_slot_ % 4,
+                 hud_pending_ ? "HUD kept" : "no HUD kept (depth or upscale)", in_draw_ ? int(serial_) - 1 : -1,
+                 in_draw_ ? "in a draw" : "not in a draw: a copy, clear or present ended the 3D");
+    }
+    // XBE_HUD_NATIVE_TRACE=1: why a picture's HUD was or wasn't drawn again at the output's size (the first lines)
+    template <class... A>
+    static void HudTrace(const char* fmt, A... a) {
+        static const bool on = [] {
+            const char* e = diag::Env("XBE_HUD_NATIVE_TRACE");
+            return e && *e == '1';
+        }();
+        static uint32_t told = 0;
+        if (on && told++ < 200) LOGR(fmt, a...);
+    }
+    // PostEffects::TrackPost: a draw of the game's HUD or menus ends the 3D too
+    bool HudAtSpan() const { return HudWanted(); }
+    // XBE_HUD_NATIVE=0 leaves the HUD to the picture's own size
+    static bool HudWanted() {
+        static const bool off = [] {
+            const char* e = diag::Env("XBE_HUD_NATIVE");
+            return e && *e == '0';
+        }();
+        return !off;
+    }
+    // the 3D's depth scaled up to the output's size, for the HUD drawn again to test against
+    bool HudDepthKept(Image& out, const Image& depth, uint32_t w, uint32_t h) {
+        if (!depth.depth || depth.samples != 1 || depth.w == 0) return false;
+        if (!out.tex || out.w != w || out.h != h) {
+            Image next;
+            next.w = w;
+            next.h = h;
+            next.depth = true;
+            if (!CreateTargetImage(next)) return false;
+            out = std::move(next);
+        }
+        Blit(depth, WholeImage(depth), out, WholeImage(out), GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+        return true;
+    }
+    // a picture's HUD to draw again
+    struct HudSlot {
+        bool pending = false;
+        uint32_t from = 0, total = 0, frame = 0;
+        uint64_t depth_key = 0;
+        Image out, color, depth;  // the upscaled 3D, the 3D at the render size, its depth at the output's
+    };
+    HudSlot hud_slot_[4];
+    Image fsr_hud_;
+    // the HUD drawn again at the output's size over each picture that kept its parts, at the frame's Present (when the
+    // render thread can draw the frame's draws again, Backend::SetHudDraw): into fsr_hud_ from the upscaled 3D, the
+    // frame's colour target and its depth standing in at that size, the draws into other targets and the clears of the
+    // frame left out; the picture then replaces the one kept (its slot's, or the frame's alone). A frame whose draws
+    // number other than the backend counted keeps the picture laid over
+    void HudPass() {
+        for (uint32_t slot = 0; slot < 4; slot++) {
+            HudSlot& hs = hud_slot_[slot];
+            if (!hs.pending) continue;
+            hs.pending = false;
+            const bool kept = last_picture_ >= 0;
+            if (!hud_draw_ || (kept ? !(taken_ >> slot & 1) : slot != 0)) {
+                HudTrace("hud native: slot %u not shown (draw callback %d, kept %d)", slot, int(hud_draw_ != nullptr), int(kept));
+                continue;
+            }
+            auto fi = targets_.find(ResourceKey(hs.frame, false));
+            auto zi = targets_.find(hs.depth_key);
+            if (fi == targets_.end() || zi == targets_.end() || !hs.out.tex || !hs.depth.tex || fi->second.samples != 1 ||
+                zi->second.samples != 1) {
+                HudTrace("hud native: slot %u frame/depth target lost (frame %d depth %d)", slot, int(fi != targets_.end()),
+                         int(zi != targets_.end()));
+                continue;
+            }
+            Image& frame = fi->second;
+            Image& z = zi->second;
+            if (!ScratchColor(fsr_hud_, hs.out.w, hs.out.h)) continue;
+            const float px[4] = {};
+            if (!FullScreenPass(kUpscaleMixGlsl, "seed", fsr_hud_, ViewportOf(fsr_hud_.w, fsr_hud_.h),
+                                {hs.out.view(), hs.color.view(), hs.color.view()}, px))
+                continue;
+            const auto stand = [](Image& real, Image& in) {
+                std::swap(real.tex, in.tex);
+                std::swap(real.w, in.w);
+                std::swap(real.h, in.h);
+            };
+            stand(frame, fsr_hud_);
+            stand(z, hs.depth);
+            hud_rt_ = frame.data;
+            hud_zs_ = z.data;
+            const uint32_t serial = serial_;
+            hud_replay_ = true;
+            std::fill(std::begin(hud_count_), std::end(hud_count_), 0u);
+            const bool drawn = hud_draw_(hud_self_, slot, hs.from, hs.total, false);
+            hud_replay_ = false;
+            serial_ = serial;
+            stand(z, hs.depth);
+            stand(frame, fsr_hud_);
+            HudTrace("hud native: slot %u from %u of %u: %s; draws %u, left by DrawTargets %u, other target %u, drawn %u (%u as HUD) at %u wide (frame %ux%u)",
+                     slot, hs.from, hs.total, drawn ? "drawn" : "refused by the render thread", hud_count_[0], hud_count_[1],
+                     hud_count_[2], hud_count_[3], hud_count_[4], hud_size_, fsr_hud_.w, fsr_hud_.h);
+            if (!drawn) continue;
+            fsr_hud_.fur_frame = frame.fur_frame;
+            if (kept) {
+                CopyPicture(fsr_hud_, generated_[slot]);
+                generated_[slot].fur_frame = frame.fur_frame;
+            } else if (fsr_final_ready_ && ScratchColor(fsr_final_, fsr_hud_.w, fsr_hud_.h)) {
+                CopyPicture(fsr_hud_, fsr_final_);
+            }
+        }
     }
     // a frame presented: the time each of the pictures it showed takes (a rate of frames, over their number)
     void FsrFrameEnd() {
@@ -439,8 +559,26 @@ void main() { frag = mixed(); }
         fsr_composed_ = false;
         if (!ScratchColor(fsr_final_, fsr_out_.w, fsr_out_.h)) return;
         const float px[4] = {};
+        // the HUD's draws, kept with the upscaled picture for the frame's Present (HudPass)
+        const uint32_t total = std::exchange(hud_total_set_, false) ? hud_total_ : serial_;
+        if (hud_pending_)
+            HudTrace("hud native: composed slot %u: unsafe %d from %d total %u -> %s", vel_slot_ % 4, int(hud_unsafe_),
+                     int(hud_from_), total, !hud_unsafe_ && hud_from_ != ~0u && hud_from_ < total ? "kept" : "laid over");
+        HudSlot& hs = hud_slot_[vel_slot_ % 4];
+        hs.pending = false;
+        if (hud_pending_ && !hud_unsafe_ && hud_from_ != ~0u && hud_from_ < total) {
+            std::swap(hs.out, fsr_out_);
+            std::swap(hs.color, fsr_color_);
+            hs.pending = true;
+            hs.from = hud_from_;
+            hs.total = total;
+            hs.frame = hud_frame_;
+            hs.depth_key = hud_depth_key_;
+        }
+        const Image& up = hs.pending ? hs.out : fsr_out_;
+        const Image& before = hs.pending ? hs.color : fsr_color_;
         if (FullScreenPass(kUpscaleMixGlsl, "mix", fsr_final_, ViewportOf(fsr_final_.w, fsr_final_.h),
-                           {fsr_out_.view(), picture.view(), fsr_color_.view()}, px)) {
+                           {up.view(), picture.view(), before.view()}, px)) {
             fsr_final_.fur_frame = picture.fur_frame;
             fsr_final_ready_ = true;
         }
@@ -455,6 +593,21 @@ void main() { frag = mixed(); }
     struct FsrSize {
         uint32_t w = 0, h = 0, out_w = 0, out_h = 0;
     } fsr_size_;
+    // the HUD drawn again at the output's size (HudAgain)
+    HudDraw hud_draw_ = nullptr;
+    void* hud_self_ = nullptr;
+    void SetHudDraw(HudDraw draw, void* self) override {
+        hud_draw_ = draw;
+        hud_self_ = self;
+    }
+    uint32_t hud_count_[5] = {}, hud_size_ = 0;  // HudPass's draws: made, left by DrawTargets, into another target, drawn, as HUD
+    bool hud_replay_ = false;   // the draws being made again at the output's size
+    bool hud_pending_ = false;  // the picture's 3D was upscaled and its draws from hud_from_ can be drawn again
+    bool hud_unsafe_ = false;   // a copy, a clear of the frame or a CPU write came after the 3D: not drawn again
+    bool in_draw_ = false;      // inside Draw
+    bool hud_total_set_ = false;
+    uint32_t hud_from_ = 0, hud_total_ = 0, hud_frame_ = 0, hud_rt_ = 0, hud_zs_ = 0;
+    uint64_t hud_depth_key_ = 0;
     bool fsr_want_ = false;         // FsrSettings: asked for, and not failed
     float fsr_bias_ = 0;            // the textures' LOD bias for it
     bool fsr_gl_ok_ = false;        // the context can run it (Init)

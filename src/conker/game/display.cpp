@@ -796,6 +796,14 @@ void HideBegin() {
 void HideEnd() {
     if (g_hide_depth > 0 && --g_hide_depth == 0) d3d::HideDraws(false);
 }
+// the HUD's and the menus' draws tagged (d3d::HudSpan), nested
+int g_span_depth = 0;
+void SpanBegin() {
+    if (g_span_depth++ == 0) d3d::HudSpan(true);
+}
+void SpanEnd() {
+    if (g_span_depth > 0 && --g_span_depth == 0) d3d::HudSpan(false);
+}
 
 }  // namespace
 
@@ -809,11 +817,18 @@ void display::HideHudEnd() { HideEnd(); }
 // (gpu::kHudCentred). Its menus' camera is a fixed 4:3 one, so it stretched with the frame
 X86_EXTERN_FUNC(__imp__sub_002A60B0);
 X86_FUNC(sub_002A60B0) {
-    if (!display::MatchPauseCentred()) return __imp__sub_002A60B0(ctx, base);
+    if (!display::MatchPauseCentred()) {
+        SpanBegin();
+        __imp__sub_002A60B0(ctx, base);
+        SpanEnd();
+        return;
+    }
     constexpr uint32_t kPauseElement = 0xFD000001u;
     d3d::HudScope(kPauseElement, gpu::kHudCentred);
     g_pause_scoped = true;
+    SpanBegin();
     __imp__sub_002A60B0(ctx, base);
+    SpanEnd();
     g_pause_scoped = false;
     d3d::HudScopeEnd();
 }
@@ -836,7 +851,9 @@ X86_FUNC(sub_0037C020) {
     const bool hide = display::HudHidden();
     if (hide) HideBegin();
     g_hud_depth++;
+    SpanBegin();
     __imp__sub_0037C020(ctx, base);
+    SpanEnd();
     g_hud_depth--;
     if (hide) HideEnd();
 }
@@ -848,7 +865,9 @@ X86_FUNC(sub_00347330) {
     const bool hide = display::HudHidden();
     if (hide) HideBegin();
     g_hud_depth++;
+    SpanBegin();
     __imp__sub_00347330(ctx, base);
+    SpanEnd();
     g_hud_depth--;
     if (hide) HideEnd();
 }
