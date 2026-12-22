@@ -78,6 +78,7 @@
 #include "gpu/interp.h"
 #include "core/simd.h"
 #include "gpu/openxr.h"
+#include "gpu/room.h"
 #include "gpu/sr_present.h"
 #include "gpu/stereo.h"
 #include "gpu/vulkan_win32.h"
@@ -279,6 +280,131 @@ void main() {
         if (cover - 1e-4 < 0.0) discard;
         c *= cover;
     }
+    frag = vec4(c, 1.0);
+}
+#endif
+)";
+
+// VR theater mode's room (the vr_room setting): the baked scene of gpu/room.h, walls to furniture, drawn before the
+// screen. Each corner carries the light baked into it: every light but the screen's in one irradiance (its soft shadows
+// and bounces in it), and the screen's in another, which the vertex shader tints by the colour the screen is showing
+// (a few taps of the picture) as it plays. The shell's own surfaces (bit 64) are drawn by their material's pattern, a
+// model's by its texture; a model's gloss (bits 1 and 2) takes a highlight from the lamp.
+static const char* kXrRoomGlsl = R"(#version 450
+// b1: m[4] the rows taking a point (world, w 1) to clip space; g (the lamp: position, w its brightness); h (its colour);
+// k (the eye, then 1 where the target is an sRGB format, which encodes what is written)
+layout(CBUF(1)) uniform B { vec4 m[4]; vec4 g; vec4 h; vec4 k; };
+layout(TEXB(0)) uniform texture2D img;
+layout(SMPB(0)) uniform sampler ls;
+layout(TEXB(1)) uniform texture2D pic;
+layout(SMPB(1)) uniform sampler ps1;
+#ifdef XBE_STAGE_VS
+layout(location = 0) in vec3 ipos;
+layout(location = 1) in vec4 ib;
+layout(location = 2) in vec2 iuv;
+layout(location = 3) in vec4 ilit;
+layout(location = 0) out vec3 wpos;
+layout(location = 1) out vec3 nrm;
+layout(location = 2) out vec2 uv;
+layout(location = 3) flat out int bits;
+layout(location = 4) out vec3 lit;
+vec3 Linear(vec3 c) { return pow(c, vec3(2.2)); }
+void main() {
+    vec4 pp = vec4(ipos, 1.0);
+    gl_Position = vec4(dot(m[0], pp), dot(m[1], pp), dot(m[2], pp), dot(m[3], pp));
+    wpos = ipos;
+    nrm = (ib.xyz * 255.0 - 128.0) / 127.0;
+    uv = iuv;
+    bits = int(ib.w * 255.0 + 0.5);
+    // the light baked here: what is not the screen's, and the screen's by the colour it shows now (the mean of a grid
+    // of taps of the picture, which is as the game drew it: sRGB encoded)
+    vec3 tint = vec3(0.0);
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+            tint += Linear(textureLod(sampler2D(pic, ps1), vec2((float(i) + 0.5) / 4.0, (float(j) + 0.5) / 4.0), 0.0).rgb);
+    tint *= 1.0 / 16.0;
+    lit = ilit.rgb * ilit.rgb * 8.0 + ilit.a * ilit.a * 2.0 * tint * 2.2 + vec3(0.012, 0.011, 0.010);
+}
+#else
+layout(location = 0) in vec3 wpos;
+layout(location = 1) in vec3 nrm;
+layout(location = 2) in vec2 uv;
+layout(location = 3) flat in int bits;
+layout(location = 4) in vec3 lit;
+layout(location = 0) out vec4 frag;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// the shell's looks, by material: the base the baker lit them as, with a pattern about it
+vec3 Shell(int mt, vec3 p, vec3 n, out vec3 glow) {
+    float alongZ = abs(n.x) > 0.5 ? p.z : p.x;
+    vec3 col = vec3(0.2);
+    glow = vec3(0.0);
+    if (mt == 0) {
+        col = vec3(0.33, 0.20, 0.13);
+        if (p.y < -0.35) {
+            col = vec3(0.17, 0.09, 0.055);
+            col *= 0.85 + 0.15 * step(0.06, fract(alongZ / 0.45));
+        }
+    } else if (mt == 1) {
+        float plank = floor(p.x / 0.16);
+        float seg = floor(p.z * 0.45 + hash(vec2(plank, 1.0)) * 9.0);
+        col = vec3(0.16, 0.08, 0.035) * (0.6 + 0.8 * hash(vec2(plank, seg)));
+        col *= 0.8 + 0.2 * smoothstep(0.0, 0.05, fract(p.x / 0.16));
+    } else if (mt == 2) {
+        vec2 q = abs(p.xz - vec2(0.0, -0.6)) / vec2(1.7, 1.25);
+        float e = max(q.x, q.y);
+        col = vec3(0.12, 0.03, 0.03);
+        float diamond = fract((q.x + q.y) * 5.0);
+        col = mix(col, vec3(0.20, 0.10, 0.03), step(0.88, diamond) * step(e, 0.78));
+        if (e > 0.78) col = vec3(0.02, 0.03, 0.07);
+        if (e > 0.82 && e < 0.9) col = vec3(0.22, 0.16, 0.08);
+        col *= 0.9 + 0.2 * hash(floor(p.xz * 60.0));
+    } else if (mt == 4) {
+        col = vec3(0.07, 0.03, 0.012) * (0.85 + 0.3 * (0.5 + 0.5 * sin(alongZ * 55.0 + p.y * 9.0)));
+    } else if (mt == 5) {
+        glow = vec3(1.0, 0.70, 0.40) * 1.8;
+        col = vec3(0.0);
+    } else if (mt == 9) {
+        glow = vec3(0.025, 0.04, 0.10) * (1.0 + 0.8 * fract(p.y)) + vec3(8.0) * step(0.985, hash(floor(p.zy * 70.0)));
+        col = vec3(0.0);
+    } else if (mt == 11) {
+        col = vec3(0.012, 0.045, 0.025) * (0.85 + 0.3 * (0.5 + 0.5 * sin(alongZ * 40.0)));
+    } else if (mt == 12) {
+        col = vec3(0.30, 0.25, 0.20);
+    } else {
+        col = vec3(0.005, 0.005, 0.006);
+    }
+    return col;
+}
+void main() {
+    vec3 n = normalize(nrm);
+    vec3 eye = k.xyz;
+    vec3 v = normalize(eye - wpos);
+    vec3 albedo = vec3(0.5), glow = vec3(0.0);
+    if ((bits & 64) != 0) {
+        albedo = Shell(int(uv.x + 0.5), wpos, n, glow);
+    } else {
+        vec4 t = SAMPLE(img, ls, uv);
+        if ((bits & 16) != 0) {
+            if (t.a < 0.5) discard;
+            if (dot(n, v) < 0.0) n = -n;  // leaves are seen from both sides
+        }
+        if ((bits & 32) != 0) glow = t.rgb * 2.6, albedo = vec3(0.0);
+        else albedo = t.rgb;
+    }
+    vec3 c = albedo * lit + glow;
+    // a highlight of the lamp on glossy things, as far as that light reaches them
+    float gloss = float(bits & 3) / 3.0;
+    if (gloss > 0.0 && (bits & 64) == 0) {
+        vec3 d = g.xyz - wpos;
+        float r2 = dot(d, d);
+        vec3 l = d * inversesqrt(r2);
+        vec3 hv = normalize(l + v);
+        float lum = dot(lit, vec3(0.3, 0.5, 0.2));
+        float sp = pow(max(dot(n, hv), 0.0), mix(14.0, 110.0, gloss)) * gloss * smoothstep(0.0, 0.3, dot(n, l));
+        c += h.rgb * sp * g.w * 0.5 * clamp(lum * 0.7, 0.0, 1.0) / (1.0 + 0.4 * r2);
+    }
+    c = 1.0 - exp(-c * 1.7);
+    if (k.w < 0.5) c = pow(c, vec3(1.0 / 2.2));
     frag = vec4(c, 1.0);
 }
 #endif
@@ -828,7 +954,8 @@ struct FullScreenDesc {
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // where not the renderer's own
     uint32_t samples = 1;
     int blend = 0;        // 1 premultiplied over the target, which keeps its alpha; 2 by the blend constant
-    int ds = 0;           // 1 depth written, always passing; 2 stencil bit stencil_bit set where the shader keeps
+    int ds = 0;           // 1 depth written, always passing; 3 depth tested and written; 2 stencil bit stencil_bit set where the shader keeps
+    bool mesh = false;    // the room's vertices (room::Vertex) in vertex buffer 0
     int stencil_bit = 0;
 };
 
@@ -1266,6 +1393,22 @@ private:
     void MixEyes(Image& target, VkImageView left, VkImageView right, const float lrect[4], const float rrect[4], int mode);
     // the VR screen's: the eye picture on the screen's clip corners, with a depth attachment when there is one
     VkPipeline EnsureXrScreenPipeline(VkFormat color, VkFormat depth);
+    // VR theater mode's room: the box shell's and the models' pipelines (the formats of the headset's images), made with
+    // the pack on the frame thread (BuildRoom, as a frame is begun, which the presenter's drawing waits for through
+    // room_ready_ and room_value_) and drawn by either path
+    VkPipeline EnsureXrRoomPipeline(VkFormat color, VkFormat depth);
+    void BuildRoom();
+    void PublishRoom();
+    void XrRoomLoadViews();
+    room::Scene room_scene_;
+    std::vector<ImageRef> room_tex_;
+    BufferRef room_vb_, room_ib_;
+    VkSampler room_smp_ = VK_NULL_HANDLE;
+    VkPipeline room_mesh_pso_ = VK_NULL_HANDLE;
+    bool room_built_ = false;    // the frame thread has made it (or tried to)
+    bool room_pending_ = false;  // ... in the commands being recorded, not yet submitted
+    std::atomic<bool> room_ready_{false};
+    std::atomic<uint64_t> room_value_{0};  // the timeline value that is past its uploads
     // the effects over the 3D picture (kPostGlsl): once a frame, at the first screen space draw onto the frame-sized
     // target after a 3D one, else at Present
     bool PostWanted() const;
@@ -2896,6 +3039,9 @@ VulkanBackend::~VulkanBackend() {
     bb_.clear();
     for (auto& eye : xr_color_) eye.clear();
     for (auto& eye : xr_depth_) eye.clear();
+    room_tex_.clear();
+    room_vb_.reset();
+    room_ib_.reset();
     xr_sbs_color_.reset();
     xr_sbs_prev_.reset();
     xr_sbs_depth_.reset();
@@ -2958,6 +3104,7 @@ VulkanBackend::~VulkanBackend() {
         if (s) vkDestroySampler(dev_, s, nullptr);
     }
     if (field_wrap_) vkDestroySampler(dev_, field_wrap_, nullptr);
+    if (room_smp_) vkDestroySampler(dev_, room_smp_, nullptr);
     for (VkSemaphore s : present_sem_) vkDestroySemaphore(dev_, s, nullptr);
     if (query_pool_) vkDestroyQueryPool(dev_, query_pool_, nullptr);
     for (VkQueryPool q : gpu_pool_)
@@ -5471,6 +5618,18 @@ VkPipeline VulkanBackend::CreatePipeline(VkGraphicsPipelineCreateInfo& ci, const
 // a full screen pass's pipeline: solid, no culling, one color target or a depth one
 VkPipeline VulkanBackend::CreateFullScreenPipeline(const Spirv& vs, const Spirv& ps, const FullScreenDesc& d) const {
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkVertexInputBindingDescription room_bind{0, sizeof(room::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription room_attr[4] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(room::Vertex, p)},
+        {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(room::Vertex, b)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(room::Vertex, uv)},
+        {3, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(room::Vertex, lit)}};
+    if (d.mesh) {
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &room_bind;
+        vi.vertexAttributeDescriptionCount = 4;
+        vi.pVertexAttributeDescriptions = room_attr;
+    }
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -5487,6 +5646,10 @@ VkPipeline VulkanBackend::CreateFullScreenPipeline(const Spirv& vs, const Spirv&
         ds.depthTestEnable = VK_TRUE;
         ds.depthWriteEnable = VK_TRUE;
         ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    } else if (d.ds == 3) {
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS;
     } else if (d.ds == 2) {
         ds.stencilTestEnable = VK_TRUE;
         ds.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xFF,
@@ -5577,6 +5740,92 @@ VkPipeline VulkanBackend::EnsureXrScreenPipeline(VkFormat color, VkFormat depth)
                                               .samples = 1,
                                               .ds = depth != VK_FORMAT_UNDEFINED ? 1 : 0});
     return pso;
+}
+
+// the room's, with a depth test of its own (the screen is drawn over it, whatever it is)
+VkPipeline VulkanBackend::EnsureXrRoomPipeline(VkFormat color, VkFormat depth) {
+    if (depth == VK_FORMAT_UNDEFINED) return VK_NULL_HANDLE;
+    const uint64_t key = 0xE000000000000000ull | uint64_t(color) << 20 | uint64_t(depth);
+    auto& pso = blit_psos_[key];
+    if (pso) return pso;
+    uint64_t h;
+    const std::string src = kXrRoomGlsl;
+    const Spirv* vs = Compile(src, "vs", "vs_5_0", h);
+    const Spirv* ps = Compile(src, "ps", "ps_5_0", h);
+    if (!vs || !ps) return VK_NULL_HANDLE;
+    pso = CreateFullScreenPipeline(*vs, *ps, {.color = color, .depth = true, .depth_format = depth, .samples = 1, .ds = 3,
+                                              .mesh = true});
+    return pso;
+}
+
+// VR theater mode's room, once, on the frame thread with the commands being recorded: the pack decoded, its textures
+// and vertices on the GPU, the pipelines. A pack that does not decode leaves the box shell alone.
+void VulkanBackend::BuildRoom() {
+    if (room_built_ || !xr::Active() || xr_depth_fmt_ == VK_FORMAT_UNDEFINED) return;
+    room_built_ = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!room::Load(room_scene_)) room_scene_ = {};
+    if (!room_scene_.groups.empty()) {
+        room_mesh_pso_ = EnsureXrRoomPipeline(xr_color_fmt_, xr_depth_fmt_);
+        SamplerDesc sd{};
+        sd.mag = sd.min = VK_FILTER_LINEAR;
+        sd.mip = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sd.u = sd.v = sd.w = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sd.max_lod = 12.0f;
+        sd.aniso = 4;
+        room_smp_ = MakeSampler(sd);
+        const VkDeviceSize vb = room_scene_.vertices.size() * sizeof(room::Vertex), ib = room_scene_.indices.size() * 4;
+        room_vb_ = NewBuffer(vb, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false);
+        room_ib_ = NewBuffer(ib, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, false);
+        bool ok = room_vb_ && room_ib_ && room_vb_->map && room_ib_->map && room_mesh_pso_ && room_smp_;
+        if (ok) {
+            std::memcpy(room_vb_->map, room_scene_.vertices.data(), vb);
+            std::memcpy(room_ib_->map, room_scene_.indices.data(), ib);
+            for (const room::Texture& t : room_scene_.textures) {
+                ImageRef im = NewImage({.fmt = VK_FORMAT_R8G8B8A8_SRGB, .w = t.w, .h = t.h, .levels = t.levels});
+                if (!im) {
+                    ok = false;
+                    break;
+                }
+                uint64_t bytes = 0;
+                for (uint32_t l = 0; l < t.levels; l++) bytes += (uint64_t(std::max(t.w >> l, 1u)) * std::max(t.h >> l, 1u) * 4 + 15) & ~uint64_t(15);
+                Alloc a = Upload(bytes, 16);
+                VkBufferImageCopy r[16] = {};
+                uint64_t at = 0, src = 0;
+                for (uint32_t l = 0; l < t.levels; l++) {
+                    const uint32_t lw = std::max(t.w >> l, 1u), lh = std::max(t.h >> l, 1u);
+                    const size_t size = size_t(lw) * lh * 4;
+                    std::memcpy(a.cpu + at, t.texels.data() + src, size);
+                    r[l].bufferOffset = a.off + at;
+                    r[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+                    r[l].imageExtent = {lw, lh, 1};
+                    at += (size + 15) & ~size_t(15);
+                    src += size;
+                }
+                Transition(*im, kDst);
+                vkCmdCopyBufferToImage(cmd_, a.buf, im->image, kDst, t.levels, r);
+                Transition(*im, kRead);
+                room_tex_.push_back(std::move(im));
+            }
+        }
+        if (!ok) {
+            LOGE("vulkan: the room could not be put on the GPU; the screen is shown in the void");
+            room_scene_.groups.clear();
+            room_tex_.clear();
+        }
+        for (room::Texture& t : room_scene_.textures) std::vector<uint8_t>().swap(t.texels);
+    }
+    room_pending_ = true;
+    LOGR("vulkan: the VR room: %zu groups, %zu textures, %zu vertices, %.0f ms", room_scene_.groups.size(), room_tex_.size(),
+         room_scene_.vertices.size(), SinceMs(t0));
+}
+
+// once the commands holding the room's uploads are submitted: the presenter may draw it, after the timeline value
+void VulkanBackend::PublishRoom() {
+    if (!room_pending_) return;
+    room_pending_ = false;
+    room_value_.store(fence_value_);
+    room_ready_.store(true);
 }
 
 void VulkanBackend::MixEyes(Image& target, VkImageView left, VkImageView right, const float lrect[4], const float rrect[4],
@@ -12450,6 +12699,7 @@ bool VulkanBackend::PanelImagesReady() {
 // the overlay drawn into the next of the panel's images, in the command buffer being recorded
 void VulkanBackend::RecordPanel() {
     panel_pending_ = -1;
+    if (app::Get().vr_room) BuildRoom();
     if (!panel_on_) return;
     const int busy = panel_busy_.load(), latest = panel_latest_.load();
     int pick = -1;
@@ -12468,6 +12718,7 @@ void VulkanBackend::RecordPanel() {
 
 // once the commands holding the panel are submitted: the presenter may take it, after the timeline value it waits for
 void VulkanBackend::PublishPanel() {
+    PublishRoom();
     if (panel_pending_ < 0) return;
     panel_ready_.store(fence_value_);
     panel_latest_.store(panel_pending_);
@@ -12990,7 +13241,9 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
 // projection's (what the runtime reads the depth image as, with nearZ and farZ)
 static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, float u0, float u1, bool srgb) {
     const app::Settings& set = app::Get();
-    const float dist = float(set.vr_distance) / 100.0f, width = float(set.vr_screen_width) / 100.0f;
+    float dist = float(set.vr_distance) / 100.0f, width = float(set.vr_screen_width) / 100.0f;
+    // in the room the screen stays inside its walls, which the light was baked for at 3 m and 3.2 m across
+    if (set.vr_room) dist = std::min(dist, 3.4f), width = std::min(width, 5.2f);
     const float curve = float(set.vr_curvature) / 100.0f;
     const float hw = width * 0.5f, hh = width / aspect * 0.5f;
     // a curve of 1 is a cylinder round the viewer (its radius the distance); less opens it out, 0 flat
@@ -13023,12 +13276,23 @@ static void XrScreenConstants(float* cb, const xr::EyeView& view, float aspect, 
     cb[20] = u0, cb[21] = u1, cb[22] = corner, cb[23] = corner > 0.0f ? 1.0f : 0.0f;
     cb[24] = srgb ? 1.0f : 0.0f, cb[25] = cb[26] = cb[27] = 0.0f;
 }
+// the room's constants (kXrRoomGlsl's b1): the screen's matrix, the lamp the highlights come from, the eye
+static void XrRoomConstants(float* cb, const xr::EyeView& view, float aspect, bool srgb, const room::Scene& scene) {
+    XrScreenConstants(cb, view, aspect, 0.0f, 1.0f, srgb);
+    const room::Light none{};
+    const room::Light& lamp = scene.lights.empty() ? none : scene.lights[0];
+    cb[16] = lamp.pos[0], cb[17] = lamp.pos[1], cb[18] = lamp.pos[2], cb[19] = lamp.color[3];
+    cb[20] = lamp.color[0], cb[21] = lamp.color[1], cb[22] = lamp.color[2], cb[23] = 0.0f;
+    cb[24] = view.position[0], cb[25] = view.position[1], cb[26] = view.position[2];
+    cb[27] = srgb ? 1.0f : 0.0f;
+}
 constexpr uint32_t kXrScreenVertices = 64 * 6;  // kSegments of the shader, two triangles each
 
 // the screen ahead, as set: eye's view of it into its layer of the projection layer's color and depth
 void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const xr::EyeView& view, float u0,
                                float u1) {
     if (!picture || !picture->view) return;
+    if (app::Get().vr_room) BuildRoom();
     const float aspect = view_h_ ? float(view_w_) / float(view_h_) : 16.0f / 9.0f;
     float cb[28];
     XrScreenConstants(cb, view, aspect, u0, u1, IsSrgb(color.format));
@@ -13036,6 +13300,28 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
     if (depth) BeginClearedRendering(color, *depth, kBlack);
     else BeginClearedRendering(color, kBlack);
     SetFullViewport(color.w, color.h);
+    if (depth && app::Get().vr_room && room_mesh_pso_ && !room_scene_.groups.empty()) {
+        float rc[28];
+        XrRoomConstants(rc, view, aspect, IsSrgb(color.format), room_scene_);
+        Alloc ra = Upload(kPassCbBytes);
+        std::memcpy(ra.cpu, rc, sizeof(rc));
+        EnsureRendering();
+        ForgetDrawCmd();
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, room_mesh_pso_);
+        const VkDeviceSize no_offset = 0;
+        vkCmdBindVertexBuffers(cmd_, 0, 1, &room_vb_->buf, &no_offset);
+        vkCmdBindIndexBuffer(cmd_, room_ib_->buf, 0, VK_INDEX_TYPE_UINT32);
+        for (const room::Group& g : room_scene_.groups) {
+            Bindings b;
+            b.cb[0] = b.cb[1] = {ra.buf, ra.off, kPassCbBytes};
+            for (int i = 0; i < 4; i++) {
+                b.view[i] = i == 0 ? room_tex_[g.texture]->view : i == 1 ? picture->Sampled() : dummy_2d_->view;
+                b.smp[i] = i == 0 ? room_smp_ : blit_[0];
+            }
+            Push(b);
+            vkCmdDrawIndexed(cmd_, g.count, 1, g.first, 0, 0);
+        }
+    }
     Alloc a = Upload(kPassCbBytes);
     std::memcpy(a.cpu, cb, sizeof(cb));
     VkPipeline pso = EnsureXrScreenPipeline(color.format, depth ? depth->format : VK_FORMAT_UNDEFINED);
@@ -13147,6 +13433,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
     // (the panel's picture was drawn with a frame that may be a later one than this picture's: its value too)
     uint64_t ready = panel_taken ? std::max(job.ready, panel_ready) : job.ready;
+    if (room_ready_.load() && app::Get().vr_room) ready = std::max(ready, room_value_.load());  // the room's uploads
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
     ts.waitSemaphoreValueCount = ready ? 1 : 0;
@@ -13377,7 +13664,6 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
         if (depth->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &za;
     }
     vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth ? xr_presenter_.pso : xr_presenter_.pso_flat);
     // the backend's own convention: y down, the projection's NDC y up (SetViewport's y + h, -h)
     VkViewport vp{0.0f, float(color.h), float(color.w), -float(color.h), 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -13386,29 +13672,51 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
     const float zero[4] = {};
     vkCmdSetBlendConstants(cmd, zero);
     vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
-    const uint64_t at = uint64_t(eye) * kPassCbBytes;
-    std::memcpy(xr_presenter_.cb->map + at, cb, sizeof(cb));
-    VkDescriptorBufferInfo cbi{xr_presenter_.cb->buf, at, kPassCbBytes};
-    VkDescriptorImageInfo ii[kBindViews] = {};
-    VkDescriptorImageInfo si[kBindViews] = {};
-    VkWriteDescriptorSet w[kBindings] = {};
-    uint32_t n = 0;
-    auto write = [&](uint32_t binding, VkDescriptorType type) -> VkWriteDescriptorSet& {
-        VkWriteDescriptorSet& x = w[n++];
-        x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        x.dstBinding = binding;
-        x.descriptorCount = 1;
-        x.descriptorType = type;
-        return x;
+    // each draw's constants in a slot of its own (the screen's by eye, the room's after them): both eyes are in one
+    // command buffer
+    auto bind = [&](const float* data, size_t bytes, uint64_t at, VkImageView tex = VK_NULL_HANDLE,
+                    VkSampler smp = VK_NULL_HANDLE, bool room = false) {
+        std::memcpy(xr_presenter_.cb->map + at, data, bytes);
+        VkDescriptorBufferInfo cbi{xr_presenter_.cb->buf, at, kPassCbBytes};
+        VkDescriptorImageInfo ii[kBindViews] = {};
+        VkDescriptorImageInfo si[kBindViews] = {};
+        VkWriteDescriptorSet w[kBindings] = {};
+        uint32_t n = 0;
+        auto write = [&](uint32_t binding, VkDescriptorType type) -> VkWriteDescriptorSet& {
+            VkWriteDescriptorSet& x = w[n++];
+            x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            x.dstBinding = binding;
+            x.descriptorCount = 1;
+            x.descriptorType = type;
+            return x;
+        };
+        for (uint32_t i = 0; i < 2; i++) write(kBindCb + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo = &cbi;
+        for (uint32_t i = 0; i < kBindViews; i++) {
+            // the screen's draw has the picture at 0; the room's has its texture at 0 and the picture at 1 (to tint
+            // the screen's light by)
+            VkImageView v = i == 0 ? (tex ? tex : picture->Sampled()) : (room && i == 1 ? picture->Sampled() : dummy_2d_->view);
+            ii[i] = {VK_NULL_HANDLE, v, kRead};
+            si[i] = {i == 0 && smp ? smp : blit_[0], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            write(kBindTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[i];
+            write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
+        }
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
     };
-    for (uint32_t i = 0; i < 2; i++) write(kBindCb + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo = &cbi;
-    for (uint32_t i = 0; i < kBindViews; i++) {
-        ii[i] = {VK_NULL_HANDLE, i ? dummy_2d_->view : picture->Sampled(), kRead};
-        si[i] = {blit_[0], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-        write(kBindTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[i];
-        write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
+    if (depth && app::Get().vr_room && room_ready_.load() && room_mesh_pso_ && !room_scene_.groups.empty()) {
+        float rc[28];
+        XrRoomConstants(rc, view, aspect, IsSrgb(color.format), room_scene_);
+        const uint64_t at = uint64_t(2 + eye) * kPassCbBytes;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, room_mesh_pso_);
+        const VkDeviceSize no_offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &room_vb_->buf, &no_offset);
+        vkCmdBindIndexBuffer(cmd, room_ib_->buf, 0, VK_INDEX_TYPE_UINT32);
+        for (const room::Group& g : room_scene_.groups) {
+            bind(rc, sizeof(rc), at, room_tex_[g.texture]->view, room_smp_, true);
+            vkCmdDrawIndexed(cmd, g.count, 1, g.first, 0, 0);
+        }
     }
-    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth ? xr_presenter_.pso : xr_presenter_.pso_flat);
+    bind(cb, sizeof(cb), uint64_t(eye) * kPassCbBytes);
     vkCmdDraw(cmd, kXrScreenVertices, 1, 0, 0);
     vkCmdEndRendering(cmd);
     // the layout the runtime takes the image back in (OpenXR's Vulkan binding): not one a shader reads it in
@@ -13438,7 +13746,7 @@ bool VulkanBackend::StartXrPresenter() {
     ok = ok && vkCreateFence(dev_, &fi, nullptr, &p.fence) == VK_SUCCESS;
     // an eye's constants each: both eyes are recorded into one command buffer, and a single slot's would be the
     // second eye's by the time the GPU ran the first's draw
-    p.cb = ok ? NewBuffer(2 * kPassCbBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false) : nullptr;
+    p.cb = ok ? NewBuffer(4 * kPassCbBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false) : nullptr;
     p.pso = ok ? EnsureXrScreenPipeline(xr_color_fmt_, xr_depth_fmt_) : VK_NULL_HANDLE;
     p.pso_flat = ok ? EnsureXrScreenPipeline(xr_color_fmt_, VK_FORMAT_UNDEFINED) : VK_NULL_HANDLE;
     if (!ok || !p.cb || !p.pso || !p.pso_flat) {

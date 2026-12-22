@@ -168,6 +168,11 @@ std::span<const app::Setting> Registry() {
             .min = 0,
             .max = 50,
         },
+        {
+            .key = "vr_room",
+            .storage = &s.vr_room,
+            .def = false,
+        },
 
         // tone and calibration
         {
