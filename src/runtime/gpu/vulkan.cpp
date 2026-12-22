@@ -1263,10 +1263,16 @@ private:
             const char* e = diag::Env("XBE_HUD_NATIVE");
             return e && *e == '0';
         }();
-        // not in stereoscopic 3D: its upscaler and generator take the 2D with the picture, and recording every draw
-        // after the copy, for each eye, is for nothing
-        return HudApart() && !off && !StereoOn();
+        // not in the monitor's stereoscopic 3D: its upscaler takes the 2D with the picture, and recording every draw
+        // after the copy, for each eye, is for nothing. In VR with frame generation each eye's picture keeps its own
+        // (HudIdx), as the generator reads the 3D before the 2D and what came after is drawn over what it makes
+        return HudApart() && !off && (!StereoOn() || (xr::Active() && fg_on_));
     }
+    // the slot a picture's HUD records are kept in: the right eye's after the left's (VR frame generation has one
+    // picture a frame, slot 0 and the middle one)
+    static uint32_t HudIdx(uint32_t slot, int eye) { return (eye ? slot + kMaxGen / 2 : slot) % kMaxGen; }
+    // the slot as the render thread's HUD drawing again takes it: the picture's, and the right eye's flagged
+    static uint32_t HudDrawSlot(uint32_t slot, int eye) { return slot | (eye ? 0x100u : 0u); }
     bool HudNative() const { return HudNativeWanted() && hud_draw_; }
     void SetHudDraw(HudDraw draw, void* self) override {
         hud_draw_ = draw;
@@ -1363,7 +1369,8 @@ private:
     void Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const;
     void Upscale(std::vector<Image*>& shows, std::vector<Image*>& rights, ImageRef& last_right,
                  const std::vector<Image*>& sources, const std::vector<Image*>& copies,
-                 const std::vector<Image*>& masks, const std::vector<uint32_t>& slots, ImageRef& last);
+                 const std::vector<Image*>& masks, const std::vector<Image*>& right_copies,
+                 const std::vector<Image*>& right_masks, const std::vector<uint32_t>& slots, ImageRef& last);
     bool EnsureSmaaTextures();
     // Draw, in call order, each callee right after its caller
     bool DepthCopy(const State& s);
@@ -2184,6 +2191,9 @@ private:
     } post_trace_;
     std::string post_trace_key_;
     uint32_t post_trace_lines_ = 0;
+    // XBE_VR_FG_DUMP: the left eye's draws of the picture, how each was classed (draw_trace_), the last picture's kept
+    // at FinishFront for the dump to log
+    std::vector<std::string> draw_trace_, draw_trace_last_;
     void PostTraceEnd(const Target& front);
     // the copy of the picture, SMAA's result when grade follows, its edges and weights, the motion blur's result when
     // more follows, the outlines' when more follows
@@ -2217,7 +2227,7 @@ private:
     stereo::Output stereo_out_ = stereo::Output::kOff;
     std::string swap_stereo_;  // the setting as the swap chain was made
     int eye_ = 0;
-    std::vector<ImageRef> right_pics_, right_masks_;
+    std::vector<ImageRef> right_pics_, right_masks_, right_3d_;  // right_3d_: the 3D alone, for VR frame generation
     uint32_t right_taken_ = 0;
     ImageRef shown_right_, shown_right_mask_;
     std::array<ImageRef, 2> eye_pics_;
@@ -2343,7 +2353,7 @@ private:
     ImageRef xr_fg_mix_[kXrSlots][2][fsr3::kMaxBetween];
     Image* xr_fg_show_[kXrSlots][2][fsr3::kMaxBetween] = {};
     bool XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
-    bool XrGenerateEye(uint32_t eye, Image& current, Image* mask, uint32_t out_slot, uint32_t pic_slot,
+    bool XrGenerateEye(uint32_t eye, Image& current, Image* mask, Image* flat, Image* drawn, uint32_t out_slot, uint32_t pic_slot,
                        float picture_ms);
     void ReleaseXrFrameGen();
     bool xr_fg_reset_ = true;
@@ -2572,6 +2582,7 @@ private:
     ImageRef fg_prev_;
     std::array<ImageRef, fsr3::kMaxBetween> fg_outs_, fg_mixs_;  // the pictures between, and with the HUD over them
     uint32_t fg_between_ = 1;  // how many it makes: frame_generation less one
+    Image* fg_raw_right_ = nullptr;  // the same for the right eye (VR)
     Image* fg_raw_ = nullptr;  // this Present's upscaled 3D without the HUD (Upscale), when it made one
     std::chrono::steady_clock::time_point fg_last_{};
     std::array<uint32_t, 4> fg_made_{};
@@ -2695,7 +2706,7 @@ private:
     std::array<ImageRef, kMaxGen> dlss_out_;
     std::array<ImageRef, kMaxGen> dlss_out_right_;
     std::array<Image*, kMaxGen> dlss_src_right_{};
-    std::array<ImageRef, kMaxGen> dlss_raw_;  // HudApart: the upscaler's own, before the 2D goes over it into dlss_out_
+    std::array<ImageRef, kMaxGen> dlss_raw_, dlss_raw_right_;  // HudApart: the upscaler's own, before the 2D goes over it into dlss_out_
     std::array<Image*, kMaxGen> dlss_src_{};  // the picture each was made from, for its fur mark; this Present's only
     ImageRef dlss_still_depth_, dlss_still_motion_;
     bool dlss_reset_ = true;
@@ -2846,6 +2857,7 @@ VulkanBackend::~VulkanBackend() {
     pause_pics_ = {};
     right_pics_.clear();
     right_masks_.clear();
+    right_3d_.clear();
     near_img_.reset();
     near_reads_ = {};
 #ifdef _WIN32
@@ -2867,6 +2879,7 @@ VulkanBackend::~VulkanBackend() {
     dlss_out_ = {};
     dlss_out_right_ = {};
     dlss_raw_ = {};
+    dlss_raw_right_ = {};
     dlss_still_depth_.reset();
     dlss_still_motion_.reset();
     fsr_opaque_ = {};
@@ -9712,12 +9725,15 @@ void VulkanBackend::Fsr3Camera(fsr3::Evaluate& e, uint32_t slot) const {
 // with its 3D copy and mask hands them the copy, and its 2D goes over their result after
 void VulkanBackend::Upscale(std::vector<Image*>& shows, std::vector<Image*>& rights, ImageRef& last_right,
                             const std::vector<Image*>& sources, const std::vector<Image*>& copies, const std::vector<Image*>& masks,
+                            const std::vector<Image*>& right_copies, const std::vector<Image*>& right_masks,
                             const std::vector<uint32_t>& slots, ImageRef& last) {
     VkExtent2D out = UpscaleExtent();
     Image& first = *sources[0];
     if (!EnsureDlss(first.w, first.h, out.width, out.height)) return;
     // stereoscopic 3D: the right eye's pictures through an upscaler of their own (its history, its depth and vectors)
     const bool stereo = StereoOn();
+    // VR: each eye's 3D goes through the upscaler alone and its 2D over the result, for the frame generator's sake
+    const bool vr = stereo && xr::Active() && fg_on_;
     bool eyes = stereo && rights.size() == sources.size();
     for (size_t i = 0; eyes && i < rights.size(); i++) eyes = rights[i] != nullptr;
     if (eyes && !EnsureDlss(first.w, first.h, out.width, out.height, 1)) eyes = false;
@@ -9759,14 +9775,16 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, std::vector<Image*>& rig
         Image& depth = moved && !no_depth ? *m.depth : *dlss_still_depth_;
         Image& motion = moved ? *m.velocity : *dlss_still_motion_;
         // the HUD kept apart is the left eye's alone: in stereoscopic 3D the 2D goes through with the picture
-        Image* copy = !stereo && i < copies.size() ? copies[i] : nullptr;
-        Image* mask = !stereo && i < masks.size() ? masks[i] : nullptr;
+        const std::vector<Image*>& copy_of = eye ? right_copies : copies;
+        const std::vector<Image*>& mask_of = eye ? right_masks : masks;
+        Image* copy = (!stereo || vr) && i < copy_of.size() ? copy_of[i] : nullptr;
+        Image* mask = (!stereo || vr) && i < mask_of.size() ? mask_of[i] : nullptr;
         const bool copied = HudApart() && copy && mask && copy->w == color.w && copy->h == color.h &&
                             mask->w == color.w && mask->h == color.h;
         // HudNative: what came after the picture's first copy (all of a picture without 3D) drawn again over the
         // upscaled 3D, into an image of the frame target's format (the draws' pipelines are made for it)
-        const HudAt& hud = hud_at_[slots[i] % kMaxGen];
-        bool native = !stereo && HudNative() && hud.ok && (hud.whole || copied);
+        const HudAt& hud = hud_at_[HudIdx(slots[i], eye)];
+        bool native = (!stereo || vr) && HudNative() && hud.ok && (hud.whole || copied);
         VkFormat dst_fmt = VK_FORMAT_R8G8B8A8_UNORM;
         if (native) {
             auto it = targets_.find(SizedTargetKey(hud.rt, false, 0, 0));
@@ -9777,9 +9795,9 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, std::vector<Image*>& rig
         const bool split = copied && !hud.whole && (native || !hud.first);
         const bool via_raw = split || native;  // the upscaler's into raw, then into dst
         Image& input = split ? *copy : color;
-        HudTrace(slots[i], split, native, hud);
+        HudTrace(HudIdx(slots[i], eye), split, native, hud);
         ImageRef& dst = (eye ? dlss_out_right_ : dlss_out_)[i % kMaxGen];
-        ImageRef& raw = dlss_raw_[i % kMaxGen];
+        ImageRef& raw = (eye ? dlss_raw_right_ : dlss_raw_)[i % kMaxGen];
         for (ImageRef* r : {&dst, &raw}) {
             if (r == &raw && !via_raw) continue;
             ImageRef& im = *r;
@@ -9860,8 +9878,8 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, std::vector<Image*>& rig
             // only its first copy (what came after it isn't in it) or no copy
             if (native) {
                 bool drawn = false;
-                if (BeginHud(hud, slots[i], dst)) {
-                    drawn = hud_draw_(hud_self_, slots[i], hud.from, hud.total, hud.whole);
+                if (BeginHud(hud, HudIdx(slots[i], eye), dst)) {
+                    drawn = hud_draw_(hud_self_, HudDrawSlot(slots[i], eye), hud.from, hud.total, hud.whole);
                     EndHud();
                 }
                 if (!drawn) {
@@ -9874,7 +9892,7 @@ void VulkanBackend::Upscale(std::vector<Image*>& shows, std::vector<Image*>& rig
         }
         Transition(*dst, kRead);
         (eye ? rights : shows)[i] = dst.get();
-        if (split && via_raw && i == 0) fg_raw_ = raw.get();
+        if (split && via_raw && i == 0) (eye ? fg_raw_right_ : fg_raw_) = raw.get();
         (eye ? dlss_src_right_ : dlss_src_)[i % kMaxGen] = &color;
         if (i + 1 == sources.size()) (eye ? last_right : last) = dst;
     }
@@ -11157,6 +11175,24 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     bool flat = (cap_ || PostWanted()) && (ScreenSpaceDraw(s, a) || TextDraw(s));
     prog_scope.flat = flat;
     TrackPost(s, flat);
+    {
+        static const bool trace = diag::Env("XBE_VR_FG_DUMP") != nullptr;
+        if (trace && eye_ == 0 && !hud_replay_ && draw_trace_.size() < 600) {
+            TextureDesc d0{};
+            const bool has0 = s.textures[0] && Describe(s.textures[0], d0);
+            const Target* rt = FindTarget(s.rt, false);
+            char line[320];
+            snprintf(line, sizeof(line),
+                     "draw %u: %s%s%s tag(span %d flat %d scr2d %d) z %d%s%s%s copies %u post %d tex0 %ux%u rt %08X %ux%u",
+                     pass_serial_, flat ? "FLAT" : "3D", ScreenSpaceDraw(s, a) ? " screen" : "", TextDraw(s) ? " glyph" : "",
+                     interp::g_run_tag.hud_span, interp::g_run_tag.flat,
+                     interp::g_run_tag.screen_2d, s.rs[kRsZEnable] ? 1 : 0, ReadsTarget(s) ? " reads-target" : "",
+                     ReadsFrame(s) ? " reads-frame" : "", rt && rt->data == post_rt_ ? "" : " other-rt", hud_copies_,
+                     post_done_ ? 1 : 0, has0 ? d0.width : 0, has0 ? d0.height : 0, rt ? rt->data : 0, rt ? rt->w : 0,
+                     rt ? rt->h : 0);
+            draw_trace_.emplace_back(line);
+        }
+    }
     // the draw that took the first copy is the HUD's first: recorded too (its copy came during it)
     if (&s != &sprite_ && !hud_replay_ && hud_copies_ && HudNativeWanted()) HudRecordDraw(s);
     // past the ring every upload is a buffer of its own: seconds lost on a frame that draws a whole level once
@@ -13214,8 +13250,24 @@ bool VulkanBackend::XrPrepareFrameGen(uint32_t rw, uint32_t rh, uint32_t dw, uin
 }
 
 // the pictures between this eye's picture and the one before, into the slot's, which the picture after holds
-bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uint32_t out_slot, uint32_t pic_slot,
-                                   float picture_ms) {
+bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, Image* flat, Image* drawn,
+                                  uint32_t out_slot, uint32_t pic_slot, float picture_ms) {
+    // the 3D alone is what the generator moves, the 2D laid over what it makes (the monitor's hudmix): the whole
+    // picture, its 2D moved with the 3D behind it, ghosts
+    // (the formats may differ: the picture with the 2D drawn again over it is the frame target's, the upscaler's 3D is
+    // RGBA8; the generator and the picture before it follow the base)
+    Image& base = flat && mask && flat->w == current.w && flat->h == current.h ? *flat : current;
+    {
+        // what each eye's generator is given, told when it changes
+        static uint32_t last_state[2] = {~0u, ~0u};
+        const uint32_t state = (flat ? 1u : 0u) | (mask ? 2u : 0u) | (&base == flat ? 4u : 0u);
+        if (eye < 2 && last_state[eye] != state) {
+            last_state[eye] = state;
+            LOGR("frame generation: VR eye %u: 3D copy %s, 2D mask %s, generator reads %s", eye,
+                 flat ? (flat->w == current.w && flat->h == current.h ? "kept" : "another size") : "none",
+                 mask ? "kept" : "none", &base == flat ? "the 3D alone" : "the whole picture");
+        }
+    }
     if (eye > 1 || !xr_fg_gen_[eye] || !xr_fg_made_[eye][0]) return false;
     // this eye's own depth and vectors when its pass was drawn this picture (StashMotion), else the slot's
     MotionSlot& m = xr_motion_[eye].drawn == presents_ + 1 ? xr_motion_[eye] : motion_[pic_slot % kMaxGen];
@@ -13247,15 +13299,15 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uin
         ClearWhole(*out);  // never an image it has held before: the dispatch must be the only thing in it
     }
     if (!xr_fg_prev_[eye] || xr_fg_prev_[eye]->w != dw || xr_fg_prev_[eye]->h != dh ||
-        xr_fg_prev_[eye]->format != current.format) {
+        xr_fg_prev_[eye]->format != base.format) {
         if (xr_fg_prev_[eye]) Retire(std::exchange(xr_fg_prev_[eye], nullptr));
-        xr_fg_prev_[eye] = NewImage({.fmt = current.format, .w = dw, .h = dh,
+        xr_fg_prev_[eye] = NewImage({.fmt = base.format, .w = dw, .h = dh,
                                      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!xr_fg_prev_[eye]) return false;
         ClearWhole(*xr_fg_prev_[eye]);  // the generator may read it even on its reset frame
         xr_fg_reset_ = true;
     }
-    Transition(current, kRead);
+    Transition(base, kRead);
     Transition(*m.depth, kRead);
     Transition(*m.velocity, kRead);
     Transition(*xr_fg_prev_[eye], kRead);
@@ -13270,7 +13322,7 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uin
     };
     fsr3::Generate g;
     g.previous = color(*xr_fg_prev_[eye]);
-    g.current = color(current);
+    g.current = color(base);
     g.depth = XbeDlssImage{m.depth->image, m.depth->Sampled(), m.depth->format, VK_IMAGE_ASPECT_DEPTH_BIT, m.depth->w,
                            m.depth->h};
     g.motion = color(*m.velocity);
@@ -13293,32 +13345,125 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, uin
     g.timer = FsrTimer();
     const bool made = xr_fg_gen_[eye]->Run(cmd_, g);
     ForgetDrawCmd();
-    // this picture kept for the next
-    SetBlitTarget(*xr_fg_prev_[eye], dw, dh);
-    const float uv[4] = {0, 0, 1, 1};
-    Blit(current.view, uv, {.alpha = true});
-    Transition(*xr_fg_prev_[eye], kRead);
     for (uint32_t k = 0; k < between; k++) Transition(*xr_fg_out_[out_slot][eye][k], kRead);
     // the frame's own 2D over each picture made, where the mask says it drew (as the monitor's hudmix)
-    const bool mix = made && mask && mask->w == current.w && mask->h == current.h;
+    // (the mask is at the game's picture size: with an upscaler the 2D comes from that picture, scaled up as the
+    // monitor's hudmix does, else the finished picture it is the size of)
+    Image& two_d = drawn && mask && drawn->w == mask->w && drawn->h == mask->h ? *drawn : current;
+    const bool mix = made && mask && mask->w == two_d.w && mask->h == two_d.h;
+    {
+        static std::array<std::array<uint32_t, 5>, 2> told{};
+        const std::array<uint32_t, 5> now{made, mix, mask ? mask->w : 0, mask ? mask->h : 0, two_d.w};
+        if (eye < 2 && told[eye] != now) {
+            told[eye] = now;
+            LOGR("frame generation: VR eye %u: generated %s, 2D laid back %s (mask %ux%u, 2D from a %ux%u picture, "
+                 "generated at %ux%u)", eye, made ? "yes" : "no", mix ? "yes" : "no", mask ? mask->w : 0,
+                 mask ? mask->h : 0, two_d.w, two_d.h, dw, dh);
+        }
+    }
+    // what came after the picture's first copy (the 2D, a title's glow, the passes after it) drawn again over each
+    // picture made, at the output's size, as the monitor's (FrameGenerate): the generator reads the 3D before any of
+    // it, so it has none to move. Not drawn again (the draws aren't kept, the copy was lost): the frame's picture over
+    // where the mask says it drew
+    const uint32_t hud_idx = HudIdx(pic_slot, int(eye));
+    const HudAt& hud = hud_at_[hud_idx];
+    VkFormat mix_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    bool native = made && drawn && HudNative() && hud.ok;
+    if (native) {
+        auto it = targets_.find(SizedTargetKey(hud.rt, false, 0, 0));
+        native = it != targets_.end() && it->second.res && !it->second.depth;
+        if (native) mix_fmt = it->second.fmt;
+    }
+    const bool split = mix && !hud.whole;
+    {
+        static std::array<std::array<uint32_t, 3>, 2> told_hud{};
+        const std::array<uint32_t, 3> now{native, split, hud.first};
+        if (eye < 2 && told_hud[eye] != now) {
+            told_hud[eye] = now;
+            LOGR("frame generation: VR eye %u: the 2D %s (HUD kept %d, from draw %u of %u, whole %d, first copy only %d: %s)",
+                 eye, native ? "drawn again over each picture made" : split ? "laid over by the mask" : "left out",
+                 hud.ok, hud.from, hud.total, hud.whole, hud.first, hud.lost ? hud.lost : "");
+        }
+    }
     for (uint32_t k = 0; k < between; k++) {
         Image& out = *xr_fg_out_[out_slot][eye][k];
         xr_fg_show_[out_slot][eye][k] = &out;
-        if (!mix) continue;
+        if (!mix && !native) continue;
         ImageRef& dst = xr_fg_mix_[out_slot][eye][k];
-        if (!dst || dst->w != dw || dst->h != dh) {
+        if (!dst || dst->w != dw || dst->h != dh || dst->format != mix_fmt) {
             if (dst) Retire(std::exchange(dst, nullptr));
-            dst = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = dw, .h = dh,
+            dst = NewImage({.fmt = mix_fmt, .w = dw, .h = dh,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT});
             if (!dst) continue;
         }
-        Transition(current, kRead);
-        Transition(*mask, kRead);
-        const VkImageView views[3] = {out.view, current.Sampled(), mask->view};
-        const float p[8] = {1.0f / float(dw), 1.0f / float(dh), float(current.w), float(current.h), 0, 0};
+        Transition(two_d, kRead);
+        if (split) Transition(*mask, kRead);
+        const VkImageView views[3] = {out.view, two_d.Sampled(), split ? mask->view : out.view};
+        // XBE_HUD_SPLIT_VIEW=1 tints what is taken from the frame's own picture (the mask's 2D), as the monitor's
+        static const float view = diag::Env("XBE_HUD_SPLIT_VIEW") ? 1.0f : 0.0f;
+        float p[8] = {1.0f / float(dw), 1.0f / float(dh), float(two_d.w), float(two_d.h), view, native ? 1.0f : 0.0f};
         Pass(kHudApartGlsl, "hudmix", dst->format, *dst, dw, dh, views, p, -1);
+        if (native) {
+            bool hud_drawn = false;
+            if (BeginHud(hud, hud_idx, dst)) {
+                hud_drawn = hud_draw_(hud_self_, HudDrawSlot(pic_slot, int(eye)), hud.from, hud.total, hud.whole);
+                EndHud();
+            }
+            if (!hud_drawn) {
+                p[5] = 0;
+                p[6] = split && !hud.first ? 0.0f : 1.0f;
+                Transition(out, kRead);
+                Pass(kHudApartGlsl, "hudmix", dst->format, *dst, dw, dh, views, p, -1);
+            }
+        }
         Transition(*dst, kRead);
         xr_fg_show_[out_slot][eye][k] = dst.get();
+    }
+    // this picture kept for the next
+    SetBlitTarget(*xr_fg_prev_[eye], dw, dh);
+    const float uv[4] = {0, 0, 1, 1};
+    Blit(base.view, uv, {.alpha = true});
+    Transition(*xr_fg_prev_[eye], kRead);
+    // XBE_VR_FG_DUMP=<n>: at the nth picture made, the left eye's pictures into xrdump/ as BMPs, for finding what the
+    // generator was given and what it made: the picture as drawn (own), what the generator read (base), what it made
+    // (made), the picture with the 2D laid back (mixed), and the same tinted where the 2D comes from the picture (tint)
+    static const long dump_at = diag::Env("XBE_VR_FG_DUMP") ? std::atol(diag::Env("XBE_VR_FG_DUMP")) : 0;
+    static long dump_n = 0;
+    if (dump_at > 0 && made && eye == 0 && ++dump_n == dump_at) {
+        EndRendering();
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::current_path() / "xrdump";
+        std::filesystem::create_directories(dir, ec);
+        auto save = [&](Image* im, const char* name) {
+            if (!im) return;
+            std::vector<uint8_t> px;
+            if (!ReadBack(*im, im->w, im->h, px)) return;
+            Transition(*im, kRead);
+            WriteBmp(dir / (std::string("vrfg_") + name + ".bmp"), px, im->w, im->h);
+        };
+        save(&two_d, "own");
+        save(&base, "base");
+        save(xr_fg_out_[out_slot][eye][0].get(), "made");
+        if (mix && xr_fg_mix_[out_slot][eye][0]) {
+            save(xr_fg_mix_[out_slot][eye][0].get(), "mixed");
+            ImageRef tint = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = dw, .h = dh,
+                                      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+            if (tint) {
+                Image& out = *xr_fg_out_[out_slot][eye][0];
+                Transition(out, kRead);
+                Transition(two_d, kRead);
+                Transition(*mask, kRead);
+                const VkImageView views[3] = {out.view, two_d.Sampled(), mask->view};
+                const float tp[8] = {1.0f / float(dw), 1.0f / float(dh), float(two_d.w), float(two_d.h), 1.0f, 0};
+                Pass(kHudApartGlsl, "hudmix", tint->format, *tint, dw, dh, views, tp, -1);
+                Transition(*tint, kRead);
+                save(tint.get(), "tint");
+                Retire(std::move(tint));
+            }
+        }
+        LOGR("vulkan: VR frame generation pictures written to %s (picture %ld)", dir.string().c_str(), dump_n);
+        for (const std::string& l : draw_trace_last_) LOGR("vrfg draws: %s", l.c_str());
     }
     static bool told = false;
     if (!told) {
@@ -13442,6 +13587,7 @@ void VulkanBackend::FinishFront(Target& t, ImageRef* mask, ImageRef* copy, int s
         if (cap_) fprintf(cap_, "     note pause picture not kept: no 3D on the frame\n");
     }
     PostTraceEnd(t);
+    if (eye_ == 0 && !draw_trace_.empty()) draw_trace_last_ = std::exchange(draw_trace_, {});
     ResolveSamples(t);
     Transition(*t.res, kRead);
     const bool firsts = hud_copies_ >= 2 && hud_pic_.ok && hud_first_;  // MakeHdrMask hands over the first
@@ -13541,7 +13687,10 @@ bool VulkanBackend::KeepPicture(const Surface& front, uint32_t slot) {
     ResizeRetiring(masks, pics.size());
     ResizeRetiring(gen_3d_, gen_pics_.size());
     // the 3D copy is the upscaler's, which stereoscopic 3D goes without
-    if (right) FinishFront(*t, &masks[slot]);
+    if (right) {
+        ResizeRetiring(right_3d_, pics.size());
+        FinishFront(*t, &masks[slot], xr::Active() ? &right_3d_[slot] : nullptr, xr::Active() ? int(HudIdx(slot, 1)) : -1);
+    }
     else FinishFront(*t, &masks[slot], &gen_3d_[slot], int(slot));
     uint32_t w = t->res->w, h = t->res->h;
     ImageRef& keep = pics[slot];
@@ -13622,6 +13771,7 @@ void VulkanBackend::Keep(const Surface& front, bool own) {
     right_taken_ = 0;
     ResizeRetiring(right_pics_, StereoOn() ? Pictures() : 0);
     if (right_pics_.empty()) ResizeRetiring(right_masks_, 0);
+    if (right_pics_.empty()) ResizeRetiring(right_3d_, 0);
     if (Target* t = EnsureTarget(front, false); t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     gen_own_ = own;
     if (own) {
@@ -14424,7 +14574,7 @@ void VulkanBackend::Present(const Surface& front) {
     std::vector<std::string> notes;
     std::vector<Image*> masks;  // each source's highlights mask (MakeHdrMask), null without
     std::vector<Image*> copies;  // each source's 3D copy for HudApart, null without
-    std::vector<Image*> rights, right_masks;  // the right eye's of each, null without (stereoscopic 3D)
+    std::vector<Image*> rights, right_masks, right_copies;  // the right eye's of each, null without (stereoscopic 3D)
     ImageRef last, last_mask, last_right, last_right_mask;
     std::vector<uint32_t> slots;
     double spacing = 1.0;  // the time between two of the frame's pictures, in frames
@@ -14445,6 +14595,7 @@ void VulkanBackend::Present(const Surface& front) {
             last_right_mask = two && i < right_masks_.size() ? right_masks_[i] : nullptr;
             rights.push_back(last_right.get());
             right_masks.push_back(last_right_mask.get());
+            right_copies.push_back(two && i < right_3d_.size() ? right_3d_[i].get() : nullptr);
         }
     }
     gen_taken_ = right_taken_ = 0;
@@ -14465,8 +14616,10 @@ void VulkanBackend::Present(const Surface& front) {
     // what each picture's DrawFrame shows: its source, or what DLSS or the motion view made of it
     std::vector<Image*> shows = sources;
     perf_t = PerfClock::now();
-    fg_raw_ = nullptr;
-    if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, rights, last_right, sources, copies, masks, slots, last);
+    fg_raw_ = fg_raw_right_ = nullptr;
+    // the pictures as the game drew them (the right eye's, before the upscaler's replace them)
+    const std::vector<Image*> right_drawn = rights;
+    if (upscale_ && !MotionView() && !sources.empty()) Upscale(shows, rights, last_right, sources, copies, masks, right_copies, right_masks, slots, last);
     g_perf.p_dlss += PerfLap(perf_t);
     // VR: from here the pictures are shown by the presenter thread, one a display frame, while this one draws the next
     if (xr::Active() && !xr_presenter_.started) StartXrPresenter();
@@ -14483,10 +14636,18 @@ void VulkanBackend::Present(const Surface& front) {
             xr_between = std::clamp<uint32_t>(fg_between_, 1, fsr3::kMaxBetween);
             // the presenter's side makes them an eye each, the generator's images made here, the device idle
             if (xr_show && !shows.empty() && shows[0]) {
-                const MotionSlot& m = motion_[(slots.empty() ? 0 : slots[0]) % kMaxGen];
-                if (m.depth && m.depth->w && m.depth->h &&
+                // the eye's own motion when its pass was drawn this picture, as XrGenerateEye picks it: the slot's
+                // holds what the swap left there, which may be another size than the eye's
+                const MotionSlot& m = xr_motion_[0].drawn == presents_ + 1
+                                          ? xr_motion_[0]
+                                          : motion_[(slots.empty() ? 0 : slots[0]) % kMaxGen];
+                if (m.depth && m.depth->w && m.depth->h && (m.depth->w > shows[0]->w || m.depth->h > shows[0]->h)) {
+                    // a picture smaller than the render (another target's, a cut): no pictures between for this one
+                    xr_fg = false;
+                } else if (m.depth && m.depth->w && m.depth->h &&
                     !XrPrepareFrameGen(m.depth->w, m.depth->h, shows[0]->w, shows[0]->h)) {
-                    LOGE("frame generation: no FSR 3 for the VR pictures, the game's own instead");
+                    LOGE("frame generation: no FSR 3 for the VR pictures, the game's own instead (render %ux%u, picture "
+                         "%ux%u)", m.depth->w, m.depth->h, shows[0]->w, shows[0]->h);
                     xr_fg = false;
                 }
             }
@@ -14607,7 +14768,9 @@ void VulkanBackend::Present(const Surface& front) {
                     xr_fg_last_ = fg_now;
                     bool made = right != nullptr;
                     for (uint32_t eye = 0; eye < 2 && made; eye++)
-                        made = XrGenerateEye(eye, eye ? *right : *left, eye ? at(right_masks) : at(masks), slot, pic_slot,
+                        made = XrGenerateEye(eye, eye ? *right : *left, eye ? at(right_masks) : at(masks),
+                                             eye ? (fg_raw_right_ ? fg_raw_right_ : at(right_copies)) : (fg_raw_ ? fg_raw_ : at(copies)),
+                                             eye ? (i < right_drawn.size() ? right_drawn[i] : nullptr) : at(sources), slot, pic_slot,
                                              picture_ms);
                     // the picture before is this one now: no reset the frame after (both eyes saw the same reset)
                     if (made) xr_fg_reset_ = false;

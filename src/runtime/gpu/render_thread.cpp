@@ -999,6 +999,10 @@ private:
         return static_cast<Threaded*>(self)->ReplayHud(slot, from, total, whole);
     }
     bool ReplayHud(uint32_t slot, uint32_t from, uint32_t total, bool whole) {
+        // VR frame generation: the right eye's picture is asked for with 0x100 on its slot, its draws shifted to its eye
+        // as the frame's own were (ToEye)
+        const int eye = slot & 0x100u ? 1 : 0;
+        slot &= 0xFFu;
         if (!hud_last_) return false;
         const size_t batches = frame_.size() + 1;
         auto batch = [&](size_t i) -> const Batch& { return i < frame_.size() ? *frame_[i] : *hud_last_; };
@@ -1056,7 +1060,7 @@ private:
         }
         uint32_t n = from;
         bool changed = true;
-        interp::Undo undo;
+        interp::Undo undo, eye_undo;
         if (blend) interp::BeginPass(t);  // the followers' kept blends are this pass's
         auto run = [&](const Batch& b, size_t at_cmd) {
             ShowDue();
@@ -1090,7 +1094,9 @@ private:
                 if (shown) {
                     inner_->Changed(changed);
                     changed = false;
+                    if (!c.tag.flat) ToEye(rs, eye, eye_undo);
                     inner_->Draw(rs, c.a, start, c.c, c.d ? data : nullptr);
+                    eye_undo.Restore(rs);
                 }
                 undo.Restore(rs);
             }

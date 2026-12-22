@@ -3087,7 +3087,8 @@ void Draw(double fps) {
 #if defined(__APPLE__)
                         const bool dlss_runs = !fg_pending && dg_state == 1 && !NotVulkan() && dlss_fits;
 #else
-                        const bool dlss_runs = fg_pending ? vk : dg_state == 1 && !NotVulkan() && dlss_fits;
+                        // (VR theater mode makes its pictures between with FSR 3's alone)
+                        const bool dlss_runs = !vr && (fg_pending ? vk : dg_state == 1 && !NotVulkan() && dlss_fits);
 #endif
                         const uint32_t greyed = (!dlss_runs && gen != 2 ? 4u : 0u) | (!fsr_runs && gen != 1 ? 2u : 0u);
 #if defined(__ANDROID__) || defined(__APPLE__)  // no DLSS there: the game's own pictures or FSR 3's
@@ -3104,7 +3105,9 @@ void Draw(double fps) {
                         char dlss_name[64];
                         const char* dlss_label = "generator_dlss";
                         if (!dlss_runs && gen != 2) {
-                            if (!vk) {
+                            if (vr) {
+                                dlss_label = "generator_dlss_vr";
+                            } else if (!vk) {
                                 dlss_label = "generator_dlss_vulkan";
                             } else if (dg_state != 1) {
                                 dlss_label = "generator_dlss_unavailable";

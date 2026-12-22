@@ -400,6 +400,7 @@ constexpr Line kLines[] = {
     {"generator_game", "Interpolation", "Interpolation", "Interpolation", "Interpolación", "Interpolazione", "補間"},
     {"generator_fsr3", "FSR 3", "FSR 3", "FSR 3", "FSR 3", "FSR 3", "FSR 3"},
     {"generator_dlss", "DLSS", "DLSS", "DLSS", "DLSS", "DLSS", "DLSS"},
+    {"generator_dlss_vr", "DLSS (not in VR)", "DLSS (nicht in VR)", "DLSS (pas en VR)", "DLSS (no en VR)", "DLSS (non in VR)", "DLSS (VRでは使用不可)"},
     {"generator_dlss_vulkan", "DLSS (Vulkan only)", "DLSS (nur Vulkan)", "DLSS (Vulkan uniquement)", "DLSS (solo Vulkan)", "DLSS (solo Vulkan)", "DLSS (Vulkanのみ)"},
     {"generator_dlss_unavailable", "DLSS (not available)", "DLSS (nicht verfügbar)", "DLSS (indisponible)", "DLSS (no disponible)", "DLSS (non disponibile)", "DLSS (利用不可)"},
     {"generator_dlss_up_to", "DLSS (up to %u FPS)", "DLSS (bis %u FPS)", "DLSS (jusqu'à %u FPS)", "DLSS (hasta %u FPS)", "DLSS (fino a %u FPS)", "DLSS (最大%u FPS)"},
