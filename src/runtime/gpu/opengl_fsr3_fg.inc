@@ -518,6 +518,9 @@
             }
         }
     }
+    // PostEffects::TrackPost: the draw is a screen overlay that samples the frame's grab (the vignette): 2D, it ends the 3D
+    // for the pictures frame generation makes, instead of staying in what it moves
+    bool FgScreen2D() const { return fg_want_ && interp::g_run_tag.screen_2d; }
     // Compose, for a picture the upscaler didn't make: the HUD's draws kept for the pictures made from the 3D alone
     void FgComposeHud() {
         if (!fg_noted_ || !fg_base_ok_ || !hud_pending_) return;

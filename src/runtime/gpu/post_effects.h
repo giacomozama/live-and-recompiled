@@ -343,7 +343,10 @@ protected:
         }
         if (post_target_ != key) return;
         TextureDesc texture;
-        if (!hud_span && state.textures[0] && Describe(state.textures[0], texture) &&
+        // (the vignette samples the screen grab but is 2D: with frame generation it starts the HUD, d3d::Screen2D)
+        bool screen_2d = false;
+        if constexpr (requires { self.FgScreen2D(); }) screen_2d = self.FgScreen2D();
+        if (!hud_span && !screen_2d && state.textures[0] && Describe(state.textures[0], texture) &&
             self.targets_.count(ResourceKey(texture.data, Format(texture.format).depth)))
             return;
         ApplyPost(*target);
