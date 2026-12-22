@@ -29,6 +29,7 @@
 #include "xdk/d3d8.h"
 #include "xdk/dsound.h"
 #include "app/app.h"
+#include "audio/audio.h"
 
 #include "common/characters.h"
 #include "common/cutscenes.h"
@@ -1629,6 +1630,18 @@ X86_FUNC(sub_004C51B8) {
 X86_FUNC(sub_004C3DFE) {
     (void)base;
     kernel::Return(ctx, 0, 2);
+}
+
+// 0x54EEA7: XACT keeps up with the console's speaker setting, at each of its calls: on surround or Dolby Digital it
+// sets [0x555788], and every 3D sound made or playing gets the flag that lets the calculator above turn it to the
+// back speakers (0x4C7234); without it they are held at -100 dB whatever the angle. It reads the setting not through
+// GetSpeakerConfig but straight from the library's own copy, [0x4E1660], which DirectSoundCreate's constructor writes
+// (0x4C60D8) and the runtime's doesn't: it stayed 0, stereo, so on 5.1 a voice behind the player came from the
+// front. Written here, ahead of each look, so a save state from before or from the other setting is put right too.
+X86_EXTERN_FUNC(__imp__sub_0054EEA7);
+X86_FUNC(sub_0054EEA7) {
+    kernel::W32(0x4E1660, audio::ConsoleFlags());
+    __imp__sub_0054EEA7(ctx, base);
 }
 
 // The library's 3D calculator: 0x4C5D4C (reached directly, and through the 0x4C606D export thunk) works out a
