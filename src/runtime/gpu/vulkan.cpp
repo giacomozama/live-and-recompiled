@@ -12405,10 +12405,10 @@ void VulkanBackend::BuildUi() {
     panel_on_ = xr::Active() && xr_presenter_.started && xr::PanelReady() && xr::PanelWanted() && PanelImagesReady();
     xr::SetPanelOn(panel_on_);
     if (panel_on_) {
-        // a little nearer than the screen, about 60 degrees across
+        // a little nearer than the screen, about 85 degrees across
         const float screen = float(app::Get().vr_distance) / 100.0f;
         const float distance = std::clamp(screen * 0.75f, 0.8f, 2.2f);
-        xr::SetPanelSize(distance, distance * 1.2f);
+        xr::SetPanelSize(distance, distance * 1.8f);
     } else {
         panel_latest_.store(-1);
     }

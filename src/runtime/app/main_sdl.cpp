@@ -1217,23 +1217,55 @@ void UiNewFrame() {
     }
     // the controller's ray on the panel as a mouse: where it points, the trigger as the left button (a pull shorter than
     // a frame still clicks), a thumbstick as the wheel
-    static bool pointer_down = false;
+    static bool pointer_down = false, held = false, scrolling = false;
+    static float held_x = 0.0f, held_y = 0.0f;
     static uint32_t pulls_seen = 0;
     if (panel) {
         const gpu::xr::PanelPointer p = gpu::xr::GetPanelPointer();
-        io.AddMousePosEvent(p.on ? p.x : -FLT_MAX, p.on ? p.y : -FLT_MAX);
-        if (p.presses != std::exchange(pulls_seen, p.presses) && !pointer_down) {
-            io.AddMouseButtonEvent(0, true);
-            pointer_down = true;
+        // as a finger on a phone: the press waits to see where the drag goes. A tap clicks where it began, a drag mostly
+        // sideways presses there and goes on (a slider takes it), one mostly vertical presses nothing but scrolls the page
+        // (touch::FingerScrolling, which the page follows)
+        const bool pulled = p.presses != std::exchange(pulls_seen, p.presses);
+        if (pulled && !pointer_down && !held) {
+            held = true;
+            scrolling = false;
+            held_x = p.x, held_y = p.y;
         }
+        if (held) {
+            if (!p.down) {
+                if (!scrolling) {
+                    io.AddMousePosEvent(held_x, held_y);
+                    io.AddMouseButtonEvent(0, true);
+                    io.AddMouseButtonEvent(0, false);
+                }
+                held = scrolling = false;
+                touch::SetFingerScroll(false);
+            } else if (!scrolling && p.on) {
+                const float dx = p.x - held_x, dy = p.y - held_y;
+                const float slop = 0.025f * float(gpu::xr::kPanelHeight);
+                if (std::fabs(dx) > slop || std::fabs(dy) > slop) {
+                    if (std::fabs(dy) > std::fabs(dx)) {
+                        scrolling = true;
+                        touch::SetFingerScroll(true);
+                    } else {
+                        io.AddMousePosEvent(held_x, held_y);
+                        io.AddMouseButtonEvent(0, true);
+                        pointer_down = true;
+                        held = false;
+                    }
+                }
+            }
+        }
+        io.AddMousePosEvent(p.on ? p.x : -FLT_MAX, p.on ? p.y : -FLT_MAX);
         if (pointer_down && !p.down) {
             io.AddMouseButtonEvent(0, false);
             pointer_down = false;
         }
         if (p.on && std::fabs(p.scroll) > 0.0f) io.AddMouseWheelEvent(0.0f, p.scroll * 8.0f * io.DeltaTime);
-    } else if (pointer_down) {
-        io.AddMouseButtonEvent(0, false);
-        pointer_down = false;
+    } else {
+        if (pointer_down) io.AddMouseButtonEvent(0, false);
+        pointer_down = held = scrolling = false;
+        touch::SetFingerScroll(false);
     }
 }
 

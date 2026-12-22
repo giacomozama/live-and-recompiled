@@ -6,6 +6,7 @@
 #include <imgui.h>
 
 #include "app/app.h"
+#include "gpu/openxr.h"
 
 namespace app {
 
@@ -144,7 +145,9 @@ void UiAccent(int index) {
 }
 
 void UiFontResize() {
-    const float px = std::max(std::round(ImGui::GetIO().DisplaySize.y / kLinesPerHeight), kMinPx);
+    // on the VR panel the controls are 1.6 times as big: a ray is far harder to aim than a mouse
+    const float vr = gpu::xr::PanelOn() ? 1.6f : 1.0f;
+    const float px = std::max(std::round(ImGui::GetIO().DisplaySize.y / kLinesPerHeight * vr), kMinPx);
     if (px == g_px) return;
     g_px = px;
     ImGuiStyle& style = ImGui::GetStyle();

@@ -120,10 +120,12 @@ constexpr int kMainTabs = diag::kDebugFeatures ? 10 : 9, kControlsTab = 4, kMult
 // the Debug tab's option; its saved value is ignored by a build without it
 #ifdef __ANDROID__
 float g_tab_gap = 0.0f;  // the space over and under the tab row, each half of it (ItemSpacing the bar and the air use)
+#endif
 bool g_touch_scrolling = false;  // a finger's drag is scrolling the page (TouchScroll), so a header it began on stays as it was
 // a finger's drag scrolls the page under it, as on a phone: a mostly vertical drag past a small slop takes over from
 // the widget it began on (a slider still gets the sideways ones), then the page coasts on after the lift
 // two fingers scroll the list the pointer is over (a nested one: the page itself takes one finger), then it coasts
+#ifdef __ANDROID__
 static void TouchListScroll() {
     static float vel = 0.0f;
     ImGuiIO& io = ImGui::GetIO();
@@ -139,6 +141,7 @@ static void TouchListScroll() {
         vel = 0.0f;
     }
 }
+#endif
 static void TouchScroll() {
     static bool armed = false, was = false;
     static float vel = 0.0f;
@@ -165,7 +168,6 @@ static void TouchScroll() {
     }
     g_touch_scrolling = scrolling;
 }
-#endif
 
 bool MenuResizable() { return diag::kDebugFeatures && g_menu_resizable; }
 // the Quit tab's color
@@ -2759,7 +2761,7 @@ void Draw(double fps) {
 #ifdef __ANDROID__
                                   ImGuiWindowFlags_NoScrollbar  // dragged by the finger
 #else
-                                  0
+                                  gpu::xr::PanelOn() ? ImGuiWindowFlags_NoScrollbar : 0  // dragged by the ray, in VR
 #endif
                 );
                 ImGui::PopStyleVar();
@@ -2776,9 +2778,7 @@ void Draw(double fps) {
                 g_first_row = true;
                 ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 1.5f));  // space below the last row when scrolled to the end
                 InsetOff();
-#ifdef __ANDROID__
                 TouchScroll();
-#endif
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
                 ImGui::EndTabItem();
@@ -4398,9 +4398,7 @@ bool Welcome() {
         if (ImGui::Button(T("quit_game"), ImVec2(-FLT_MIN, 0.0f)) && start_at < 0.0) app::Quit();
         PopDangerButton();
         ImGui::PopStyleVar(2);
-#ifdef __ANDROID__
         TouchScroll();
-#endif
         DrawWindowFrame(fade);
     }
     ImGui::End();
