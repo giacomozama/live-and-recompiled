@@ -372,7 +372,6 @@ else()
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/app/android\\.cpp$")
 endif()
 if(WIN32)
-    list(APPEND XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/(app/crash_posix|app/system_info_posix)\\.cpp$")
     set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
         ${XBE_ROOT_DIR}/src/runtime/app/touch.cpp ${XBE_ROOT_DIR}/src/runtime/app/screenshot.cpp
