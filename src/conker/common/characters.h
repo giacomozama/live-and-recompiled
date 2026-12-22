@@ -10,6 +10,10 @@ namespace characters {
 // model with distance as on the console. Read each frame.
 extern bool g_max_lod;
 
+// settings.toml character_draw_distance: how many times farther than on the console characters show before they fade
+// out: 1 the console's, 0 however far. Read each frame.
+extern uint32_t g_draw_distance;
+
 // settings.toml character_smooth_animation: players and bots refresh and animate every frame however far, instead of
 // a slower refresh and animation with distance as on the console. Read each frame.
 extern bool g_smooth_animation;

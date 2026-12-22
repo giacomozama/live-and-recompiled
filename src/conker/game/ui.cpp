@@ -3571,6 +3571,12 @@ void Draw(double fps) {
                     if (Segmented("far_characters", &distant, {"original", "smooth_animation", "animation_and_model"}))
                         characters::g_smooth_animation = distant >= 1, characters::g_max_lod = distant == 2;
                     Hint("hint_far_characters", true);
+                    // times the console's, 0 none; a 3 from settings.toml shows as 4x
+                    const uint32_t times = characters::g_draw_distance;
+                    int range = times == 0 ? 3 : times == 1 ? 0 : times == 2 ? 1 : 2;
+                    if (Segmented("character_draw_distance", &range, {"original", " 2x", " 4x", "no_limit"}))
+                        characters::g_draw_distance = range == 3 ? 0 : 1u << range;
+                    Hint("hint_character_draw_distance", true);
                     Check("detailed_multiplayer_characters", &characters::g_menu_models);
                     Hint("hint_multiplayer_classes_use_their_more", true);
                     // one choice for the three grass settings (each still kept in settings.toml as its own)
