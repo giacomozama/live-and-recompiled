@@ -43,6 +43,7 @@
 #include "gpu/draw.h"
 #include "gpu/draw_steps.h"
 #include "gpu/frame_pictures.h"
+#include "gpu/step_times.h"
 #include "gpu/dxgi_formats.h"
 #include "gpu/fsr3_fg_passes.h"
 #include "gpu/fsr3_passes.h"
@@ -1781,10 +1782,14 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     }
     void Validate() { bound_.valid = true; }
     // what a clear or a blit is affected by, off: every channel written, no scissor
+    // (after Invalidate the cache isn't true yet: only the scissor and masks are set here, so it stays invalid until
+    // a pass or draw has set the rest; validated early, a pass's blend, depth and raster state were left as the
+    // last draw had them, a frame generation picture's seed pass added to the picture under it)
     void Neutral() {
+        const bool was = bound_.valid;
         SetEnable(GL_SCISSOR_TEST, false, bound_.scissor);
         SetMasks(15, true, 255);
-        Validate();
+        if (was) Validate();
     }
     // a full-screen triangle's state: Neutral, nothing tested or blended, no culling
     void PassState() {
@@ -4352,12 +4357,26 @@ public:
         if (!context_ || g_capture.load() || (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) return 1;
         FgSettings();
         if (fg_want_) return 1;  // FSR 3 makes the picture between (FgFrame): the frame is drawn once
-        return PicturesWanted();
+        return PicturesInStep();
     }
-    // own is always true here: no frame is drawn light (Light) and the last picture time is the frame's own
-    void Keep(const Surface& front, bool /*own*/) override {
+    // the frame's pictures' times: the refresh's steps (InStepRate: 180 at 165 Hz is 3, 3, 3, 2 pictures a frame), else
+    // evenly over the frame
+    uint32_t PictureTimes(float* t, float& step) override {
+        const double r = InStepRate();
+        if (r <= 0 || Pictures() <= 1) {
+            step_next_ = 1.0;  // in step again later, it starts on a frame's own picture
+            return Backend::PictureTimes(t, step);
+        }
+        const double s = 1.0 / r;
+        const uint32_t n = StepTimes(step_next_, s, std::min(Pictures(), kMostPictures), t);
+        step = float(s);
+        return n;
+    }
+    double step_next_ = 1.0;
+    // the frame's own picture is the last place, shown unless no picture time falls on it (the last time short of 1)
+    void Keep(const Surface& front, bool own) override {
         Current();
-        KeepFirst(front);
+        KeepFirst(front, own, Pictures());
     }
     void Between(const Surface& front, uint32_t pass) override {
         Current();

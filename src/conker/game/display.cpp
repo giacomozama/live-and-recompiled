@@ -143,12 +143,9 @@ void SetFrameRate(uint32_t rate) {
 
 bool FrameRateLocked() { return g_pinned.load(std::memory_order_relaxed) != 0; }
 
-// the first rate to reach the monitor's refresh; with the OpenGL renderer (gpu::g_opengl, set as it starts: the
-// per-frame check below then brings the rate down to it) 120 where the monitor shows that many, else 60, its
-// drawing again too slow for more
+// the first rate to reach the monitor's refresh, up to the most the runtime draws
 uint32_t MostFrameRate() {
     const double hz = app::MonitorHz();
-    if (gpu::g_opengl.load(std::memory_order_relaxed)) return hz >= 119.5 ? 120 : 60;
     for (uint32_t c : {60u, 120u, 180u}) if (double(c) >= hz - 0.5) return c;
     return kShownMost;
 }

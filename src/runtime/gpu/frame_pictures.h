@@ -47,15 +47,47 @@ protected:
         // A 60 Hz display with VSync can present one picture per 60 Hz game frame.
         return std::min(wanted, std::max(1u, (app::MonitorRefresh() + 1) / 60));
     }
-    // Backend::Keep: what is left of the frame before shown, and this one's own picture kept as its last
-    void KeepFirst(const Surface& front) {
+    // the pictures a frame is drawn as at most: the setting's, and with vsync (PicturesInStep) as many as it asks
+    // however often the display refreshes, the ones shown in step with it (InStepRate)
+    static uint32_t PicturesInStep() {
+        const auto& set = app::Get();
+        const uint32_t wanted = std::clamp(set.frame_generation, 1u, 4u);
+        if (app::Vsync(set) && !set.fps_cap) return PicturesWanted();  // (no rate to step by)
+        return wanted;
+    }
+    // the pictures a second the display shows per frame the game draws, when the setting asks for more than it
+    // shows (180 on 165 Hz, vsync): the game stays at its rate and the pictures go a refresh apart (2.75 a frame: 3,
+    // 3, 3, 2), each drawn at its own time (StepTimes), as Vulkan's. 0 where every picture fits, or without vsync
+    static double InStepRate() {
+        const auto& set = app::Get();
+        const uint32_t most = std::clamp(set.frame_generation, 1u, 4u);
+        if (!app::Vsync(set) || most <= 1 || !set.fps_cap) return 0;
+        const double hz = app::MonitorHz();
+        if (double(most * set.fps_cap) <= hz + 0.5) return 0;
+        return std::clamp(hz / double(set.fps_cap), 1.0, double(most));
+    }
+    // Backend::Keep: what is left of the frame before shown, and this one's own picture kept as its last (count: the
+    // pictures' places, the frame's own the last of them; own false: only started, not shown). Without count the
+    // setting's, and with vsync as many as the display shows in a frame
+    void KeepFirst(const Surface& front, bool own = true, uint32_t count = 0) {
         if (next_picture_ < generated_count_ && last_picture_ >= 0) Backend().DisplayKept(last_picture_, true);
-        generated_count_ = std::clamp(app::Get().frame_generation, 2u, 4u);
-        if (app::Vsync(app::Get())) generated_count_ = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, generated_count_);
+        if (count) {
+            generated_count_ = std::clamp(count, 2u, 4u);
+        } else {
+            generated_count_ = std::clamp(app::Get().frame_generation, 2u, 4u);
+            if (app::Vsync(app::Get())) generated_count_ = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, generated_count_);
+        }
         next_picture_ = generated_count_;
         taken_ = 0;
         keeping_pictures_ = true;
-        KeepPicture(front, generated_count_ - 1);
+        if (own) {
+            KeepPicture(front, generated_count_ - 1);
+        } else if (Image* picture = Backend().Target(front, false)) {
+            // the frame's own isn't shown: finished all the same, its post work and motion done, nothing kept
+            Backend().CpuWrite(*picture);
+            Backend().FinishPicture(*picture, generated_count_ - 1);
+            if constexpr (requires { Backend().UpscaledPicture(*picture); }) (void)Backend().UpscaledPicture(*picture);
+        }
     }
     // Backend::Between: a picture drawn again, before the frame's own
     void KeepBetween(const Surface& front, uint32_t pass) {
@@ -88,7 +120,7 @@ protected:
             }
             const uint32_t slot = next_picture_++;
             schedule_ += picture_interval_;
-            if ((taken_ & (1u << slot)) && (schedule_ > now || next_picture_ == generated_count_)) {
+            if ((taken_ & (1u << slot)) && (schedule_ > now || int(slot) == last_picture_)) {
                 Backend().DisplayKept(int(slot), true);
                 frame_shown_ = true;
                 break;
@@ -107,8 +139,8 @@ protected:
         // what is left of the frame before, if this one kept no pictures
         if (!keeping_pictures_ && next_picture_ < generated_count_ && last_picture_ >= 0)
             self.DisplayKept(last_picture_, true);
-        last_picture_ =
-            keeping_pictures_ && (taken_ & (1u << (generated_count_ - 1))) ? int(generated_count_ - 1) : -1;
+        // the last of the pictures kept (the frame's own, unless it isn't shown)
+        last_picture_ = keeping_pictures_ && taken_ ? int(std::bit_width(taken_)) - 1 : -1;
         keeping_pictures_ = false;
         return image;
     }

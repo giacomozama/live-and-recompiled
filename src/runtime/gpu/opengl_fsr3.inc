@@ -57,6 +57,7 @@ vec4 mixed() {
 vec4 seed() { return vec4(SAMPLE_LOD(up, ls, uv, 0.0).rgb, SAMPLE_LOD(was, ls, uv, 0.0).a); }
 #if defined(XBE_ENTRY_mix)
 void main() { frag = mixed(); }
+
 #elif defined(XBE_ENTRY_seed)
 void main() { frag = seed(); }
 #endif

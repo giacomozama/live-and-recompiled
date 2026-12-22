@@ -501,7 +501,13 @@
         fg_noted_ = true;
         // the 3D alone, as the picture will be (the upscaler's output, else the target): the pictures are made from it
         // and the HUD drawn over them, so the HUD is never in the motion the generator follows
-        if (HudWanted() && hud_draw_) {
+        // (the HUD drawn again is the render thread's, handed over at Present: asked of it there, not here)
+        // XBE_FG_APART=0: the whole pictures, as before (HUD and all)
+        static const bool apart_off = [] {
+            const char* e = diag::Env("XBE_FG_APART");
+            return e && *e == '0';
+        }();
+        if (HudWanted() && !apart_off) {
             const Image& source = fsr_composed_ ? fsr_out_ : target;
             fg_base_ok_ = source.tex && ScratchColor(fg_3d_, source.w, source.h);
             if (fg_base_ok_) {
@@ -529,13 +535,19 @@
     // the picture made from the 3D alone given the frame's HUD: drawn again over it at the output's size, else the
     // frame's own 2D laid over it where it differs from the 3D (as the upscaler's Compose)
     bool FgWithHud(Image& made, const Image& cur, const Image& base, Image& destination) {
-        if (fg_hud_keep_ && hud_draw_ && base.tex) {
+        // XBE_FG_REPLAY=0: the frame's own HUD laid over (where it differs from the 3D), the HUD not drawn again
+        static const bool replay_off = [] {
+            const char* e = diag::Env("XBE_FG_REPLAY");
+            return e && *e == '0';
+        }();
+        if (fg_hud_keep_ && hud_draw_ && base.tex && !replay_off) {
             HudSlot& hs = hud_slot_[fg_hud_slot_];
             if (HudReplay(hs, 0, made, base) && ScratchColor(destination, cur.w, cur.h)) {
                 CopyPicture(fsr_hud_, destination);
                 return true;
             }
         }
+        HudTrace("frame generation: HUD laid over (kept %d, draw callback %d)", int(fg_hud_keep_), int(hud_draw_ != nullptr));
         if (!ScratchColor(destination, cur.w, cur.h)) return false;
         const float px[4] = {};
         return FullScreenPass(kUpscaleMixGlsl, "mix", destination, ViewportOf(destination.w, destination.h),
@@ -550,22 +562,41 @@
         if (!fg_want_ || !image || last_picture_ >= 0 || image->depth || image->samples != 1 || !image->tex) return;
         Image& cur = fsr_final_ready_ ? fsr_final_ : *image;
         if (!cur.tex || cur.depth) return;
-        uint32_t count = std::clamp(app::Get().frame_generation, 2u, 1 + fsr3::kFgMaxBetween);
-        if (app::Vsync(app::Get())) count = std::clamp((app::MonitorRefresh() + 1) / 60, 2u, count);
-        const uint32_t between = count - 1;
+        // the pictures this frame shows: the setting's, in step with the refresh with vsync (InStepRate)
+        const uint32_t most = std::clamp(app::Get().frame_generation, 2u, 1 + fsr3::kFgMaxBetween);
+        uint32_t count = most;
+        if (const double r = InStepRate(); r > 0) {
+            float times[kMostPictures];
+            count = std::min(StepTimes(fg_step_next_, 1.0 / r, most, times), most);
+        }
+        const uint32_t between = count > 1 ? count - 1 : 0;
         // the 3D alone when it was kept at the picture's size (HUD drawn over what is made), else the whole picture
         // (its HUD ghosts)
         const bool apart = noted && base_ok && fg_3d_.tex && fg_3d_.w == cur.w && fg_3d_.h == cur.h;
+        {  // XBE_HUD_NATIVE_TRACE=1: what the picture's HUD got, each time it changes
+            static uint32_t last = ~0u;
+            const uint32_t key = uint32_t(noted) | uint32_t(base_ok) << 1 | uint32_t(apart) << 2 | uint32_t(hud_kept) << 3 |
+                                 uint32_t(hud_draw_ != nullptr) << 4;
+            if (key != last) {
+                last = key;
+                HudTrace("frame generation: noted %d, 3D alone kept %d, used %d (%ux%u, picture %ux%u), HUD kept %d, draw callback %d",
+                         int(noted), int(base_ok), int(apart), fg_3d_.w, fg_3d_.h, cur.w, cur.h, int(hud_kept), int(hud_draw_ != nullptr));
+            }
+        }
         Image& base = apart ? fg_3d_ : cur;
         fg_hud_keep_ = hud_kept;
         const bool had = fg_prev_.tex && fg_prev_.w == cur.w && fg_prev_.h == cur.h;
         bool made = false;
-        if (had && noted && fg_target_ == image->data && fg_depth_.tex && fg_depth_.w <= cur.w && fg_depth_.h <= cur.h)
+        if (between && had && noted && fg_target_ == image->data && fg_depth_.tex && fg_depth_.w <= cur.w && fg_depth_.h <= cur.h)
             made = FgGenerate(base, between);
         // the frame's picture kept for the next, whether or not this one made a picture
         const bool kept = ScratchColor(fg_prev_, cur.w, cur.h);
         if (kept) CopyPicture(base, fg_prev_);
         fg_reset_ = !made || !kept;
+        if (!between) {  // one picture this frame: its own, alone
+            fg_hud_keep_ = false;
+            return;
+        }
         for (uint32_t k = 0; k < between; k++) {
             if (made && apart) {
                 if (!FgWithHud(fg_out_[k], cur, base, generated_[k])) return;
@@ -614,6 +645,7 @@
     static constexpr uint32_t kFgBuffers = 64;
     bool fg_want_ = false;           // FgSettings: asked for, and not failed
     bool fg_prepared_ = false, fg_failed_ = false;
+    double fg_step_next_ = 1.0;      // StepTimes' next time
     bool fg_reset_ = true;           // no picture before this one
     bool fg_noted_ = false;          // the picture's depth and motion kept (FgNote)
     bool fg_base_ok_ = false;        // and its 3D alone (fg_3d_)
