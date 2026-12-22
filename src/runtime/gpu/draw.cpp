@@ -247,6 +247,18 @@ uint64_t StageKey(const State& s, uint32_t stage) {
 
 }  // namespace
 
+// the entries of g_program_shading the draw's vertex program matches (a bit each, on or not)
+static uint64_t ProgramShadingMask(const State& s) {
+    // translating a program to match it is slow: once per program
+    static std::unordered_map<uint64_t, uint64_t> matched;
+    thread_local uint64_t last_hash = 0, last_mask = 0;  // the draw before's program: most draws repeat it
+    if (last_hash && last_hash == s.vs->hash) return last_mask;
+    auto [it, fresh] = matched.try_emplace(s.vs->hash, 0);
+    if (fresh) it->second = MatchProgramShading(s.vs->program);
+    last_hash = s.vs->hash, last_mask = it->second;
+    return it->second;
+}
+
 uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
     if (g_program_shading.empty()) return 0;
     // entries by texture first, the more particular: a vertex program's draws or the fixed function's on untransformed
@@ -283,18 +295,7 @@ uint32_t DrawShading(const State& s, const ShaderChoice& sh) {
             }
     }
     if (!sh.prog) return 0;
-    // translating a program to match it is slow: once per program
-    static std::unordered_map<uint64_t, uint64_t> matched;
-    thread_local uint64_t last_hash = 0, last_mask = 0;  // the draw before's program: most draws repeat it
-    uint64_t mask;
-    if (last_hash && last_hash == s.vs->hash) {
-        mask = last_mask;
-    } else {
-        auto [it, fresh] = matched.try_emplace(s.vs->hash, 0);
-        if (fresh) it->second = MatchProgramShading(s.vs->program);
-        mask = it->second;
-        last_hash = s.vs->hash, last_mask = mask;
-    }
+    const uint64_t mask = ProgramShadingMask(s);
     // the first entry the program matches that is on
     for (uint64_t m = mask; m; m &= m - 1) {
         const ProgramShading& e = g_program_shading[size_t(std::countr_zero(m))];
@@ -402,6 +403,18 @@ bool TessellatedDraw(const State& s, uint32_t prim) {
     sh.prog = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
     if (!sh.prog) return false;
     EnsureProgramHash(s);
+    // DrawShading's texture keys (a hash of each stage's texture, for every draw) only matter when an entry by texture
+    // can be tessellated, or the program matches an entry that can: else the draw is not
+    static const bool keyed_tess = std::any_of(g_program_shading.begin(), g_program_shading.end(),
+                                               [](const ProgramShading& p) { return p.texture_key && *p.tess; });
+    if (!keyed_tess) {
+        bool maybe = false;
+        for (uint64_t m = ProgramShadingMask(s); m && !maybe; m &= m - 1) {
+            const ProgramShading& e = g_program_shading[size_t(std::countr_zero(m))];
+            maybe = e.on && *e.on && *e.tess;
+        }
+        if (!maybe) return false;
+    }
     uint32_t i = DrawShading(s, sh);
     return i && *g_program_shading[i - 1].tess;
 }

@@ -611,9 +611,15 @@ bool Lerp(const float* a, const float* b, size_t n, float t, float* out, const f
 // translation) against the draw's reach (Reach) too. A row turned past about 120 degrees, or a translation that more
 // than doubled or crossed zero further than the draw reaches, jumped. The w alone misjudged a bone turning about a
 // pivot far from its mesh (an eye's: its translation halves while the eye barely moves)
+// the length of a 3-vector. std::hypot of three goes through scalbn to guard against overflow (4% of the render thread
+// drawing a frame again); the sum of squares in double can't overflow from floats
+inline float Hypot3(float x, float y, float z) {
+    return float(std::sqrt(double(x) * x + double(y) * y + double(z) * z));
+}
+
 bool RowJumped(const float* a, const float* b, float reach) {
-    float la = std::hypot(a[0], a[1], a[2]), lb = std::hypot(b[0], b[1], b[2]);
-    float d = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    float la = Hypot3(a[0], a[1], a[2]), lb = Hypot3(b[0], b[1], b[2]);
+    float d = Hypot3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
     if (d > 1.0f + std::max(la, lb)) return true;
     // no row: a value grown many times over, further than the draw reaches (a scale or count, 63 one frame and
     // 4028 the next)
@@ -657,9 +663,11 @@ constexpr uint8_t kFlip = 2;
 // the shadow went flat and was gone for a picture (captures 160718 pic 52, 092739 pic 14). Its xyz (a turn of 180
 // degrees in a frame, not a move) and its whole row near opposite; taken from the negated row instead
 bool Flipped(const float* a, const float* b) {
-    float sum = std::hypot(a[0] + b[0], a[1] + b[1], a[2] + b[2]);
-    float diff = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-    if (diff < 1e-3f || sum > kFlipNear * diff) return false;
+    // (the difference first: most rows of a draw are the same as the frame before's, and are not flipped)
+    float diff = Hypot3(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    if (diff < 1e-3f) return false;
+    float sum = Hypot3(a[0] + b[0], a[1] + b[1], a[2] + b[2]);
+    if (sum > kFlipNear * diff) return false;
     float sum4 = std::hypot(sum, a[3] + b[3]), diff4 = std::hypot(diff, b[3] - a[3]);
     return sum4 <= kFlipNear * diff4;
 }
@@ -1271,7 +1279,7 @@ constexpr float kCutShare = 0.25f;
 constexpr float kCutTurn = 0.8f;  // about 37 degrees
 constexpr float kCutRowRatio = 4.0f;
 bool RowTurned(const float* a, const float* b) {
-    const float la = std::hypot(a[0], a[1], a[2]), lb = std::hypot(b[0], b[1], b[2]);
+    const float la = Hypot3(a[0], a[1], a[2]), lb = Hypot3(b[0], b[1], b[2]);
     if (!(la > 1e-4f) || !(lb > 1e-4f) || la > kPacked || lb > kPacked) return false;
     return (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) < kCutTurn * la * lb;
 }
@@ -1308,7 +1316,7 @@ bool LeaderTurned(const Frame& prev, const Frame& cur, const Snap& sn, TurnedRow
         bool packed = false;
         for (size_t i = 0; i < 4; i++) packed |= Packed(a[j][i]) || Packed(c[j][i]);
         if (packed || !RowTurned(a[j].data(), c[j].data())) continue;
-        const float len = std::hypot(c[j][0], c[j][1], c[j][2]);
+        const float len = Hypot3(c[j][0], c[j][1], c[j][2]);
         if (int(r) == last + 1 && len < kCutRowRatio * last_len && last_len < kCutRowRatio * len) {
             if (out) *out = {int(r), a[j], c[j]};
             return true;
@@ -2712,6 +2720,7 @@ static bool PreviousWhy(const State& s, const Tag& tag, Before& out, int& why) {
     keep.assign(n, 0);
     uint32_t flips = 0;
     for (size_t j = 0; j < n; j++) {
+        if (std::memcmp(old[j].data(), s.vsc.v[rd.regs[j]].data(), 16) == 0) continue;  // (no difference: not flipped)
         if (!Flipped(old[j].data(), s.vsc.v[rd.regs[j]].data())) continue;
         keep[j] = kFlip;
         flips++;
