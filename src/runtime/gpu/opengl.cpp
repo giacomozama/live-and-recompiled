@@ -106,7 +106,7 @@ inline bool SameBytes(const void* x, const void* y, size_t n) {
     X(BufferStorage) X(GetActiveUniform) X(GetUniformLocation) X(Uniform1i) X(GetActiveUniformBlockName)            \
     X(UniformBlockBinding) X(Finish) X(GetProgramBinary) X(ProgramBinary) X(ProgramParameteri)         \
     X(GenProgramPipelines) X(BindProgramPipeline) X(UseProgramStages) X(DrawBuffers) X(ColorMaski) X(Disablei) \
-    X(DispatchCompute) X(BindImageTexture) X(MemoryBarrier) X(ClearBufferuiv)
+    X(DispatchCompute) X(BindImageTexture) X(MemoryBarrier) X(ClearBufferuiv) X(TexStorage2D)
 namespace gl {
 #define XBE_GL_DECLARE(name) decltype(&::gl##name) name = nullptr;
 XBE_GL_FUNCTIONS(XBE_GL_DECLARE)
@@ -124,7 +124,10 @@ bool Load() {
     ReadPixels = es::ReadPixels, PixelStorei = es::PixelStorei, SamplerParameterf = es::SamplerParameterf;
     DrawBuffer = es::DrawBuffer, TexImage2DMultisample = es::TexImage2DMultisample, PolygonMode = es::PolygonMode;
     QueryCounter = es::QueryCounter, GetQueryObjectui64v = es::GetQueryObjectui64v;
-    ClipControl = nullptr, ViewportIndexedf = nullptr, BufferStorage = nullptr;  // the fallbacks draw
+    ClipControl = nullptr;  // the fallback draws
+    BufferStorage = reinterpret_cast<decltype(BufferStorage)>(SDL_GL_GetProcAddress("glBufferStorageEXT"));  // EXT_buffer_storage's, used where Init finds it
+    // float viewports (the upscaler's jitter) are OES_viewport_array's here, used where Init finds the extension
+    ViewportIndexedf = reinterpret_cast<decltype(ViewportIndexedf)>(SDL_GL_GetProcAddress("glViewportIndexedfOES"));
 #endif
     // those a 4.0 context may lack, used only where present: ClipControl (ARB_clip_control),
     // ViewportIndexedf (else integer viewports), DebugMessageCallback (XBE_GL_DEBUG), BufferStorage (else the rings
@@ -236,6 +239,8 @@ struct Stage {
     GLuint program = 0;
     GLbitfield bit = 0;  // its place in a pipeline
     std::vector<Bind> binds;
+    std::string glsl;  // ES: the stage's text, linked into each program it is part of (no program of its own)
+    char profile = 0;
 };
 // the stages of a draw together: a program pipeline object (the render thread's context's: they are not shared)
 struct Program {
@@ -1016,7 +1021,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         LOGR("opengl: %zu cached program binaries", program_index_.size());
     }
     // the program id made from its cached binary, 0 when there is none or the driver refuses it
-    GLuint LoadProgramBinary(uint64_t key) {
+    GLuint LoadProgramBinary(uint64_t key, bool separable = true) {
         std::vector<uint8_t> data;
         ProgramBin b;
         {
@@ -1031,7 +1036,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 return 0;
         }
         const GLuint id = gl::CreateProgram();
-        gl::ProgramParameteri(id, GL_PROGRAM_SEPARABLE, GL_TRUE);
+        if (separable) gl::ProgramParameteri(id, GL_PROGRAM_SEPARABLE, GL_TRUE);
         gl::ProgramBinary(id, b.format, data.data(), GLsizei(data.size()));
         GLint ok = 0;
         gl::GetProgramiv(id, GL_LINK_STATUS, &ok);
@@ -1202,6 +1207,13 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         PerfScope timing{g_perf.compile};
         std::string glsl;
         if (!Translate(source, entry, profile, flip, true, glsl, out.binds)) return false;
+        if (kGlEs) {  // no program pipelines on ES (Link): the text waits for the programs it is linked into
+            ReturnAfterDiscard(glsl);
+            out.glsl = std::move(glsl);
+            out.profile = profile[0];
+            out.program = 1;
+            return true;
+        }
         if (TakeBinary(out, true)) return true;
         g_perf.psos++;
         Linking l = LinkBegin(std::move(out), std::move(glsl), profile[0]);
@@ -1236,6 +1248,7 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         auto [it, added] = programs_.try_emplace(key);
         Program& p = it->second;
         if (!added) return p.id ? &p : nullptr;
+        if (kGlEs) return LinkWhole(key, p, stages);
         gl::GenProgramPipelines(1, &p.id);
         for (const Stage* s : stages) {
             if (!s) continue;
@@ -1246,6 +1259,46 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 if (std::none_of(p.binds.begin(), p.binds.end(), [&](const Bind& o) { return o.unit == b.unit; }))
                     p.binds.push_back(b);
         }
+        return &p;
+    }
+    // ES: the draw's stages linked into one program, as before the pipelines. Mali links the stages of a pipeline when a
+    // draw first uses them and again at other times, seconds of frames; a program is linked once, here
+    Program* LinkWhole(uint64_t key, Program& p, std::initializer_list<const Stage*> stages) {
+        for (const Stage* s : stages)
+            if (s)
+                for (const Bind& b : s->binds)
+                    if (std::none_of(p.binds.begin(), p.binds.end(), [&](const Bind& o) { return o.unit == b.unit; }))
+                        p.binds.push_back(b);
+        GLuint id = program_cache_on_ ? LoadProgramBinary(key, false) : 0;
+        if (id) program_hits_++;
+        if (!id) {
+            id = gl::CreateProgram();
+            GLuint shaders[5];
+            int n = 0;
+            for (const Stage* s : stages)
+                if (s) gl::AttachShader(id, shaders[n++] = MakeShader(s->glsl, s->profile));
+            gl::LinkProgram(id);
+            GLint ok = 0;
+            gl::GetProgramiv(id, GL_LINK_STATUS, &ok);
+            if (!ok) {
+                char log[2048]{};
+                GLint compiled = 1;
+                for (int i = 0; i < n && compiled; i++) {
+                    gl::GetShaderiv(shaders[i], GL_COMPILE_STATUS, &compiled);
+                    if (!compiled) gl::GetShaderInfoLog(shaders[i], sizeof(log), nullptr, log);
+                }
+                if (compiled) gl::GetProgramInfoLog(id, sizeof(log), nullptr, log);
+                LOGE("opengl: GLSL: %s", log);
+            }
+            for (int i = 0; i < n; i++) gl::DeleteShader(shaders[i]);
+            if (!ok) {
+                gl::DeleteProgram(id);
+                p.id = 0;
+                return nullptr;
+            }
+            SaveProgramBinary(key, id);
+        }
+        p.id = id;
         return &p;
     }
     // a program's samplers and uniform blocks bound as their names say (opengl_glsl.h: pack420 false)
@@ -1680,7 +1733,8 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
     }
     void SetProgram(GLuint id) {
         if (bound_.valid && bound_.pipeline == id) return;
-        gl::BindProgramPipeline(id);
+        if (kGlEs) gl::UseProgram(id);
+        else gl::BindProgramPipeline(id);
         bound_.pipeline = id;
     }
     void SetDrawFbo(GLuint fbo) {
@@ -1956,9 +2010,13 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         constexpr GLbitfield kFlags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
         gl::GenBuffers(1, &r.buffer);
         gl::BindBuffer(r.target, r.buffer);
+        gl::GetError();
         gl::BufferStorage(r.target, capacity, nullptr, kFlags);
+        const GLenum storage_error = gl::GetError();
         r.mapped = static_cast<uint8_t*>(gl::MapBufferRange(r.target, 0, capacity, kFlags));
-        if (!r.mapped) LOG_FIRST(4, "opengl: persistent map failed (0x%X)", unsigned(gl::GetError()));
+        if (!r.mapped || storage_error)
+            LOGR("opengl: persistent map of %u bytes (target 0x%X): storage 0x%X, map 0x%X", capacity, unsigned(r.target),
+                 unsigned(storage_error), unsigned(gl::GetError()));
     }
     // copy: the bytes of them written, the rest left as the store had it (a block its shader reads only the start of)
     bool Put(Ring& r, const void* data, uint32_t bytes, uint32_t align, uint32_t& offset, uint32_t copy = ~0u) {
@@ -2078,9 +2136,13 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
         if (im.samples > 1) {
             gl::TexImage2DMultisample(im.target, GLsizei(im.samples), internal, GLsizei(im.w), GLsizei(im.h), GL_TRUE);
         } else {
-            gl::TexImage2D(im.target, 0, GLint(internal), GLsizei(im.w), GLsizei(im.h), 0,
-                           im.depth ? GL_DEPTH_STENCIL : GL_BGRA,
-                           im.depth ? GL_UNSIGNED_INT_24_8 : GL_UNSIGNED_BYTE, nullptr);
+            if (kGlEs && !im.depth && gl::TexStorage2D) {  // a storage image (the frame generation's) must be immutable on ES
+                gl::TexStorage2D(im.target, 1, internal, GLsizei(im.w), GLsizei(im.h));
+            } else {
+                gl::TexImage2D(im.target, 0, GLint(internal), GLsizei(im.w), GLsizei(im.h), 0,
+                               im.depth ? GL_DEPTH_STENCIL : GL_BGRA,
+                               im.depth ? GL_UNSIGNED_INT_24_8 : GL_UNSIGNED_BYTE, nullptr);
+            }
             Complete(im.target, 1);
         }
         if (im.depth) {
@@ -2851,7 +2913,8 @@ class OpenGLBackend final : public Backend, Targets<OpenGLBackend, Image>, Frame
                 // the level's bytes as the GL call takes them: in the pixel buffer when it can be, else client memory
                 auto stage = [&]() -> const void* {
                     uint32_t at = 0;
-                    if (staging && persistent_ && !bytes.empty() && Put(pixels_, bytes.data(), uint32_t(bytes.size()), 16, at)) {
+                    if (staging && persistent_ && !kGlEs && !bytes.empty() &&  // (ES: its BGRA stand-ins read the client's memory, es::Swapped)
+                         Put(pixels_, bytes.data(), uint32_t(bytes.size()), 16, at)) {
                         gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, pixels_.buffer);
                         unbind.on = true;
                         return reinterpret_cast<const void*>(uintptr_t(at));
@@ -3462,25 +3525,22 @@ public:
             const char* e = diag::Env("XBE_GL_CLIP_CONTROL");  // 0: as on a driver without it
             clip_control_ = gl::ClipControl && (since(5) || has("GL_ARB_clip_control")) && !(e && *e == '0');
         }
-        if (!since(1) && !has("GL_ARB_viewport_array")) gl::ViewportIndexedf = nullptr;
+        if (kGlEs ? !has("GL_OES_viewport_array") : (!since(1) && !has("GL_ARB_viewport_array"))) gl::ViewportIndexedf = nullptr;
         stencil_texturing_ = has("GL_ARB_stencil_texturing") || major > 4 || (major == 4 && minor >= 3);
         s3tc_ = has("GL_EXT_texture_compression_s3tc");
         anisotropic_ = has("GL_EXT_texture_filter_anisotropic") || has("GL_ARB_texture_filter_anisotropic");
         glsl_version_ = since(2) ? 420 : since(1) ? 410 : 400;
         {
-            // FSR 3.1 runs as compute shaders over image units: GL 4.3 (not ES here yet), its calls there
+            // FSR 3.1 runs as compute shaders over image units: GL 4.3, or ES 3.1 and up (ES 3.2 here: its storage images take
+            // other formats and can't be read and written, opengl_glsl.h's ComputeToDriverGlsl), its calls there
             GLint images = 0;
-            if (since(3)) gl::GetIntegerv(GL_MAX_IMAGE_UNITS, &images);
-#ifdef __ANDROID__
-            fsr_gl_ok_ = false;
-#else
+            const bool compute = kGlEs ? (major > 3 || minor >= 1) : since(3);
+            if (compute) gl::GetIntegerv(GL_MAX_IMAGE_UNITS, &images);
             const char* off = diag::Env("XBE_GL_FSR3");
-            fsr_gl_ok_ = since(3) && images >= 8 && gl::DispatchCompute && gl::BindImageTexture && gl::MemoryBarrier &&
-                         gl::ClearBufferuiv && gl::ColorMaski && gl::Disablei && gl::DrawBuffers && gl::ViewportIndexedf &&
-                         !(off && *off == '0');
-#endif
+            fsr_gl_ok_ = compute && images >= 8 && gl::DispatchCompute && gl::BindImageTexture && gl::MemoryBarrier &&
+                         gl::ClearBufferuiv && gl::ColorMaski && gl::Disablei && gl::DrawBuffers && !(off && *off == '0');
             if (fsr_gl_ok_) g_fsr3_state = 1, g_fsr3_fg_state = 1;
-            else LOGR("opengl: no FSR 3.1 here (GL %d.%d, %d image units)", major, minor, images);
+            else LOGR("opengl: no FSR 3.1 here (GL %s%d.%d, %d image units)", kGlEs ? "ES " : "", major, minor, images);
         }
 #ifdef __ANDROID__
         // what 4.x has and ES 3.2 too
@@ -3503,7 +3563,9 @@ public:
              pack420_ ? "" : " (bindings by name)", clip_control_ ? "yes" : "no", stencil_texturing_ ? "yes" : "no", s3tc_ ? "yes" : "no");
         {
             const char* e = diag::Env("XBE_GL_PERSISTENT");
-            persistent_ = gl::BufferStorage && (major > 4 || (major == 4 && minor >= 4) || has("GL_ARB_buffer_storage")) &&
+            persistent_ = gl::BufferStorage &&
+                          (kGlEs ? has("GL_EXT_buffer_storage")
+                                 : (major > 4 || (major == 4 && minor >= 4) || has("GL_ARB_buffer_storage"))) &&
                           !(e && *e == '0');
             if (persistent_) {  // written a frame or more ahead of the GPU: room for a few frames' worth per store
                 vertices_.least = 32u << 20;

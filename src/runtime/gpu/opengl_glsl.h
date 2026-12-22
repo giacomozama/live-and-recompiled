@@ -44,10 +44,20 @@ struct ComputeSampler {
     uint8_t t, linear, unit, pad;
 };
 struct ComputeImage {
-    uint8_t binding, unit;
+    uint8_t binding, unit;  // unit kImageIsBuffer: no image but a storage buffer at binding (ES, below)
 };
+inline constexpr uint8_t kImageIsBuffer = 0xFF;
+// es: GLSL ES 3.20, whose storage images take only rgba32f/16f/8 (and snorm), the 32-bit and 16-bit and 8-bit integer
+// rgba formats, and r32f/i/ui: any other format a shader names is written as the nearest of those (r16f, rg16f as
+// rgba16f; r8, rg8 as rgba8; r8ui as r32ui; rg16i as rgba16i), the textures made so by the caller (the same
+// mapping, EsStorageFormat); a read-write image takes a second unit for its reads (same binding), the one-texel
+// frame info image of the upscaler's luma pyramid a storage buffer of its own (kImageIsBuffer). err: a format with no such stand-in
 bool ComputeToDriverGlsl(const std::vector<uint32_t>& spirv, uint32_t version, std::string& glsl,
-                         std::vector<ComputeSampler>& samplers, std::vector<ComputeImage>& images, std::string& err);
+                         std::vector<ComputeSampler>& samplers, std::vector<ComputeImage>& images, std::string& err,
+                         bool es = false);
+// the format a texture is made in for a storage image of GL format f (an internal format's value) on ES: itself, or
+// its stand-in (see ComputeToDriverGlsl)
+uint32_t EsStorageFormat(uint32_t f);
 // glslang started, once for the process (any thread, before SourceToDriverGlsl)
 void GlslInit();
 // the GLSL source as GLSL of #version version, any thread: SPIR-V (glsl::Compile, the cross bindings) through SPIRV-Cross. Each separate texture and sampler pair becomes one sampler

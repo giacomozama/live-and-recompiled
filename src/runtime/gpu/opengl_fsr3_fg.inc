@@ -32,8 +32,8 @@
         for (int p = 0; p < fsr3::kFgPassCount; p++) {
             std::vector<uint32_t> spv;
             std::string err, source;
-            if (!fsr3::CompileFgPass(p, true, spv, err) ||
-                !ComputeToDriverGlsl(spv, 430, source, fg_samplers_[p], fg_images_[p], err)) {
+            if (!fsr3::CompileFgPass(p, true, spv, err, kGlEs) ||
+                !ComputeToDriverGlsl(spv, kGlEs ? 320 : 430, source, fg_samplers_[p], fg_images_[p], err, kGlEs)) {
                 LOGR("opengl: FSR 3's frame generation, %s: %s", fsr3::FgPassName(p), err.c_str());
                 return false;
             }
@@ -107,7 +107,7 @@
         for (uint32_t l = 0; l < im.levels; l++) {
             gl::FramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, im.id(), GLint(l));
             if (im.internal == GL_R32UI || im.internal == GL_R8UI) gl::ClearBufferuiv(GL_COLOR, 0, uvalue);
-            else if (im.internal == GL_RG16I) gl::ClearBufferiv(GL_COLOR, 0, ivalue);
+            else if (im.internal == GL_RG16I || im.internal == GL_RGBA16I) gl::ClearBufferiv(GL_COLOR, 0, ivalue);
             else gl::ClearBufferfv(GL_COLOR, 0, fvalue);
         }
     }

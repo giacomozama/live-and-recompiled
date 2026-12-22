@@ -7,12 +7,12 @@
     // takes it, elsewhere the upscaled 3D (kUpscaleMixGlsl, Compose). Whatever has no 3D is not upscaled
     // (the size it was made at is stretched, as without one).
 
-    // the upscaler as the settings ask for it, on a context that can run it (GL 4.3, eight image units)
+    // the upscaler as the settings ask for it, on a context that can run it (GL 4.3 or ES 3.1, eight image units)
     bool FsrAsked() const { return fsr_want_; }
     // each picture shown: whether the settings ask for it, and the texture LOD bias the render size takes (a mip level
     // per halving of the pixels and one more for the jitter, as FSR's docs and fsr3.cpp's have it)
     void FsrSettings() {
-        const bool want = fsr_gl_ok_ && !fsr_failed_ && app::Get().upscaler == "fsr3";
+        const bool want = fsr_gl_ok_ && gl::ViewportIndexedf && !fsr_failed_ && app::Get().upscaler == "fsr3";  // the jitter needs float viewports; frame generation doesn't
         if (want != fsr_want_) fsr_want_ = want;
         const float percent = want ? UpscalePercent() : 0.0f;
         fsr_bias_ = percent > 0 ? -std::log2(std::max(100.0f / percent, 1.0f)) - 1.0f : 0.0f;
@@ -72,9 +72,18 @@ void main() { frag = seed(); }
             std::vector<uint32_t> spv;
             std::string err, source;
             if (!fsr3::CompilePass(p, true, spv, err) ||
-                !ComputeToDriverGlsl(spv, 430, source, fsr_samplers_[p], fsr_images_[p], err)) {
+                !ComputeToDriverGlsl(spv, kGlEs ? 320 : 430, source, fsr_samplers_[p], fsr_images_[p], err, kGlEs)) {
                 LOGE("opengl: FSR 3.1's %s: %s", fsr3::Desc(p).name, err.c_str());
                 return false;
+            }
+            {
+                GLint units = 8, used = 0;
+                gl::GetIntegerv(GL_MAX_IMAGE_UNITS, &units);
+                for (const ComputeImage& im : fsr_images_[p]) used += im.unit != kImageIsBuffer;
+                if (used > units) {
+                    LOGR("opengl: FSR 3.1's %s: %d storage images, the context's %d units", fsr3::Desc(p).name, int(used), int(units));
+                    return false;
+                }
             }
             const GLuint shader = gl::CreateShader(GL_COMPUTE_SHADER);
             const char* text = source.c_str();
@@ -110,6 +119,7 @@ void main() { frag = seed(); }
                 gl::SamplerParameteri(fsr_sampler_[i], axis, GL_CLAMP_TO_EDGE);
         }
         gl::GenBuffers(3, fsr_buffer_);
+        gl::GenBuffers(1, &fsr_frame_buffer_);
         gl::GenFramebuffers(1, &fsr_fbo_);
         fsr_prepared_ = true;
         LOGI("opengl: FSR 3.1's shaders compiled in %.0f ms",
@@ -118,20 +128,62 @@ void main() { frag = seed(); }
     }
     bool FsrMake(FsrImage& im, GLenum internal, GLenum format, GLenum type, uint32_t w, uint32_t h, uint32_t levels = 1,
                  const void* pixels = nullptr) {
+        std::vector<float> floats;
+        std::vector<uint8_t> bytes;
+        if (kGlEs) {  // the formats ES can store to (EsStorageFormat), and no 16-bit normalised one
+            if (internal == kR16Snorm) {
+                if (pixels) {
+                    const int16_t* s = static_cast<const int16_t*>(pixels);
+                    for (uint32_t i = 0; i < w * h; i++) floats.push_back(std::max(float(s[i]) / 32767.0f, -1.0f));
+                    pixels = floats.data();
+                }
+                internal = GL_R16F, type = GL_FLOAT;
+            } else if (const GLenum mapped = EsStorageFormat(internal); mapped != internal) {
+                const uint32_t channels = internal == GL_RG8 || internal == GL_RG16F ? 2 : 1;
+                if (pixels && type == GL_UNSIGNED_BYTE && mapped == GL_RGBA8) {  // a texel's channels, then zeros
+                    const uint8_t* s = static_cast<const uint8_t*>(pixels);
+                    for (uint32_t i = 0; i < w * h; i++)
+                        for (uint32_t c = 0; c < 4; c++) bytes.push_back(c < channels ? s[i * channels + c] : 0);
+                    pixels = bytes.data();
+                }
+                if (mapped == GL_R32UI) format = GL_RED_INTEGER, type = GL_UNSIGNED_INT;
+                else format = format == GL_RG_INTEGER ? GL_RGBA_INTEGER : GL_RGBA;
+                internal = mapped;
+            }
+        }
         im.internal = internal;
         im.w = std::max(w, 1u);
         im.h = std::max(h, 1u);
         im.levels = levels;
         im.tex = Tex(NewTexture(GL_TEXTURE_2D));
         gl::PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        for (uint32_t l = 0; l < levels; l++)
-            gl::TexImage2D(GL_TEXTURE_2D, GLint(l), GLint(internal), GLsizei(std::max(im.w >> l, 1u)),
-                           GLsizei(std::max(im.h >> l, 1u)), 0, format, type, l ? nullptr : pixels);
+        if (kGlEs && gl::TexStorage2D) {  // a storage image must be immutable on ES
+            gl::TexStorage2D(GL_TEXTURE_2D, GLsizei(levels), internal, GLsizei(im.w), GLsizei(im.h));
+            if (pixels) gl::TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(im.w), GLsizei(im.h), format, type, pixels);
+        } else {
+            for (uint32_t l = 0; l < levels; l++)
+                gl::TexImage2D(GL_TEXTURE_2D, GLint(l), GLint(internal), GLsizei(std::max(im.w >> l, 1u)),
+                               GLsizei(std::max(im.h >> l, 1u)), 0, format, type, l ? nullptr : pixels);
+        }
         Complete(GL_TEXTURE_2D, levels);
         return true;
     }
+    // the frame info as the luma pyramid keeps it on ES, in a buffer (opengl_glsl.h's kImageIsBuffer): set with its image's
+    // value, and copied into the image after the pass that wrote it, for the passes that read it as a texture
+    void FsrSetFrameInfo(const float (&v)[4]) {
+        if (!kGlEs) return;
+        gl::BindBuffer(GL_SHADER_STORAGE_BUFFER, fsr_frame_buffer_);
+        gl::BufferData(GL_SHADER_STORAGE_BUFFER, sizeof v, v, GL_DYNAMIC_COPY);
+    }
+    void FsrFrameInfoToImage() {
+        gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, fsr_frame_buffer_);
+        gl::BindTexture(GL_TEXTURE_2D, fsr_frame_info_.id());
+        gl::TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, nullptr);
+        gl::BindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
     // every level of an image set to a value (integer: the first word of u)
     void FsrClear(FsrImage& im, const float (&v)[4], bool integer = false, uint32_t u = 0) {
+        if (&im == &fsr_frame_info_) FsrSetFrameInfo(v);
         SetDrawFbo(fsr_fbo_);
         Neutral();
         for (uint32_t l = 0; l < im.levels; l++) {
@@ -215,6 +267,7 @@ void main() { frag = seed(); }
             if (p) gl::DeleteProgram(p), p = 0;
         if (fsr_sampler_[0]) gl::DeleteSamplers(2, fsr_sampler_), fsr_sampler_[0] = fsr_sampler_[1] = 0;
         if (fsr_buffer_[0]) gl::DeleteBuffers(3, fsr_buffer_), fsr_buffer_[0] = 0;
+        if (fsr_frame_buffer_) gl::DeleteBuffers(1, &fsr_frame_buffer_), fsr_frame_buffer_ = 0;
         if (fsr_fbo_) {
             gl::DeleteFramebuffers(1, &fsr_fbo_);
             bound_.valid = false;
@@ -378,6 +431,10 @@ void main() { frag = seed(); }
                 } else {
                     for (const ComputeImage& im : fsr_images_[pass])
                         if (im.binding == b.binding) {
+                            if (im.unit == kImageIsBuffer) {
+                                gl::BindBufferRange(GL_SHADER_STORAGE_BUFFER, im.binding, fsr_frame_buffer_, 0, 16);
+                                continue;
+                            }
                             const Store st = stored(b.res);
                             gl::BindImageTexture(im.unit, st.tex, st.level, GL_FALSE, 0, GL_READ_WRITE, st.internal);
                         }
@@ -385,6 +442,7 @@ void main() { frag = seed(); }
             }
             gl::DispatchCompute(std::max(x, 1u), std::max(y, 1u), 1);
             gl::MemoryBarrier(GL_ALL_BARRIER_BITS);
+            if (kGlEs && pass == fsr3::kLumaPyramid) FsrFrameInfoToImage();
         };
         const uint32_t src_x = (color.w + 7) / 8, src_y = (color.h + 7) / 8;
         const uint32_t dst_x = (out.w + 7) / 8, dst_y = (out.h + 7) / 8;
@@ -761,7 +819,7 @@ void main() { frag = seed(); }
     GLuint fsr_program_[fsr3::kPassCount] = {};
     std::vector<ComputeSampler> fsr_samplers_[fsr3::kPassCount];
     std::vector<ComputeImage> fsr_images_[fsr3::kPassCount];
-    GLuint fsr_sampler_[2] = {}, fsr_buffer_[3] = {}, fsr_fbo_ = 0;
+    GLuint fsr_sampler_[2] = {}, fsr_buffer_[3] = {}, fsr_frame_buffer_ = 0, fsr_fbo_ = 0;
     std::array<FsrImage, 2> fsr_accum_, fsr_luma_, fsr_upscaled_, fsr_history_;
     FsrImage fsr_intermediate_, fsr_shading_change_, fsr_new_locks_, fsr_spd_mips_, fsr_farthest_mip1_, fsr_spd_atomic_,
         fsr_dilated_reactive_, fsr_lanczos_, fsr_default_reactive_, fsr_exposure_, fsr_frame_info_, fsr_dilated_depth_,

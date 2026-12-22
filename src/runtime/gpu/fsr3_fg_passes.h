@@ -114,7 +114,8 @@ const std::vector<FgBinding>& FgBindings(int pass);
 // the pass's shader as SPIR-V. gl: the OpenGL renderer's (no subgroup operations, the images within eight units, any pass
 // up to kFgPassCount), through opengl_glsl.h's ComputeToDriverGlsl; else the Vulkan renderer's (the passes before
 // kFgGamePyramidUpper). False with err when it can't be
-bool CompileFgPass(int pass, bool gl, std::vector<uint32_t>& spv, std::string& err);
+// es: for OpenGL ES, where there are no subgroup operations at all (the optical flow search reduces in shared memory)
+bool CompileFgPass(int pass, bool gl, std::vector<uint32_t>& spv, std::string& err, bool es = false);
 
 // the SDK's shared headers as the upscaler and frame generation compile them (null: as they are): fsr3.h's, defined here
 // with the frame generation's shaders (fsr3_fg_shaders.cpp), which the OpenGL renderer builds without the Vulkan code

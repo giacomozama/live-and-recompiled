@@ -82,14 +82,16 @@ std::string PyramidGl(bool upper) {
         "    defined(FFX_FRAMEINTERPOLATION_BIND_UAV_INPAINTING_PYRAMID_MIPMAP_12)\n";
     for (int i = first; i <= last; i++) {
         const std::string n = std::to_string(i);
-        s += "layout(set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_UAV_INPAINTING_PYRAMID_MIPMAP_" + n +
-             ", rgba16f) " + (i == 5 ? "coherent" : "writeonly") + " uniform image2D rw_inpainting_pyramid" + n + ";\n";
+        // level 5 is only read by the dispatch that goes on from it (it stores none: SpdDownsampleMips_0_1 is left out)
+        s += "layout(set = 0, binding = FFX_FRAMEINTERPOLATION_BIND_UAV_INPAINTING_PYRAMID_MIPMAP_" + n + ", rgba16f) " +
+             (i == 5 ? (upper ? "coherent readonly" : "coherent") : "writeonly") + " uniform image2D rw_inpainting_pyramid" + n + ";\n";
     }
     s += "FfxFloat32x4 RWLoadInpaintingPyramid(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxUInt32 index)\n"
          "{\n    return imageLoad(rw_inpainting_pyramid5, iPxPos);\n}\n"
          "void StoreInpaintingPyramid(FFX_PARAMETER_IN FfxInt32x2 iPxPos, FFX_PARAMETER_IN FfxFloat32x4 outValue, "
          "FFX_PARAMETER_IN FfxUInt32 index)\n{\n";
     for (int i = first; i <= last; i++) {
+        if (upper && i == 5) continue;
         const std::string n = std::to_string(i);
         s += "    if (index == " + n + ") { imageStore(rw_inpainting_pyramid" + n + ", iPxPos, outValue); }\n";
     }
@@ -179,16 +181,53 @@ const std::string* PatchedSpdUpper() {
     return text.empty() ? nullptr : &text;
 }
 
+// OpenGL ES has no subgroup operations (no KHR_shader_subgroup): the optical flow search's two sums over its 64 threads,
+// of a block's SAD and of the smallest SAD, go through shared memory
+const std::string* PatchedOpticalFlowSearch() {
+    static const std::string text = [] {
+        const SourceFile* f = FindSource("opticalflow/ffx_opticalflow_compute_optical_flow_v5.h");
+        if (!f) return std::string();
+        std::string s(f->text, f->size);
+        const size_t from = s.find("#define MaxWaves 2");
+        const size_t to = s.find("void LoadSearchBuffer(");
+        if (from == std::string::npos || to == std::string::npos) {
+            LOGE("fsr3 frame generation: the optical flow search isn't as expected");
+            return std::string();
+        }
+        s.replace(from, to - from,
+                  "FFX_GROUPSHARED FfxUInt32 sReduce[64];\n"
+                  "FfxUInt32 ReduceSum64(FfxUInt32 v, FfxInt32 iLocalIndex)\n{\n"
+                  "    sReduce[iLocalIndex] = v;\n    FFX_GROUP_MEMORY_BARRIER;\n"
+                  "    for (FfxInt32 s = 32; s > 0; s >>= 1)\n    {\n"
+                  "        if (iLocalIndex < s) sReduce[iLocalIndex] += sReduce[iLocalIndex + s];\n        FFX_GROUP_MEMORY_BARRIER;\n    }\n"
+                  "    const FfxUInt32 r = sReduce[0];\n    FFX_GROUP_MEMORY_BARRIER;\n    return r;\n}\n"
+                  "FfxUInt32 ReduceMin64(FfxUInt32 v, FfxInt32 iLocalIndex)\n{\n"
+                  "    sReduce[iLocalIndex] = v;\n    FFX_GROUP_MEMORY_BARRIER;\n"
+                  "    for (FfxInt32 s = 32; s > 0; s >>= 1)\n    {\n"
+                  "        if (iLocalIndex < s) sReduce[iLocalIndex] = ffxMin(sReduce[iLocalIndex], sReduce[iLocalIndex + s]);\n        FFX_GROUP_MEMORY_BARRIER;\n    }\n"
+                  "    const FfxUInt32 r = sReduce[0];\n    FFX_GROUP_MEMORY_BARRIER;\n    return r;\n}\n\n"
+                  "FfxUInt32 BlockSad64(FfxUInt32 blockSadSum, FfxInt32 iLocalIndex, FfxInt32 iLaneToBlockId, FfxInt32 block)\n{\n"
+                  "    return ReduceSum64(iLaneToBlockId != block ? 0u : blockSadSum, iLocalIndex);\n}\n\n"
+                  "FfxUInt32 SadMapMinReduction256(FfxInt32x2 iSearchId, FfxInt32 iLocalIndex)\n{\n"
+                  "    FfxUInt32 min01 = ffxMin(sadMapBuffer[0][iSearchId.y][iSearchId.x], sadMapBuffer[1][iSearchId.y][iSearchId.x]);\n"
+                  "    FfxUInt32 min23 = ffxMin(sadMapBuffer[2][iSearchId.y][iSearchId.x], sadMapBuffer[3][iSearchId.y][iSearchId.x]);\n"
+                  "    return ReduceMin64(ffxMin(min01, min23), iLocalIndex);\n}\n\n");
+        return s;
+    }();
+    return text.empty() ? nullptr : &text;
+}
+
 // #include "..." from the embedded files: beside the includer, then from ffx/ (the SDK's -I)
 class Includer : public glslang::TShader::Includer {
 public:
-    explicit Includer(int phase) : phase_(phase) {}
+    Includer(int phase, bool es) : phase_(phase), es_(es) {}
     IncludeResult* includeSystem(const char* name, const char* from, size_t) override { return Find(name, from); }
     IncludeResult* includeLocal(const char* name, const char* from, size_t) override { return Find(name, from); }
     void releaseInclude(IncludeResult* r) override { delete r; }
 
 private:
     int phase_;  // PatchedFi's
+    bool es_;    // no subgroup operations at all (PatchedOpticalFlowSearch)
     IncludeResult* Find(const char* name, const char* from) {
         std::string dir = from ? from : "";
         const size_t slash = dir.rfind('/');
@@ -203,6 +242,11 @@ private:
             }
             if (phase_ == 1 && path == "spd/ffx_spd.h") {
                 const std::string* p = PatchedSpdUpper();
+                if (!p) return nullptr;
+                return new IncludeResult(f->path, p->data(), p->size(), nullptr);
+            }
+            if (es_ && path == "opticalflow/ffx_opticalflow_compute_optical_flow_v5.h") {
+                const std::string* p = PatchedOpticalFlowSearch();
                 if (!p) return nullptr;
                 return new IncludeResult(f->path, p->data(), p->size(), nullptr);
             }
@@ -247,10 +291,18 @@ std::vector<Binding> ParseBindings(const SourceFile& f, Module m) {
 }
 
 // phase: PatchedFi's. OpenGL's has no subgroup operations to count on: SPD's quad exchanges go through shared memory
-bool Compile(const SourceFile& f, Module m, int phase, std::vector<uint32_t>& spv, std::string& err) {
+bool Compile(const SourceFile& f, Module m, int phase, std::vector<uint32_t>& spv, std::string& err, bool es = false) {
     glslang::TShader sh(EShLangCompute);
-    const char* text = f.text;
-    const int len = int(f.size);
+    std::string own;  // the pass without its subgroup declarations (es: the search's sums are in shared memory)
+    if (es && std::strstr(f.path, "optical_flow_advanced_pass_v5")) {
+        own.assign(f.text, f.size);
+        for (const char* line : {"#define FFX_WAVE 1\n", "#extension GL_KHR_shader_subgroup_basic : require\n"}) {
+            const size_t at = own.find(line);
+            if (at != std::string::npos) own.erase(at, std::strlen(line));
+        }
+    }
+    const char* text = own.empty() ? f.text : own.c_str();
+    const int len = own.empty() ? int(f.size) : int(own.size());
     const char* name = f.path;
     sh.setStringsWithLengthsAndNames(&text, &len, &name, 1);
     const std::string preamble = std::string(kPreamble) + (phase >= 0 ? "#define FFX_SPD_NO_WAVE_OPERATIONS 1\n" : "");
@@ -260,7 +312,7 @@ bool Compile(const SourceFile& f, Module m, int phase, std::vector<uint32_t>& sp
     sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
     sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
     const auto msgs = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
-    Includer inc(phase);
+    Includer inc(phase, es);
     if (!sh.parse(GetDefaultResources(), 450, false, msgs, inc)) {
         err = sh.getInfoLog();
         return false;
@@ -299,13 +351,14 @@ const std::string* PatchedShared(const std::string& path) {
     static const std::string core =
         patch("ffx_core_glsl.h", {{"#define FFX_GROUP_MEMORY_BARRIER groupMemoryBarrier(); barrier()",
                                    "#define FFX_GROUP_MEMORY_BARRIER memoryBarrierShared(); barrier()"}});
-    // the group's mip stores out before its count, and the last group's reads after it
+    // the group's mip stores out before its count, and the last group's reads after it: memoryBarrier, the whole device's
+    // (groupMemoryBarrier orders only the group's own, and the last group reads what the others stored)
     static const std::string spd =
         patch("spd/ffx_spd.h", {{"    if (localInvocationIndex == 0)\n    {\n        SpdIncreaseAtomicCounter(slice);\n    }\n\n"
                                  "    ffxSpdWorkgroupShuffleBarrier();",
-                                 "    groupMemoryBarrier();\n    barrier();\n"
+                                 "    memoryBarrier();\n    barrier();\n"
                                  "    if (localInvocationIndex == 0)\n    {\n        SpdIncreaseAtomicCounter(slice);\n    }\n\n"
-                                 "    groupMemoryBarrier();\n    barrier();"}});
+                                 "    memoryBarrier();\n    barrier();"}});
     const std::string* p = path == "ffx_core_glsl.h" ? &core : path == "spd/ffx_spd.h" ? &spd : nullptr;
     return p && !p->empty() ? p : nullptr;
 }
@@ -338,7 +391,7 @@ const std::vector<FgBinding>& FgBindings(int pass) {
     return pass >= 0 && pass < kFgPassCount ? all[pass] : none;
 }
 
-bool CompileFgPass(int pass, bool gl, std::vector<uint32_t>& spv, std::string& err) {
+bool CompileFgPass(int pass, bool gl, std::vector<uint32_t>& spv, std::string& err, bool es) {
     if (pass < 0 || pass >= kFgPassCount || (!gl && pass >= kFgGamePyramidUpper)) return false;
     const PassInfo& info = InfoOf(pass);
     const SourceFile* f = FindSource(info.file);
@@ -346,7 +399,7 @@ bool CompileFgPass(int pass, bool gl, std::vector<uint32_t>& spv, std::string& e
         err = std::string(info.file) + " isn't in the executable";
         return false;
     }
-    return Compile(*f, info.module, !gl ? -1 : pass == kFgGamePyramidUpper || pass == kFgInpaintingPyramidUpper ? 1 : 0, spv, err);
+    return Compile(*f, info.module, !gl ? -1 : pass == kFgGamePyramidUpper || pass == kFgInpaintingPyramidUpper ? 1 : 0, spv, err, es);
 }
 
 
