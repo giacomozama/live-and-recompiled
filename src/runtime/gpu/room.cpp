@@ -105,7 +105,7 @@ bool Load(Scene& out) {
         }
     }
     out.groups.resize(groups);
-    for (Group& g : out.groups) g = {r.U32(), r.U32(), r.U32()};
+    for (Group& g : out.groups) g = {r.U32(), r.U32(), r.U32(), r.U32()};
     out.vertices.resize(vertices);
     const uint8_t* v = r.Take(size_t(vertices) * sizeof(Vertex));
     if (v) std::memcpy(out.vertices.data(), v, size_t(vertices) * sizeof(Vertex));

@@ -13339,12 +13339,15 @@ void VulkanBackend::ShowProjectionSbs(Image& sbs, uint32_t bi) {
 
 // where the eye is in the room: in the room the seat's setting (cm: right, up, towards the screen) moves the viewer
 // about the armchair, the room and screen staying put
+// where the head is in the armchair, metres towards the room's rear wall from the room's centre (the armchair stands at
+// tools/graphics/room_layout.py's Armchair_18, 0.2 m behind where it first stood, with the head 0.05 behind its centre)
+static constexpr float kArmchairHead = 0.2f;
 static const float* XrSeatedEye(const xr::EyeView& view, float* store) {
     const app::Settings& set = app::Get();
     if (!set.vr_room) return view.position;
     store[0] = view.position[0] + float(set.vr_seat_x) * 0.01f;
     store[1] = view.position[1] + float(set.vr_seat_base_y + set.vr_seat_y) * 0.01f;
-    store[2] = view.position[2] - float(set.vr_seat_z) * 0.01f;
+    store[2] = view.position[2] - float(set.vr_seat_z) * 0.01f + kArmchairHead;
     return store;
 }
 
@@ -13443,7 +13446,9 @@ void VulkanBackend::DrawScreen(Image& color, Image* depth, Image* picture, const
         const VkDeviceSize no_offset = 0;
         vkCmdBindVertexBuffers(cmd_, 0, 1, &room_vb_->buf, &no_offset);
         vkCmdBindIndexBuffer(cmd_, room_ib_->buf, 0, VK_INDEX_TYPE_UINT32);
+        const bool door = app::Get().vr_room_door;
         for (const room::Group& g : room_scene_.groups) {
+            if (g.door && (g.door == 1) != door) continue;
             Bindings b;
             b.cb[0] = b.cb[1] = {ra.buf, ra.off, kPassCbBytes};
             for (int i = 0; i < 4; i++) {
@@ -13846,7 +13851,9 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
         const VkDeviceSize no_offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &room_vb_->buf, &no_offset);
         vkCmdBindIndexBuffer(cmd, room_ib_->buf, 0, VK_INDEX_TYPE_UINT32);
+        const bool door = app::Get().vr_room_door;
         for (const room::Group& g : room_scene_.groups) {
+            if (g.door && (g.door == 1) != door) continue;
             bind(rc, sizeof(rc), at, room_tex_[g.texture]->view, room_smp_, true);
             vkCmdDrawIndexed(cmd, g.count, 1, g.first, 0, 0);
         }

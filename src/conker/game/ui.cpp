@@ -2982,6 +2982,8 @@ void Draw(double fps) {
                     Check("vr_room", &s.vr_room);
                     Hint("hint_vr_room", true);
                     if (s.vr_room) {
+                        Check("vr_room_door", &s.vr_room_door);
+                        Hint("hint_vr_room_door", true);
                         SettingSlider("vr_seat_y", &s.vr_seat_y);
                         Hint("hint_vr_seat", true);
                     }

@@ -7,9 +7,10 @@ that falls on it, with soft shadows and bounces (tools/graphics/room_bake.cpp, b
 
 The pack, little endian: 'ROOM', u32 textures, groups, vertices, indices, lights;
   per texture: u32 width, height, png size, the PNG (RGBA)
-  per group: u32 texture, first index, index count   (one draw each)
+  per group: u32 texture, first index, index count, door   (one draw each; door 1: the doorway's, left out when the
+      vr_room_door setting is off; 2: the wall that fills its hole, drawn when it is off)
   vertices (f32 position[3], u8 bits[4]: normal*127+128 for xyz, w the vertex's bits, f32 uv[2], u8 lit[4]), 28 bytes:
-      bits 1 and 2 the gloss (0 to 3), 16 alpha test, 32 emissive, 64 the shell's own look (uv.x is its material);
+      bits 1 and 2 the gloss (0 to 3), 16 alpha test, 32 emissive, 64 the shell's own look, 128 the doorway (uv.x is its material);
       lit: sqrt(irradiance / 8) of red, green and blue (every light but the screen), sqrt(irradiance / 2) of the screen
   u32 indices, then per light f32 position[3], f32 colour[4] (rgb, intensity), f32 falloff, f32 anchor: the lamp the
   shader gives its highlights to (and the eyes' own, the first)
@@ -33,7 +34,7 @@ import room_layout as layout
 F = "Cute_Furniture_Free_glb/Separate_Assets_glb/"
 D = "Food_Free_glb/Separate_Assets_glb/"
 P = "Indoor_Plants_Free_glb/"
-FOLDERS = [F, D, P + "Plants/Flowers/", P + "Plants/Green/", P + "Props/"]
+FOLDERS = ["", "Claw_Machine_Free_glb/", F, D, P + "Plants/Flowers/", P + "Plants/Green/", P + "Props/"]
 MAX_TEX = 512
 EDGE = 0.16  # the longest edge of a triangle that is baked, metres
 GRID = 0.1   # the shell's cells
@@ -73,6 +74,27 @@ def rotation(yaw, pitch, roll):
     rx = np.array([[1, 0, 0], [0, math.cos(x), -math.sin(x)], [0, math.sin(x), math.cos(x)]])
     rz = np.array([[math.cos(z), -math.sin(z), 0], [math.sin(z), math.cos(z), 0], [0, 0, 1]])
     return ry @ rx @ rz
+
+
+def lift_parts(q, lifts):
+    """How far each vertex of a primitive goes up: its loose part's lift, the parts counted from the lowest."""
+    pos, idx = q["pos"], q["idx"].reshape(-1, 3)
+    key = {}
+    weld = np.array([key.setdefault(tuple(np.round(v, 4)), len(key)) for v in pos])
+    parent = list(range(len(key)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for a, b, c in idx:
+        parent[find(weld[a])] = find(weld[b])
+        parent[find(weld[b])] = find(weld[c])
+    comp = np.array([find(weld[i]) for i in range(len(pos))])
+    order = sorted(np.unique(comp), key=lambda c: pos[comp == c, 1].min())
+    return np.array([lifts[order.index(c)] if order.index(c) < len(lifts) else 0.0 for c in comp])
 
 
 class Mesh:
@@ -143,7 +165,32 @@ def shell(mesh, white):
     W = layout.WINDOW
     face((-R, Y0, ZB), (2 * R, 0, 0), (0, Y1 - Y0, 0), (0, 0, 1), M_WALL)         # back wall
     face((-R, Y0, ZR), (2 * R, 0, 0), (0, Y1 - Y0, 0), (0, 0, -1), M_WALL)        # rear wall
-    face((-R, Y0, ZB), (0, 0, ZR - ZB), (0, Y1 - Y0, 0), (1, 0, 0), M_WALL)       # left wall
+    # the left wall round the doorway's hole, and the wall that fills the hole when the door is left out (bit 128 with
+    # the shell's 64; light goes through it in the bake, so it does not shade the door)
+    D = layout.DOORWAY
+    d0, d1, dt = D["z0"] + D["inset"], D["z0"] + D["width"] - D["inset"], Y0 + D["height"] - D["inset"]
+    # one grid for the wall, its lines through the hole's edges, the hole's cells left out: no seams to show in the light
+    zs = np.unique(np.round(np.concatenate([np.arange(ZB, ZR, GRID), [ZR, d0, d1]]), 6))
+    ys = np.unique(np.round(np.concatenate([np.arange(Y0, Y1, GRID), [Y1, dt]]), 6))
+    zs = zs[np.concatenate([[True], np.diff(zs) > 0.01])]
+    ys = ys[np.concatenate([[True], np.diff(ys) > 0.01])]
+    gz, gy = np.meshgrid(zs, ys)
+    pos = np.stack([np.full(gz.size, -R), gy.ravel(), gz.ravel()], 1)
+    tris = []
+    for j in range(len(ys) - 1):
+        for i in range(len(zs) - 1):
+            zm, ym = (zs[i] + zs[i + 1]) / 2, (ys[j] + ys[j + 1]) / 2
+            if d0 < zm < d1 and ym < dt:
+                continue
+            a = j * len(zs) + i
+            tris += [(a, a + 1, a + len(zs) + 1), (a, a + len(zs) + 1, a + len(zs))]
+    tris = np.array(tris)
+    if np.dot(np.cross(pos[tris[0, 1]] - pos[tris[0, 0]], pos[tris[0, 2]] - pos[tris[0, 0]]), (1, 0, 0)) < 0:
+        tris = tris[:, ::-1]
+    uv = np.zeros((len(pos), 2))
+    uv[:, 0] = M_WALL
+    mesh.add(pos, np.tile((1.0, 0, 0), (len(pos), 1)), uv, 64, white, np.tile(SHELL_ALBEDO[M_WALL], (len(pos), 1)), tris)
+    face((-R, Y0, d0), (0, 0, d1 - d0), (0, dt - Y0, 0), (1, 0, 0), M_WALL, True, 64 | 128)  # fills the hole
     face((-R, Y0, ZB), (2 * R, 0, 0), (0, 0, ZR - ZB), (0, 1, 0), M_FLOOR)        # floor
     face((-R, Y1, ZB), (2 * R, 0, 0), (0, 0, ZR - ZB), (0, -1, 0), M_CEILING)     # ceiling
     # the right wall round the window's hole
@@ -197,7 +244,7 @@ def build(root):
             if "glass" in mname.lower():
                 continue
             bits = 16 if alpha_mode in ("BLEND", "MASK") else 0
-            if emis is not None and emissive_factor and any(emissive_factor):
+            if emis is not None and emissive_factor and max(emissive_factor) > 0.3:  # (a faint 0.05 is only a toy's sheen)
                 bits |= 32
                 tex = add_texture(shrink(g.image(emis), 256))
             elif base is not None:
@@ -207,6 +254,8 @@ def build(root):
                 tex = add_texture(Image.new("RGBA", (4, 4), c))
             pos = q["pos"].copy()
             pos[:, 1] -= drop
+            if name in layout.LIFT:
+                pos[:, 1] += lift_parts(q, layout.LIFT[name])
             prims.append(dict(tex=tex, bits=bits, pos=pos, nrm=q["nrm"], uv=q["uv"], idx=q["idx"]))
         cache[name] = prims
         return prims
@@ -231,7 +280,7 @@ def build(root):
             ix = np.clip((q["uv"][:, 0] % 1.0) * w, 0, w - 1).astype(int)
             iy = np.clip((q["uv"][:, 1] % 1.0) * h, 0, h - 1).astype(int)
             alb = img[iy, ix, :3] ** 2.2
-            mesh.add(pos, nrm, q["uv"].astype(np.float64), q["bits"] | gloss, q["tex"], alb, q["idx"].reshape(-1, 3))
+            mesh.add(pos, nrm, q["uv"].astype(np.float64), q["bits"] | gloss | (128 if pc.mesh == layout.DOOR else 0), q["tex"], alb, q["idx"].reshape(-1, 3))
     return textures, white, mesh
 
 
@@ -344,12 +393,24 @@ def smooth(e, p, n, tris, passes=2, amount=0.6):
     j = np.concatenate([tris[:, 1], tris[:, 2], tris[:, 0], tris[:, 0], tris[:, 1], tris[:, 2]])
     same = (n[i] * n[j]).sum(1) > 0.8
     i, j = i[same], j[same]
+    # vertices of separate pieces at one place (a door's patch and the wall round it) are one vertex for the light
+    key = np.round(np.hstack([p, n]) * 500).astype(np.int64)
+    _, weld = np.unique(key, axis=0, return_inverse=True)
+    weld = weld.reshape(-1)
+    wcount = np.bincount(weld).astype(np.float64)
+
+    def merged(e):
+        s = np.zeros((len(wcount), e.shape[1]))
+        np.add.at(s, weld, e)
+        return (s / wcount[:, None])[weld]
+
+    e = merged(e)
     for _ in range(passes):
         acc, cnt = np.zeros_like(e), np.zeros(len(e))
         np.add.at(acc, i, e[j])
         np.add.at(cnt, i, 1.0)
         mean = np.where(cnt[:, None] > 0, acc / np.maximum(cnt, 1)[:, None], e)
-        e = e * (1 - amount) + mean * amount
+        e = merged(e * (1 - amount) + mean * amount)
     return e
 
 
@@ -368,13 +429,14 @@ def write(path, textures, white, p, n, uv, bits, tex, tris, lit):
     verts["b"][:, 3] = bits
     verts["t"] = uv
     verts["l"] = lit
-    tri_tex = tex[tris[:, 0]]
+    # a group is a texture and whether it is the doorway's: its key is the door's flag over the texture
+    tri_tex = tex[tris[:, 0]] + ((bits[tris[:, 0]] & 128) != 0) * 65536 + ((bits[tris[:, 0]] & 64) != 0) * 131072
     order = np.argsort(tri_tex, kind="stable")
     tris, tri_tex = tris[order], tri_tex[order]
     groups, first = [], 0
     for t in np.unique(tri_tex):
         count = int((tri_tex == t).sum()) * 3
-        groups.append((int(t), first, count))
+        groups.append((int(t) & 65535, first, count, (0, 1, 0, 2)[int(t) >> 16]))
         first += count
     idx = tris.reshape(-1).astype("<u4")
     lamp = layout.LAMP
@@ -383,7 +445,7 @@ def write(path, textures, white, p, n, uv, bits, tex, tris, lit):
         for w, h, png in textures:
             f.write(struct.pack("<III", w, h, len(png)) + png)
         for g in groups:
-            f.write(struct.pack("<III", *g))
+            f.write(struct.pack("<IIII", *g))
         f.write(verts.tobytes() + idx.tobytes())
         f.write(struct.pack("<3f4ff f", *lamp["pos"], *lamp["color"], lamp["intensity"], 0.0, 0.0))
     return verts, groups
@@ -418,6 +480,8 @@ def preview(prefix, textures, verts, tris, albedo, lit, tex, bits):
         img = np.full((H, W, 3), 0.1)
         zb = np.full((H, W), 1e9)
         for t in tris:
+            if (bits[t[0]] & 192) == 192:  # the wall filling the doorway's hole: the door is on
+                continue
             if zc[t].min() < 0.05:
                 continue
             x, y = sx[t], sy[t]

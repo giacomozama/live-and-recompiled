@@ -201,6 +201,11 @@ std::span<const app::Setting> Registry() {
             .storage = &s.vr_room,
             .def = false,
         },
+        {
+            .key = "vr_room_door",
+            .storage = &s.vr_room_door,
+            .def = true,
+        },
 
         // tone and calibration
         {

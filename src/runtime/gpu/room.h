@@ -20,6 +20,7 @@ static_assert(sizeof(Vertex) == 28);
 // a run of indices drawn with one texture
 struct Group {
     uint32_t texture, first, count;
+    uint32_t door;  // 1: the doorway's, drawn when the vr_room_door setting is on; 2: the wall in its hole, drawn when it is off
 };
 // RGBA texels, every level after the one before it
 struct Texture {

@@ -164,6 +164,7 @@ struct Settings {
     uint32_t vr_corner_radius{};
     int32_t vr_seat_x{}, vr_seat_y{}, vr_seat_z{}, vr_seat_base_y{};  // the seat in the room, cm: right and towards the screen, and the height's base (all set by lifting both hands); up (a slider, a bias on the base)
     bool vr_room{};  // a cosy room round the seat instead of the black void (vulkan.cpp's XrRoomGlsl)
+    bool vr_room_door{true};  // the room has a door in its left wall (some find a closed room too close, some an unwatched way in)
     std::string aspect{};            // "W:H" ("4:3", "16:9", "21:9", ...), or "auto": the output's own shape
     std::string join_ip{};            // host[:port]: a system link host past the LAN (or on this PC) the search also asks
     uint32_t system_link_port{};       // the UDP port system link binds, read as the network starts
