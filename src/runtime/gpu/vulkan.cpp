@@ -1409,9 +1409,32 @@ public:
     void GetReport(uint32_t report) override { reports_.push_back({report, counted_, fence_value_ + 1}); }
 
 private:
+    // The descriptor sets a device without push descriptors (a Quest 2's driver, which is 1.3 without the extension)
+    // takes in their place: each push a new set from pools reset with the command pool, the bindings it leaves alone
+    // copied from the one before (PushGraphics)
+    struct SetPool {
+        std::vector<VkDescriptorPool> pools;
+        size_t at = 0;
+        VkDescriptorSet cur = VK_NULL_HANDLE;  // the last set bound
+        uint32_t mask = 0;                     // the bindings of it that hold something
+        void Reset(VkDevice dev) {
+            for (size_t i = 0; i < pools.size() && i <= at; i++) vkResetDescriptorPool(dev, pools[i], 0);
+            at = 0;
+            cur = VK_NULL_HANDLE;
+            mask = 0;
+        }
+        void Destroy(VkDevice dev) {
+            for (VkDescriptorPool p : pools) vkDestroyDescriptorPool(dev, p, nullptr);
+            pools.clear();
+            at = 0;
+            cur = VK_NULL_HANDLE;
+            mask = 0;
+        }
+    };
     struct Frame {
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;      // the frame's draws
+        SetPool sets;                              // without push descriptors
         // its pictures into the swap chain, each after its image is acquired: one, or frame generation's
         VkCommandBuffer present[kMaxGen] = {};
         VkSemaphore acquired[kMaxGen] = {};
@@ -2120,6 +2143,7 @@ private:
         bool started = false;
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        SetPool sets;  // without push descriptors
         VkFence fence = VK_NULL_HANDLE;
         BufferRef cb;  // the screen's corners and the picture's texture coordinates
         VkPipeline pso = VK_NULL_HANDLE;       // the screen pass, into the layer's color and depth
@@ -2136,6 +2160,8 @@ private:
     uint64_t frame_ = 0;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
+    bool push_desc_ = true;  // VK_KHR_push_descriptor on the device (XBE_NO_PUSH=1: the sets' fallback on any device)
+    void PushGraphics(SetPool& sp, VkCommandBuffer cmd, uint32_t n, VkWriteDescriptorSet* w);
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorPool ui_pool_ = VK_NULL_HANDLE;
     bool ui_ = false;
@@ -3216,6 +3242,7 @@ VulkanBackend::~VulkanBackend() {
         for (VkSemaphore a : f.acquired) {
             if (a) vkDestroySemaphore(dev_, a, nullptr);
         }
+        f.sets.Destroy(dev_);
         if (f.pool) vkDestroyCommandPool(dev_, f.pool, nullptr);
     }
     for (auto* m : {&psos_, &blit_psos_, &warm_.psos}) {
@@ -3409,7 +3436,6 @@ bool VulkanBackend::PickDevice() {
         if (api < VK_API_VERSION_1_1) lacks = "Vulkan 1.1";
         else if (!ext_ok) lacks = "Vulkan 1.3, or the extensions for dynamic rendering, extended dynamic state, timeline semaphores and host query resets";
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
-        else if (!has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) lacks = "push descriptors";
         else if (!f12.timelineSemaphore || !f12.hostQueryReset) lacks = "timeline semaphores or host query resets";
         else if (!f13.dynamicRendering) lacks = "dynamic rendering or extended dynamic state";
         uint32_t qn = 0;
@@ -3443,6 +3469,7 @@ bool VulkanBackend::PickDevice() {
         geometry_ = f.features.geometryShader;
         large_points_ = f.features.largePoints;
         portability_ = HasExtension(exts, "VK_KHR_portability_subset");
+        push_desc_ = HasExtension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) && !diag::Env("XBE_NO_PUSH");
         demote_ = f13.shaderDemoteToHelperInvocation;
         bc_ = f.features.textureCompressionBC;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -3630,7 +3657,8 @@ bool VulkanBackend::CreateDevice() {
     f.features.fillModeNonSolid = non_solid_;
     f.features.tessellationShader = tess_;
     f.features.occlusionQueryPrecise = precise_;
-    std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+    std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (push_desc_) exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     // a portability implementation (MoltenVK) must be told the application knows it is one
     if (portability_) exts.push_back("VK_KHR_portability_subset");
     // a pipeline's own shading rate (ProgramShading::coarse): 1.2 for the render pass 2 it needs, without the extension
@@ -3743,6 +3771,11 @@ bool VulkanBackend::CreateDevice() {
         }
     }
     volkLoadDevice(dev_);
+    // a driver may hand out the function without the extension on: the passes that need it (FSR 3's) look for null
+    if (!push_desc_) {
+        vkCmdPushDescriptorSetKHR = nullptr;
+        LOGR("vulkan: no push descriptors on this device, the draws' descriptors are sets made as they are drawn");
+    }
     if (!core13_) {
         // the core names the renderer calls, from the extensions' (a device before 1.3 or 1.2 has no core ones)
         vkCmdBeginRendering = vkCmdBeginRenderingKHR;
@@ -4368,7 +4401,7 @@ bool VulkanBackend::CreateLayout() {
         b[i].stageFlags = i < kBindings ? VK_SHADER_STAGE_ALL_GRAPHICS : VK_SHADER_STAGE_VERTEX_BIT;
     }
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    if (push_desc_) li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     li.bindingCount = kLayoutBindings;
     li.pBindings = b;
     if (vkCreateDescriptorSetLayout(dev_, &li, nullptr, &dsl_) != VK_SUCCESS) return false;
@@ -4602,6 +4635,7 @@ void VulkanBackend::Submit(bool wait, VkSemaphore wait_sem, VkSemaphore signal_s
     if (wait) {
         WaitTimeline(value);
         vkResetCommandPool(dev_, f.pool, 0);
+        if (!push_desc_) f.sets.Reset(dev_);
         f.garbage.clear();
         f.used = 0;
         kept_runs_.clear();  // their geometry was in the ring
@@ -5045,6 +5079,69 @@ void VulkanBackend::PassFrameDone(uint32_t slot) {
     since = now;
 }
 
+// vkCmdPushDescriptorSetKHR of the draw's layout; without the extension, a set of its own with the writes, and what
+// the last one held that these leave alone copied over (the draws' pushes leave the run's registers, the run's push the
+// draw's textures: the layout's bindings are one set)
+void VulkanBackend::PushGraphics(SetPool& sp, VkCommandBuffer cmd, uint32_t n, VkWriteDescriptorSet* w) {
+    if (push_desc_) {
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
+        return;
+    }
+    // sets of 2 uniform buffers, 6 images, 6 samplers and 2 storage buffers, the layout's
+    constexpr uint32_t kSets = 2048;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &dsl_;
+    for (int tries = 0; tries < 2 && !set; tries++) {
+        if (sp.at >= sp.pools.size()) {
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * kSets},
+                                                  {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kBindViews * kSets},
+                                                  {VK_DESCRIPTOR_TYPE_SAMPLER, kBindViews * kSets},
+                                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kSets}};
+            VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            pi.maxSets = kSets;
+            pi.poolSizeCount = 4;
+            pi.pPoolSizes = sizes;
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            if (vkCreateDescriptorPool(dev_, &pi, nullptr, &pool) != VK_SUCCESS) break;
+            sp.pools.push_back(pool);
+        }
+        ai.descriptorPool = sp.pools[sp.at];
+        if (vkAllocateDescriptorSets(dev_, &ai, &set) != VK_SUCCESS) {
+            set = VK_NULL_HANDLE;
+            sp.at++;  // full: the next one, made when there is none
+        }
+    }
+    if (!set) {
+        LOG_FIRST(4, "vulkan: no descriptor set for a draw, it uses the last ones");
+        return;
+    }
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        w[i].dstSet = set;
+        written |= 1u << w[i].dstBinding;
+    }
+    // runs of the bindings to keep, split where the descriptor type changes (a copy spans bindings of one type)
+    auto type_of = [](uint32_t b) { return b < kBindTex ? 0 : b < kBindSampler ? 1 : b < kBindRunRegs ? 2 : 3; };
+    VkCopyDescriptorSet cp[kLayoutBindings];
+    uint32_t nc = 0;
+    const uint32_t keep = sp.mask & ~written;
+    for (uint32_t b = 0; b < kLayoutBindings;) {
+        if (!(keep >> b & 1)) {
+            b++;
+            continue;
+        }
+        const uint32_t first = b;
+        while (b < kLayoutBindings && (keep >> b & 1) && type_of(b) == type_of(first)) b++;
+        cp[nc++] = {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, nullptr, sp.cur, first, 0, set, first, 0, b - first};
+    }
+    vkUpdateDescriptorSets(dev_, n, w, nc, cp);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
+    sp.cur = set;
+    sp.mask = keep | written;
+}
+
 void VulkanBackend::Push(const Bindings& b) {
     ForgetDrawCmd();
     PushRaw(b);
@@ -5085,7 +5182,7 @@ void VulkanBackend::PushRaw(const Bindings& b) {
             write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
         }
     }
-    if (n) vkCmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
+    if (n) PushGraphics(CurrentFrame().sets, cmd_, n, w);
     drawn_.pushed = b;
     drawn_.pushed_ok = true;
 }
@@ -7412,6 +7509,10 @@ void main() {
 )";
 
 bool VulkanBackend::InitLightmapSmoother() {
+    if (!push_desc_) {
+        LOGI("vulkan: no push descriptors for the lightmap smoother, baked shadows aren't smoothed");
+        return false;
+    }
     if (!lms_.queue) {
         LOGI("vulkan: no queue for the lightmap smoother, baked shadows aren't smoothed");
         return false;
@@ -8601,7 +8702,7 @@ void VulkanBackend::FlushRun() {
             w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             w[i].pBufferInfo = &bi[i];
         }
-        vkCmdPushDescriptorSetKHR(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, w);
+        PushGraphics(CurrentFrame().sets, cmd_, 2, w);
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, consts->pso);
         drawn_.pso = consts->pso;
         run_.regs.clear();
@@ -13643,6 +13744,7 @@ void VulkanBackend::XrPresent(XrJob& job) {
     // the frame before this one is done with the pool (its fence was waited on), and a one-time command buffer may not
     // be begun again until it is reset
     vkResetCommandPool(dev_, xr_presenter_.pool, 0);
+    if (!push_desc_) xr_presenter_.sets.Reset(dev_);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
@@ -13943,7 +14045,7 @@ void VulkanBackend::XrDrawScreen(VkCommandBuffer cmd, uint32_t eye, Image& color
             write(kBindTex + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &ii[i];
             write(kBindSampler + i, VK_DESCRIPTOR_TYPE_SAMPLER).pImageInfo = &si[i];
         }
-        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, n, w);
+        PushGraphics(xr_presenter_.sets, cmd, n, w);
     };
     if (depth && app::Get().vr_room && room_ready_.load() && room_mesh_pso_ && !room_scene_.groups.empty() &&
         xr_presenter_.pso_cover) {
@@ -14025,6 +14127,7 @@ void VulkanBackend::StopXrPresenter() {
     if (p.thread.joinable()) p.thread.join();
     if (dev_) vkDeviceWaitIdle(dev_);  // its last submission
     if (p.fence && dev_) vkDestroyFence(dev_, p.fence, nullptr);
+    if (dev_) p.sets.Destroy(dev_);
     if (p.pool && dev_) vkDestroyCommandPool(dev_, p.pool, nullptr);
     p.fence = VK_NULL_HANDLE;
     p.pool = VK_NULL_HANDLE;
@@ -14931,6 +15034,7 @@ void VulkanBackend::ResetFrame() {
     GpuFrameDone();  // its fence passed: the frame this one drew before
     Adapt();
     vkResetCommandPool(dev_, f.pool, 0);
+    if (!push_desc_) f.sets.Reset(dev_);
     f.garbage.clear();
     f.used = 0;
     BeginCommands(f.cmd);

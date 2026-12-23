@@ -154,7 +154,7 @@ adb install -r out\build\zig-android\bin\app-debug.apk
 
 Android can't be built on a Mac from a checkout; players there use the released Setup.
 
-The renderer needs Vulkan 1.3 with push descriptors. Phones' GPUs without geometry shaders draw no point lists, and
+The renderer needs Vulkan 1.3 (or 1.1 with the extensions for what came later). Push descriptors are used when the device has them; without them (or with `XBE_NO_PUSH=1`) each draw's descriptors are a set made as it is drawn, and FSR 3, its frame generation and the lightmap smoother are off. Phones' GPUs without geometry shaders draw no point lists, and
 without BC textures the DXT ones are decoded when they are uploaded. The app keeps the game's files in its own storage
 (`files/assets`); its first screen unpacks them there from what the player picks (`SetupActivity.kt`, and
 `src/runtime/app/android.cpp` for the disc image and the package). `adb logcat` shows SDL's messages; the game's log is
