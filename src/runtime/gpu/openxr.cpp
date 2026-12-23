@@ -85,6 +85,9 @@ PFN_xrGetActionStatePose g_getPose = nullptr;
 PFN_xrLocateSpace g_locateSpace = nullptr;
 PFN_xrApplyHapticFeedback g_applyHaptic = nullptr;
 PFN_xrStopHapticFeedback g_stopHaptic = nullptr;
+PFN_xrGetCurrentInteractionProfile g_getProfile = nullptr;
+PFN_xrPathToString g_pathToString = nullptr;
+void ReportProfiles();
 
 XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
@@ -266,6 +269,7 @@ void PollEvents() {
                 default: break;
             }
         }
+        else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) ReportProfiles();
         event = {XR_TYPE_EVENT_DATA_BUFFER};
     }
 }
@@ -403,6 +407,20 @@ XrPath PathOf(const char* s) {
     return p;
 }
 
+// which input device the runtime gave each hand: a controller's profile, or a hand tracking one
+void ReportProfiles() {
+    if (!g_getProfile || !g_pathToString || !g_in.ready) return;
+    for (int i = 0; i < 2; i++) {
+        XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+        char text[XR_MAX_PATH_LENGTH] = "none";
+        if (g_getProfile(g_session, g_in.hand[i], &state) == XR_SUCCESS && state.interactionProfile != XR_NULL_PATH) {
+            uint32_t n = 0;
+            g_pathToString(g_instance, state.interactionProfile, sizeof text, &n, text);
+        }
+        LOGR("openxr: %s hand input profile: %s", i ? "right" : "left", text);
+    }
+}
+
 bool LoadInputFns() {
     return Load(g_instance, "xrStringToPath", g_stringToPath) &&
            Load(g_instance, "xrCreateActionSet", g_createActionSet) &&
@@ -417,7 +435,9 @@ bool LoadInputFns() {
            Load(g_instance, "xrGetActionStateVector2f", g_getVector2f) &&
            Load(g_instance, "xrGetActionStatePose", g_getPose) && Load(g_instance, "xrLocateSpace", g_locateSpace) &&
            Load(g_instance, "xrApplyHapticFeedback", g_applyHaptic) &&
-           Load(g_instance, "xrStopHapticFeedback", g_stopHaptic);
+           Load(g_instance, "xrStopHapticFeedback", g_stopHaptic) &&
+           Load(g_instance, "xrGetCurrentInteractionProfile", g_getProfile) &&
+           Load(g_instance, "xrPathToString", g_pathToString);
 }
 
 void DestroyInput() {
@@ -575,6 +595,7 @@ void SetUpInput() {
         }
     }
     g_in.ready = true;
+    ReportProfiles();
     LOGI("openxr: controllers bound (aim, trigger, thumbstick, grip, face buttons, vibration)");
 }
 
@@ -663,7 +684,7 @@ void PollInput() {
             bool menu = false;
             float scroll = 0.0f;
             float trig[2] = {}, sticks[2][2] = {};
-            bool prim[2] = {}, sec[2] = {}, grip[2] = {}, click[2] = {};
+            bool prim[2] = {}, sec[2] = {}, grip[2] = {}, click[2] = {}, live[2] = {};
             for (int i = 0; i < 2; i++) {
                 XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
                 get.subactionPath = g_in.hand[i];
@@ -704,10 +725,36 @@ void PollInput() {
                         (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
                         tracked[i] = true;
                         aim[i] = loc.pose;
+                        // tracked, not just valid: a lost hand keeps its last pose valid while it is guessed
+                        live[i] = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) &&
+                                  (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT);
                     }
                 }
             }
-            if (grip[0] && grip[1]) menu = true;
+            // both grips open the menu, held a third of a second with both hands tracked: hands that left the view
+            // (hand tracking shown as controllers) read as closed fists
+            {
+                static std::chrono::steady_clock::time_point both_since{};
+                static bool counting = false, fired = false;
+                // and both in front of the face: a hand out of the headset's view is only guessed at
+                bool seen = live[0] && live[1];
+                if (seen) {
+                    const Vec3 head = (Of(g_views[0].pose.position) + Of(g_views[1].pose.position)) * 0.5f;
+                    const Vec3 forward = Rotate(g_views[0].pose.orientation, {0, 0, -1});
+                    for (int i = 0; i < 2; i++) {
+                        const Vec3 to = Of(aim[i].position) - head;
+                        const float len = std::sqrt(Dot(to, to));
+                        if (len < 0.05f || Dot(to, forward) < len * 0.766f) seen = false;  // 40 degrees
+                    }
+                }
+                if (grip[0] && grip[1] && seen) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!counting) counting = true, fired = false, both_since = now;
+                    if (!fired && now - both_since >= std::chrono::milliseconds(350)) fired = true, menu = true;
+                } else {
+                    counting = false;
+                }
+            }
             // the game's controller (not while the menu is up: the controllers point then). The game has no use for black
             // and white, so the grips are the extras: a held left grip turns the left thumbstick into the d-pad, a held
             // right grip makes A / B Start / Back, and both together open the menu
