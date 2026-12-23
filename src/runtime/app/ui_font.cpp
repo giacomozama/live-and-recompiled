@@ -22,12 +22,14 @@ namespace {
 // a line of text a 67.5th of the window's height, 16 px at 1080p; never under ImGui's own 13
 constexpr float kDefaultPx = 13.0f;
 #ifdef __ANDROID__
+// (a headset's panel is not that: UiFontResize uses the desktop's numbers there)
 // the window is in points (dp) there, a phone ~390 tall: a line a 21st of the height, never under 18, so a row is a
 // thumb-sized target; wider scrollbars to drag
 constexpr float kLinesPerHeight = 21.0f, kMinPx = 18.0f, kScrollbar = 26.0f;
 #else
 constexpr float kLinesPerHeight = 67.5f, kMinPx = 13.0f, kScrollbar = 10.0f;
 #endif
+constexpr float kDesktopLines = 67.5f, kDesktopMinPx = 13.0f;
 
 constexpr float kWindowRound = 12.0f;  // the toasts, prompts and counters; the F1 menu squares its own on a phone
 
@@ -147,7 +149,9 @@ void UiAccent(int index) {
 void UiFontResize() {
     // on the VR panel the controls are 1.2 times as big: a ray is far harder to aim than a mouse
     const float vr = gpu::xr::PanelOn() ? 1.2f : 1.0f;
-    const float px = std::max(std::round(ImGui::GetIO().DisplaySize.y / kLinesPerHeight * vr), kMinPx);
+    const bool panel = gpu::xr::PanelOn();
+    const float px = panel ? std::max(std::round(ImGui::GetIO().DisplaySize.y / kDesktopLines * vr), kDesktopMinPx)
+                           : std::max(std::round(ImGui::GetIO().DisplaySize.y / kLinesPerHeight), kMinPx);
     if (px == g_px) return;
     g_px = px;
     ImGuiStyle& style = ImGui::GetStyle();
