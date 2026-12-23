@@ -3839,7 +3839,7 @@ bool VulkanBackend::CreateXrChain() {
             return false;
         }
     }
-    LOGR("vulkan: XR screen %ux%u, %u images (color %d, depth %d), an eye %ux%u, %u pictures a frame", xr_render_w_,
+    LOGI("vulkan: XR screen %ux%u, %u images (color %d, depth %d), an eye %ux%u, %u pictures a frame", xr_render_w_,
          xr_render_h_, count, int(swap_fmt_), int(xr_depth_fmt_), view_w_, view_h_, swap_gen_);
     return true;
 }
