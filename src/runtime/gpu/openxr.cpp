@@ -562,8 +562,11 @@ void SetUpInput() {
         b.push_back({g_in.primary, "/user/hand/right/input/a/click"});
         b.push_back({g_in.secondary, "/user/hand/left/input/y/click"});
         b.push_back({g_in.secondary, "/user/hand/right/input/b/click"});
-        // the left menu button (the right one is the system's) opens the menu; on a Quest it reaches the app
+#ifdef __ANDROID__
+        // the left menu button (the right one is the system's) opens the menu; only on the headset itself: a PC runtime
+        // and its other software use that button
         b.push_back({g_in.menu, "/user/hand/left/input/menu/click"});
+#endif
         motors(b);
         suggest("/interaction_profiles/oculus/touch_controller", b);
     }
