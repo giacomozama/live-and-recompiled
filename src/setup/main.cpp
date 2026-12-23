@@ -91,6 +91,7 @@ extern char** environ;
 #include "shortcut.h"
 #include "store.h"
 #include "version.h"
+#include "xiso.h"
 
 namespace fs = std::filesystem;
 
@@ -725,6 +726,40 @@ bool Stage(const setup::Options& opt, const Kit& k, Source& src, fs::path& asset
     }
 }
 
+// the headset's game file out of the player's copy: a disc image is the file itself (linked, or copied); the extracted
+// files, or the package unpacked beside, are made into a disc image
+bool MakeObb(const Source& src, const fs::path& work, const fs::path& obb, std::string& error) {
+    std::error_code ec;
+    fs::create_directories(obb.parent_path(), ec);
+    auto progress = [last = -1](uint64_t done, uint64_t total) mutable {
+        const int pct = total ? int(done * 100 / total) : 100;
+        if (pct != last) Say("\r  %d%%", last = pct);
+    };
+    if (src.kind == Kind::Iso) {
+        Say("Making the headset's game file from the disc image ...\n");
+        if (!Place(src.path, obb)) {
+            error = "Could not make " + obb.string();
+            return false;
+        }
+        return true;
+    }
+    fs::path files = src.path;
+    fs::path staging;
+    if (src.kind == Kind::Package) {
+        staging = work / "obb-files";
+        fs::remove_all(staging, ec);
+        Say("Unpacking the game's package for the headset's game file ...\n");
+        if (!store::Unpack(src.path, staging, Say, error)) return false;
+        Say("\n");
+        files = staging;
+    }
+    Say("Making the headset's game file from the game's files (about 5 GB) ...\n");
+    bool ok = setup::WriteXiso(files, obb, progress, error);
+    Say("\n");
+    if (!staging.empty()) fs::remove_all(staging, ec);
+    return ok;
+}
+
 // the vertex programs on the player's copy, beside the game (gpu/disc_programs.h): the game makes the shaders its
 // records name before it needs them. Without the file the game finds them itself, once
 void FindDiscPrograms(const Source& src, const fs::path& assets, const fs::path& game_dir) {
@@ -1284,6 +1319,15 @@ bool Build(const Options& opt) {
                 return fail();
             }
         }
+        // the game for the headset: a disc image of it, whatever the player gave (a disc image goes as it is)
+        fs::path obb_path;
+        if (opt.obb) {
+            obb_path = out_dir / kObbName;
+            if (!MakeObb(src, work, obb_path, error)) {
+                Say("%s\n", error.c_str());
+                return fail();
+            }
+        }
         finish();
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         Progress(1);
@@ -1292,6 +1336,10 @@ bool Build(const Options& opt) {
         Say("\nDone in %.0f seconds. The app is ready:\n  %s\n", secs, apk_path.string().c_str());
         if (!quest_path.empty())
             Say("and the one for a Meta Quest headset, which opens as a VR app:\n  %s\n", quest_path.string().c_str());
+        if (!obb_path.empty())
+            Say("and its game file, to send with the headset's app (SideQuest, or adb push to\n"
+                "/sdcard/Android/obb/io.github.giacomozama.liveandrecompiled/):\n  %s\n",
+                obb_path.string().c_str());
         Say("\nInstall it on your device (copy it there and open it, or `adb install`), then copy your game (the disc image, "
             "or the folder with the extracted files or the Xbox Store package) to the device. The app asks for it the "
             "first time it starts.\n");
@@ -1372,6 +1420,8 @@ const char kOptions[] =
     "  --key FILE         with --android: another signing key (default: android-signing.toml in the settings folder,\n"
     "                     made with the default key when there is none)\n"
     "  --unsigned         with --android: leave the APK unsigned, to sign with apksigner\n"
+    "  --obb              with --android: also make the headset's game file (the game as a disc image, about 5 GB, in\n"
+    "                     the output folder), to send to the Quest with SideQuest or adb\n"
     "  --stereo OUTPUT    with --launcher, start the game in stereoscopic 3D, which it then keeps as its setting: off,\n"
     "                     sbs, sbs_full (side by side, half or full width), over_under, over_under_full, leiasr\n"
     "                     (Acer SpatialLabs, Samsung Odyssey 3D), anaglyph (red-cyan glasses). In the window, the choice it starts with\n"
@@ -1411,6 +1461,7 @@ int main(int argc, char** argv) {
         else if (a == "--launcher") opt.launcher = true;
         else if (a == "--android") opt.android = true;
         else if (a == "--unsigned") opt.sign = false;
+        else if (a == "--obb") opt.obb = true;
         else if (a == "--out" && more) opt.out_dir = fs::absolute(argv[++i]);
         else if (a == "--key" && more) opt.key = fs::absolute(argv[++i]);
         else if (a == "--stereo" && more) {

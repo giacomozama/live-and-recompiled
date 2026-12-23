@@ -213,11 +213,16 @@ add_library(xzdec STATIC ${xz}/linux/lib/xz/xz_crc32.c ${xz}/linux/lib/xz/xz_crc
     ${xz}/linux/lib/xz/xz_dec_lzma2.c)
 target_include_directories(xzdec PUBLIC ${xz}/linux/include/linux PRIVATE ${xz}/userspace ${xz}/linux/lib/xz)
 target_compile_definitions(xzdec PRIVATE XZ_USE_CRC64)
+# the game's folder as the disc image the headset's app reads (tools/build.sh --android --quest)
+add_executable(xbe_obb ${XBE_ROOT_DIR}/src/setup/obb_tool.cpp ${XBE_ROOT_DIR}/src/setup/xiso.cpp)
+target_include_directories(xbe_obb PRIVATE ${XBE_ROOT_DIR}/src/setup)
+xbe_output(xbe_obb)
 add_executable(setup ${XBE_ROOT_DIR}/src/setup/main.cpp
     ${XBE_ROOT_DIR}/src/setup/kit_archive.cpp
     ${XBE_ROOT_DIR}/src/setup/store.cpp
     ${XBE_ROOT_DIR}/src/setup/shortcut.cpp
     ${XBE_ROOT_DIR}/src/setup/apk.cpp
+    ${XBE_ROOT_DIR}/src/setup/xiso.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/disc.cpp
     ${XBE_ROOT_DIR}/src/runtime/gpu/disc_programs.cpp
     ${XBE_ROOT_DIR}/src/runtime/kernel/crypto.cpp

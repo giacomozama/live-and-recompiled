@@ -21,7 +21,7 @@
 # With them:
 #   tools/build.sh --no-debug-features   without them, as a player's game is
 #   tools/build.sh --quest         with --android: the headset's app (Meta Quest, VR theater mode), app-quest-*.apk, not the
-#                                  phone's app-phone-*.apk
+#                                  phone's app-phone-*.apk, and assets/ as its game file, main.1.<package>.obb
 #   tools/build.sh --release       with --android: a release APK, app-phone-release.apk (minified, not debuggable, signed with
 #                                  Gradle's debug key so it installs over a debug one)
 #   tools/build.sh --iso FILE      first extract the disc image into assets/
@@ -479,6 +479,15 @@ if [ "$BUILD_ANDROID" = 1 ]; then
 	cmake --build "$ANDROID_OBJ" --target Game -j "$JOBS"
 	mkdir -p "$ANDROID_OBJ/apk/arm64-v8a"
 	cp "$ANDROID_BIN/libmain.so" "$ANDROID_OBJ/apk/arm64-v8a/"
+	# the headset's game file: assets/ as a disc image the app reads where it lies, made again when the game there is newer
+	if [ "$ANDROID_FLAVOR" = quest ]; then
+		OBB="$ANDROID_BIN/main.1.io.github.giacomozama.liveandrecompiled.obb"
+		if [ ! -e "$OBB" ] || [ "$ROOT/assets/default.xbe" -nt "$OBB" ]; then
+			cmake --build "$LINUX_OBJ" --target xbe_obb -j "$JOBS"
+			"$LINUX_BIN/xbe_obb" "$ROOT/assets" "$OBB"
+		fi
+		echo "      $OBB (adb push it to /sdcard/Android/obb/io.github.giacomozama.liveandrecompiled/)"
+	fi
 	[ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ] || [ ! -d "$HOME/Android/Sdk" ] || export ANDROID_HOME="$HOME/Android/Sdk"
 	# the text font, out of Microsoft's installer (downloaded once) as the release's builder does; without
 	# cabextract the game's own font is shown

@@ -19,11 +19,26 @@ namespace {
 
 namespace fs = std::filesystem;
 
-// assets beside the exe, empty when there is no such folder
-fs::path FindAssets() {
-    const auto dir = ExeDir() / "assets";
+// where the game may be, in the order they are looked in: assets beside the exe and, on Android, what adb and SideQuest
+// can reach (the app's own folder is out of their way): files/assets of its external storage, and its obb folder
+// (/sdcard/Android/obb/<package>), where a disc image named main.<version>.<package>.obb is expected on a headset
+std::vector<fs::path> FindAssets() {
+    std::vector<fs::path> dirs;
     std::error_code ec;
-    return fs::is_directory(dir, ec) ? dir : fs::path();
+    auto add = [&](const fs::path& dir) {
+        if (fs::is_directory(dir, ec)) dirs.push_back(dir);
+    };
+    add(ExeDir() / "assets");
+#ifdef __ANDROID__
+    const fs::path external = AndroidDir(2);  // /storage/emulated/0/Android/data/<package>/files
+    add(external / "assets");
+    std::string obb = external.parent_path().string();
+    if (const size_t at = obb.rfind("/Android/data/"); at != std::string::npos) {
+        obb.replace(at, 14, "/Android/obb/");
+        add(obb);
+    }
+#endif
+    return dirs;
 }
 
 std::string Sha1(const std::vector<uint8_t>& data) {
@@ -54,14 +69,15 @@ fs::path g_game_dir;
 const fs::path& GameDir() { return g_game_dir; }
 
 bool FindGame(GameFiles& game) {
-    fs::path assets = FindAssets();
+    const std::vector<fs::path> dirs = FindAssets();
     std::vector<fs::path> isos;
     std::error_code ec;
-    if (!assets.empty())
-        for (auto& e : fs::directory_iterator(assets, ec)) {
+    for (const fs::path& dir : dirs)
+        for (auto& e : fs::directory_iterator(dir, ec)) {
             std::wstring ext = e.path().extension().wstring();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
-            if (ext == L".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+            // .obb: Android's name for a file of an app's expansion, here a disc image like any other
+            if ((ext == L".iso" || ext == L".obb") && e.is_regular_file(ec)) isos.push_back(e.path());
         }
     std::sort(isos.begin(), isos.end());
 
@@ -69,19 +85,20 @@ bool FindGame(GameFiles& game) {
     GameFiles other;
     std::unique_ptr<kernel::Disc> other_disc;
     fs::path other_name;
-    auto consider = [&](const fs::path& name, std::vector<uint8_t> xbe, std::unique_ptr<kernel::Disc> disc) {
+    auto consider = [&](const fs::path& dir, const fs::path& name, std::vector<uint8_t> xbe,
+                        std::unique_ptr<kernel::Disc> disc) {
         std::string sha = Sha1(xbe);
         bool match = sha == kImageSha1;
         for (const char* const* also = kImageAlsoSha1; *also; also++) match |= sha == *also;
         LOGR("Game: %s in %s, sha1 %s%s", IMAGE_XBE, name.string().c_str(), sha.c_str(), match ? "" : ", another release");
         if (match) {
-            game = {assets, std::move(xbe)};
-            g_game_dir = assets;
+            game = {dir, std::move(xbe)};
+            g_game_dir = dir;
             kernel::MountDisc(std::move(disc));
             return true;
         }
         if (other_name.empty()) {
-            other = {assets, std::move(xbe)};
+            other = {dir, std::move(xbe)};
             other_disc = std::move(disc);
             other_name = name;
         }
@@ -89,7 +106,8 @@ bool FindGame(GameFiles& game) {
     };
 
     std::vector<uint8_t> xbe;
-    if (!assets.empty() && ReadHostFile(assets / IMAGE_XBE, xbe) && consider(assets, std::move(xbe), nullptr)) return true;
+    for (const fs::path& dir : dirs)
+        if (ReadHostFile(dir / IMAGE_XBE, xbe) && consider(dir, dir, std::move(xbe), nullptr)) return true;
     for (const fs::path& iso : isos) {
         auto disc = std::make_unique<kernel::Disc>();
         std::string error;
@@ -101,7 +119,7 @@ bool FindGame(GameFiles& game) {
             LOGW("game: %s has no %s", iso.string().c_str(), IMAGE_XBE);
             continue;
         }
-        if (consider(iso, std::move(xbe), std::move(disc))) return true;
+        if (consider(iso.parent_path(), iso, std::move(xbe), std::move(disc))) return true;
     }
 
     if (other_name.empty()) {

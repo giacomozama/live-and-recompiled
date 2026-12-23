@@ -19,6 +19,7 @@ struct Options {
     unsigned jobs = 1;
     bool android = false;             // build the Android app, not the game for this computer
     bool sign = true;                 // Android; off: the APK is left for the player to sign
+    bool obb = false;                 // Android: also make the headset's game file (the game as a disc image, .obb)
     bool source_found = false;        // Setup found source by itself: the window may put another in its place
     bool portable = false;            // put portable.txt in the game folder: settings and saves stay beside the game
     bool keep = false;                // leave the generated code, the objects and the unpacked kit in the work folder
@@ -43,6 +44,8 @@ inline constexpr const char* kUnsignedApkName = "LiveAndRecompiled-unsigned.apk"
 // the headset's app (Meta Quest), made beside the phone's from the same libmain.so
 inline constexpr const char* kQuestApkName = "LiveAndRecompiled-quest.apk";
 inline constexpr const char* kUnsignedQuestApkName = "LiveAndRecompiled-quest-unsigned.apk";
+// the headset's game file: a disc image the app reads where it lies, to be sent to /sdcard/Android/obb/<package>/
+inline constexpr const char* kObbName = "main.1.io.github.giacomozama.liveandrecompiled.obb";
 
 KitInfo ReadKit();
 
