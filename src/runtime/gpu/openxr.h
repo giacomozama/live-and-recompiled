@@ -141,6 +141,9 @@ struct GamePad {
     int16_t lx = 0, ly = 0, rx = 0, ry = 0;
 };
 bool GetGamePad(GamePad& out);
+// The right controller's pointing direction as angles in degrees (right and up positive; the yaw keeps counting past a
+// turn round, so take differences). False while it isn't tracked or the menu is up. Any thread.
+bool GetAimAngles(float& yaw, float& pitch);
 // the game's rumble motors (0 to 65535), the left one in the left hand and the right one in the right
 void SetHaptics(uint16_t left, uint16_t right);
 

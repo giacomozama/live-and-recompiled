@@ -37,6 +37,8 @@
 #include "common/display.h"
 #include "common/menus.h"
 #include "cpu/x86_ops.h"
+#include "app/app.h"
+#include "gpu/openxr.h"
 
 #include <cstring>
 
@@ -594,6 +596,27 @@ bool Aiming(int port, int64_t now) {
 // as the game inverts the stick there
 bool InvertTurn(int port) { return warp::Multiplayer() ? gamepad::MatchInvert(port) : g_invert_y[port]; }
 
+// Aiming with a headset's right controller (vr_controller_aim): the first player's aim follows where it points, taken as
+// the turn since the last time an aim asked, in degrees (right and up positive, as the mouse's own), 1 to 1 (the world
+// angle the controller turns is the one the aim turns, zoomed or not). Only the aim modes ask (Turn's weapon camera,
+// TankAim), so the controller does nothing else; an aim that had not asked for a moment starts from where the
+// controller points now. False when the setting is off, it is not the first player or the controller is not tracked.
+bool VrAim(int port, float& yaw, float& pitch) {
+    static float last_yaw = 0.0f, last_pitch = 0.0f;
+    static int64_t last_us = 0;
+    yaw = pitch = 0.0f;
+    float y, p;
+    if (port != 0 || !app::Get().vr_controller_aim || !gpu::xr::Active() || !gpu::xr::GetAimAngles(y, p)) {
+        last_us = 0;
+        return false;
+    }
+    const int64_t now = Now();
+    if (now - last_us < 100000) yaw = y - last_yaw, pitch = p - last_pitch;
+    last_yaw = y, last_pitch = p, last_us = now;
+    LOG_FIRST(1, "mouse: the right controller aims");
+    return true;
+}
+
 }  // namespace
 
 bool InTank(int port) { return port >= 0 && port < kPorts && InTank(port, Now()); }
@@ -801,7 +824,9 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     if (port < uint32_t(kPorts) && ret == kTankTurnReturn) g_tank_us[port].store(Now(), std::memory_order_relaxed);  // touch too
-    if (port >= uint32_t(kPorts) || !Looks(int(port)) || !Readable(turn, kPitchEased + 4)) return;
+    // the weapon camera's aim also follows a headset's controller (VrAim)
+    const bool vr = ret == kWeaponTurnReturn && port == 0 && app::Get().vr_controller_aim;
+    if (port >= uint32_t(kPorts) || (!Looks(int(port)) && !vr) || !Readable(turn, kPitchEased + 4)) return;
     if (WheelOpen(int(port), Now())) return;  // the mouse points the weapon wheel (Pad)
     if (ret == kWeaponTurnReturn && warp::Multiplayer()) {
         // a match's aircraft (the player's state at +0xA4 is in kAircraftFirst..
@@ -895,10 +920,13 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
         if (f.served_count < int(std::size(f.served))) f.served[f.served_count++] = turn;
         dx = f.dx, dy = f.dy;
     }
-    if (!dx && !dy) return;
+    float vr_yaw = 0.0f, vr_pitch = 0.0f;
+    if (vr) VrAim(int(port), vr_yaw, vr_pitch);
+    if (!dx && !dy && !vr_yaw && !vr_pitch) return;
     LOG_FIRST(1, "mouse: look turns the camera");
-    if (ret == kWeaponTurnReturn && dx) {
-        g_nudge_x[port].store((dx > 0) != g_invert_x[port] ? 1 : -1, std::memory_order_relaxed);
+    if (ret == kWeaponTurnReturn && (dx || vr_yaw)) {
+        const bool right = dx ? (dx > 0) != g_invert_x[port] : vr_yaw > 0.0f;
+        g_nudge_x[port].store(right ? 1 : -1, std::memory_order_relaxed);
         g_nudge_us[port].store(Now(), std::memory_order_relaxed);
     }
 
@@ -907,6 +935,8 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     if (g_invert_x[port]) yaw = -yaw;
     float pitch = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
     if (InvertTurn(int(port))) pitch = -pitch;
+    yaw += vr_yaw;
+    pitch += vr_pitch;
     // the frame's turns, which come off the yaw and the pitch
     WF(turn + kYawTurn, RF(turn + kYawTurn) + yaw);
     WF(turn + kPitchTurn, RF(turn + kPitchTurn) - pitch);
@@ -968,7 +998,8 @@ void TankAim(uint32_t player) {
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     const int64_t now = Now();
-    if (port >= uint32_t(kPorts) || !Looks(int(port)) || WheelOpen(int(port), now)) return;
+    const bool vr = port == 0 && app::Get().vr_controller_aim;  // the aim follows a headset's controller too (VrAim)
+    if (port >= uint32_t(kPorts) || (!Looks(int(port)) && !vr) || WheelOpen(int(port), now)) return;
     if (!Readable(player + kView, 4)) return;
     const uint32_t view = R32(player + kView);
     if (!Readable(view + kAimMode, 1) || !mem::Base()[view + kAimMode]) return;
@@ -987,7 +1018,9 @@ void TankAim(uint32_t player) {
         dx = g_motion[port].dx, dy = g_motion[port].dy;
         g_motion[port].dx = g_motion[port].dy = 0;
     }
-    if (!dx && !dy) return;
+    float vr_yaw = 0.0f, vr_pitch = 0.0f;
+    if (vr) VrAim(int(port), vr_yaw, vr_pitch);
+    if (!dx && !dy && !vr_yaw && !vr_pitch) return;
     LOG_FIRST(1, "mouse: look turns the aim mode (a tank, a zoomed aim)");
     // a zoomed aim turns slower the more the view is zoomed in: the view's height (display::CameraFov, 50 degrees
     // unzoomed) against the unzoomed one, as the tangents of their halves, would move the picture as far at any zoom,
@@ -1003,6 +1036,8 @@ void TankAim(uint32_t player) {
     if (g_invert_x[port]) yaw = -yaw;
     float pitch = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f * zoom;
     if (InvertTurn(int(port))) pitch = -pitch;
+    yaw += vr_yaw;
+    pitch += vr_pitch;
     WF(cam + kYaw, RF(cam + kYaw) - yaw);
     WF(cam + kPitch, RF(cam + kPitch) - pitch);
 }

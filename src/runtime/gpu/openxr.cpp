@@ -155,6 +155,13 @@ struct Input {
 std::mutex g_pointer_lock;
 PanelPointer g_pointer;
 GamePad g_gamepad;  // under g_pointer_lock
+// the right controller's pointing direction as angles, under g_pointer_lock: the yaw is unwrapped (it keeps counting
+// past a turn round), so a reader takes differences
+struct AimAngles {
+    bool tracked = false;
+    float yaw = 0.0f, pitch = 0.0f;  // degrees, right and up positive
+} g_aim_angles;
+float g_aim_wrapped = 0.0f;  // the last yaw as measured, in -180..180
 std::atomic<uint16_t> g_haptic[2] = {};  // the game's motors: the left hand's and the right's
 std::atomic<uint32_t> g_menu_presses{0};
 uint32_t g_menu_seen = 0;
@@ -710,6 +717,25 @@ void PollInput() {
                 }
                 std::lock_guard lock(g_pointer_lock);
                 g_gamepad = pad;
+            }
+            // the right controller's pointing direction, for aiming with it (not while the menu is up)
+            {
+                std::lock_guard lock(g_pointer_lock);
+                if (tracked[1] && !g_panel_wanted.load()) {
+                    const Vec3 d = Rotate(aim[1].orientation, {0, 0, -1});
+                    constexpr float kDegrees = 57.29578f;
+                    const float yaw = std::atan2(d.x, -d.z) * kDegrees;
+                    const float pitch = std::asin(std::clamp(d.y, -1.0f, 1.0f)) * kDegrees;
+                    float step = yaw - g_aim_wrapped;
+                    while (step > 180.0f) step -= 360.0f;
+                    while (step < -180.0f) step += 360.0f;
+                    g_aim_angles.yaw = g_aim_angles.tracked ? g_aim_angles.yaw + step : yaw;
+                    g_aim_angles.pitch = pitch;
+                    g_aim_angles.tracked = true;
+                    g_aim_wrapped = yaw;
+                } else {
+                    g_aim_angles.tracked = false;
+                }
             }
             // the game's motors, one a hand (a pulse a frame, longer than one, so a stalled frame doesn't cut it short)
             if (g_in.haptic != XR_NULL_HANDLE) {
@@ -1280,6 +1306,13 @@ PanelPointer GetPanelPointer() {
     return g_pointer;
 }
 
+bool GetAimAngles(float& yaw, float& pitch) {
+    std::lock_guard lock(g_pointer_lock);
+    yaw = g_aim_angles.yaw;
+    pitch = g_aim_angles.pitch;
+    return g_aim_angles.tracked;
+}
+
 bool GetGamePad(GamePad& out) {
     std::lock_guard lock(g_pointer_lock);
     out = g_gamepad;
@@ -1636,6 +1669,7 @@ uint32_t HandleHeight() { return 0; }
 PanelPointer GetPanelPointer() { return {}; }
 bool TakeMenuPress() { return false; }
 bool GetGamePad(GamePad&) { return false; }
+bool GetAimAngles(float&, float&) { return false; }
 void SetHaptics(uint16_t, uint16_t) {}
 void Stop() {}
 

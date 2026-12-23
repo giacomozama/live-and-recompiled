@@ -2979,6 +2979,8 @@ void Draw(double fps) {
                     Hint("hint_vr_curvature", true);
                     SettingSlider("vr_corner_radius", &s.vr_corner_radius);
                     Hint("hint_vr_corner_radius", true);
+                    Check("vr_controller_aim", &s.vr_controller_aim);
+                    Hint("hint_vr_controller_aim", true);
                     Check("vr_room", &s.vr_room);
                     Hint("hint_vr_room", true);
                     if (s.vr_room) {

@@ -197,6 +197,11 @@ std::span<const app::Setting> Registry() {
             .max = 60,
         },
         {
+            .key = "vr_controller_aim",
+            .storage = &s.vr_controller_aim,
+            .def = false,
+        },
+        {
             .key = "vr_room",
             .storage = &s.vr_room,
             .def = false,
