@@ -9,7 +9,7 @@
 #   tools/build.sh --windows       out/build/zig-windows/bin/Game.exe (on Linux)
 #   tools/build.sh --linux         the native Linux port, out/build/zig-glibc/bin/Game (SDL3, Vulkan)
 #   tools/build.sh --android       the Android port, out/build/zig-android/bin/: libmain.so, and the app with it in,
-#                                  app-debug.apk (Gradle's debug key;
+#                                  app-phone-debug.apk (Gradle's debug key;
 #                                  needs the NDK, the SDK and a JDK 21 or newer: ANDROID_NDK_HOME, ANDROID_HOME, JAVA_HOME)
 #   tools/build.sh --macos         the native macOS port and its .app. On Linux, cross-compiled for Apple Silicon into
 #                                  out/build/zig-macos/bin/ against the SDK in SDKROOT
@@ -20,7 +20,9 @@
 #
 # With them:
 #   tools/build.sh --no-debug-features   without them, as a player's game is
-#   tools/build.sh --release       with --android: a release APK, app-release.apk (minified, not debuggable, signed with
+#   tools/build.sh --quest         with --android: the headset's app (Meta Quest, VR theater mode), app-quest-*.apk, not the
+#                                  phone's app-phone-*.apk
+#   tools/build.sh --release       with --android: a release APK, app-phone-release.apk (minified, not debuggable, signed with
 #                                  Gradle's debug key so it installs over a debug one)
 #   tools/build.sh --iso FILE      first extract the disc image into assets/
 #   tools/build.sh --store PATH    first unpack the digital release's DefaultPackage (or its folder) into assets/
@@ -62,6 +64,7 @@ WRITE_PDB=0
 HOST_CHECK=0
 DEBUG_FEATURES=ON
 ANDROID_RELEASE=0
+ANDROID_FLAVOR=phone
 
 [ "$(uname -s)" = Darwin ] && ON_MACOS=1
 if [ "$ON_MACOS" = 1 ]; then
@@ -131,6 +134,10 @@ while [ $# -gt 0 ]; do
 		only_on "$1" 0
 		ANDROID_RELEASE=1
 		;;
+	--quest)
+		only_on "$1" 0
+		ANDROID_FLAVOR=quest
+		;;
 	--pdb)
 		only_on "$1" 0
 		WRITE_PDB=1
@@ -169,6 +176,10 @@ if [ "$BUILD_ALL" = 1 ]; then
 fi
 if [ "$ANDROID_RELEASE" = 1 ] && [ "$BUILD_ANDROID" = 0 ]; then
 	echo "--release goes with --android" >&2
+	exit 2
+fi
+if [ "$ANDROID_FLAVOR" = quest ] && [ "$BUILD_ANDROID" = 0 ]; then
+	echo "--quest goes with --android" >&2
 	exit 2
 fi
 if [ "$BUILD_WINDOWS$BUILD_LINUX$BUILD_ANDROID$BUILD_MACOS$BUILD_HARNESS" = 00000 ]; then
@@ -482,12 +493,14 @@ if [ "$BUILD_ANDROID" = 1 ]; then
 			echo "      Trebuchet MS not in the app"
 		fi
 	fi
-	apk_type=debug apk_task=assembleDebug apk_args=()
-	[ "$ANDROID_RELEASE" = 0 ] || { apk_type=release apk_task=assembleRelease apk_args=(-PsignWithDebugKey); }
+	# the phone's app, or with --quest the headset's (Meta Quest: VR theater mode)
+	flavor_cap="$(tr '[:lower:]' '[:upper:]' <<<"${ANDROID_FLAVOR:0:1}")${ANDROID_FLAVOR:1}"
+	apk_type=debug apk_task="assemble${flavor_cap}Debug" apk_args=()
+	[ "$ANDROID_RELEASE" = 0 ] || { apk_type=release apk_task="assemble${flavor_cap}Release" apk_args=(-PsignWithDebugKey); }
 	(cd "$ROOT/src/android" && ./gradlew -q "$apk_task" -PnativeLibs="$ANDROID_OBJ/apk" \
 		${apk_args[@]+"${apk_args[@]}"} ${FONT_ASSETS:+-PfontAssets="$FONT_ASSETS"})
-	cp "$ROOT/out/build/android/app/outputs/apk/$apk_type/app-$apk_type.apk" "$ANDROID_BIN/"
-	echo "      $ANDROID_BIN/app-$apk_type.apk (adb install -r it)"
+	cp "$ROOT/out/build/android/app/outputs/apk/$ANDROID_FLAVOR/$apk_type/app-$ANDROID_FLAVOR-$apk_type.apk" "$ANDROID_BIN/"
+	echo "      $ANDROID_BIN/app-$ANDROID_FLAVOR-$apk_type.apk (adb install -r it)"
 fi
 
 if [ "$BUILD_HARNESS" = 1 ]; then

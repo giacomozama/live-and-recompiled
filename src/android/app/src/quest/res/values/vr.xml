@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the headset's app: VR theater mode through OpenXR (GameActivity) -->
+    <bool name="vr">true</bool>
+</resources>

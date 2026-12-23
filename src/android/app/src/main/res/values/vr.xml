@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the phone's app; the quest flavor's is true -->
+    <bool name="vr">false</bool>
+</resources>

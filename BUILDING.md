@@ -142,14 +142,18 @@ The game has to be in `assets/`, as for the other builds (`--iso`, `--store` and
 
 ```bash
 tools/build.sh --android     # out/build/zig-android/bin/libmain.so, and the app with it in, signed with Gradle's debug key
-adb install -r out/build/zig-android/bin/app-debug.apk
+adb install -r out/build/zig-android/bin/app-phone-debug.apk
 ```
+
+`--quest` builds the headset's app instead (Meta Quest: it opens as a VR app, VR theater mode through OpenXR, with
+Khronos's loader in it), `app-quest-debug.apk`; Setup makes both, `LiveAndRecompiled.apk` and
+`LiveAndRecompiled-quest.apk`.
 
 On Windows the Android SDK defaults to `%LOCALAPPDATA%\Android\Sdk` and the JDK to Android Studio's own:
 
 ```bat
 tools\build.bat --android
-adb install -r out\build\zig-android\bin\app-debug.apk
+adb install -r out\build\zig-android\bin\app-phone-debug.apk
 ```
 
 Android can't be built on a Mac from a checkout; players there use the released Setup.

@@ -243,18 +243,22 @@ function(stage_android dir)
         set(version_code 1)
     endif()
     set(sdl_java ${XBE_BUILDS}/zig-android/obj/_deps/sdl3-src/android-project/app/src/main/java)
-    execute_process(COMMAND ${gradlew} --no-daemon -q assembleRelease -PsdlJava=${sdl_java} -PversionName=${version}
-            -PversionCode=${version_code}
+    execute_process(COMMAND ${gradlew} --no-daemon -q assemblePhoneRelease assembleQuestRelease -PsdlJava=${sdl_java}
+            -PversionName=${version} -PversionCode=${version_code}
         WORKING_DIRECTORY ${XBE_ROOT}/src/android COMMAND_ERROR_IS_FATAL ANY)
-    set(base_apk ${XBE_BUILDS}/android/app/outputs/apk/release/app-release-unsigned.apk)
-    if(NOT EXISTS ${base_apk})
-        message(FATAL_ERROR "Gradle made no ${base_apk}")
-    endif()
+    # the phone's app and the headset's
+    foreach(flavor phone quest)
+        set(base_apk_${flavor} ${XBE_BUILDS}/android/app/outputs/apk/${flavor}/release/app-${flavor}-release-unsigned.apk)
+        if(NOT EXISTS ${base_apk_${flavor}})
+            message(FATAL_ERROR "Gradle made no ${base_apk_${flavor}}")
+        endif()
+    endforeach()
 
     file(REMOVE_RECURSE ${dir})
     file(COPY ${XBE_BUILDS}/zig-android/obj/package/Game-android/kit/ DESTINATION ${dir})
     file(MAKE_DIRECTORY ${dir}/apk)
-    file(COPY_FILE ${base_apk} ${dir}/apk/base.apk)
+    file(COPY_FILE ${base_apk_phone} ${dir}/apk/base.apk)
+    file(COPY_FILE ${base_apk_quest} ${dir}/apk/quest.apk)
 endfunction()
 
 # the release: the Setups

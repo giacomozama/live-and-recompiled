@@ -6,7 +6,7 @@ rem  Only the platforms named are built:
 rem
 rem    tools\build.bat --windows       out\build\zig-windows\bin\Game.exe
 rem    tools\build.bat --android       the Android port, out\build\zig-android\bin\: libmain.so, and the app with it in,
-rem                                    app-debug.apk (Gradle's debug key)
+rem                                    app-phone-debug.apk (Gradle's debug key)
 rem    tools\build.bat --all           both
 rem
 rem  Every platform is built with the debug features (XBE_* variables, F3-F8, the Debug tab), optimised all the same.
@@ -200,15 +200,15 @@ set "FONTS=%AND%\font-assets"
 :gradle
 pushd "%ROOT%\src\android"
 if defined FONTS (
-    call gradlew.bat -q assembleDebug "-PnativeLibs=%AND%\apk" "-PfontAssets=%FONTS%"
+    call gradlew.bat -q assemblePhoneDebug "-PnativeLibs=%AND%\apk" "-PfontAssets=%FONTS%"
 ) else (
-    call gradlew.bat -q assembleDebug "-PnativeLibs=%AND%\apk"
+    call gradlew.bat -q assemblePhoneDebug "-PnativeLibs=%AND%\apk"
 )
 set "ERR=%errorlevel%"
 popd
 if not "%ERR%"=="0" goto fail
-copy /y "%ROOT%\out\build\android\app\outputs\apk\debug\app-debug.apk" "%AND_BIN%\" >nul || goto fail
-echo       %AND_BIN%\app-debug.apk (adb install -r it)
+copy /y "%ROOT%\out\build\android\app\outputs\apk\phone\debug\app-phone-debug.apk" "%AND_BIN%\" >nul || goto fail
+echo       %AND_BIN%\app-phone-debug.apk (adb install -r it)
 :android_done
 
 

@@ -40,6 +40,9 @@ struct KitInfo {
 // the APK's file name in the output folder
 inline constexpr const char* kApkName = "LiveAndRecompiled.apk";
 inline constexpr const char* kUnsignedApkName = "LiveAndRecompiled-unsigned.apk";
+// the headset's app (Meta Quest), made beside the phone's from the same libmain.so
+inline constexpr const char* kQuestApkName = "LiveAndRecompiled-quest.apk";
+inline constexpr const char* kUnsignedQuestApkName = "LiveAndRecompiled-quest-unsigned.apk";
 
 KitInfo ReadKit();
 

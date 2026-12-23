@@ -41,6 +41,9 @@ class GameActivity : SDLActivity() {
         val dir = getExternalFilesDir(null)
         val bench = dir != null && File(dir, "bench").exists()
         val eco = dir != null && File(dir, "eco").exists()
+        // the headset's app (the quest flavor): VR theater mode through OpenXR, the game on a virtual screen. The env file
+        // below may set XBE_VR=0 (or =1 in the phone's, to try it)
+        if (resources.getBoolean(R.bool.vr)) Os.setenv("XBE_VR", "1", true)
         if (bench) Os.setenv("XBE_BENCH", "1", true)
         if (eco) Os.setenv("XBE_ECO", "1", true)
         // env: lines NAME=VALUE, the game's XBE_ switches (XBE_MOTION=0, XBE_HUD_SPLIT=0, XBE_LOD_BIAS=0...), for trying

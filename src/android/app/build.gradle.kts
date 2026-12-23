@@ -33,6 +33,14 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    // two apps from one source: the phone's, and the headset's (Meta Quest), which opens as a VR app and carries OpenXR's
+    // loader; the game's libmain.so is the same in both
+    flavorDimensions += "device"
+    productFlavors {
+        create("phone") { dimension = "device" }
+        create("quest") { dimension = "device" }
+    }
+
     sourceSets["main"].java.directories.add(sdlJava.path)
     if (fontAssets != null) sourceSets["main"].assets.directories.add(fontAssets.path)
     if (nativeLibs != null) sourceSets["main"].jniLibs.directories.add(nativeLibs.path)
@@ -62,6 +70,12 @@ android {
         abortOnError = false
         checkReleaseBuilds = false
     }
+}
+
+dependencies {
+    // Khronos's OpenXR loader for Android (libopenxr_loader.so), which the game loads on a headset; its headers for the
+    // game's build are the same release (tools/downloads.cmake)
+    "questImplementation"("org.khronos.openxr:openxr_loader_for_android:1.1.65")
 }
 
 tasks.named("preBuild") {

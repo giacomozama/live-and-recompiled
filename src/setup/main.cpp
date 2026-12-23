@@ -149,7 +149,7 @@ struct Kit {
     std::string host, host_debug;                 // the host in libs, and the one with the debug features
     std::vector<fs::path> files;                  // put beside the game as it is (the DLSS module and NVIDIA's library)
     fs::path toolchain;                           // work/toolchain/<os>-<host>, cxx is in it
-    fs::path sysroot, base_apk;                   // Android
+    fs::path sysroot, base_apk, quest_apk;        // Android: the phone's app and the headset's, without libmain.so
     int api = 0;                                  // Android's API level
     std::string Game() const { return target == "windows" ? exe + ".exe" : exe; }
 };
@@ -321,6 +321,7 @@ bool LoadKit(const fs::path& kit_dir, bool android, Kit& k, std::string& error) 
         k.sysroot = kit_dir / o["sysroot"].value_or(std::string("sysroot"));
         k.api = o["api"].value_or(0);
         k.base_apk = kit_dir / "apk" / "base.apk";
+        k.quest_apk = kit_dir / "apk" / "quest.apk";
         if (!k.api) {
             error = "android.toml: api must be set";
             return false;
@@ -1274,16 +1275,26 @@ bool Build(const Options& opt) {
             Say("%s\n", error.c_str());
             return fail();
         }
+        // the headset's app beside it, from the same build of the game (a kit without one makes the phone's alone)
+        fs::path quest_path;
+        if (fs::exists(k.quest_apk, ec)) {
+            quest_path = out_dir / (opt.sign ? kQuestApkName : kUnsignedQuestApkName);
+            if (!apk::Build(k.quest_apk, so, quest_path, opt.sign ? &key : nullptr, extras, error)) {
+                Say("%s\n", error.c_str());
+                return fail();
+            }
+        }
         finish();
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         Progress(1);
         if (!opt.sign)
             Say("\nThe APK is not signed: sign it with your key before installing it (the Android SDK's `apksigner sign`).\n");
-        Say("\nDone in %.0f seconds. The app is ready:\n  %s\n\n"
-            "Install it on your device (copy it there and open it, or `adb install`), then copy your game (the disc image, "
+        Say("\nDone in %.0f seconds. The app is ready:\n  %s\n", secs, apk_path.string().c_str());
+        if (!quest_path.empty())
+            Say("and the one for a Meta Quest headset, which opens as a VR app:\n  %s\n", quest_path.string().c_str());
+        Say("\nInstall it on your device (copy it there and open it, or `adb install`), then copy your game (the disc image, "
             "or the folder with the extracted files or the Xbox Store package) to the device. The app asks for it the "
-            "first time it starts.\n",
-            secs, apk_path.string().c_str());
+            "first time it starts.\n");
         return true;
     }
     // Zig puts .exe after the name it is given for a Windows program
