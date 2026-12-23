@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/haptics.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "harness.h"
@@ -101,6 +102,7 @@ void Rumble(int port, uint16_t left, uint16_t right) {
 }
 
 void HoldRumble(bool) {}
+void Stop() {}
 
 // no keyboards or mice: the script is port 0's controller
 bool Has(int, Kind) { return false; }
@@ -109,3 +111,13 @@ Source LastUsed(int) { return Source::Controller; }
 void Used(int, Source) {}
 
 }  // namespace input
+
+// nor a controller that could be felt
+namespace haptics {
+uint32_t Caps(int) { return 0; }
+void SetTrigger(int, int, const Trigger&) {}
+void Play(int, const Pulse&) {}
+void Purr(int, float) {}
+void SetCoils(int, bool) {}
+void Try(int, const Trigger&, const Trigger&, const Pulse&) {}
+}  // namespace haptics

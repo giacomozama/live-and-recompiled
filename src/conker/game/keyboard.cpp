@@ -55,6 +55,7 @@
 
 #include "common/camscan.h"
 #include "common/chat.h"
+#include "common/feel.h"
 #include "common/gamepad.h"
 #include "common/keyboard.h"
 #include "common/menus.h"
@@ -479,6 +480,11 @@ void Load(const void* table) {
         gamepad::g_vibration[p] = (*player)["vibration"].value_or(gamepad::g_vibration[p]);
         gamepad::g_vibration_percent[p] =
             std::min((*player)["vibration_percent"].value_or(gamepad::g_vibration_percent[p]), 100u);
+        feel::g_detail[p] = (*player)["detailed_vibration"].value_or(feel::g_detail[p]);
+        feel::g_triggers[p] = (*player)["adaptive_triggers"].value_or(feel::g_triggers[p]);
+        feel::g_resistance_percent[p] =
+            std::min((*player)["trigger_resistance_percent"].value_or(feel::g_resistance_percent[p]), 100u);
+        feel::g_shake_percent[p] = std::min((*player)["trigger_vibration_percent"].value_or(feel::g_shake_percent[p]), 100u);
         using gamepad::kStickMin, gamepad::kStickMax;
         gamepad::g_move_stick_percent[p] =
             std::clamp((*player)["move_stick_percent"].value_or(gamepad::g_move_stick_percent[p]), kStickMin, kStickMax);
@@ -506,6 +512,10 @@ void Save(void* table) {
         player->insert_or_assign("aim_assist", gamepad::g_aim_assist[p]);
         player->insert_or_assign("vibration", gamepad::g_vibration[p]);
         player->insert_or_assign("vibration_percent", int64_t(gamepad::g_vibration_percent[p]));
+        player->insert_or_assign("detailed_vibration", feel::g_detail[p]);
+        player->insert_or_assign("adaptive_triggers", feel::g_triggers[p]);
+        player->insert_or_assign("trigger_resistance_percent", int64_t(feel::g_resistance_percent[p]));
+        player->insert_or_assign("trigger_vibration_percent", int64_t(feel::g_shake_percent[p]));
         player->insert_or_assign("move_stick_percent", int64_t(gamepad::g_move_stick_percent[p]));
         player->insert_or_assign("move_stick_dead_zone", int64_t(gamepad::g_move_stick_dead_zone[p]));
         player->insert_or_assign("look_stick_x_percent", int64_t(gamepad::g_look_stick_x_percent[p]));

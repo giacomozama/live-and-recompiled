@@ -12,6 +12,7 @@
 #include "xdk/hle.h"
 
 #include "app/touch.h"
+#include "common/feel.h"
 #include "common/gamepad.h"
 #include "common/keyboard.h"
 #include "common/menus.h"
@@ -253,6 +254,7 @@ void gamepad::Pad(int port, input::Pad& pad) {
     constexpr uint16_t kStart = 1 << 4, kBack = 1 << 5;
     static bool was_down[input::kPorts] = {}, start_was[input::kPorts] = {}, back_was[input::kPorts] = {};
     if (port < 0 || port >= input::kPorts) return;
+    feel::Update(port);
     if ((pad.buttons & (kStart | kBack)) == (kStart | kBack)) pad.buttons &= uint16_t(~(kStart | kBack));
     const bool frontend = Pub();
     const bool start = pad.buttons & kStart;

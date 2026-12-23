@@ -46,6 +46,7 @@
 #include "common/photo.h"
 #include "app/screenshot.h"
 #include "common/fur.h"
+#include "common/feel.h"
 #include "common/gamepad.h"
 #include "common/grass.h"
 #include "common/hoodie_cords.h"
@@ -69,6 +70,7 @@
 #include "gpu/openxr.h"
 #include "gpu/stereo.h"
 #include "core/diag.h"
+#include "core/haptics.h"
 #include "core/input.h"
 #include "gpu/backend.h"
 #include "gpu/texture_pack.h"
@@ -1455,6 +1457,28 @@ void DrawController(int player) {
     gamepad::g_vibration_percent[player] = level;
     gamepad::g_vibration[player] = level > 0;
     Hint("hint_how_hard_the_controller_shakes");
+    // what only some controllers have (core/haptics.h), greyed out without one
+    const uint32_t caps = haptics::Caps(player);
+    if (!(caps & haptics::kTriggers)) InfoCard({"hint_no_adaptive_triggers"}, true);
+    ImGui::BeginDisabled(!(caps & haptics::kGrips) || level == 0);
+    Check("detailed_vibration", &feel::g_detail[player]);
+    Hint("hint_detailed_vibration", true);
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!(caps & haptics::kTriggers));
+    Check("adaptive_triggers", &feel::g_triggers[player]);
+    Hint("hint_adaptive_triggers", true);
+    ImGui::BeginDisabled(!feel::g_triggers[player]);
+    Slider("trigger_resistance", &feel::g_resistance_percent[player], 0, 100, 100);
+    Hint("hint_trigger_resistance");
+    Slider("trigger_vibration", &feel::g_shake_percent[player], 0, 100, 100);
+    Hint("hint_trigger_vibration");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!(caps & (haptics::kTriggers | haptics::kGrips)));
+    Beside("haptics_test");
+    if (ImGui::Button(T("try_it"))) feel::Try(player);
+    Hint("hint_haptics_test");
+    ImGui::EndDisabled();
 }
 
 // a player's mouse look
