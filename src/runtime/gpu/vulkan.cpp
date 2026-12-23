@@ -3365,6 +3365,17 @@ bool VulkanBackend::CreateInstance() {
 }
 
 bool VulkanBackend::CreateSurface() {
+#ifdef __ANDROID__
+    // a headset's screen is the OpenXR runtime's: the app's window has no surface to show (or none yet) and the renderer
+    // draws without one
+    if (xr::Wanted()) {
+        if (!app::VulkanSurface(inst_, &surface_)) {
+            surface_ = VK_NULL_HANDLE;
+            LOGR("vulkan: no surface for the window, drawing to the headset alone");
+        }
+        return true;
+    }
+#endif
     if (!app::VulkanSurface(inst_, &surface_)) {
         LOGE("vulkan: no surface for the window");
         return false;
@@ -3445,7 +3456,12 @@ bool VulkanBackend::PickDevice() {
         int family = -1;
         for (uint32_t i = 0; i < qn && family < 0; i++) {
             VkBool32 present = surface_ ? VK_FALSE : VK_TRUE;  // no surface yet: the probe takes any
+#ifdef __ANDROID__
+            if (surface_ && !xr::Wanted()) vkGetPhysicalDeviceSurfaceSupportKHR(d, i, surface_, &present);
+            else present = VK_TRUE;  // the headset's screen is not the window's
+#else
             if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(d, i, surface_, &present);
+#endif
             if ((qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) family = int(i);
         }
         if (!lacks && family < 0) lacks = "a queue that draws and presents to the window";
@@ -3934,6 +3950,7 @@ bool VulkanBackend::CreateSwapChain() {
         if (CreateXrChain()) return true;
         LOGE("vulkan: no XR screen swapchain, the window's");
         xr::Stop();
+        if (!surface_) return false;  // a headset without a window's surface (CreateSurface)
     }
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys_, surface_, &caps) != VK_SUCCESS) {
@@ -12724,7 +12741,13 @@ void VulkanBackend::SubmitPicture(uint32_t bi, VkSemaphore acquired) {
 
 // a new swap chain when the window's size, vsync or the surface changed; none while minimised
 void VulkanBackend::ResizeSwap() {
-    if (xr::Active()) return;  // the XR screen's size is the headset's, not the window's
+    if (xr::Active()) {  // the XR screen's size is the headset's, not the window's
+#ifdef __ANDROID__
+        // the app going to the background waits for the window's surface to be let go of: there is none
+        if (app::SurfacePaused()) app::SurfaceReleased();
+#endif
+        return;
+    }
 #ifndef _WIN32
     // Android: none while the app is in the background, a new surface once the window has one again
     if (app::SurfacePaused()) {

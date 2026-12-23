@@ -143,6 +143,35 @@ function(moltenvk_fetch var)
     file(REMOVE_RECURSE ${unpacked})
 endfunction()
 
+# OpenXR's headers for the Android build (VR theater mode on a headset, gpu/openxr.cpp): Khronos's loader package for
+# Android (Apache 2.0 or MIT), whose Maven artifact the app depends on for libopenxr_loader.so (src/android). The headers
+# are taken out of the same archive. openxr_fetch(<var>): downloaded and checked into toolchain/archives/ and the headers
+# unpacked into toolchain/openxr-<version>/include unless they are there; var gets the include folder
+set(OPENXR_VERSION 1.1.65)
+set(OPENXR_SHA256 a298c326085b09181c85235fb04d37510939bd30938ed4322c093c09780e8643)
+set(OPENXR_DIR ${TOOLCHAIN_ROOT}/openxr-${OPENXR_VERSION})
+function(openxr_fetch var)
+    set(${var} ${OPENXR_DIR}/include PARENT_SCOPE)
+    if(EXISTS ${OPENXR_DIR}/include/openxr/openxr.h)
+        return()
+    endif()
+    set(archive ${TOOLCHAIN_ROOT}/archives/openxr_loader_for_android-${OPENXR_VERSION}.aar)
+    message(STATUS "downloading OpenXR ${OPENXR_VERSION}")
+    file(DOWNLOAD https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/${OPENXR_VERSION}/openxr_loader_for_android-${OPENXR_VERSION}.aar
+        ${archive} EXPECTED_HASH SHA256=${OPENXR_SHA256} SHOW_PROGRESS STATUS status)
+    list(GET status 0 code)
+    if(code)
+        file(REMOVE ${archive})
+        message(FATAL_ERROR "could not download OpenXR ${OPENXR_VERSION}: ${status}")
+    endif()
+    set(unpacked ${TOOLCHAIN_ROOT}/.openxr-unpack)
+    file(REMOVE_RECURSE ${unpacked})
+    file(ARCHIVE_EXTRACT INPUT ${archive} DESTINATION ${unpacked} PATTERNS prefab/modules/headers/include/openxr/*)
+    file(MAKE_DIRECTORY ${OPENXR_DIR}/include)
+    file(COPY ${unpacked}/prefab/modules/headers/include/openxr DESTINATION ${OPENXR_DIR}/include)
+    file(REMOVE_RECURSE ${unpacked})
+endfunction()
+
 # Microsoft's trebuc32.exe, the Trebuchet MS installer (its licence in THIRD_PARTY.txt). trebuc_fetch(<var>): downloaded
 # into toolchain/archives/ unless it is there already, and checked; var gets its path
 function(trebuc_fetch var)

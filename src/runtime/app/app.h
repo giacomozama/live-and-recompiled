@@ -356,6 +356,9 @@ void* MetalLayer();
 // the Vulkan library SDL loaded for the window: its vkGetInstanceProcAddr (macOS: MoltenVK, bundled beside the game),
 // null for the system's loader
 void* VulkanLoaderProc();
+// Android: the app's Java VM and its activity (a global reference), for the OpenXR loader; null elsewhere
+void* AndroidJavaVm();
+void* AndroidActivity();
 void PixelSize(uint32_t& w, uint32_t& h);
 // the window's pixels a point each way: 2 on a Retina screen (macOS), 1 on most others; 0 with no window
 float PixelDensity();

@@ -439,7 +439,9 @@ bool Build(const fs::path& base, const fs::path& so, const fs::path& out, const 
             break;
         }
         Entry e{name, uint16_t(st.m_method), st.m_crc32, st.m_comp_size, st.m_uncomp_size, at};
-        Bytes h = LocalHeader(e, at, e.method == 0 ? 4 : 1);
+        // a stored library (the OpenXR loader, which a headset's build packs) is mapped from the APK: on a page boundary
+        const uint32_t align = e.method != 0 ? 1 : name.rfind("lib/", 0) == 0 ? 16384 : 4;
+        Bytes h = LocalHeader(e, at, align);
         write(h.data(), h.size());
         write(raw, n);
         mz_free(raw);

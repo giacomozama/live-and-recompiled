@@ -431,7 +431,13 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3_fg_shaders.cpp 
     INCLUDE_DIRECTORIES "${glslang_SOURCE_DIR};${glslang_BINARY_DIR}/include")
 # VR theater mode (gpu/openxr.cpp): OpenXR's headers, where the system has them, and its Vulkan binding's types from
 # the same headers as the renderer's. Without them the file is a stub and the mode is off (XBE_OPENXR not defined).
-find_path(XBE_OPENXR_INCLUDE_DIR openxr/openxr.h)
+if(ANDROID)
+    # a headset (Quest): the headers of Khronos's loader package, whose library the app packs (tools/downloads.cmake)
+    include(${XBE_ROOT_DIR}/tools/downloads.cmake)
+    openxr_fetch(XBE_OPENXR_INCLUDE_DIR)
+else()
+    find_path(XBE_OPENXR_INCLUDE_DIR openxr/openxr.h)
+endif()
 if(XBE_OPENXR_INCLUDE_DIR)
     set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/openxr.cpp PROPERTIES
         INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_DEFINITIONS "VK_NO_PROTOTYPES;XBE_OPENXR"

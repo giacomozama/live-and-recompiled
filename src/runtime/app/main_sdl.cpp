@@ -26,6 +26,7 @@
 #include <SDL3/SDL_vulkan.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
+#include <jni.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
@@ -1073,6 +1074,32 @@ std::vector<const char*> VulkanExtensions() {
     return names ? std::vector<const char*>(names, names + n) : std::vector<const char*>{};
 }
 
+void* AndroidJavaVm() {
+#ifdef __ANDROID__
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    JavaVM* vm = nullptr;
+    return env && env->GetJavaVM(&vm) == JNI_OK ? vm : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+void* AndroidActivity() {
+#ifdef __ANDROID__
+    // SDL's is a local reference of the calling thread: a global one of it is kept
+    static jobject activity = [] {
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        jobject local = static_cast<jobject>(SDL_GetAndroidActivity());
+        jobject global = env && local ? env->NewGlobalRef(local) : nullptr;
+        if (env && local) env->DeleteLocalRef(local);
+        return global;
+    }();
+    return activity;
+#else
+    return nullptr;
+#endif
+}
+
 void* VulkanLoaderProc() {
 #ifdef __APPLE__
     return reinterpret_cast<void*>(SDL_Vulkan_GetVkGetInstanceProcAddr());
@@ -1443,6 +1470,8 @@ int Run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--vr")) gpu::xr::Enable();  // VR theater mode through OpenXR
         else if (!std::strcmp(argv[i], "--relaunched")) relaunched = true;
     }
+    // XBE_VR=1: the same, for where there are no arguments (the Android app sets it on a headset)
+    if (const char* vr = diag::Env("XBE_VR"); vr && *vr == '1') gpu::xr::Enable();
 #ifdef _WIN32
     AttachParentConsole();
     timeBeginPeriod(1);  // Sleep(1) a millisecond, for Pace

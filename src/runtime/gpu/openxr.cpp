@@ -30,6 +30,10 @@
 
 #define XR_NO_PROTOTYPES
 #define XR_USE_GRAPHICS_API_VULKAN
+#ifdef __ANDROID__
+#include <jni.h>
+#define XR_USE_PLATFORM_ANDROID  // the loader and the instance are told of the app's VM and activity
+#endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
@@ -207,6 +211,26 @@ bool LoadLoader() {
         g_lib = nullptr;
         return false;
     }
+#ifdef __ANDROID__
+    // the loader is told of the app before any call but this one: its VM and the activity (as the context), to find the
+    // runtime's broker
+    PFN_xrInitializeLoaderKHR init = nullptr;
+    if (!Load(XR_NULL_HANDLE, "xrInitializeLoaderKHR", init)) {
+        LOGE("openxr: the loader has no xrInitializeLoaderKHR: VR theater mode is off");
+        return false;
+    }
+    XrLoaderInitInfoAndroidKHR info{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+    info.applicationVM = app::AndroidJavaVm();
+    info.applicationContext = app::AndroidActivity();
+    if (!info.applicationVM || !info.applicationContext) {
+        LOGE("openxr: no Java VM or activity to give the loader: VR theater mode is off");
+        return false;
+    }
+    if (XrResult r = init(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&info)); r != XR_SUCCESS) {
+        LOGE("openxr: the loader would not start (%d): VR theater mode is off", int(r));
+        return false;
+    }
+#endif
     return Load(XR_NULL_HANDLE, "xrCreateInstance", g_createInstance) &&
            Load(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties", g_enumerateInstanceExtensionProperties);
 }
@@ -1084,6 +1108,9 @@ void* RuntimeDevice(void* vkInstance) {
 // loader's system runtime list may be empty: fall back to SteamVR's manifest, where it is installed. A system runtime
 // that is configured is left alone.
 void DiscoverRuntime() {
+#ifdef __ANDROID__
+    return;  // the loader asks the system's runtime broker
+#endif
     if (std::getenv("XR_RUNTIME_JSON")) return;
     if (access("/usr/share/openxr/1/active_runtime.json", F_OK) == 0) return;
     const char* home = std::getenv("HOME");
@@ -1118,8 +1145,11 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
-    bool vulkan = false, depth = false;
+    bool vulkan = false, depth = false, android = false;
     for (uint32_t i = 0; i < n; i++) {
+#ifdef __ANDROID__
+        if (!std::strcmp(props[i].extensionName, XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME)) android = true;
+#endif
         if (!std::strcmp(props[i].extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) vulkan = true;
         if (!std::strcmp(props[i].extensionName, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME)) depth = true;
     }
@@ -1131,6 +1161,22 @@ bool StartInstance() {
     std::vector<const char*> extensions = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
     if (depth) extensions.push_back(XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME);
     XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO};
+#ifdef __ANDROID__
+    // the instance of an app is made with its VM and activity
+    XrInstanceCreateInfoAndroidKHR android_info{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+    if (android) {
+        extensions.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+        android_info.applicationVM = app::AndroidJavaVm();
+        android_info.applicationActivity = app::AndroidActivity();
+        create.next = &android_info;
+    } else {
+        LOGE("openxr: the runtime has no %s: VR theater mode is off", XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+        g_enabled = false;
+        return false;
+    }
+#else
+    (void)android;
+#endif
     std::strncpy(create.applicationInfo.applicationName, "Conker", XR_MAX_APPLICATION_NAME_SIZE - 1);
     create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
     create.enabledExtensionCount = uint32_t(extensions.size());
