@@ -13,7 +13,7 @@ Piece = namedtuple("Piece", "mesh x y z yaw scale anchor pitch roll ground", def
 Light = namedtuple("Light", "pos color falloff anchor", defaults=(0,))
 
 EYE = 1.2  # the eyes' height over the floor
-SHELF_TOP = 0.178  # Shelf_08's plank above its origin
+SHELF_TOP = 0.219  # Shelf_08's plank above its origin (the model stands on its lowest point, -0.1316: 0.0875 + 0.1316)
 
 LEFT, RIGHT, BACK, REAR = 1, 2, 4, 8
 DOOR = "Doorway by Kenney - NjrIKzZLYv"  # a closed door in its frame, 0.49 x 1.0 m, its origin at one jamb

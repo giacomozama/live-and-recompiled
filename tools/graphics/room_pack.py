@@ -162,6 +162,32 @@ def shell(mesh, white):
             o = o - u / 2 - v / 2
             face(o, u, v, nrm, mat)
 
+    def curtain(x, y0, y1, zc, half, folds=3, amp=0.035):
+        """A drape: a tall sheet whose section is a sine wave (folds waves across its width), both sides shown."""
+        nu, nv = 12 * folds, max(1, int(round((y1 - y0) / GRID)))
+        z = np.linspace(zc - half, zc + half, nu + 1)
+        y = np.linspace(y0, y1, nv + 1)
+        gz, gy = np.meshgrid(z, y)
+        ph = (gz - (zc - half)) / (2 * half) * folds * 2 * np.pi
+        dx = amp * np.sin(ph)
+        slope = amp * np.cos(ph) * folds * 2 * np.pi / (2 * half)
+        pos = np.stack([x + dx, gy, gz], -1).reshape(-1, 3)
+        nrm = np.stack([-np.ones_like(slope), np.zeros_like(slope), slope], -1).reshape(-1, 3)
+        nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+        tris = []
+        for j in range(nv):
+            for i in range(nu):
+                a = j * (nu + 1) + i
+                tris += [(a, a + 1, a + nu + 2), (a, a + nu + 2, a + nu + 1)]
+        tris = np.array(tris)
+        if np.dot(np.cross(pos[tris[0, 1]] - pos[tris[0, 0]], pos[tris[0, 2]] - pos[tris[0, 0]]), nrm[0]) < 0:
+            tris = tris[:, ::-1]
+        uv = np.zeros((len(pos), 2))
+        uv[:, 0] = M_FABRIC
+        alb = np.tile(SHELL_ALBEDO.get(M_FABRIC, (0.2, 0.2, 0.2)), (len(pos), 1))
+        mesh.add(pos, nrm, uv, 64, white, alb, tris)
+        mesh.add(pos - nrm * 0.01, -nrm, uv, 64, white, alb, tris[:, ::-1])
+
     W = layout.WINDOW
     face((-R, Y0, ZB), (2 * R, 0, 0), (0, Y1 - Y0, 0), (0, 0, 1), M_WALL)         # back wall
     face((-R, Y0, ZR), (2 * R, 0, 0), (0, Y1 - Y0, 0), (0, 0, -1), M_WALL)        # rear wall
@@ -201,11 +227,17 @@ def shell(mesh, white):
     face((R - 0.005, W["y0"], W["z0"]), (0, 0, W["z1"] - W["z0"]), (0, W["y1"] - W["y0"], 0), (-1, 0, 0), M_WINDOW, True)
     # the window's bars, curtains and rod
     zc, yc = (W["z0"] + W["z1"]) / 2, (W["y0"] + W["y1"]) / 2
-    box((R - 0.03, yc, zc), (0.02, 0.02, (W["z1"] - W["z0"]) / 2), M_WOOD)
-    box((R - 0.03, yc, zc), (0.02, (W["y1"] - W["y0"]) / 2, 0.02), M_WOOD)
-    box((R - 0.07, 0.15, -0.55), (0.05, 0.95, 0.2), M_FABRIC)
-    box((R - 0.07, 0.15, -2.25), (0.05, 0.95, 0.2), M_FABRIC)
-    box((R - 0.07, 1.05, zc), (0.02, 0.02, 1.0), M_BLACK)
+    t = 0.015  # the frame's bars: half thickness, the cross's and the outer square's alike
+    hz, hy = (W["z1"] - W["z0"]) / 2, (W["y1"] - W["y0"]) / 2
+    box((R - 0.025, yc, zc), (t, t, hz), M_WOOD)
+    box((R - 0.025, yc, zc), (t, hy, t), M_WOOD)
+    for yy in (W["y0"] + t, W["y1"] - t):
+        box((R - 0.025, yy, zc), (t, t, hz), M_WOOD)
+    for zz in (W["z0"] + t, W["z1"] - t):
+        box((R - 0.025, yc, zz), (t, hy, t), M_WOOD)
+    curtain(R - 0.10, -0.8, 1.1, -0.55, 0.2)
+    curtain(R - 0.10, -0.8, 1.1, -2.25, 0.2)
+    box((R - 0.10, 1.05, zc), (0.02, 0.02, 1.0), M_BLACK)
     # the rug, the lamp's glow in its bowl, beams across the ceiling
     face((-1.7, Y0 + 0.005, -0.6 - 1.25), (3.4, 0, 0), (0, 0, 2.5), (0, 1, 0), M_RUG)
     lx, ly, lz = layout.LAMP["pos"]
