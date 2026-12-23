@@ -2216,6 +2216,20 @@ private:
     uint32_t xr_slot_w_ = 0, xr_slot_h_ = 0;
     std::vector<VkSemaphore> present_sem_;  // per swap chain image: its picture is drawn
     VkSemaphore timeline_ = VK_NULL_HANDLE;
+    // timeline semaphores on the device (XBE_NO_TIMELINE_SEMAPHORES=1: not used on any device). Without them each
+    // submission has a fence, kept in submission order, and a value is done when it and every one before it is
+    // (vulkan_polyfill.h's Fences)
+    bool timeline_ok_ = true;
+    struct FenceEntry {
+        uint64_t value;  // the timeline value the submission took, a held picture's the last one taken
+        VkFence fence;
+        bool dead;       // its submit failed: nothing will signal it
+    };
+    mutable std::mutex fence_lock_;
+    mutable std::deque<FenceEntry> fences_;
+    mutable std::vector<VkFence> fence_free_;
+    mutable uint64_t fence_done_ = 0;
+    void PollFences() const;  // fence_lock_ held
     uint64_t fence_value_ = 0;
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
@@ -3339,6 +3353,8 @@ VulkanBackend::~VulkanBackend() {
     for (VkQueryPool q : gpu_pool_)
         if (q) vkDestroyQueryPool(dev_, q, nullptr);
     if (timeline_) vkDestroySemaphore(dev_, timeline_, nullptr);
+    for (const FenceEntry& e : fences_) vkDestroyFence(dev_, e.fence, nullptr);
+    for (VkFence f : fence_free_) vkDestroyFence(dev_, f, nullptr);
     if (ui_pool_) vkDestroyDescriptorPool(dev_, ui_pool_, nullptr);
     if (layout_) vkDestroyPipelineLayout(dev_, layout_, nullptr);
     if (dsl_) vkDestroyDescriptorSetLayout(dev_, dsl_, nullptr);
@@ -3502,7 +3518,8 @@ bool VulkanBackend::PickDevice() {
         // and depth stencil resolve: the resolve of the samples' depth is the pass's own with dynamic rendering, and
         // draws without it (ResolveDepthPass), multisampling needs no more
         // Extended dynamic state is not asked for either: without it the pipelines hold the state (vulkan_polyfill.h)
-        const bool ext_ok = core13 || core12 || has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        // Nor timeline semaphores: without them a fence of each submission says what the GPU is done with
+        const bool tl_ext = core12 || has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         // host query reset is not asked for: without it the queries are reset by commands (vulkan_polyfill.h)
         const bool hq_ext = core12 || has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
@@ -3512,15 +3529,16 @@ bool VulkanBackend::PickDevice() {
                                                      has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)
                                                          ? static_cast<void*>(&eds)
                                                          : has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ? static_cast<void*>(&dr) : nullptr};
-        VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
+        void* const after_hq = tl_ext ? static_cast<void*>(&tl) : tl.pNext;
+        VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, after_hq};
         bool eds_ok = core13;  // extended dynamic state, from its extension before 1.3
         bool dr_ok = false;  // dynamic rendering from its extension, with the two it depends on before 1.2
         if (core13) {
             vkGetPhysicalDeviceFeatures2(d, &f);
-        } else if (api >= VK_API_VERSION_1_1 && ext_ok) {
-            f.pNext = hq_ext ? static_cast<void*>(&hq) : &tl;
+        } else if (api >= VK_API_VERSION_1_1) {
+            f.pNext = hq_ext ? static_cast<void*>(&hq) : after_hq;
             vkGetPhysicalDeviceFeatures2(d, &f);
-            f12.timelineSemaphore = tl.timelineSemaphore;
+            f12.timelineSemaphore = tl_ext && tl.timelineSemaphore;
             f12.hostQueryReset = hq_ext && hq.hostQueryReset;
             eds_ok = has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) && eds.extendedDynamicState;
             dr_ok = has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) && dr.dynamicRendering &&
@@ -3529,20 +3547,7 @@ bool VulkanBackend::PickDevice() {
         }
         const char* lacks = nullptr;
         if (api < VK_API_VERSION_1_1) lacks = "Vulkan 1.1";
-        else if (!ext_ok) {
-            lacks = "Vulkan 1.2, or the extension for timeline semaphores";
-            // what it does have of them, for the report of a device that is left out
-            LOGR("vulkan: %s is Vulkan %u.%u: dynamic rendering %s, extended dynamic state %s, render pass 2 %s, depth stencil resolve %s, "
-                 "timeline semaphores %s, host query reset %s", p.deviceName, VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
-                 has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ? "yes" : "no",
-                 has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) ? "yes" : "no",
-                 has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) ? "yes" : "no",
-                 has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME) ? "yes" : "no",
-                 has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) ? "yes" : "no",
-                 has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) ? "yes" : "no");
-        }
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
-        else if (!f12.timelineSemaphore) lacks = "timeline semaphores";
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
@@ -3582,6 +3587,7 @@ bool VulkanBackend::PickDevice() {
         push_desc_ = HasExtension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) && !diag::Env("XBE_NO_PUSH");
         host_query_reset_ = f12.hostQueryReset && !diag::Env("XBE_NO_QUERY_RESET");
         eds_ = eds_ok && !diag::Env("XBE_NO_EXTENDED_DYNAMIC_STATE");
+        timeline_ok_ = f12.timelineSemaphore && !diag::Env("XBE_NO_TIMELINE_SEMAPHORES");
         demote_ = f13.shaderDemoteToHelperInvocation;
         bc_ = f.features.textureCompressionBC;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -3752,7 +3758,7 @@ bool VulkanBackend::CreateDevice() {
     // glslang writes discard as OpDemoteToHelperInvocation, which a shader may only use with the feature on
     f13.shaderDemoteToHelperInvocation = demote_;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
-    f12.timelineSemaphore = VK_TRUE;
+    f12.timelineSemaphore = timeline_ok_;
     f12.hostQueryReset = host_query_reset_;
     // before 1.3, the same from the extensions' own structures
     VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, border_next};
@@ -3763,10 +3769,11 @@ bool VulkanBackend::CreateDevice() {
     VkPhysicalDeviceTimelineSemaphoreFeatures tl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
                                                  eds_ ? static_cast<void*>(&eds) : eds.pNext};
     tl.timelineSemaphore = VK_TRUE;
-    VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
+    void* const after_hq = timeline_ok_ ? static_cast<void*>(&tl) : tl.pNext;
+    VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, after_hq};
     hq.hostQueryReset = VK_TRUE;
     VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                                core13_ ? static_cast<void*>(&f12) : host_query_reset_ ? static_cast<void*>(&hq) : &tl};
+                                core13_ ? static_cast<void*>(&f12) : host_query_reset_ ? static_cast<void*>(&hq) : after_hq};
     f.features.geometryShader = geometry_;
     f.features.largePoints = !geometry_ && large_points_;
     f.features.textureCompressionBC = bc_;
@@ -3838,7 +3845,7 @@ bool VulkanBackend::CreateDevice() {
     if (!core13_) {
         if (eds_) exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
         if (dev_api_ < VK_API_VERSION_1_2) {
-            exts.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            if (timeline_ok_) exts.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             if (host_query_reset_) exts.push_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         }
     }
@@ -3937,17 +3944,25 @@ bool VulkanBackend::CreateDevice() {
             vkCmdSetStencilOp = vkCmdSetStencilOpEXT;
         }
         if (dev_api_ < VK_API_VERSION_1_2) {
-            vkWaitSemaphores = vkWaitSemaphoresKHR;
-            vkSignalSemaphore = vkSignalSemaphoreKHR;
-            vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
+            if (timeline_ok_) {
+                vkWaitSemaphores = vkWaitSemaphoresKHR;
+                vkSignalSemaphore = vkSignalSemaphoreKHR;
+                vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
+            }
             vkResetQueryPool = vkResetQueryPoolEXT;
         }
         if ((!vkCmdBeginRendering && !pass_mode_) ||
             (eds_ && (!vkCmdSetPrimitiveTopology || !vkCmdSetCullMode || !vkCmdSetStencilOp)) ||
-            !vkWaitSemaphores || (host_query_reset_ && !vkResetQueryPool)) {
+            (timeline_ok_ && !vkWaitSemaphores) || (host_query_reset_ && !vkResetQueryPool)) {
             LOGE("vulkan: the device's extension functions are missing");
             return false;
         }
+    }
+    if (!timeline_ok_) {  // a call to them would be a bug: the fences say what the GPU is done with
+        vkWaitSemaphores = nullptr;
+        vkSignalSemaphore = nullptr;
+        vkGetSemaphoreCounterValue = nullptr;
+        LOGR("vulkan: no timeline semaphores on this device, a fence of each submission says what the GPU is done with");
     }
     if (!host_query_reset_) {
         // a call to it would be a bug: the feature is off
@@ -3989,6 +4004,7 @@ bool VulkanBackend::CreateDevice() {
     g_fsr3_state = fsr3_ ? 1 : 0;
     fg_ = fsr3::FrameGenerator::Make(phys_, dev_, vma_);
     g_fsr3_fg_state = fg_ ? 1 : 0;
+    if (!timeline_ok_) return true;
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
@@ -4828,7 +4844,7 @@ uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkS
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = signal_sem ? 2 : 1;
     si.pSignalSemaphores = signals;
-    if (!timeline) {  // the binary semaphores alone
+    if (!timeline || !timeline_ok_) {  // the binary semaphores alone
         si.pNext = nullptr;
         si.signalSemaphoreCount = signal_sem ? 1 : 0;
         si.pSignalSemaphores = &signals[1];
@@ -4846,8 +4862,24 @@ uint64_t VulkanBackend::SubmitCmd(VkCommandBuffer cmd, VkSemaphore wait_sem, VkS
     VkResult r = VK_SUCCESS;
     {
         std::lock_guard lock(queue_lock_);  // the presenter thread's submissions too
+        // without timeline semaphores a fence says when this one is done, kept with the others in submission order
+        VkFence fence = VK_NULL_HANDLE;
+        if (!timeline_ok_) {
+            std::lock_guard fl(fence_lock_);
+            if (!fence_free_.empty()) {
+                fence = fence_free_.back();
+                fence_free_.pop_back();
+            } else {
+                VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                if (vkCreateFence(dev_, &fi, nullptr, &fence) != VK_SUCCESS) fence = VK_NULL_HANDLE;
+            }
+        }
         // VR without its presenter thread: the frame's own submissions go where the runtime reads the image from
-        r = vkQueueSubmit(xr_queue_ && xr::Active() && !xr_presenter_.started ? xr_queue_ : queue_, 1, &si, VK_NULL_HANDLE);
+        r = vkQueueSubmit(xr_queue_ && xr::Active() && !xr_presenter_.started ? xr_queue_ : queue_, 1, &si, fence);
+        if (!timeline_ok_ && fence) {
+            std::lock_guard fl(fence_lock_);
+            fences_.push_back({timeline ? value : fence_value_, fence, r != VK_SUCCESS});
+        }
     }
     if (r != VK_SUCCESS) {
         static std::atomic<int> said{0};
@@ -4881,7 +4913,28 @@ void VulkanBackend::SubmitHeld() {
     submitting_held_ = false;
 }
 
+// the submissions the GPU is done with, from the first: their fences taken back, the last one's value the one done
+void VulkanBackend::PollFences() const {
+    while (!fences_.empty()) {
+        const FenceEntry& e = fences_.front();
+        if (!e.dead && vkGetFenceStatus(dev_, e.fence) != VK_SUCCESS) break;
+        fence_done_ = std::max(fence_done_, e.value);
+        vkResetFences(dev_, 1, &e.fence);
+        fence_free_.push_back(e.fence);
+        fences_.pop_front();
+    }
+}
+
 void VulkanBackend::WaitTimeline(uint64_t value) {
+    if (!timeline_ok_) {
+        std::lock_guard lock(fence_lock_);
+        for (;;) {
+            PollFences();
+            // (a value no submission has taken yet is not waited for: nothing would end it)
+            if (fence_done_ >= value || fences_.empty()) return;
+            if (vkWaitForFences(dev_, 1, &fences_.front().fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return;
+        }
+    }
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline_;
@@ -4890,6 +4943,11 @@ void VulkanBackend::WaitTimeline(uint64_t value) {
 }
 
 uint64_t VulkanBackend::Completed() const {
+    if (!timeline_ok_) {
+        std::lock_guard lock(fence_lock_);
+        PollFences();
+        return fence_done_;
+    }
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(dev_, timeline_, &v);
     return v;
@@ -14182,10 +14240,13 @@ void VulkanBackend::XrPresent(XrJob& job) {
     uint64_t ready = panel_taken ? std::max(job.ready, panel_ready) : job.ready;
     if (room_ready_.load() && app::Get().vr_room) ready = std::max(ready, room_value_.load());  // the room's uploads
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
-    ts.waitSemaphoreValueCount = ready ? 1 : 0;
+    // without timeline semaphores the host waits for the composition (its fence) before the submit
+    const bool gpu_wait = timeline_ok_ && ready;
+    if (!timeline_ok_ && ready) WaitTimeline(ready);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, timeline_ok_ ? static_cast<const void*>(&ts) : nullptr};
+    ts.waitSemaphoreValueCount = gpu_wait ? 1 : 0;
     ts.pWaitSemaphoreValues = &ready;
-    si.waitSemaphoreCount = ready ? 1 : 0;
+    si.waitSemaphoreCount = gpu_wait ? 1 : 0;
     si.pWaitSemaphores = &timeline_;
     si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1;
