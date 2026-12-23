@@ -83,6 +83,8 @@ PFN_xrGetActionStateFloat g_getFloat = nullptr;
 PFN_xrGetActionStateVector2f g_getVector2f = nullptr;
 PFN_xrGetActionStatePose g_getPose = nullptr;
 PFN_xrLocateSpace g_locateSpace = nullptr;
+PFN_xrApplyHapticFeedback g_applyHaptic = nullptr;
+PFN_xrStopHapticFeedback g_stopHaptic = nullptr;
 
 XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
@@ -142,12 +144,18 @@ struct Input {
     XrActionSet set = XR_NULL_HANDLE;
     XrAction aim = XR_NULL_HANDLE, trigger = XR_NULL_HANDLE, select = XR_NULL_HANDLE, stick = XR_NULL_HANDLE,
              menu = XR_NULL_HANDLE;
+    // the game's controller: the face buttons (primary: X / A, secondary: Y / B), the grip, the thumbstick's click and
+    // the hand's motor
+    XrAction primary = XR_NULL_HANDLE, secondary = XR_NULL_HANDLE, squeeze = XR_NULL_HANDLE, click = XR_NULL_HANDLE,
+             haptic = XR_NULL_HANDLE;
     XrPath hand[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrSpace aim_space[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     bool ready = false;
 } g_in;
 std::mutex g_pointer_lock;
 PanelPointer g_pointer;
+GamePad g_gamepad;  // under g_pointer_lock
+std::atomic<uint16_t> g_haptic[2] = {};  // the game's motors: the left hand's and the right's
 std::atomic<uint32_t> g_menu_presses{0};
 uint32_t g_menu_seen = 0;
 
@@ -395,7 +403,9 @@ bool LoadInputFns() {
            Load(g_instance, "xrGetActionStateBoolean", g_getBoolean) &&
            Load(g_instance, "xrGetActionStateFloat", g_getFloat) &&
            Load(g_instance, "xrGetActionStateVector2f", g_getVector2f) &&
-           Load(g_instance, "xrGetActionStatePose", g_getPose) && Load(g_instance, "xrLocateSpace", g_locateSpace);
+           Load(g_instance, "xrGetActionStatePose", g_getPose) && Load(g_instance, "xrLocateSpace", g_locateSpace) &&
+           Load(g_instance, "xrApplyHapticFeedback", g_applyHaptic) &&
+           Load(g_instance, "xrStopHapticFeedback", g_stopHaptic);
 }
 
 void DestroyInput() {
@@ -437,7 +447,12 @@ void SetUpInput() {
         !make(g_in.trigger, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT) ||
         !make(g_in.select, "select", "Select", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
         !make(g_in.stick, "scroll", "Scroll", XR_ACTION_TYPE_VECTOR2F_INPUT) ||
-        !make(g_in.menu, "menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT)) {
+        !make(g_in.menu, "menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+        !make(g_in.primary, "primary", "Lower face button", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+        !make(g_in.secondary, "secondary", "Upper face button", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+        !make(g_in.squeeze, "squeeze", "Grip", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+        !make(g_in.click, "click", "Thumbstick click", XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+        !make(g_in.haptic, "haptic", "Vibration", XR_ACTION_TYPE_VIBRATION_OUTPUT)) {
         LOGR("openxr: the actions could not be made: the menu stays on the screen");
         DestroyInput();
         return;
@@ -460,16 +475,23 @@ void SetUpInput() {
                                                                     : g_suggestBindings(g_instance, &info);
         if (r != XR_SUCCESS) LOGR("openxr: no bindings for %s (%d)", profile, int(r));
     };
-    // the same aim and trigger on every profile; what scrolls and what opens the menu differs
+    // the same aim and trigger on every profile; what scrolls, what opens the menu and where the game's buttons are differs.
+    // The game's pad: sticks, trigger and grip as LT/RT and the shoulders, X/Y on the left hand, A/B on the right.
+    // The menu is both grips (the left menu button is the system's)
     auto hands = [&](std::vector<Bind>& v, XrAction action, const char* tail) {
         for (const char* hand : {"/user/hand/left/input/", "/user/hand/right/input/"})
             v.push_back({action, std::string(hand) + tail});
+    };
+    auto motors = [&](std::vector<Bind>& v) {
+        v.push_back({g_in.haptic, "/user/hand/left/output/haptic"});
+        v.push_back({g_in.haptic, "/user/hand/right/output/haptic"});
     };
     {
         std::vector<Bind> b;
         hands(b, g_in.aim, "aim/pose");
         hands(b, g_in.select, "select/click");
-        hands(b, g_in.menu, "menu/click");
+        b.push_back({g_in.secondary, "/user/hand/right/input/menu/click"});
+        motors(b);
         suggest("/interaction_profiles/khr/simple_controller", b);
     }
     {
@@ -477,8 +499,13 @@ void SetUpInput() {
         hands(b, g_in.aim, "aim/pose");
         hands(b, g_in.trigger, "trigger/value");
         hands(b, g_in.stick, "thumbstick");
-        b.push_back({g_in.menu, "/user/hand/left/input/menu/click"});
-        b.push_back({g_in.menu, "/user/hand/left/input/y/click"});
+        hands(b, g_in.squeeze, "squeeze/value");
+        hands(b, g_in.click, "thumbstick/click");
+        b.push_back({g_in.primary, "/user/hand/left/input/x/click"});
+        b.push_back({g_in.primary, "/user/hand/right/input/a/click"});
+        b.push_back({g_in.secondary, "/user/hand/left/input/y/click"});
+        b.push_back({g_in.secondary, "/user/hand/right/input/b/click"});
+        motors(b);
         suggest("/interaction_profiles/oculus/touch_controller", b);
     }
     {
@@ -486,8 +513,11 @@ void SetUpInput() {
         hands(b, g_in.aim, "aim/pose");
         hands(b, g_in.trigger, "trigger/value");
         hands(b, g_in.stick, "thumbstick");
-        b.push_back({g_in.menu, "/user/hand/left/input/b/click"});
-        b.push_back({g_in.menu, "/user/hand/right/input/b/click"});
+        hands(b, g_in.squeeze, "squeeze/value");
+        hands(b, g_in.click, "thumbstick/click");
+        hands(b, g_in.primary, "a/click");
+        hands(b, g_in.secondary, "b/click");
+        motors(b);
         suggest("/interaction_profiles/valve/index_controller", b);
     }
     {
@@ -495,7 +525,10 @@ void SetUpInput() {
         hands(b, g_in.aim, "aim/pose");
         hands(b, g_in.trigger, "trigger/value");
         hands(b, g_in.stick, "trackpad");
-        hands(b, g_in.menu, "menu/click");
+        hands(b, g_in.squeeze, "squeeze/click");
+        hands(b, g_in.primary, "trackpad/click");
+        b.push_back({g_in.secondary, "/user/hand/right/input/menu/click"});
+        motors(b);
         suggest("/interaction_profiles/htc/vive_controller", b);
     }
     {
@@ -503,7 +536,11 @@ void SetUpInput() {
         hands(b, g_in.aim, "aim/pose");
         hands(b, g_in.trigger, "trigger/value");
         hands(b, g_in.stick, "thumbstick");
-        hands(b, g_in.menu, "menu/click");
+        hands(b, g_in.squeeze, "squeeze/click");
+        hands(b, g_in.click, "thumbstick/click");
+        hands(b, g_in.primary, "trackpad/click");
+        b.push_back({g_in.secondary, "/user/hand/right/input/menu/click"});
+        motors(b);
         suggest("/interaction_profiles/microsoft/motion_controller", b);
     }
     XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
@@ -526,7 +563,7 @@ void SetUpInput() {
         }
     }
     g_in.ready = true;
-    LOGR("openxr: controllers bound (aim, trigger, thumbstick, menu button)");
+    LOGR("openxr: controllers bound (aim, trigger, thumbstick, grip, face buttons, vibration)");
 }
 
 // The grab handle hangs under the panel, in its plane: a bar the trigger takes hold of to carry the panel about
@@ -595,26 +632,39 @@ void PollInput() {
             XrPosef aim[2] = {};
             bool menu = false;
             float scroll = 0.0f;
+            float trig[2] = {}, sticks[2][2] = {};
+            bool prim[2] = {}, sec[2] = {}, grip[2] = {}, click[2] = {};
             for (int i = 0; i < 2; i++) {
                 XrActionStateGetInfo get{XR_TYPE_ACTION_STATE_GET_INFO};
                 get.subactionPath = g_in.hand[i];
                 get.action = g_in.trigger;
                 XrActionStateFloat trigger{XR_TYPE_ACTION_STATE_FLOAT};
                 if (g_getFloat(g_session, &get, &trigger) == XR_SUCCESS && trigger.isActive)
-                    down[i] = trigger.currentState > (down_before[i] ? 0.4f : 0.6f);
+                    down[i] = trigger.currentState > (down_before[i] ? 0.4f : 0.6f), trig[i] = trigger.currentState;
                 get.action = g_in.select;
                 XrActionStateBoolean select{XR_TYPE_ACTION_STATE_BOOLEAN};
                 if (g_getBoolean(g_session, &get, &select) == XR_SUCCESS && select.isActive && select.currentState)
-                    down[i] = true;
+                    down[i] = true, trig[i] = 1.0f;
+                auto flag = [&](XrAction action, bool& out) {
+                    get.action = action;
+                    XrActionStateBoolean b{XR_TYPE_ACTION_STATE_BOOLEAN};
+                    out = g_getBoolean(g_session, &get, &b) == XR_SUCCESS && b.isActive && b.currentState;
+                };
+                flag(g_in.primary, prim[i]);
+                flag(g_in.secondary, sec[i]);
+                flag(g_in.squeeze, grip[i]);
+                flag(g_in.click, click[i]);
                 get.action = g_in.menu;
                 XrActionStateBoolean button{XR_TYPE_ACTION_STATE_BOOLEAN};
                 if (g_getBoolean(g_session, &get, &button) == XR_SUCCESS && button.isActive && button.currentState)
                     menu = true;
                 get.action = g_in.stick;
                 XrActionStateVector2f stick{XR_TYPE_ACTION_STATE_VECTOR2F};
-                if (g_getVector2f(g_session, &get, &stick) == XR_SUCCESS && stick.isActive &&
-                    std::fabs(stick.currentState.y) > 0.2f)
-                    scroll += stick.currentState.y;
+                if (g_getVector2f(g_session, &get, &stick) == XR_SUCCESS && stick.isActive) {
+                    sticks[i][0] = stick.currentState.x;
+                    sticks[i][1] = stick.currentState.y;
+                    if (std::fabs(stick.currentState.y) > 0.2f) scroll += stick.currentState.y;
+                }
                 get.action = g_in.aim;
                 XrActionStatePose pose{XR_TYPE_ACTION_STATE_POSE};
                 if (g_getPose(g_session, &get, &pose) == XR_SUCCESS && pose.isActive) {
@@ -625,6 +675,60 @@ void PollInput() {
                         tracked[i] = true;
                         aim[i] = loc.pose;
                     }
+                }
+            }
+            if (grip[0] && grip[1]) menu = true;
+            // the game's controller (not while the menu is up: the controllers point then). The game has no use for black
+            // and white, so the grips are the extras: a held left grip turns the left thumbstick into the d-pad, a held
+            // right grip makes A / B Start / Back, and both together open the menu
+            {
+                GamePad pad;
+                pad.connected = true;
+                if (!g_panel_wanted.load() && !(grip[0] && grip[1])) {
+                    auto axis = [](float v) { return int16_t(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); };
+                    auto byte = [](float v) { return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+                    pad.buttons = uint16_t((click[0] << 6) | (click[1] << 7));
+                    pad.rx = axis(sticks[1][0]);
+                    pad.ry = axis(sticks[1][1]);
+                    pad.analog[6] = byte(trig[0]);
+                    pad.analog[7] = byte(trig[1]);
+                    if (grip[0]) {
+                        const float x = sticks[0][0], y = sticks[0][1];
+                        pad.buttons |= uint16_t((y > 0.5f) | ((y < -0.5f) << 1) | ((x < -0.5f) << 2) | ((x > 0.5f) << 3));
+                    } else {
+                        pad.lx = axis(sticks[0][0]);
+                        pad.ly = axis(sticks[0][1]);
+                    }
+                    if (grip[1]) {
+                        pad.buttons |= uint16_t((prim[1] << 4) | (sec[1] << 5));
+                    } else {
+                        pad.analog[0] = prim[1] ? 0xFF : 0;
+                        pad.analog[1] = sec[1] ? 0xFF : 0;
+                    }
+                    pad.analog[2] = prim[0] ? 0xFF : 0;
+                    pad.analog[3] = sec[0] ? 0xFF : 0;
+                }
+                std::lock_guard lock(g_pointer_lock);
+                g_gamepad = pad;
+            }
+            // the game's motors, one a hand (a pulse a frame, longer than one, so a stalled frame doesn't cut it short)
+            if (g_in.haptic != XR_NULL_HANDLE) {
+                static uint16_t last[2] = {};
+                for (int i = 0; i < 2; i++) {
+                    const uint16_t v = g_panel_wanted.load() ? 0 : g_haptic[i].load();
+                    XrHapticActionInfo info{XR_TYPE_HAPTIC_ACTION_INFO};
+                    info.action = g_in.haptic;
+                    info.subactionPath = g_in.hand[i];
+                    if (v) {
+                        XrHapticVibration vib{XR_TYPE_HAPTIC_VIBRATION};
+                        vib.amplitude = float(v) / 65535.0f;
+                        vib.duration = 60000000;  // ns
+                        vib.frequency = XR_FREQUENCY_UNSPECIFIED;
+                        g_applyHaptic(g_session, &info, reinterpret_cast<XrHapticBaseHeader*>(&vib));
+                    } else if (last[i]) {
+                        g_stopHaptic(g_session, &info);
+                    }
+                    last[i] = v;
                 }
             }
             if (menu && !menu_before) g_menu_presses.fetch_add(1);
@@ -1176,6 +1280,16 @@ PanelPointer GetPanelPointer() {
     return g_pointer;
 }
 
+bool GetGamePad(GamePad& out) {
+    std::lock_guard lock(g_pointer_lock);
+    out = g_gamepad;
+    return g_gamepad.connected;
+}
+void SetHaptics(uint16_t left, uint16_t right) {
+    g_haptic[0] = left;
+    g_haptic[1] = right;
+}
+
 bool TakeMenuPress() {
     const uint32_t now = g_menu_presses.load();
     if (now == g_menu_seen) return false;
@@ -1521,6 +1635,8 @@ uint32_t HandleWidth() { return 0; }
 uint32_t HandleHeight() { return 0; }
 PanelPointer GetPanelPointer() { return {}; }
 bool TakeMenuPress() { return false; }
+bool GetGamePad(GamePad&) { return false; }
+void SetHaptics(uint16_t, uint16_t) {}
 void Stop() {}
 
 }  // namespace gpu::xr

@@ -131,6 +131,19 @@ PanelPointer GetPanelPointer();
 // the menu button of a controller was pressed since the last call (each press once)
 bool TakeMenuPress();
 
+// The controllers as the game's pad (port 1): the thumbsticks, triggers, X/Y on the left hand, A/B on the right and the
+// thumbsticks' clicks. A held left grip makes the left thumbstick the d-pad, a held right grip makes A / B Start / Back,
+// both grips open the menu. Reads zero while the menu is up. False when no session or controllers are bound. Any thread.
+struct GamePad {
+    bool connected = false;
+    uint16_t buttons = 0;    // input::Pad's layout: d-pad up/down/left/right, start, back, left thumb, right thumb
+    uint8_t analog[8] = {};  // A B X Y black white left trigger right trigger
+    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+};
+bool GetGamePad(GamePad& out);
+// the game's rumble motors (0 to 65535), the left one in the left hand and the right one in the right
+void SetHaptics(uint16_t left, uint16_t right);
+
 void Stop();
 
 }  // namespace gpu::xr

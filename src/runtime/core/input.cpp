@@ -15,6 +15,7 @@
 #include "app/touch.h"
 #endif
 #include "core/log.h"
+#include "gpu/openxr.h"
 
 namespace input {
 
@@ -199,6 +200,20 @@ Pad Raw(int port) {
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
         }
     }
+    // the headset's controllers are player 1's pad too
+    if (port == 0) {
+        gpu::xr::GamePad xr;
+        if (gpu::xr::Active() && gpu::xr::GetGamePad(xr)) {
+            p.connected = true;
+            p.buttons |= xr.buttons;
+            for (int i = 0; i < 8; i++) p.analog[i] = std::max(p.analog[i], xr.analog[i]);
+            auto pick = [](int16_t a, int16_t b) { return std::abs(int(b)) > std::abs(int(a)) ? b : a; };
+            p.lx = pick(p.lx, xr.lx);
+            p.ly = pick(p.ly, xr.ly);
+            p.rx = pick(p.rx, xr.rx);
+            p.ry = pick(p.ry, xr.ry);
+        }
+    }
     if (p.connected) {
         // past a worn stick's drift and a resting trigger
         constexpr int kStick = 12000, kTrigger = 64;
@@ -231,6 +246,7 @@ bool g_rumble_held = false;   // (g_lock)
 void DriveMotors(int port, uint16_t left, uint16_t right) {
     if (SDL_Gamepad* pad = PadOf(port)) SDL_RumbleGamepad(pad, left, right, 0);
     touch::Rumble(port, left, right);
+    if (port == 0) gpu::xr::SetHaptics(left, right);
 }
 }  // namespace
 
