@@ -4,7 +4,7 @@
   <img src=".github/logo.svg" alt="Live &amp; Recompiled" width="400">
 </p>
 
-An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Windows, Linux, [macOS](#macos), and [Android](#android).
+An unofficial *Conker: Live & Reloaded* native recompilation and enhancement project for Windows, Linux, [macOS](#macos), [Android](#android) and [Meta Quest](#meta-quest) headsets.
 
 This project is **NOT** affiliated with or endorsed by Rare or Microsoft. *Conker* and *Conker: Live & Reloaded* are
 trademarks of their respective owners.
@@ -125,9 +125,8 @@ entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to
 
 You need a 64-bit ARM device with Android 9 or newer, about 6 GB free, and a GPU driver with one of these:
 
-- **Vulkan 1.1** or newer with dynamic rendering, extended dynamic state, timeline semaphores and host query
-  reset. Push descriptors are used when the driver has them; without them FSR 3 and its frame generation and the smooth
-  baked shadows are off.
+- **Vulkan 1.1** or newer with extended dynamic state and timeline semaphores. Some features may be gated
+behind more recent Vulkan extensions.
 - **OpenGL ES 3.2**
 
 A controller is recommended; without one, controls are drawn on the screen. The app is built on your computer and the
@@ -149,6 +148,25 @@ the APK** (`--unsigned`) and sign `LiveAndRecompiled-unsigned.apk` with the Andr
 
 The back button opens the menu. Logs are in `Android/data/io.github.giacomozama.liveandrecompiled/files/logs`. To use another copy
 of the game, clear the app's storage in Android's settings, which deletes the saves too.
+
+### Meta Quest
+
+The game runs on Quest 2, Quest Pro, Quest 3 and Quest 3S headsets as a VR app: it is shown on a virtual screen in front
+of you (theater mode) and played with the controllers. The headsets' Vulkan 1.1 driver is enough. The left menu button
+opens the settings menu on a panel you point at with a controller.
+
+1. **Build the app and the game file** with [Setup](#setup) on your computer, in a terminal:
+   `--cli --android --obb --source <your copy>`. The output folder gets the phone's `LiveAndRecompiled.apk`, the
+   headset's `LiveAndRecompiled-quest.apk` and the game file `main.1.io.github.giacomozama.liveandrecompiled.obb`
+   (the game as a disc image, about 5 GB).
+2. **Turn on developer mode** for the headset in the Meta Horizon phone app.
+3. **Install the headset's APK** with [SideQuest](https://sidequestvr.com) or `adb install`.
+4. **Send the game file** to `/sdcard/Android/obb/io.github.giacomozama.liveandrecompiled/` with SideQuest or
+   `adb push`. The game reads it from there, so nothing is unpacked and no second copy is made.
+5. **Open the app** from Unknown Sources in the headset's library.
+
+If the game's files are missing, the app lists where it looks. The extracted files (`default.xbe` with its folders) also
+work, in the folder it shows.
 
 ## Contributing
 

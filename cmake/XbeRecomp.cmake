@@ -457,6 +457,9 @@ set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/fsr3.cpp ${XBE_ROOT_
 # LeiaSR's shared textures, and its runtime called behind __try
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan_win32.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_OPTIONS -Wno-nullability-completeness)
+# what the renderer does for a device that lacks something (vulkan_polyfill.h)
+set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/vulkan_polyfill.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${XBE_VULKAN_INCLUDES}" COMPILE_OPTIONS -Wno-nullability-completeness)
 set_source_files_properties(${XBE_ROOT_DIR}/src/runtime/gpu/sr_present.cpp PROPERTIES COMPILE_OPTIONS -fms-extensions)
 # LeiaSR's Vulkan weaver on Linux: Leia's headers to the one file that calls it, its loader's object in the host
 # (cmake/LeiaSR.cmake); without them that file says so in the log and the setting shows the picture flat

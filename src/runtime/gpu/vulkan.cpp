@@ -27,6 +27,7 @@
 #include "gpu/dxgi_formats.h"
 #include "gpu/fsr3.h"
 #include "gpu/fsr3_fg.h"
+#include "gpu/vulkan_polyfill.h"
 
 #include <algorithm>
 #include <array>
@@ -1406,7 +1407,7 @@ public:
     void PausePicture(bool keep, const Surface& target, bool shown) override;
     bool PausePictures() const override { return true; }
     // done once the commands being recorded, the next fence value, have run
-    void GetReport(uint32_t report) override { reports_.push_back({report, counted_, fence_value_ + 1}); }
+    void GetReport(uint32_t report) override { reports_.push_back({report, counted_, fence_value_ + 1, query_ring_.Taken()}); }
 
 private:
     // The descriptor sets a device without push descriptors (a Quest 2's driver, which is 1.3 without the extension)
@@ -2205,6 +2206,13 @@ private:
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl_ = VK_NULL_HANDLE;
     bool push_desc_ = true;  // VK_KHR_push_descriptor on the device (XBE_NO_PUSH=1: the sets' fallback on any device)
+    // host query reset (core in 1.2, VK_EXT_host_query_reset before) on the device; without it (XBE_NO_QUERY_RESET=1:
+    // on any device) the queries are reset by commands: the occlusion queries by query_ring_, the timestamps' pools
+    // by the first command buffer of their frame (gpu_dirty_, pass_dirty_), see vulkan_polyfill.h
+    bool host_query_reset_ = true;
+    vkpoly::QueryRing query_ring_;
+    void RecordQueryResets();
+    bool gpu_dirty_[kFrames] = {}, pass_dirty_[kFrames] = {};
     void PushGraphics(SetPool& sp, VkCommandBuffer cmd, uint32_t n, VkWriteDescriptorSet* w);
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkDescriptorPool ui_pool_ = VK_NULL_HANDLE;
@@ -2520,6 +2528,7 @@ private:
         uint32_t va;
         std::vector<Query> queries;
         uint64_t fence;
+        uint64_t taken;  // query_ring_'s Taken() when it was made
     };
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
     std::vector<uint64_t> query_use_;  // per query, the fence value of the submission that last used it (0 none)
@@ -3188,6 +3197,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     if (xr::Active()) app::ApplyDisplay();  // the window is a plain one in VR (display_mode is for the monitor)
     BeginCommands(frames_[0].cmd);
     Begin();
+    RecordQueryResets();
     if (!CreateDummies() || !CreateGammaLut()) return false;
     CreateBlitSamplers();
     if (!InitUi()) return false;
@@ -3474,8 +3484,9 @@ bool VulkanBackend::PickDevice() {
         const bool ext_ok = core13 || (has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
                                        (core12 || (has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
                                                    has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME) &&
-                                                   has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) &&
-                                                   has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME))));
+                                                   has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))));
+        // host query reset is not asked for: without it the queries are reset by commands (vulkan_polyfill.h)
+        const bool hq_ext = core12 || has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
         VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
                                                             has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ? &dr : nullptr};
@@ -3484,17 +3495,17 @@ bool VulkanBackend::PickDevice() {
         if (core13) {
             vkGetPhysicalDeviceFeatures2(d, &f);
         } else if (api >= VK_API_VERSION_1_1 && ext_ok) {
-            f.pNext = &hq;
+            f.pNext = hq_ext ? static_cast<void*>(&hq) : &tl;
             vkGetPhysicalDeviceFeatures2(d, &f);
             f12.timelineSemaphore = tl.timelineSemaphore;
-            f12.hostQueryReset = hq.hostQueryReset;
+            f12.hostQueryReset = hq_ext && hq.hostQueryReset;
             f13.dynamicRendering = (dr.dynamicRendering || !has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) && eds.extendedDynamicState;
             f13.shaderDemoteToHelperInvocation = VK_FALSE;  // SPIR-V 1.3's discard is OpKill
         }
         const char* lacks = nullptr;
         if (api < VK_API_VERSION_1_1) lacks = "Vulkan 1.1";
         else if (!ext_ok) {
-            lacks = "Vulkan 1.3, or the extensions for extended dynamic state, timeline semaphores and host query resets";
+            lacks = "Vulkan 1.3, or the extensions for extended dynamic state and timeline semaphores";
             // what it does have of them, for the report of a device that is left out
             LOGR("vulkan: %s is Vulkan %u.%u: dynamic rendering %s, extended dynamic state %s, render pass 2 %s, depth stencil resolve %s, "
                  "timeline semaphores %s, host query reset %s", p.deviceName, VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
@@ -3506,7 +3517,7 @@ bool VulkanBackend::PickDevice() {
                  has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) ? "yes" : "no");
         }
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
-        else if (!f12.timelineSemaphore || !f12.hostQueryReset) lacks = "timeline semaphores or host query resets";
+        else if (!f12.timelineSemaphore) lacks = "timeline semaphores";
         else if (!f13.dynamicRendering) lacks = "dynamic rendering or extended dynamic state";
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
@@ -3545,6 +3556,7 @@ bool VulkanBackend::PickDevice() {
         large_points_ = f.features.largePoints;
         portability_ = HasExtension(exts, "VK_KHR_portability_subset");
         push_desc_ = HasExtension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) && !diag::Env("XBE_NO_PUSH");
+        host_query_reset_ = f12.hostQueryReset && !diag::Env("XBE_NO_QUERY_RESET");
         demote_ = f13.shaderDemoteToHelperInvocation;
         bc_ = f.features.textureCompressionBC;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -3715,7 +3727,7 @@ bool VulkanBackend::CreateDevice() {
     f13.shaderDemoteToHelperInvocation = demote_;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
     f12.timelineSemaphore = VK_TRUE;
-    f12.hostQueryReset = VK_TRUE;
+    f12.hostQueryReset = host_query_reset_;
     // before 1.3, the same from the extensions' own structures
     VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, border_next};
     dr.dynamicRendering = VK_TRUE;
@@ -3726,7 +3738,8 @@ bool VulkanBackend::CreateDevice() {
     tl.timelineSemaphore = VK_TRUE;
     VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
     hq.hostQueryReset = VK_TRUE;
-    VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, core13_ ? static_cast<void*>(&f12) : &hq};
+    VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                                core13_ ? static_cast<void*>(&f12) : host_query_reset_ ? static_cast<void*>(&hq) : &tl};
     f.features.geometryShader = geometry_;
     f.features.largePoints = !geometry_ && large_points_;
     f.features.textureCompressionBC = bc_;
@@ -3793,8 +3806,9 @@ bool VulkanBackend::CreateDevice() {
         exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
         if (dev_api_ < VK_API_VERSION_1_2) {
             for (const char* e : {VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
-                                  VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME})
+                                  VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME})
                 exts.push_back(e);
+            if (host_query_reset_) exts.push_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         }
     }
     // present ids and waits, for the FPS counter with vsync (PresentWatch)
@@ -3879,10 +3893,15 @@ bool VulkanBackend::CreateDevice() {
             vkResetQueryPool = vkResetQueryPoolEXT;
         }
         if ((!vkCmdBeginRendering && !pass_mode_) || !vkCmdSetPrimitiveTopology || !vkCmdSetCullMode || !vkCmdSetStencilOp ||
-            !vkWaitSemaphores || !vkResetQueryPool) {
+            !vkWaitSemaphores || (host_query_reset_ && !vkResetQueryPool)) {
             LOGE("vulkan: the device's extension functions are missing");
             return false;
         }
+    }
+    if (!host_query_reset_) {
+        // a call to it would be a bug: the feature is off
+        vkResetQueryPool = nullptr;
+        LOGR("vulkan: no host query reset on this device, the queries are reset by commands");
     }
     vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
     present_queue_ = queue_;
@@ -4735,6 +4754,7 @@ void VulkanBackend::Submit(bool wait, VkSemaphore wait_sem, VkSemaphore signal_s
         BeginCommands(f.cmd);
         Begin();
         GpuStamp(true);
+        RecordQueryResets();
     }
 }
 
@@ -5180,12 +5200,13 @@ void VulkanBackend::PassStamp(bool start) {
                 pass_failed_ = true;
                 return;
             }
-            vkResetQueryPool(dev_, q, 0, kPassStamps);
+            if (host_query_reset_) vkResetQueryPool(dev_, q, 0, kPassStamps);
         }
+        if (!host_query_reset_) std::fill(std::begin(pass_dirty_), std::end(pass_dirty_), true);
     }
     if (start) {
         const uint32_t slot = uint32_t(frame_ % kFrames);
-        if (pass_stamps_[slot] + 2 > kPassStamps) return;
+        if (pass_dirty_[slot] || pass_stamps_[slot] + 2 > kPassStamps) return;  // dirty: reset by the next GpuStamp(true)
         const Image* c = active_.color;
         const Image* z = active_.depth;
         const Image* a = c ? c : z;
@@ -5216,7 +5237,7 @@ void VulkanBackend::FsrStamp(const char* pass) {
             return;
         }
         const uint32_t slot = uint32_t(frame_ % kFrames);
-        if (pass_stamps_[slot] + 2 > kPassStamps) return;
+        if (pass_dirty_[slot] || pass_stamps_[slot] + 2 > kPassStamps) return;
         vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pass_pool_[slot], pass_stamps_[slot]);
         PassKey k{};
         k.kind = 6;
@@ -5267,7 +5288,8 @@ void VulkanBackend::PassFrameDone(uint32_t slot) {
             frames++;
         }
     }
-    vkResetQueryPool(dev_, pass_pool_[slot], 0, kPassStamps);
+    if (host_query_reset_) vkResetQueryPool(dev_, pass_pool_[slot], 0, kPassStamps);
+    else pass_dirty_[slot] = true;
     pass_stamps_[slot] = 0;
     keys.clear();
     const auto now = std::chrono::steady_clock::now();
@@ -9286,7 +9308,8 @@ bool VulkanBackend::EnsureQueries() {
         LOG_FIRST(1, "vulkan: no occlusion queries, visibility tests stay pending");
         return false;
     }
-    vkResetQueryPool(dev_, query_pool_, 0, kQueries);
+    if (host_query_reset_) vkResetQueryPool(dev_, query_pool_, 0, kQueries);
+    else query_ring_.Init(kQueries);  // reset by the frame's next command buffer, RecordQueryResets
     query_use_.assign(kQueries, 0);
     return true;
 }
@@ -9299,13 +9322,17 @@ uint32_t VulkanBackend::BeginCountedDraw(const State& s) {
     // the frames in flight, many counted draws a frame) is invalid, and MoltenVK's validation caught it
     const uint64_t recording = fence_value_ + 1;
     uint32_t query = kNoQuery;
-    for (uint32_t tries = 0; tries < kQueries; tries++) {
-        const uint32_t q = query_next_++ % kQueries;
-        if (query_use_[q] > query_done_ && query_use_[q] < recording) query_done_ = Completed();
-        if (query_use_[q] <= query_done_) {
-            query = q;
-            break;
+    if (host_query_reset_) {
+        for (uint32_t tries = 0; tries < kQueries; tries++) {
+            const uint32_t q = query_next_++ % kQueries;
+            if (query_use_[q] > query_done_ && query_use_[q] < recording) query_done_ = Completed();
+            if (query_use_[q] <= query_done_) {
+                query = q;
+                break;
+            }
         }
+    } else if (!query_ring_.Take(recording, &query)) {  // the next one reset by a recorded command
+        query = kNoQuery;
     }
     if (query == kNoQuery) {
         LOG_FIRST(1, "vulkan: every occlusion query is in flight, a counted draw goes uncounted");
@@ -9313,7 +9340,7 @@ uint32_t VulkanBackend::BeginCountedDraw(const State& s) {
     }
     query_use_[query] = recording;
     frame_counted_++;
-    vkResetQueryPool(dev_, query_pool_, query, 1);
+    if (host_query_reset_) vkResetQueryPool(dev_, query_pool_, query, 1);
     vkCmdBeginQuery(cmd_, query_pool_, query, precise_ ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     return query;
 }
@@ -9355,8 +9382,16 @@ void VulkanBackend::DeliverReports() {
         kernel::W32(r.va + kCount, uint32_t(std::lround(pixels)));
         std::atomic_thread_fence(std::memory_order_release);
         kernel::W32(r.va + kStatus, 0);
+        query_ring_.Read(r.taken);
         reports_.pop_front();
     }
+}
+
+// without host query reset: the resets of the queries read, recorded at the start of a command buffer of the frame
+// (outside a render pass); the pool is made here, before the first draw asks for a query
+void VulkanBackend::RecordQueryResets() {
+    if (host_query_reset_ || !EnsureQueries()) return;
+    query_ring_.Record(cmd_, query_pool_, Completed());
 }
 
 bool VulkanBackend::PostWanted() const {
@@ -15304,6 +15339,7 @@ void VulkanBackend::ResetFrame() {
     BeginCommands(f.cmd);
     Begin();
     GpuStamp(true);
+    RecordQueryResets();
     EyeBegin();  // the frame to come's own draws
 }
 
@@ -15329,12 +15365,17 @@ void VulkanBackend::GpuStamp(bool start) {
                 gpu_failed_ = true;
                 return;
             }
-            vkResetQueryPool(dev_, q, 0, kGpuStamps);
+            if (host_query_reset_) vkResetQueryPool(dev_, q, 0, kGpuStamps);
         }
+        if (!host_query_reset_) std::fill(std::begin(gpu_dirty_), std::end(gpu_dirty_), true);
     }
     const uint32_t slot = uint32_t(frame_ % kFrames);
     uint32_t& n = gpu_stamps_[slot];
     if (start) {
+        // without host query reset: this frame's pools reset by a command, the first time its slot's stamp is made
+        if (std::exchange(gpu_dirty_[slot], false)) vkCmdResetQueryPool(cmd_, gpu_pool_[slot], 0, kGpuStamps);
+        if (pass_pool_[slot] && std::exchange(pass_dirty_[slot], false))
+            vkCmdResetQueryPool(cmd_, pass_pool_[slot], 0, kPassStamps);
         gpu_open_ = n + 2 <= kGpuStamps;
         if (gpu_open_) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu_pool_[slot], n++);
     } else if (gpu_open_) {  // no start stamp (the pool full): no end stamp either, past the pool's end
@@ -15358,6 +15399,7 @@ void VulkanBackend::GpuFrameDone() {
     const uint32_t slot = uint32_t(frame_ % kFrames);
     uint32_t& n = gpu_stamps_[slot];
     if (!gpu_pool_[slot] || n < 2) {
+        if (n && gpu_pool_[slot] && !host_query_reset_) gpu_dirty_[slot] = true;  // a stamp was written: reset before the next
         n = 0;
         return;
     }
@@ -15365,7 +15407,8 @@ void VulkanBackend::GpuFrameDone() {
     const uint32_t pairs = n / 2;
     const VkResult r = vkGetQueryPoolResults(dev_, gpu_pool_[slot], 0, pairs * 2, sizeof(t), t, sizeof(uint64_t),
                                              VK_QUERY_RESULT_64_BIT);
-    vkResetQueryPool(dev_, gpu_pool_[slot], 0, kGpuStamps);
+    if (host_query_reset_) vkResetQueryPool(dev_, gpu_pool_[slot], 0, kGpuStamps);
+    else gpu_dirty_[slot] = true;
     n = 0;
     if (r != VK_SUCCESS) return;
     uint64_t ticks = 0;
