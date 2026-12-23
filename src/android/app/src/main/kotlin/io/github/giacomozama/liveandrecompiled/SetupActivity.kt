@@ -1,6 +1,7 @@
 package io.github.giacomozama.liveandrecompiled
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -29,13 +30,47 @@ class SetupActivity : Activity() {
     private lateinit var bar: ProgressBar
     private lateinit var buttons: List<Button>
 
+    // the headset's app (the quest flavor) has no first screen to unpack on: the files are expected to be there, sent with
+    // SideQuest or adb, and are read where they are (the game looks in these places, app/game_files.cpp)
+    private val headset by lazy { resources.getBoolean(R.bool.vr) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (ready()) {
+        if (if (headset) headsetFiles() else ready()) {
             play()
             return
         }
-        setContentView(layout())
+        setContentView(if (headset) headsetLayout() else layout())
+    }
+
+    private fun externalAssets(): File = File(getExternalFilesDir(null), "assets")
+
+    // something to play: unpacked by an earlier run, loose files or a disc image beside them, or a file in the obb folder
+    // (the game checks that it is the right release)
+    private fun headsetFiles(): Boolean = ready() || headsetFilesSent(this)
+
+    private fun headsetLayout(): View {
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(32), dp(24), dp(24))
+        }
+        fun text(s: String, size: Float, bold: Boolean = false) = TextView(this).apply {
+            text = s
+            textSize = size
+            setTextColor(Color.WHITE)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(12))
+        }
+        column.addView(text(getString(R.string.app_name), 24f, true))
+        column.addView(text(
+            "The game's files are not on this headset. Send your copy with SideQuest or adb:\n\n" +
+                "• A disc image (.iso) of the USA release, as an expansion file: ${obbDir.path}/main.1.$packageName.obb\n" +
+                "• Or the extracted files (default.xbe with its folders) in ${externalAssets().path}\n\n" +
+                "Then start the app again.", 15f))
+        return ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(0x1B, 0x1F, 0x24))
+            addView(column)
+        }
     }
 
     // the game's files are there, from a finished unpack, and the release this build was made from
@@ -199,10 +234,18 @@ class SetupActivity : Activity() {
 
     private fun say(text: String) = runOnUiThread { status.text = text }
 
-    private companion object {
+    companion object {
         const val PICK_ISO = 1
         const val PICK_FOLDER = 2
         const val READY = ".ready"
         const val NEEDED = 6_000_000_000L
     }
+}
+
+// the files a headset has been sent: loose ones or a disc image in the app's external folder, or a file in the obb folder
+fun headsetFilesSent(context: Context): Boolean {
+    val assets = File(context.getExternalFilesDir(null), "assets")
+    return File(assets, "default.xbe").exists() ||
+        assets.listFiles()?.any { it.isFile && it.extension.equals("iso", true) } == true ||
+        context.obbDir.listFiles()?.any { it.isFile && it.length() > 0 } == true
 }

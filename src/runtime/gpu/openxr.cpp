@@ -267,6 +267,7 @@ void PollEvents() {
         if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
             const auto* changed = reinterpret_cast<const XrEventDataSessionStateChanged*>(&event);
             g_state = changed->state;
+            LOGR("openxr: session state %d", int(g_state));
             switch (g_state) {
                 case XR_SESSION_STATE_READY:
                     if (!g_running) {
@@ -1037,8 +1038,10 @@ bool PlaceRay(XrPosef& pose, XrExtent2Df& size) {
 
 }  // namespace
 
+bool g_held = false;
 void Enable() { g_enabled = true; }
-bool Wanted() { return g_enabled; }
+void Hold(bool on) { g_held = on; }
+bool Wanted() { return g_enabled && !g_held; }
 bool Active() { return g_active.load() && g_screen.load(); }
 bool Projection() { return g_have_depth; }
 uint32_t EyeWidth() { return g_eye_w; }
@@ -1730,7 +1733,7 @@ void Stop() {
     g_screen = false;
     g_active = false;
     g_running = g_instance_ready = false;
-    g_enabled = false;
+    if (!g_held) g_enabled = false;
     g_view_count = 0;
     g_render_w = g_render_h = g_eye_w = g_eye_h = g_content_w = g_content_h = 0;
     g_color_format = g_depth_format = 0;
@@ -1747,6 +1750,7 @@ void Stop() {
 namespace gpu::xr {
 
 void Enable() {}
+void Hold(bool) {}
 bool Wanted() { return false; }
 bool Active() { return false; }
 bool Projection() { return false; }

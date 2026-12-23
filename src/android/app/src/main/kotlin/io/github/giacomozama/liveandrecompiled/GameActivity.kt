@@ -36,9 +36,22 @@ class GameActivity : SDLActivity() {
     // SDL is linked into libmain.so, there is no libSDL3.so
     override fun getLibraries(): Array<String> = arrayOf("main")
 
+    override fun finish() {
+        Log.i(TAG, "finish", Throwable())
+        super.finish()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // before SDL's onCreate loads libmain.so and starts the game, which reads them once
         val dir = getExternalFilesDir(null)
+        // the headset's app opens on this activity (an immersive app is one activity: a hop through another one made the
+        // system close it); with no files to play it shows where to send them instead
+        if (resources.getBoolean(R.bool.vr) && !File(filesDir, "assets/" + SetupActivity.READY).exists() && !headsetFilesSent(this)) {
+            super.onCreate(savedInstanceState)
+            startActivity(Intent(this, SetupActivity::class.java))
+            finish()
+            return
+        }
         val bench = dir != null && File(dir, "bench").exists()
         val eco = dir != null && File(dir, "eco").exists()
         // the headset's app (the quest flavor): VR theater mode through OpenXR, the game on a virtual screen. The env file

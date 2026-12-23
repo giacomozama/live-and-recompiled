@@ -28,6 +28,9 @@ struct EyeView {
 
 // --vr: VR theater mode from here on. Call before the backend starts.
 void Enable();
+// While held the mode is not wanted and a Stop leaves it enabled: the renderer's probe of the GPU runs without the
+// session the title's renderer makes after it
+void Hold(bool on);
 // the setting's answer, and whether the loader and headers are there
 bool Wanted();
 // a session and its screen swapchains are there: the backend draws into the XR images, not the window's

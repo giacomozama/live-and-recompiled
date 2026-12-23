@@ -4229,6 +4229,9 @@ void Draw(double fps) {
 
 bool Welcome() {
     MenuStyle();
+    // VR: the screen hangs as a panel in front of the viewer, a controller pointing at it and a drag of the ray scrolling
+    // it (as the menu does, Hold)
+    gpu::xr::SetPanelWanted(true);
     bool back = false;  // B or Esc, pressed this frame
     {
         Buttons drive;
@@ -4273,6 +4276,7 @@ bool Welcome() {
     if (start_at >= 0.0) {
         if (now - start_at >= 0.2) {
             gpu::g_welcome_fade.store(0.0f);  // black from here until the game's first picture
+            gpu::xr::SetPanelWanted(false);
             return true;
         }
         fade = std::min(fade, 1.0f - float((now - start_at) / 0.2));
