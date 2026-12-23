@@ -114,6 +114,11 @@ XrSwapchain g_panel = XR_NULL_HANDLE;
 std::vector<XrSwapchainImageVulkanKHR> g_panel_images;
 std::atomic<bool> g_panel_wanted{false}, g_panel_on{false};
 std::atomic<float> g_panel_distance{1.2f}, g_panel_width{1.5f};
+// the menu window's place on the panel (pixels): its left, right and bottom edges; the grab handle hangs under it
+// (one lock for the four: the menu thread writes them while the presenter reads, and a frame's bar takes them whole)
+std::mutex g_win_lock;
+float g_win_x0 = 0.0f, g_win_x1 = 0.0f, g_win_y1 = 0.0f;
+bool g_win_set = false;
 bool g_panel_placed = false;     // presenter thread: the pose below is where the panel hangs
 XrPosef g_panel_pose = {{0, 0, 0, 1}, {0, 0, 0}};
 float g_panel_w = 1.5f;          // the placed panel's width, metres
@@ -576,6 +581,22 @@ void SetUpInput() {
 // The grab handle hangs under the panel, in its plane: a bar the trigger takes hold of to carry the panel about
 // (hit box: 34 cm x 9 cm straight under the panel; the pill drawn in it is smaller)
 constexpr float kHandleBoxW = 0.34f, kHandleBoxH = 0.09f;
+// the handle's box under the window: its centre's x and its top edge's y, in the panel's plane (metres from its centre).
+// Clear of the window's edge (its grips size it, its shadow and frame fall there)
+void HandleSpot(float& cx, float& top) {
+    float x0 = 0.0f, x1 = float(kPanelWidth), y1 = float(kPanelHeight);
+    {
+        std::lock_guard lock(g_win_lock);
+        if (g_win_set) {
+            x0 = std::clamp(g_win_x0, 0.0f, float(kPanelWidth));
+            x1 = std::clamp(g_win_x1, x0, float(kPanelWidth));
+            y1 = std::clamp(g_win_y1, 0.0f, float(kPanelHeight));
+        }
+    }
+    const float mm = g_panel_w / float(kPanelWidth);  // metres a pixel is
+    cx = ((x0 + x1) * 0.5f - float(kPanelWidth) * 0.5f) * mm;
+    top = (float(kPanelHeight) * 0.5f - y1) * mm - 0.03f;
+}
 // the grab: the panel follows the hand's yaw and position while the trigger is held on the handle
 bool g_grab = false;
 int g_grab_hand = 0;
@@ -603,16 +624,18 @@ bool HitPanel(const XrPosef& aim, float& px, float& py, float* distance = nullpt
     const Vec3 local = RotateBack(g_panel_pose.orientation, origin + dir * t - center);
     const float height = g_panel_w * 9.0f / 16.0f;
     const float u = local.x / g_panel_w + 0.5f, v = 0.5f - local.y / height;
-    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) {
-        if (handle && std::fabs(local.x) <= kHandleBoxW * 0.5f && local.y <= -height * 0.5f &&
-            local.y >= -(height * 0.5f + kHandleBoxH)) {
+    if (handle) {
+        float cx, top;
+        HandleSpot(cx, top);
+        if (std::fabs(local.x - cx) <= kHandleBoxW * 0.5f && local.y <= top && local.y >= top - kHandleBoxH) {
             *handle = true;
-            g_handle_x = (local.x + kHandleBoxW * 0.5f) * 1000.0f;
-            g_handle_y = (-height * 0.5f - local.y) * 1000.0f;
+            g_handle_x = (local.x - cx + kHandleBoxW * 0.5f) * 1000.0f;
+            g_handle_y = (top - local.y) * 1000.0f;
             if (distance) *distance = t;
+            return false;
         }
-        return false;
     }
+    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return false;
     px = u * float(kPanelWidth);
     py = v * float(kPanelHeight);
     if (distance) *distance = t;
@@ -1229,6 +1252,14 @@ bool PanelWanted() { return g_panel_wanted.load(); }
 bool PanelReady() { return g_panel != XR_NULL_HANDLE && g_in.ready && !g_panel_images.empty(); }
 void SetPanelOn(bool on) { g_panel_on = on; }
 bool PanelOn() { return g_panel_on.load(); }
+void SetPanelWindow(float x, float y, float w, float h) {
+    std::lock_guard lock(g_win_lock);
+    g_win_x0 = x;
+    g_win_x1 = x + w;
+    g_win_y1 = y + h;
+    g_win_set = w > 0.0f && h > 0.0f;
+}
+
 void SetPanelSize(float distance, float width) {
     g_panel_distance = distance;
     g_panel_width = width;
@@ -1541,9 +1572,10 @@ void EndFrame(uint32_t) {
     handle.subImage.imageRect.extent = {int32_t(kHandleTexW), int32_t(kHandleTexH)};
     handle.pose.orientation = g_panel_pose.orientation;
     {
-        const float h = g_panel_w * 9.0f / 16.0f;
+        float cx, top;
+        HandleSpot(cx, top);
         const Vec3 at = Of(g_panel_pose.position) +
-                        Rotate(g_panel_pose.orientation, {0, -(h * 0.5f + kHandleBoxH * 0.5f), 0});
+                        Rotate(g_panel_pose.orientation, {cx, top - kHandleBoxH * 0.5f, 0});
         handle.pose.position = {at.x, at.y, at.z};
         handle.size = {kHandleBoxW, kHandleBoxH};
     }
@@ -1653,6 +1685,7 @@ bool PanelReady() { return false; }
 void SetPanelOn(bool) {}
 bool PanelOn() { return false; }
 void SetPanelSize(float, float) {}
+void SetPanelWindow(float, float, float, float) {}
 uint32_t PanelImageCount() { return 0; }
 void* PanelImage(uint32_t) { return nullptr; }
 bool AcquirePanel(uint32_t&) { return false; }

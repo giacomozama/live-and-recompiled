@@ -95,6 +95,9 @@ bool PanelReady();
 // the screen's pictures
 void SetPanelOn(bool on);
 bool PanelOn();
+// where the menu's window is on the panel, in its pixels (zero size: none, the whole panel); the grab handle hangs
+// under it. Any thread
+void SetPanelWindow(float x, float y, float w, float h);
 // the panel's distance from the viewer and its width, metres; the height is 9/16 of it
 void SetPanelSize(float distance, float width);
 // the quad swapchain's images (VkImage), the size of the panel; null past the count

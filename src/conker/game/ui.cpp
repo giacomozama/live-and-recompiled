@@ -169,7 +169,8 @@ static void TouchScroll() {
     g_touch_scrolling = scrolling;
 }
 
-bool MenuResizable() { return diag::kDebugFeatures && g_menu_resizable; }
+// (in VR the window always is: it is carried and sized on its panel, the grab handle follows it)
+bool MenuResizable() { return (diag::kDebugFeatures && g_menu_resizable) || gpu::xr::PanelOn(); }
 // the Quit tab's color
 constexpr ImVec4 kDanger(0.93f, 0.33f, 0.33f, 1.0f);
 // a button for what can't be undone: the danger red, its edge line brighter so it shows against the fill (Pop after it)
@@ -2593,6 +2594,7 @@ void Draw(double fps) {
         }
     }
     if (!open) {
+        gpu::xr::SetPanelWindow(0.0f, 0.0f, 0.0f, 0.0f);
         g_calib_step.store(-1);
         gpu::g_calibrate.store(0, std::memory_order_relaxed);
         return;
@@ -2617,10 +2619,21 @@ void Draw(double fps) {
 #else
     const float margin = std::max(std::round(std::min(display.x, display.y) * 0.04f), 12.0f * scale);
 #endif
-    const ImGuiCond place = MenuResizable() ? ImGuiCond_Once : ImGuiCond_Always;
-    ImGui::SetNextWindowPos(ImVec2(margin, margin), place);
-    ImGui::SetNextWindowSize(ImVec2(std::max(display.x - margin * 2.0f, 1.0f), std::max(display.y - margin * 2.0f, 1.0f)),
-                             place);
+    // VR: the window is placed from where it was last left, kept inside the panel every frame (what it is dragged or
+    // sized to is read back after Begin); anywhere else only the Debug option keeps it where it is put
+    static ImVec2 vr_pos, vr_size, vr_for(0.0f, 0.0f);
+    const bool vr = gpu::xr::PanelOn();
+    ImVec2 at(margin, margin), size(std::max(display.x - margin * 2.0f, 1.0f), std::max(display.y - margin * 2.0f, 1.0f));
+    ImGuiCond place = MenuResizable() ? ImGuiCond_Once : ImGuiCond_Always;
+    if (vr) {
+        if (vr_for.x != display.x || vr_for.y != display.y) vr_pos = at, vr_size = size, vr_for = display;
+        size = ImVec2(std::clamp(vr_size.x, std::min(320.0f * scale, display.x), display.x),
+                      std::clamp(vr_size.y, std::min(200.0f * scale, display.y), display.y));
+        at = ImVec2(std::clamp(vr_pos.x, 0.0f, display.x - size.x), std::clamp(vr_pos.y, 0.0f, display.y - size.y));
+        place = ImGuiCond_Always;
+    }
+    ImGui::SetNextWindowPos(at, place);
+    ImGui::SetNextWindowSize(size, place);
     if (MenuResizable()) ImGui::SetNextWindowSizeConstraints(ImVec2(320.0f * scale, 200.0f * scale), display);
     if (!was_open || std::exchange(calibrated, false)) ImGui::SetNextWindowFocus();
     // the menu fades in with the blur behind it (vulkan.cpp Redisplay: the same time and curve)
@@ -4169,6 +4182,11 @@ void Draw(double fps) {
 #ifndef __ANDROID__
         DrawWindowFrame(g_fade);
 #endif
+        // VR: where the window is on its panel, for the grab handle under it (and for the next frame's placing)
+        vr_pos = ImGui::GetWindowPos();
+        vr_size = ImGui::GetWindowSize();
+        gpu::xr::SetPanelWindow(ImGui::GetWindowPos().x, ImGui::GetWindowPos().y, ImGui::GetWindowSize().x,
+                                ImGui::GetWindowSize().y);
     }
     ImGui::End();
     ImGui::PopStyleVar();

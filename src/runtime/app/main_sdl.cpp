@@ -1256,7 +1256,16 @@ void UiNewFrame() {
                 }
             }
         }
-        io.AddMousePosEvent(p.on ? p.x : -FLT_MAX, p.on ? p.y : -FLT_MAX);
+        // a drag the ray takes off the panel stays at the edge it left by (an invalid position would size a window being
+        // resized down to its minimum)
+        static float last_x = 0.0f, last_y = 0.0f;
+        if (p.on) last_x = p.x, last_y = p.y;
+        const bool hold_edge = !p.on && pointer_down && p.down;
+        if (hold_edge)
+            io.AddMousePosEvent(std::clamp(last_x, 0.0f, float(gpu::xr::kPanelWidth)),
+                                std::clamp(last_y, 0.0f, float(gpu::xr::kPanelHeight)));
+        else
+            io.AddMousePosEvent(p.on ? p.x : -FLT_MAX, p.on ? p.y : -FLT_MAX);
         if (pointer_down && !p.down) {
             io.AddMouseButtonEvent(0, false);
             pointer_down = false;

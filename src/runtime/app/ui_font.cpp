@@ -145,8 +145,8 @@ void UiAccent(int index) {
 }
 
 void UiFontResize() {
-    // on the VR panel the controls are 1.6 times as big: a ray is far harder to aim than a mouse
-    const float vr = gpu::xr::PanelOn() ? 1.6f : 1.0f;
+    // on the VR panel the controls are 1.2 times as big: a ray is far harder to aim than a mouse
+    const float vr = gpu::xr::PanelOn() ? 1.2f : 1.0f;
     const float px = std::max(std::round(ImGui::GetIO().DisplaySize.y / kLinesPerHeight * vr), kMinPx);
     if (px == g_px) return;
     g_px = px;
