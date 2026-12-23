@@ -46,6 +46,17 @@ inline constexpr struct {
     {"leiasr", Output::kLeiaSr},
     {"anaglyph", Output::kAnaglyph},
 };
+// the red-cyan output's tuning (stereo_anaglyph_red, _leak_green and _leak_blue; XBE_ANAGLYPH_RED,
+// _LEAK_G and _LEAK_B in percent, when set, instead): red a gain on the left eye's red, brightness (not a setting: 1 over the strongest of red, green and blue) the whole picture's light after the rest, green (_green, XBE_ANAGLYPH_GREEN, 0 to 1) how much of the green goes to the cyan eye, blue (_blue, XBE_ANAGLYPH_BLUE, 0 to 1) how much of the blue goes to the cyan eye (what is left out goes to its green), leak_g and
+// leak_b the share of the cyan picture's green and blue the red lens lets through (0 to 0.5), which is taken out of the
+// red eye's picture
+struct AnaglyphTuning {
+    float red = 1, leak_g = 0.1f, leak_b = 0.05f, blue = 1, green = 1, brightness = 1;
+};
+AnaglyphTuning Anaglyph();
+// the menu's test pattern for the leaks: a corner of the red-cyan picture is a grey field in the red eye and bright squares
+// in the cyan eye, which the red lens shows only as far as it leaks (not saved)
+inline std::atomic<bool> g_anaglyph_test{false};
 Output Parse(const std::string& key);  // kOff for a name it doesn't know
 // the setting's output, kOff with a renderer that can't (Supported)
 Output Wanted();

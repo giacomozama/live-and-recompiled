@@ -44,6 +44,25 @@ Output Wanted() {
     return wiggle && o != Output::kOff ? Output::kWiggle : o;
 }
 
+AnaglyphTuning Anaglyph() {
+    const app::Settings& set = app::Get();
+    auto percent = [](const char* env, uint32_t setting, float lo, float hi) {
+        float v = float(setting);
+        if (const char* e = diag::Env(env)) v = float(std::atof(e));
+        return std::clamp(v, lo, hi) / 100.0f;
+    };
+    AnaglyphTuning t;
+    t.red = percent("XBE_ANAGLYPH_RED", set.stereo_anaglyph_red, 20, 200);
+    t.leak_g = percent("XBE_ANAGLYPH_LEAK_G", set.stereo_anaglyph_leak_green, 0, 50);
+    t.leak_b = percent("XBE_ANAGLYPH_LEAK_B", set.stereo_anaglyph_leak_blue, 0, 50);
+    t.blue = percent("XBE_ANAGLYPH_BLUE", set.stereo_anaglyph_blue, 0, 100);
+    t.green = percent("XBE_ANAGLYPH_GREEN", set.stereo_anaglyph_green, 0, 100);
+    // only the ratios between the channels matter for how much of one eye shows in the other: the whole is brought up
+    // until the strongest channel can reach white again (a red above 100 % has nothing to bring up)
+    t.brightness = std::clamp(1.0f / std::max({t.red, t.green, t.blue}), 1.0f, 10.0f);
+    return t;
+}
+
 float EyeShareX(Output o) { return o == Output::kSideBySide || o == Output::kSideBySideFull ? 0.5f : 1.0f; }
 float EyeShareY(Output o) { return o == Output::kOverUnder || o == Output::kOverUnderFull ? 0.5f : 1.0f; }
 float OverlayShareX(Output o) { return o == Output::kSideBySideFull ? 0.5f : 1.0f; }

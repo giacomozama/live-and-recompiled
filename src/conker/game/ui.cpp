@@ -3031,6 +3031,21 @@ void Draw(double fps) {
                         Check("stereo_auto_convergence", &s.stereo_auto_convergence);
                         Hint("hint_stereo_auto_convergence", true);
                         ImGui::EndDisabled();
+                        if (out == gpu::stereo::Output::kAnaglyph) {
+                            SettingSlider("stereo_anaglyph_red", &s.stereo_anaglyph_red);
+                            Hint("hint_stereo_anaglyph_red", true);
+                            SettingSlider("stereo_anaglyph_green", &s.stereo_anaglyph_green);
+                            Hint("hint_stereo_anaglyph_green", true);
+                            SettingSlider("stereo_anaglyph_blue", &s.stereo_anaglyph_blue);
+                            Hint("hint_stereo_anaglyph_blue", true);
+                            SettingSlider("stereo_anaglyph_leak_green", &s.stereo_anaglyph_leak_green);
+                            Hint("hint_stereo_anaglyph_leak_green", true);
+                            SettingSlider("stereo_anaglyph_leak_blue", &s.stereo_anaglyph_leak_blue);
+                            Hint("hint_stereo_anaglyph_leak_blue", true);
+                            bool test = gpu::stereo::g_anaglyph_test.load();
+                            if (Check("stereo_anaglyph_test", &test)) gpu::stereo::g_anaglyph_test = test;
+                            Hint("hint_stereo_anaglyph_test", true);
+                        }
                         Check("stereo_swap_eyes", &s.stereo_swap_eyes);
                         Hint("hint_stereo_swap_eyes", true);
                         WarningCard("hint_stereo_goes_without");
