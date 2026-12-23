@@ -244,7 +244,10 @@ def build(root):
             if "glass" in mname.lower():
                 continue
             bits = 16 if alpha_mode in ("BLEND", "MASK") else 0
-            if emis is not None and emissive_factor and max(emissive_factor) > 0.3:  # (a faint 0.05 is only a toy's sheen)
+            if mname == "window" and name in layout.OUTSIDE_NAMES:  # a tower's windows: lit from within
+                bits |= 32
+                tex = add_texture(Image.new("RGBA", (4, 4), (150, 120, 70, 255)))
+            elif emis is not None and emissive_factor and max(emissive_factor) > 0.3:  # (a faint 0.05 is only a toy's sheen)
                 bits |= 32
                 tex = add_texture(shrink(g.image(emis), 256))
             elif base is not None:
@@ -262,26 +265,32 @@ def build(root):
 
     mesh = Mesh()
     shell(mesh, white)
-    for pc in layout.PIECES:
-        r = rotation(pc.yaw, pc.pitch, pc.roll)
-        prims = model(pc.mesh)
-        pos_all = [(q["pos"] * pc.scale) @ r.T for q in prims]
-        lift = 0.0
-        if pc.ground:
-            lift = -min(float(v[:, 1].min()) for v in pos_all)
-        x = pc.x + (-layout.R if pc.anchor & 1 else 0) + (layout.R if pc.anchor & 2 else 0)
-        z = pc.z + (layout.ZB if pc.anchor & 4 else 0) + (layout.ZR if pc.anchor & 8 else 0)
-        gloss = layout.GLOSS.get(pc.mesh, 0)
-        for q, pos in zip(prims, pos_all):
-            pos = pos + np.array([x, pc.y + lift - layout.EYE, z])
-            nrm = q["nrm"] @ r.T
-            img = images[q["tex"]]
-            h, w = img.shape[:2]
-            ix = np.clip((q["uv"][:, 0] % 1.0) * w, 0, w - 1).astype(int)
-            iy = np.clip((q["uv"][:, 1] % 1.0) * h, 0, h - 1).astype(int)
-            alb = img[iy, ix, :3] ** 2.2
-            mesh.add(pos, nrm, q["uv"].astype(np.float64), q["bits"] | gloss | (128 if pc.mesh == layout.DOOR else 0), q["tex"], alb, q["idx"].reshape(-1, 3))
-    return textures, white, mesh
+    outside = Mesh()
+
+    def place(mesh, pieces):
+      for pc in pieces:
+          r = rotation(pc.yaw, pc.pitch, pc.roll)
+          prims = model(pc.mesh)
+          pos_all = [(q["pos"] * pc.scale) @ r.T for q in prims]
+          lift = 0.0
+          if pc.ground:
+              lift = -min(float(v[:, 1].min()) for v in pos_all)
+          x = pc.x + (-layout.R if pc.anchor & 1 else 0) + (layout.R if pc.anchor & 2 else 0)
+          z = pc.z + (layout.ZB if pc.anchor & 4 else 0) + (layout.ZR if pc.anchor & 8 else 0)
+          gloss = layout.GLOSS.get(pc.mesh, 0)
+          for q, pos in zip(prims, pos_all):
+              pos = pos + np.array([x, pc.y + lift - layout.EYE, z])
+              nrm = q["nrm"] @ r.T
+              img = images[q["tex"]]
+              h, w = img.shape[:2]
+              ix = np.clip((q["uv"][:, 0] % 1.0) * w, 0, w - 1).astype(int)
+              iy = np.clip((q["uv"][:, 1] % 1.0) * h, 0, h - 1).astype(int)
+              alb = img[iy, ix, :3] ** 2.2
+              mesh.add(pos, nrm, q["uv"].astype(np.float64), q["bits"] | gloss | (128 if pc.mesh == layout.DOOR else 0), q["tex"], alb, q["idx"].reshape(-1, 3))
+
+    place(mesh, layout.PIECES)
+    place(outside, layout.OUTSIDE)
+    return textures, white, mesh, outside
 
 
 def subdivide(p, n, uv, bits, tex, alb, tris, clear, edge):
@@ -523,12 +532,18 @@ def main():
     args = [a for i, a in enumerate(argv) if not a.startswith("--") and i not in skip]
     root = args[0] if args else "3dmodels"
     out = args[1] if len(args) > 1 else os.path.join(os.path.dirname(__file__), "..", "..", "src", "runtime", "gpu", "room.bin")
-    textures, white, mesh = build(root)
+    textures, white, mesh, outside = build(root)
     p, n, uv, bits, tex, alb, tris, clear = subdivide(*mesh.done(), EDGE)
     print("%d vertices, %d triangles to bake" % (len(p), len(tris)))
     e = bake(p, n, alb, tris, clear, opt("--rays", 768), opt("--bounces", 3))
     e = smooth(e, p, n, tris)
     lit = encode_lit(e)
+    if outside.count:  # models outside the window: not baked, a flat moonlight, in the bake's vertex format
+        op, on, ouv, obits, otex, oalb, otris, _ = outside.done()
+        e = np.concatenate([e, np.tile((0.05, 0.07, 0.14, 0.0), (len(op), 1))])
+        lit = np.concatenate([lit, encode_lit(e[len(p):])])
+        tris = np.concatenate([tris, otris + len(p)])
+        p, n, uv, bits, tex, alb = [np.concatenate(a) for a in ((p, op), (n, on), (uv, ouv), (bits, obits), (tex, otex), (alb, oalb))]
     verts, groups = write(out, textures, white, p, n, uv, bits, tex, tris, lit)
     print("%d textures, %d groups, %d vertices, %d triangles, %.2f MB" % (len(textures), len(groups), len(verts), len(tris),
                                                                      os.path.getsize(out) / 1e6))

@@ -344,8 +344,58 @@ layout(location = 3) flat in int bits;
 layout(location = 4) in vec3 lit;
 layout(location = 0) out vec4 frag;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// a box (its low and high corners) met by a ray: the near hit's distance and face normal
+bool HitBox(vec3 o, vec3 d, vec3 lo, vec3 hi, out float t, out vec3 n) {
+    vec3 inv = 1.0 / (d + vec3(1e-6) * vec3(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0, d.z >= 0.0 ? 1.0 : -1.0));
+    vec3 a = (lo - o) * inv, b = (hi - o) * inv;
+    vec3 mn = min(a, b), mx = max(a, b);
+    float tn = max(max(mn.x, mn.y), mn.z), tf = min(min(mx.x, mx.y), mx.z);
+    t = tn;
+    n = -sign(d) * step(mn.yzx, mn.xyz) * step(mn.zxy, mn.xyz);
+    return tf >= max(tn, 0.0);
+}
+// the night outside the window, by the eye's ray: a horizon glow, stars, the moon, and three tower blocks (boxes 26, 48
+// and 90 m out) whose faces are patterned with lit windows, which fade to their average where a pixel spans several
+vec3 City(vec3 eye, vec3 wp) {
+    vec3 d = normalize(wp - eye);
+    float ang = length(fwidth(d));
+    vec3 horizon = vec3(0.075, 0.05, 0.07);
+    vec3 col = mix(horizon, vec3(0.008, 0.016, 0.045), smoothstep(-0.05, 0.55, d.y));
+    vec2 sp = d.zy / max(d.x, 0.2) * 220.0;
+    col += vec3(0.8, 0.85, 1.0) * step(0.99, hash(floor(sp))) * smoothstep(0.35, 0.0, length(fract(sp) - 0.5)) * smoothstep(0.05, 0.3, d.y) * 0.7;
+    vec3 md = normalize(vec3(0.8, 0.42, 0.1));
+    float mc = dot(d, md);
+    col += vec3(0.9, 0.95, 1.1) * 2.4 * smoothstep(0.99935, 0.9997, mc) + vec3(0.2, 0.26, 0.4) * 0.12 * smoothstep(0.985, 1.0, mc);
+    const float G = -16.0;
+    float best = 1e9;
+    for (int k = 0; k < 3; k++) {
+        vec3 c = k == 0 ? vec3(26.0, 0.0, -13.0) : (k == 1 ? vec3(48.0, 0.0, -26.0) : vec3(90.0, 0.0, -48.0));
+        vec3 hs = k == 0 ? vec3(4.0, 22.0, 3.5) : (k == 1 ? vec3(7.0, 38.0, 6.0) : vec3(9.0, 46.0, 8.0));
+        float t;
+        vec3 n;
+        if (!HitBox(eye, d, vec3(c.x - hs.x, G, c.z - hs.z), vec3(c.x + hs.x, G + hs.y, c.z + hs.z), t, n) || t > best) continue;
+        best = t;
+        vec3 hit = eye + d * t;
+        float haze = 1.0 - exp(-t / 110.0);
+        vec3 body = mix(vec3(0.011, 0.013, 0.024), horizon * 0.8, haze * 0.8) * (n.x != 0.0 ? 1.0 : 0.6);
+        vec3 win = vec3(0.0);
+        if (n.y == 0.0) {
+            vec2 cs = vec2(2.0, 3.2);
+            vec2 loc = vec2(n.x != 0.0 ? hit.z : hit.x, hit.y - G) / cs;
+            vec2 fr = fract(loc);
+            vec2 id = floor(loc) + vec2(float(k) * 31.7 + (n.x != 0.0 ? 0.0 : 100.0), float(k));
+            float lit = step(0.6, hash(id));
+            float a = hash(id.yx + 3.7);
+            vec3 lc = mix(vec3(1.0, 0.68, 0.32), vec3(0.55, 0.75, 1.0), step(0.78, a)) * (0.45 + 0.5 * a);
+            float inwin = step(0.2, fr.x) * step(fr.x, 0.8) * step(0.25, fr.y) * step(fr.y, 0.75) * step(1.0, loc.y);
+            win = mix(lc * lit * inwin, lc * 0.4 * 0.3, smoothstep(0.35, 1.0, ang * t / cs.x)) * (1.0 - haze * 0.6);
+        }
+        col = body + win;
+    }
+    return col;
+}
 // the shell's looks, by material: the base the baker lit them as, with a pattern about it
-vec3 Shell(int mt, vec3 p, vec3 n, out vec3 glow) {
+vec3 Shell(int mt, vec3 p, vec3 n, vec3 eye, out vec3 glow) {
     float alongZ = abs(n.x) > 0.5 ? p.z : p.x;
     vec3 col = vec3(0.2);
     glow = vec3(0.0);
@@ -375,7 +425,7 @@ vec3 Shell(int mt, vec3 p, vec3 n, out vec3 glow) {
         glow = vec3(1.0, 0.70, 0.40) * 1.8;
         col = vec3(0.0);
     } else if (mt == 9) {
-        glow = vec3(0.025, 0.04, 0.10) * (1.0 + 0.8 * fract(p.y)) + vec3(8.0) * step(0.985, hash(floor(p.zy * 70.0)));
+        glow = City(eye, p);
         col = vec3(0.0);
     } else if (mt == 11) {
         col = vec3(0.012, 0.045, 0.025) * (0.85 + 0.3 * (0.5 + 0.5 * sin(alongZ * 40.0)));
@@ -392,7 +442,7 @@ void main() {
     vec3 v = normalize(eye - wpos);
     vec3 albedo = vec3(0.5), glow = vec3(0.0);
     if ((bits & 64) != 0) {
-        albedo = Shell(int(uv.x + 0.5), wpos, n, glow);
+        albedo = Shell(int(uv.x + 0.5), wpos, n, eye, glow);
     } else {
         vec4 t = SAMPLE(img, ls, uv);
         if ((bits & 16) != 0) {
@@ -417,6 +467,8 @@ void main() {
     c = 1.0 - exp(-c * 1.7);
     if (k.w < 0.5) c = pow(c, vec3(1.0 / 2.2));
     frag = vec4(c, 1.0);
+    // the window's sky is behind everything outside it (the towers are real models out there): a depth just short of the far
+    gl_FragDepth = ((bits & 64) != 0 && int(uv.x + 0.5) == 9) ? 0.99999 : gl_FragCoord.z;
 }
 #endif
 )";

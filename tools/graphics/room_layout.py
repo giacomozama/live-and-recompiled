@@ -60,6 +60,11 @@ PIECES = [
     p("Book_08", 0.95, 0.525, 0.17, 110, 0.9),
 ]
 
+# models outside the right wall's window (none now: the towers are boxes in the window's shader, vulkan.cpp City());
+# not baked, drawn at a flat moonlight
+OUTSIDE_NAMES = ()
+OUTSIDE = []
+
 # the room: walls at x +-R, the back wall (behind the screen) and the rear wall (behind the armchair) at z, the floor
 # and ceiling at y, all from the eyes. The screen is drawn at 3 m, 3.2 m wide, whatever else it is set to: in the room
 # the screen's distance and width are held to what the walls and the baked light allow (vulkan.cpp)
