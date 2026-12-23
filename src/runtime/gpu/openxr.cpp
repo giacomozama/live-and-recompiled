@@ -235,7 +235,7 @@ void PollEvents() {
                         begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
                         if (g_beginSession(g_session, &begin) == XR_SUCCESS) {
                             g_running = true;
-                            LOGR("openxr: session running");
+                            LOGI("openxr: session running");
                         }
                     }
                     break;
@@ -382,7 +382,7 @@ void PlacePanel() {
     g_panel_pose.orientation = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
     g_panel_pose.position = {head.x + flat.x * distance, head.y - 0.08f, head.z + flat.z * distance};
     g_panel_placed = true;
-    LOGR("openxr: the menu panel hung %.2f m ahead, %.2f m wide", double(distance), double(g_panel_w));
+    LOGI("openxr: the menu panel hung %.2f m ahead, %.2f m wide", double(distance), double(g_panel_w));
 }
 
 XrPath PathOf(const char* s) {
@@ -563,7 +563,7 @@ void SetUpInput() {
         }
     }
     g_in.ready = true;
-    LOGR("openxr: controllers bound (aim, trigger, thumbstick, grip, face buttons, vibration)");
+    LOGI("openxr: controllers bound (aim, trigger, thumbstick, grip, face buttons, vibration)");
 }
 
 // The grab handle hangs under the panel, in its plane: a bar the trigger takes hold of to carry the panel about
@@ -937,9 +937,9 @@ bool CreateVulkanInstance(void* getInstanceProcAddr, const void* createInfo, voi
     xci.vulkanCreateInfo = static_cast<const VkInstanceCreateInfo*>(createInfo);
     VkInstance vkInstance = VK_NULL_HANDLE;
     VkResult vkResult = VK_SUCCESS;
-    LOGR("openxr: making the Vulkan instance through the runtime");
+    LOGI("openxr: making the Vulkan instance through the runtime");
     XrResult r = g_createVulkanInstanceKHR(g_instance, &xci, &vkInstance, &vkResult);
-    LOGR("openxr: Vulkan instance %p (%d, %d)", reinterpret_cast<void*>(vkInstance), int(r), int(vkResult));
+    LOGI("openxr: Vulkan instance %p (%d, %d)", reinterpret_cast<void*>(vkInstance), int(r), int(vkResult));
     if (r != XR_SUCCESS || vkResult != VK_SUCCESS) {
         LOGE("openxr: no Vulkan instance (%d, %d)", int(r), int(vkResult));
         return false;
@@ -957,9 +957,9 @@ bool CreateVulkanDevice(void* getInstanceProcAddr, void* physicalDevice, const v
     xci.vulkanCreateInfo = static_cast<const VkDeviceCreateInfo*>(createInfo);
     VkDevice vkDevice = VK_NULL_HANDLE;
     VkResult vkResult = VK_SUCCESS;
-    LOGR("openxr: making the Vulkan device through the runtime");
+    LOGI("openxr: making the Vulkan device through the runtime");
     XrResult r = g_createVulkanDeviceKHR(g_instance, &xci, &vkDevice, &vkResult);
-    LOGR("openxr: Vulkan device %p (%d, %d)", reinterpret_cast<void*>(vkDevice), int(r), int(vkResult));
+    LOGI("openxr: Vulkan device %p (%d, %d)", reinterpret_cast<void*>(vkDevice), int(r), int(vkResult));
     if (r != XR_SUCCESS || vkResult != VK_SUCCESS) {
         LOGE("openxr: no Vulkan device (%d, %d)", int(r), int(vkResult));
         return false;
@@ -974,9 +974,9 @@ void* RuntimeDevice(void* vkInstance) {
     info.systemId = g_system;
     info.vulkanInstance = static_cast<VkInstance>(vkInstance);
     VkPhysicalDevice physical = VK_NULL_HANDLE;
-    LOGR("openxr: asking for the runtime's GPU");
+    LOGI("openxr: asking for the runtime's GPU");
     XrResult r = g_getVulkanGraphicsDevice2KHR(g_instance, &info, &physical);
-    LOGR("openxr: GPU %p (%d)", reinterpret_cast<void*>(physical), int(r));
+    LOGI("openxr: GPU %p (%d)", reinterpret_cast<void*>(physical), int(r));
     if (r != XR_SUCCESS || physical == VK_NULL_HANDLE) {
         LOGE("openxr: no Vulkan device for the runtime (%d): VR theater mode is off", int(r));
         return nullptr;
@@ -998,7 +998,7 @@ void DiscoverRuntime() {
         const std::string path = std::string(home) + rel;
         if (access(path.c_str(), R_OK) != 0) continue;
         setenv("XR_RUNTIME_JSON", path.c_str(), 0);
-        LOGR("openxr: runtime manifest %s", path.c_str());
+        LOGI("openxr: runtime manifest %s", path.c_str());
         return;
     }
 }
@@ -1046,14 +1046,14 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
-    LOGR("openxr: instance made");
+    LOGI("openxr: instance made");
     if (!LoadInstanceFns()) {
         LOGE("openxr: the runtime lacks a function the mode needs: off");
         Stop();
         g_enabled = false;
         return false;
     }
-    LOGR("openxr: instance functions loaded");
+    LOGI("openxr: instance functions loaded");
     XrSystemGetInfo system{XR_TYPE_SYSTEM_GET_INFO};
     system.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     r = g_getSystem(g_instance, &system, &g_system);
@@ -1063,7 +1063,7 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
-    LOGR("openxr: system %llu", (unsigned long long)g_system);
+    LOGI("openxr: system %llu", (unsigned long long)g_system);
     XrGraphicsRequirementsVulkanKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
     r = g_getVulkanGraphicsRequirements2KHR(g_instance, g_system, &requirements);
     if (r != XR_SUCCESS) {
@@ -1072,7 +1072,7 @@ bool StartInstance() {
         g_enabled = false;
         return false;
     }
-    LOGR("openxr: Vulkan %u.%u to %u.%u wanted", XR_VERSION_MAJOR(requirements.minApiVersionSupported),
+    LOGI("openxr: Vulkan %u.%u to %u.%u wanted", XR_VERSION_MAJOR(requirements.minApiVersionSupported),
          XR_VERSION_MINOR(requirements.minApiVersionSupported), XR_VERSION_MAJOR(requirements.maxApiVersionSupported),
          XR_VERSION_MINOR(requirements.maxApiVersionSupported));
     g_instance_ready = true;
@@ -1091,9 +1091,9 @@ bool StartSession(void* vkInstance, void* vkPhysicalDevice, void* vkDevice, uint
     XrSessionCreateInfo create{XR_TYPE_SESSION_CREATE_INFO};
     create.next = &binding;
     create.systemId = g_system;
-    LOGR("openxr: making the session");
+    LOGI("openxr: making the session");
     XrResult r = g_createSession(g_instance, &create, &g_session);
-    LOGR("openxr: session made (%d)", int(r));
+    LOGI("openxr: session made (%d)", int(r));
     if (r != XR_SUCCESS) {
         LOGE("openxr: no session (%d): VR theater mode is off", int(r));
         Stop();
@@ -1110,7 +1110,7 @@ bool StartSession(void* vkInstance, void* vkPhysicalDevice, void* vkDevice, uint
     }
     SetUpInput();
     g_active = true;
-    LOGR("openxr: session made (queue family %u)", queueFamily);
+    LOGI("openxr: session made (queue family %u)", queueFamily);
     return true;
 }
 
@@ -1169,7 +1169,7 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
             LOGR("openxr: no swapchain for the menu panel: the menu stays on the screen");
             g_panel_images.clear();
         } else {
-            LOGR("openxr: menu panel swapchain %ux%u, %zu images", kPanelWidth, kPanelHeight, g_panel_images.size());
+            LOGI("openxr: menu panel swapchain %ux%u, %zu images", kPanelWidth, kPanelHeight, g_panel_images.size());
         }
     }
     if (!g_panel_images.empty() &&
@@ -1192,7 +1192,7 @@ bool CreateSwapchain(uint32_t contentWidth, uint32_t contentHeight, uint32_t& ma
     colorFormat = g_color_format;
     depthFormat = g_depth_format;
     imageCount = uint32_t(g_color_images.size());
-    LOGR("openxr: screen swapchain %ux%u, %u images, color %d, depth %d%s", g_render_w, g_render_h, imageCount,
+    LOGI("openxr: screen swapchain %ux%u, %u images, color %d, depth %d%s", g_render_w, g_render_h, imageCount,
          g_color_format, g_depth_format, g_have_depth ? "" : " (none)");
     g_screen = true;
     return true;
@@ -1355,7 +1355,7 @@ bool BeginFrame() {
     static bool logged_period = false;
     if (!logged_period && g_frame.predictedDisplayPeriod > 0) {
         logged_period = true;
-        LOGR("openxr: the headset's frame %.2f ms (%.1f Hz)", double(g_frame.predictedDisplayPeriod) / 1e6,
+        LOGI("openxr: the headset's frame %.2f ms (%.1f Hz)", double(g_frame.predictedDisplayPeriod) / 1e6,
              1e9 / double(g_frame.predictedDisplayPeriod));
     }
     return true;
@@ -1534,7 +1534,7 @@ void EndFrame(uint32_t) {
     static bool logged = false;
     if (r == XR_SUCCESS && !logged) {
         logged = true;
-        LOGR("openxr: first screen submitted, a projection layer %.0fx%.0f an eye", float(g_render_w),
+        LOGI("openxr: first screen submitted, a projection layer %.0fx%.0f an eye", float(g_render_w),
              float(g_render_h));
     }
     g_frame_begun = false;

@@ -5904,7 +5904,7 @@ void VulkanBackend::BuildRoomRate() {
         room_rate_[eye] = std::move(im);
     }
     room_rate_on_ = true;
-    LOGR("vulkan: the VR room is foveated: %ux%u tiles of %u, %.0f%% full rate, %.0f%% half, %.0f%% quarter", tw, th, t,
+    LOGI("vulkan: the VR room is foveated: %ux%u tiles of %u, %.0f%% full rate, %.0f%% half, %.0f%% quarter", tw, th, t,
          100.0f * counts[0] / float(counts[0] + counts[1] + counts[2]),
          100.0f * counts[1] / float(counts[0] + counts[1] + counts[2]),
          100.0f * counts[2] / float(counts[0] + counts[1] + counts[2]));
@@ -5969,7 +5969,7 @@ void VulkanBackend::BuildRoom() {
         for (room::Texture& t : room_scene_.textures) std::vector<uint8_t>().swap(t.texels);
     }
     room_pending_ = true;
-    LOGR("vulkan: the VR room: %zu groups, %zu textures, %zu vertices, %.0f ms", room_scene_.groups.size(), room_tex_.size(),
+    LOGI("vulkan: the VR room: %zu groups, %zu textures, %zu vertices, %.0f ms", room_scene_.groups.size(), room_tex_.size(),
          room_scene_.vertices.size(), SinceMs(t0));
 }
 
@@ -10152,7 +10152,7 @@ bool VulkanBackend::EnsureDlss(uint32_t w, uint32_t h, uint32_t out_w, uint32_t 
         fsr = fsr3_right_.get();
         if (!fsr || !fsr->Prepare()) {
             fsr3_right_.reset();
-            LOGR("upscaler: FSR 3.1 for the right eye could not be made");
+            LOG_FIRST(1, "upscaler: FSR 3.1 for the right eye could not be made");
             return false;
         }
     }
@@ -13955,7 +13955,7 @@ bool VulkanBackend::StartXrPresenter() {
     p.stop = false;
     p.started = true;
     p.thread = std::thread([this] { XrPresentLoop(); });
-    LOGR("vulkan: VR pictures shown on a thread of their own, %u of them at most ahead of the display", kXrSlots);
+    LOGI("vulkan: VR pictures shown on a thread of their own, %u of them at most ahead of the display", kXrSlots);
     return true;
 }
 
@@ -14259,7 +14259,7 @@ bool VulkanBackend::XrGenerateEye(uint32_t eye, Image& current, Image* mask, Ima
     static bool told = false;
     if (!told) {
         told = true;
-        if (made) LOGR("frame generation: VR %ux%u an eye, %u between, FSR 3, an eye each", rw, rh, between);
+        if (made) LOGI("frame generation: VR %ux%u an eye, %u between, FSR 3, an eye each", rw, rh, between);
         else LOGE("frame generation: FSR 3 refused the VR %ux%u eye pictures", rw, rh);
     }
     return made;
@@ -14348,7 +14348,7 @@ bool VulkanBackend::XrFrameGenerate(uint32_t slot) {
     if (!told) {
         told = true;
         if (made)
-            LOGR("frame generation: VR SBS %ux%u to %ux%u, %u between, FSR 3", rw * 2, rh, dw, dh, between);
+            LOGI("frame generation: VR SBS %ux%u to %ux%u, %u between, FSR 3", rw * 2, rh, dw, dh, between);
         else
             LOGE("frame generation: FSR 3 refused the VR SBS %ux%u to %ux%u", rw * 2, rh, dw, dh);
     }
@@ -15437,7 +15437,7 @@ void VulkanBackend::Present(const Surface& front) {
                     xr_fg = false;
                 } else if (m.depth && m.depth->w && m.depth->h &&
                     !XrPrepareFrameGen(m.depth->w, m.depth->h, shows[0]->w, shows[0]->h)) {
-                    LOGE("frame generation: no FSR 3 for the VR pictures, the game's own instead (render %ux%u, picture "
+                    LOG_FIRST(1, "frame generation: no FSR 3 for the VR pictures, the game's own instead (render %ux%u, picture "
                          "%ux%u)", m.depth->w, m.depth->h, shows[0]->w, shows[0]->h);
                     xr_fg = false;
                 }
@@ -15871,7 +15871,7 @@ void VulkanBackend::ApplySettings() {
         if (gen != swap_gen_) {
             swap_gen_ = gen;
             interp_pics_ = gen;
-            LOGR("vulkan: XR screen now %u pictures a frame", swap_gen_);
+            LOGI("vulkan: XR screen now %u pictures a frame", swap_gen_);
         }
     }
     UpdateUpscaler();

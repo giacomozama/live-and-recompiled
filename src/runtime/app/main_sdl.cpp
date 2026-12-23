@@ -1191,7 +1191,7 @@ void UiNewFrame() {
         static bool logged = false;
         if (!logged && w > 0) {
             logged = true;
-            LOGR("overlay: VR screen laid out %.0fx%.0f for a %.0fx%.0f picture, the pointer's window position scaled %.3fx%.3f", w, h,
+            LOGI("overlay: VR screen laid out %.0fx%.0f for a %.0fx%.0f picture, the pointer's window position scaled %.3fx%.3f", w, h,
                  pw, ph, mouse_x, mouse_y);
         }
     } else {
