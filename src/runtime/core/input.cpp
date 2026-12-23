@@ -14,6 +14,7 @@
 #ifdef XBE_SDL
 #include "app/touch.h"
 #endif
+#include "core/haptics.h"
 #include "core/log.h"
 #include "gpu/openxr.h"
 
@@ -78,7 +79,7 @@ Dev& Add(Kind kind, uint64_t id, const std::string& name) {
     return g_devices.back();
 }
 
-void AddPad(SDL_JoystickID id) {
+void OpenPad(SDL_JoystickID id) {
     if (Find(Kind::Controller, id)) return;
     SDL_Gamepad* pad = SDL_OpenGamepad(id);
     if (!pad) {
@@ -86,26 +87,23 @@ void AddPad(SDL_JoystickID id) {
         return;
     }
     const char* name = SDL_GetGamepadName(pad);
-    Dev& d = Add(Kind::Controller, id, name && *name ? name : "Controller");
-    d.pad = pad;
-    if (!g_auto.load() || std::any_of(std::begin(g_slots), std::end(g_slots), [&](const std::string(&s)[kKinds]) {
-            return s[int(Kind::Controller)] == d.key;
+    Add(Kind::Controller, id, name && *name ? name : "Controller").pad = pad;
+}
+
+// a controller no port names goes to the first port without one. Every controller there is must be open by now: a port
+// whose own is still to come looks like one without, and its player lost it to whichever was listed first
+void FindPort(SDL_JoystickID id) {
+    const Dev* d = Find(Kind::Controller, id);
+    if (!d || !g_auto.load() || std::any_of(std::begin(g_slots), std::end(g_slots), [&](const std::string(&s)[kKinds]) {
+            return s[int(Kind::Controller)] == d->key;
         }))
         return;
     for (int p = 0; p < kPorts; p++) {
         if (HasLocked(p, Kind::Controller)) continue;
-        Slot(p, Kind::Controller) = d.key;
-        LOGI("input: controller %s goes to player %d", d.key.c_str(), p + 1);
+        Slot(p, Kind::Controller) = d->key;
+        LOGI("input: controller %s goes to player %d", d->key.c_str(), p + 1);
         return;
     }
-}
-
-void Remove(Kind kind, uint64_t id) {
-    auto it = std::find_if(g_devices.begin(), g_devices.end(), [&](const Dev& d) { return d.kind == kind && d.id == id; });
-    if (it == g_devices.end()) return;
-    if (it->pad) SDL_CloseGamepad(it->pad);
-    LOGI("input: %s %s disconnected", KindName(kind), it->key.c_str());
-    g_devices.erase(it);
 }
 
 SDL_Gamepad* PadOf(int port) {
@@ -114,6 +112,31 @@ SDL_Gamepad* PadOf(int port) {
     for (const Dev& d : g_devices)
         if (d.kind == Kind::Controller && d.key == key) return d.pad;
     return nullptr;
+}
+
+// after any change of the ports' controllers: haptics lets go of the ones that went and takes up the ones that came
+void BindPads() {
+    if (!g_sdl) return;
+    SDL_Gamepad* pads[kPorts];
+    for (int p = 0; p < kPorts; p++) pads[p] = PadOf(p);
+    haptics::Bind(pads);
+}
+
+void AddPad(SDL_JoystickID id) {
+    OpenPad(id);
+    FindPort(id);
+    BindPads();
+}
+
+void Remove(Kind kind, uint64_t id) {
+    auto it = std::find_if(g_devices.begin(), g_devices.end(), [&](const Dev& d) { return d.kind == kind && d.id == id; });
+    if (it == g_devices.end()) return;
+    SDL_Gamepad* const pad = it->pad;
+    LOGI("input: %s %s disconnected", KindName(kind), it->key.c_str());
+    g_devices.erase(it);
+    if (!pad) return;
+    BindPads();
+    SDL_CloseGamepad(pad);
 }
 
 // once a millisecond at most, however many ports and threads read. With an SDL window (XBE_SDL) its thread pumps the
@@ -155,9 +178,15 @@ void Init() {
     g_sdl = true;
     int count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
-        for (int i = 0; i < count; i++) AddPad(ids[i]);
+        for (int i = 0; i < count; i++) OpenPad(ids[i]);
+        for (int i = 0; i < count; i++) FindPort(ids[i]);
         SDL_free(ids);
     }
+    BindPads();
+}
+
+void Stop() {
+    if (g_sdl) haptics::Stop();
 }
 
 void HandleEvent(const void* sdl_event) {
@@ -244,7 +273,7 @@ uint16_t g_motor[kPorts][2];  // the game's last speeds, scaled (g_lock)
 bool g_rumble_held = false;   // (g_lock)
 
 void DriveMotors(int port, uint16_t left, uint16_t right) {
-    if (SDL_Gamepad* pad = PadOf(port)) SDL_RumbleGamepad(pad, left, right, 0);
+    haptics::Motors(port, left, right);
     touch::Rumble(port, left, right);
     if (port == 0) gpu::xr::SetHaptics(left, right);
 }
@@ -263,6 +292,7 @@ void HoldRumble(bool hold) {
     std::lock_guard lock(g_lock);
     if (g_rumble_held == hold) return;
     g_rumble_held = hold;
+    haptics::Hold(hold);
     for (int port = 0; port < kPorts; port++) {
         if (hold) DriveMotors(port, 0, 0);
         else if (g_motor[port][0] || g_motor[port][1]) DriveMotors(port, g_motor[port][0], g_motor[port][1]);
@@ -296,6 +326,7 @@ void Assign(int port, Kind kind, const std::string& key) {
             LOGI("input: player %d's %s %s goes to player %d", p + 1, KindName(kind), key.c_str(), port + 1);
         }
     Slot(port, kind) = key;
+    if (kind == Kind::Controller) BindPads();
 }
 
 int Holder(Kind kind, const std::string& key) {

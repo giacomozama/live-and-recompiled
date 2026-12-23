@@ -47,6 +47,7 @@
 #include <mutex>
 
 #include "common/bat_combo.h"
+#include "common/feel.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
@@ -242,6 +243,7 @@ X86_FUNC(sub_00322BF0) { ClassCombo(ctx, base, __imp__sub_00322BF0, ctx.eax != 9
 X86_EXTERN_FUNC(__imp__sub_0032E6F0);
 X86_FUNC(sub_0032E6F0) {
     const uint32_t list = ctx.eax;
+    feel::Weapon(list);
     if (list && !G<uint8_t>(kMatchFlag) && kernel::R32(list + 0x30) == 0) {
         const uint32_t held = list + 0x40 + kernel::R32(list + 0x34) * 0x38;
         const uint32_t def = kernel::R32(held + 0x1C);

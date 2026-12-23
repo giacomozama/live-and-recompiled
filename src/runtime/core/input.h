@@ -23,8 +23,10 @@ Pad Poll(int port);
 // set on the device scan's polls (xapi.cpp), which only ask what is plugged in; the title's own reads leave it clear
 extern thread_local bool t_presence;
 void Rumble(int port, uint16_t left, uint16_t right);
-// any thread: true silences every motor (and the phone's vibrator) while a menu is up; false brings back what the game last set
+// any thread: true silences every motor (and the phone's vibrator) and lets every trigger go (core/haptics.h) while a menu is
+// up; false brings back what the game last set
 void HoldRumble(bool hold);
+void Stop();  // the process is about to end: the controllers still, their triggers loose
 
 // The players' devices. Each of the console's four ports (a player) holds up to one keyboard, one mouse and one
 // controller. A device is named by its key: its name, then #n among the connected devices of that name ("Xbox Series

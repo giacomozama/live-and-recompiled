@@ -379,13 +379,15 @@ else()
 endif()
 if(WIN32)
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/(app/crash_posix|app/system_info_posix)\\.cpp$")
-    set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
+    set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/core/haptics.cpp
+        ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
         ${XBE_ROOT_DIR}/src/runtime/app/touch.cpp ${XBE_ROOT_DIR}/src/runtime/app/screenshot.cpp
         ${XBE_ROOT_DIR}/src/runtime/audio/sdl_audio.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
 else()
     list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX
         "/(app/crash|app/handover|app/system_info)\\.cpp$")
-    set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
+    set(XBE_SDL_SOURCES ${XBE_ROOT_DIR}/src/runtime/core/input.cpp ${XBE_ROOT_DIR}/src/runtime/core/haptics.cpp
+        ${XBE_ROOT_DIR}/src/runtime/app/main_sdl.cpp
         ${XBE_ROOT_DIR}/src/runtime/app/touch.cpp ${XBE_ROOT_DIR}/src/runtime/app/screenshot.cpp
         ${XBE_ROOT_DIR}/src/runtime/audio/sdl_audio.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp)
 endif()

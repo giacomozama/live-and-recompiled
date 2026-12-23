@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/input.h"
 #include "kernel/kernel.h"
 
 #ifdef _WIN32
@@ -231,6 +232,7 @@ void Relaunch(const char* exe) {
 
 void Shutdown(int code) {
     LOGR("Exit (%d)", code);
+    input::Stop();
     logx::Flush();
     std::_Exit(code);
 }

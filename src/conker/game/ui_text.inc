@@ -1361,6 +1361,71 @@ constexpr Line kLines[] = {
      "La intensidad con la que vibra el mando. **0** lo desactiva.",
      "L'intensità con cui vibra il controller. **0** lo disattiva.",
      "コントローラーが振動する強さです。**0**でオフ。"},
+    {"hint_no_adaptive_triggers",
+     "This player's controller has no adaptive triggers. A DualSense or a Flydigi Apex 5 has them.",
+     "Der Controller dieses Spielers hat keine adaptiven Trigger. Ein DualSense oder ein Flydigi Apex 5 hat sie.",
+     "La manette de ce joueur n'a pas de gâchettes adaptatives. Une DualSense ou une Flydigi Apex 5 en a.",
+     "El mando de este jugador no tiene gatillos adaptativos. Un DualSense o un Flydigi Apex 5 los tiene.",
+     "Il controller di questo giocatore non ha grilletti adattivi. Un DualSense o un Flydigi Apex 5 li ha.",
+     "このプレイヤーのコントローラーにはアダプティブトリガーがありません。DualSenseかFlydigi Apex 5で使えます。"},
+    {"detailed_vibration", "Detailed grip vibration", "Detaillierte Griffvibration", "Vibration détaillée des poignées",
+     "Vibración detallada en las empuñaduras", "Vibrazione dettagliata nelle impugnature", "グリップの細かい振動"},
+    {"hint_detailed_vibration",
+     "Each shot, blow and blast shakes the grips its own way. A DualSense needs a USB cable for its full haptics. Off, "
+     "the grips keep the game's original vibration.",
+     "Jeder Schuss, Schlag und Knall lässt die Griffe anders vibrieren. Ein DualSense braucht für seine volle Haptik ein "
+     "USB-Kabel. Aus: die ursprüngliche Vibration des Spiels.",
+     "Chaque tir, coup et explosion fait vibrer les poignées à sa manière. Une DualSense a besoin d'un câble USB pour "
+     "tout son retour haptique. Désactivé : la vibration d'origine du jeu.",
+     "Cada disparo, golpe y explosión hace vibrar las empuñaduras a su manera. Un DualSense necesita un cable USB para "
+     "toda su respuesta háptica. Desactivado: la vibración original del juego.",
+     "Ogni sparo, colpo ed esplosione fa vibrare le impugnature a modo suo. A un DualSense serve un cavo USB per tutto "
+     "il suo feedback aptico. Disattivato: la vibrazione originale del gioco.",
+     "射撃、打撃、グレネードなどでグリップの振動が変わります。DualSenseの機能をすべて使うにはUSBケーブルが必要です。"
+     "オフではゲーム本来の振動になります。"},
+    {"adaptive_triggers", "Adaptive triggers", "Adaptive Trigger", "Gâchettes adaptatives", "Gatillos adaptativos",
+     "Grilletti adattivi", "アダプティブトリガー"},
+    {"hint_adaptive_triggers",
+     "The triggers push back like the weapon in hand, shake as it fires and go slack when it is empty. Applies in "
+     "multiplayer too.",
+     "Die Trigger geben Widerstand wie die Waffe in der Hand, rütteln beim Schießen und werden locker, wenn sie leer "
+     "ist. Gilt auch im Mehrspieler.",
+     "Les gâchettes résistent comme l'arme en main, tremblent quand elle tire et se relâchent quand elle est vide. "
+     "S'applique aussi en multijoueur.",
+     "Los gatillos oponen resistencia como el arma que llevas, tiemblan al disparar y se aflojan cuando está vacía. "
+     "También vale en multijugador.",
+     "I grilletti oppongono resistenza come l'arma in mano, tremano quando spara e si allentano quando è scarica. Vale "
+     "anche nel multigiocatore.",
+     "持っている武器に合わせてトリガーが重くなり、撃つと振動し、弾がなくなると軽くなります。マルチプレイでも有効です。"},
+    {"trigger_resistance", "Trigger resistance %", "Trigger-Widerstand %", "Résistance des gâchettes %",
+     "Resistencia de los gatillos %", "Resistenza dei grilletti %", "トリガーの重さ %"},
+    {"hint_trigger_resistance", "How hard the triggers push back. **0** turns it off.",
+     "Wie stark die Trigger dagegenhalten. **0** schaltet es aus.",
+     "La force avec laquelle les gâchettes résistent. **0** la désactive.",
+     "La fuerza con la que resisten los gatillos. **0** lo desactiva.",
+     "La forza con cui i grilletti resistono. **0** lo disattiva.", "トリガーが押し返す強さです。**0**でオフ。"},
+    {"trigger_vibration", "Trigger vibration %", "Trigger-Vibration %", "Vibration des gâchettes %",
+     "Vibración de los gatillos %", "Vibrazione dei grilletti %", "トリガーの振動 %"},
+    {"hint_trigger_vibration", "How hard the triggers shake as a weapon fires. **0** turns it off.",
+     "Wie stark die Trigger beim Schießen rütteln. **0** schaltet es aus.",
+     "L'intensité des vibrations des gâchettes quand une arme tire. **0** les désactive.",
+     "La intensidad con la que tiemblan los gatillos al disparar. **0** lo desactiva.",
+     "L'intensità con cui tremano i grilletti quando un'arma spara. **0** lo disattiva.",
+     "武器を撃ったときにトリガーが振動する強さです。**0**でオフ。"},
+    {"haptics_test", "Test", "Test", "Test", "Prueba", "Prova", "テスト"},
+    {"try_it", "Try it", "Ausprobieren", "Essayer", "Probar", "Prova ora", "試す"},
+    {"hint_haptics_test",
+     "Four seconds of a shotgun in the right trigger, a machine gun in the left one and a blast in the grips, at the "
+     "settings above. Pull the triggers to feel them.",
+     "Vier Sekunden lang eine Schrotflinte im rechten Trigger, ein Maschinengewehr im linken und ein Knall in den "
+     "Griffen, mit den Einstellungen oben. Zieh die Trigger, um sie zu spüren.",
+     "Quatre secondes de fusil à pompe dans la gâchette droite, de mitrailleuse dans la gauche et une explosion dans les "
+     "poignées, avec les réglages ci-dessus. Appuyez sur les gâchettes pour les sentir.",
+     "Cuatro segundos de escopeta en el gatillo derecho, de ametralladora en el izquierdo y una explosión en las "
+     "empuñaduras, con los ajustes de arriba. Aprieta los gatillos para notarlos.",
+     "Quattro secondi di fucile a pompa nel grilletto destro, di mitragliatrice nel sinistro e un'esplosione nelle "
+     "impugnature, con le impostazioni qui sopra. Premi i grilletti per sentirli.",
+     "上の設定で4秒間、右トリガーでショットガン、左トリガーでマシンガン、グリップでグレネードを試せます。トリガーを引いてみてください。"},
     {"hint_single_player_only_invert_aim",
      "This only applies to single player: in multiplayer, the profile's own in-engine setting decides.",
      "Das gilt nur im Einzelspieler: im Mehrspieler entscheidet die Einstellung des Profils im Spiel.",
