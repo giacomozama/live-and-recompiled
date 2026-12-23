@@ -125,7 +125,7 @@ entry; on a Steam Deck the option is **Add the game to Steam** (restart Steam to
 
 You need a 64-bit ARM device with Android 9 or newer, about 6 GB free, and a GPU driver with one of these:
 
-- **Vulkan 1.1** or newer with extended dynamic state and timeline semaphores. Some features may be gated
+- **Vulkan 1.1** or newer with timeline semaphores. Some features may be gated
 behind more recent Vulkan extensions.
 - **OpenGL ES 3.2**
 

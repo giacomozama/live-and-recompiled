@@ -146,6 +146,12 @@ constexpr bool kSuboptimalRotated = true;
 #else
 constexpr bool kSuboptimalRotated = false;
 #endif
+// what a pipeline has static without extended dynamic state (VulkanBackend::eds_) besides the key's culling, depth and
+// stencil: each vertex buffer's stride, and whether its topology is a strip. All zero with the extension
+struct PipeExtra {
+    uint32_t strides[16] = {};
+    uint32_t strip = 0;
+};
 constexpr uint32_t kQueries = 8192;  // occlusion queries in flight, several frames of counted draws
 constexpr uint32_t kNoQuery = ~0u;
 constexpr size_t kSamplersKept = 2048;  // distinct stage samplers before the cache starts over
@@ -1725,11 +1731,21 @@ private:
     void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px, uint32_t pitch);
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
-    VkPipeline EnsurePipeline(const PsoKey& k, const DrawShaders& sh);
-    VkPipeline FindPipeline(const PsoKey& k, const DrawShaders& sh);
+    // extended dynamic state (VK_EXT_extended_dynamic_state, core in 1.3) on the device: culling, winding, the depth and
+    // stencil tests, the topology and the vertex strides are set as drawn. Without it (XBE_NO_EXTENDED_DYNAMIC_STATE=1:
+    // on any device) they are the pipeline's, a pipeline for each (PipelineKey keeps them, PipeExtra the rest)
+    bool eds_ = true;
+    PipeExtra ExtraFor(const Assembled& a, const PsoKey& k) const;
+    bool StridesMatch(const Assembled& a, const PsoKey& k, const PipeExtra& ex) const;
+    void CmdBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t n, const VkBuffer* bufs,
+                              const VkDeviceSize* offs, const VkDeviceSize* sizes, const VkDeviceSize* strides) const;
+    void CmdSetTopology(VkCommandBuffer cmd, VkPrimitiveTopology topo) const;
+    PsoKey KeyOfPipeline(const PsoKey& full) const { return eds_ ? PipelineKey(full) : full; }
+    VkPipeline EnsurePipeline(const PsoKey& k, const PipeExtra& ex, const DrawShaders& sh);
+    VkPipeline FindPipeline(const PsoKey& k, const PipeExtra& ex, const DrawShaders& sh);
     // any thread: a draw's pipeline, a point list's expanded by gs, patches tessellated by hs and ds
     // viewports: the motion pass's instanced draw takes one a picture
-    VkPipeline CreateDrawPipeline(const PsoKey& k, const Spirv& vs, const Spirv& ps, const Spirv* gs,
+    VkPipeline CreateDrawPipeline(const PsoKey& k, const PipeExtra& ex, const Spirv& vs, const Spirv& ps, const Spirv* gs,
                                   const Spirv* hs = nullptr, const Spirv* dms = nullptr, uint32_t viewports = 1) const;
     VkPipeline CreateFullScreenPipeline(const Spirv& vs, const Spirv& ps, const FullScreenDesc& d) const;
     VkPipeline CreatePipeline(VkGraphicsPipelineCreateInfo& ci, const Spirv* const code[],
@@ -2268,6 +2284,7 @@ private:
     };
     LastShader last_vs_, last_ps_;
     PsoKey last_pso_key_{};
+    PipeExtra last_pso_extra_{};
     VkPipeline last_pso_ = VK_NULL_HANDLE;
     bool last_pso_ok_ = false;
     struct LastSampler {
@@ -2306,6 +2323,7 @@ private:
         std::array<VertexElement, 16> elements{};
         bool plain = false;  // no shading program: its registers feed the vertex shader alone (KeptConstants)
         PsoKey k{};          // its whole key: the dynamic state it drew with (SetDynamic)
+        PipeExtra extra;     // what its pipeline has static without extended dynamic state
         ShaderChoice choice;              // its shaders' choice: a constants run's vertex shader is made again of it
         const Spirv* ps_code = nullptr;   // its pixel shader, for a constants run's pipeline
     };
@@ -3483,15 +3501,19 @@ bool VulkanBackend::PickDevice() {
         // it draws with render passes: pass_mode_), and so neither are the two extensions it depends on, render pass 2
         // and depth stencil resolve: the resolve of the samples' depth is the pass's own with dynamic rendering, and
         // draws without it (ResolveDepthPass), multisampling needs no more
-        const bool ext_ok = core13 || (has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
-                                       (core12 || has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)));
+        // Extended dynamic state is not asked for either: without it the pipelines hold the state (vulkan_polyfill.h)
+        const bool ext_ok = core13 || core12 || has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
         // host query reset is not asked for: without it the queries are reset by commands (vulkan_polyfill.h)
         const bool hq_ext = core12 || has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
         VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
                                                             has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ? &dr : nullptr};
-        VkPhysicalDeviceTimelineSemaphoreFeatures tl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, &eds};
+        VkPhysicalDeviceTimelineSemaphoreFeatures tl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                                                     has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)
+                                                         ? static_cast<void*>(&eds)
+                                                         : has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ? static_cast<void*>(&dr) : nullptr};
         VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
+        bool eds_ok = core13;  // extended dynamic state, from its extension before 1.3
         bool dr_ok = false;  // dynamic rendering from its extension, with the two it depends on before 1.2
         if (core13) {
             vkGetPhysicalDeviceFeatures2(d, &f);
@@ -3500,7 +3522,7 @@ bool VulkanBackend::PickDevice() {
             vkGetPhysicalDeviceFeatures2(d, &f);
             f12.timelineSemaphore = tl.timelineSemaphore;
             f12.hostQueryReset = hq_ext && hq.hostQueryReset;
-            f13.dynamicRendering = eds.extendedDynamicState;  // (what the check below asks of the device: its dynamic state)
+            eds_ok = has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) && eds.extendedDynamicState;
             dr_ok = has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) && dr.dynamicRendering &&
                     (core12 || (has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) && has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)));
             f13.shaderDemoteToHelperInvocation = VK_FALSE;  // SPIR-V 1.3's discard is OpKill
@@ -3508,7 +3530,7 @@ bool VulkanBackend::PickDevice() {
         const char* lacks = nullptr;
         if (api < VK_API_VERSION_1_1) lacks = "Vulkan 1.1";
         else if (!ext_ok) {
-            lacks = "Vulkan 1.3, or the extensions for extended dynamic state and timeline semaphores";
+            lacks = "Vulkan 1.2, or the extension for timeline semaphores";
             // what it does have of them, for the report of a device that is left out
             LOGR("vulkan: %s is Vulkan %u.%u: dynamic rendering %s, extended dynamic state %s, render pass 2 %s, depth stencil resolve %s, "
                  "timeline semaphores %s, host query reset %s", p.deviceName, VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
@@ -3521,7 +3543,6 @@ bool VulkanBackend::PickDevice() {
         }
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
         else if (!f12.timelineSemaphore) lacks = "timeline semaphores";
-        else if (!f13.dynamicRendering) lacks = "extended dynamic state";
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
@@ -3560,6 +3581,7 @@ bool VulkanBackend::PickDevice() {
         portability_ = HasExtension(exts, "VK_KHR_portability_subset");
         push_desc_ = HasExtension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) && !diag::Env("XBE_NO_PUSH");
         host_query_reset_ = f12.hostQueryReset && !diag::Env("XBE_NO_QUERY_RESET");
+        eds_ = eds_ok && !diag::Env("XBE_NO_EXTENDED_DYNAMIC_STATE");
         demote_ = f13.shaderDemoteToHelperInvocation;
         bc_ = f.features.textureCompressionBC;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -3738,7 +3760,8 @@ bool VulkanBackend::CreateDevice() {
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
                                                         pass_mode_ ? border_next : static_cast<void*>(&dr)};
     eds.extendedDynamicState = VK_TRUE;
-    VkPhysicalDeviceTimelineSemaphoreFeatures tl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, &eds};
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                                                 eds_ ? static_cast<void*>(&eds) : eds.pNext};
     tl.timelineSemaphore = VK_TRUE;
     VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
     hq.hostQueryReset = VK_TRUE;
@@ -3813,7 +3836,7 @@ bool VulkanBackend::CreateDevice() {
         }
     }
     if (!core13_) {
-        exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        if (eds_) exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
         if (dev_api_ < VK_API_VERSION_1_2) {
             exts.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             if (host_query_reset_) exts.push_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
@@ -3875,6 +3898,18 @@ bool VulkanBackend::CreateDevice() {
         vkCmdPushDescriptorSetKHR = nullptr;
         LOGR("vulkan: no push descriptors on this device, the draws' descriptors are sets made as they are drawn");
     }
+    if (!eds_) {  // a call to them would be a bug: the pipelines hold what they set
+        vkCmdSetPrimitiveTopology = nullptr;
+        vkCmdBindVertexBuffers2 = nullptr;
+        vkCmdSetCullMode = nullptr;
+        vkCmdSetFrontFace = nullptr;
+        vkCmdSetDepthTestEnable = nullptr;
+        vkCmdSetDepthWriteEnable = nullptr;
+        vkCmdSetDepthCompareOp = nullptr;
+        vkCmdSetStencilTestEnable = nullptr;
+        vkCmdSetStencilOp = nullptr;
+        LOGR("vulkan: no extended dynamic state on this device, the pipelines have culling, depth, stencil and strides");
+    }
     if (core13_ && pass_mode_) {  // forced (XBE_NO_DYNAMIC_RENDERING=1): a call to them would be a bug
         vkCmdBeginRendering = nullptr;
         vkCmdEndRendering = nullptr;
@@ -3890,22 +3925,25 @@ bool VulkanBackend::CreateDevice() {
             vkCmdEndRendering = nullptr;
             LOGR("vulkan: no dynamic rendering on this device, the passes are render passes");
         }
-        vkCmdSetPrimitiveTopology = vkCmdSetPrimitiveTopologyEXT;
-        vkCmdBindVertexBuffers2 = vkCmdBindVertexBuffers2EXT;
-        vkCmdSetCullMode = vkCmdSetCullModeEXT;
-        vkCmdSetFrontFace = vkCmdSetFrontFaceEXT;
-        vkCmdSetDepthTestEnable = vkCmdSetDepthTestEnableEXT;
-        vkCmdSetDepthWriteEnable = vkCmdSetDepthWriteEnableEXT;
-        vkCmdSetDepthCompareOp = vkCmdSetDepthCompareOpEXT;
-        vkCmdSetStencilTestEnable = vkCmdSetStencilTestEnableEXT;
-        vkCmdSetStencilOp = vkCmdSetStencilOpEXT;
+        if (eds_) {
+            vkCmdSetPrimitiveTopology = vkCmdSetPrimitiveTopologyEXT;
+            vkCmdBindVertexBuffers2 = vkCmdBindVertexBuffers2EXT;
+            vkCmdSetCullMode = vkCmdSetCullModeEXT;
+            vkCmdSetFrontFace = vkCmdSetFrontFaceEXT;
+            vkCmdSetDepthTestEnable = vkCmdSetDepthTestEnableEXT;
+            vkCmdSetDepthWriteEnable = vkCmdSetDepthWriteEnableEXT;
+            vkCmdSetDepthCompareOp = vkCmdSetDepthCompareOpEXT;
+            vkCmdSetStencilTestEnable = vkCmdSetStencilTestEnableEXT;
+            vkCmdSetStencilOp = vkCmdSetStencilOpEXT;
+        }
         if (dev_api_ < VK_API_VERSION_1_2) {
             vkWaitSemaphores = vkWaitSemaphoresKHR;
             vkSignalSemaphore = vkSignalSemaphoreKHR;
             vkGetSemaphoreCounterValue = vkGetSemaphoreCounterValueKHR;
             vkResetQueryPool = vkResetQueryPoolEXT;
         }
-        if ((!vkCmdBeginRendering && !pass_mode_) || !vkCmdSetPrimitiveTopology || !vkCmdSetCullMode || !vkCmdSetStencilOp ||
+        if ((!vkCmdBeginRendering && !pass_mode_) ||
+            (eds_ && (!vkCmdSetPrimitiveTopology || !vkCmdSetCullMode || !vkCmdSetStencilOp)) ||
             !vkWaitSemaphores || (host_query_reset_ && !vkResetQueryPool)) {
             LOGE("vulkan: the device's extension functions are missing");
             return false;
@@ -6479,8 +6517,8 @@ Image* VulkanBackend::Feedback(Target& t) {
     return t.fb.get();
 }
 
-VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, const Spirv& ps, const Spirv* gs,
-                                             const Spirv* hs, const Spirv* dms, uint32_t viewports) const {
+VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const PipeExtra& ex, const Spirv& vs, const Spirv& ps,
+                                             const Spirv* gs, const Spirv* hs, const Spirv* dms, uint32_t viewports) const {
     // vertex attributes at their registers' locations, each buffer's stride set as it is bound
     VkVertexInputAttributeDescription attr[16];
     VkVertexInputBindingDescription bind[16];
@@ -6494,7 +6532,7 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
         attr[na++] = {r, buffer, VkFormatOf(e & 0xFF), e >> 16};
         if (!((seen >> buffer) & 1)) {
             seen |= 1u << buffer;
-            bind[nb++] = {buffer, 0, VK_VERTEX_INPUT_RATE_VERTEX};
+            bind[nb++] = {buffer, eds_ ? 0 : ex.strides[buffer & 15], VK_VERTEX_INPUT_RATE_VERTEX};
         }
     }
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -6504,6 +6542,10 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
     vi.pVertexAttributeDescriptions = attr;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = TopologyClass(k.topo);
+    if (!eds_) {  // the draw's own: a strip or a list of its class
+        if (k.topo == uint32_t(Topology::Lines)) ia.topology = ex.strip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        else if (ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && ex.strip) ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    }
 #ifdef __APPLE__
     // Metal always restarts strips at the all-ones index and MoltenVK warns on every strip draw when the pipeline says
     // otherwise; the topology is dynamic, so say it here
@@ -6518,6 +6560,10 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
     // culling, winding, depth and stencil are dynamic (SetDynamic): the pipeline is the same for every object
     rs.cullMode = VK_CULL_MODE_NONE;
     rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    if (!eds_) {  // as SetDynamic would set them
+        rs.cullMode = k.cull && !points ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+        rs.frontFace = k.ccw && !points ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    }
     rs.depthBiasEnable = k.zbias || k.zslope ? VK_TRUE : VK_FALSE;
     rs.depthBiasConstantFactor = float(k.zbias);
     rs.depthBiasSlopeFactor = k.zslope;
@@ -6525,6 +6571,14 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VkSampleCountFlagBits(std::max(k.samples, 1u));
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    if (!eds_) {  // as SetDynamic would set them (the masks and the reference stay dynamic)
+        ds.depthTestEnable = k.zen;
+        ds.depthWriteEnable = k.zwrite;
+        ds.depthCompareOp = Cmp(k.zfunc);
+        ds.stencilTestEnable = k.sten;
+        ds.front = {StencilOp(k.sfail), StencilOp(k.spass), StencilOp(k.szfail), Cmp(k.sfunc), 0, 0, 0};
+        ds.back = ds.front;
+    }
     VkPipelineColorBlendAttachmentState ba{};
     ba.blendEnable = k.blend;
     ba.srcColorBlendFactor = Blend(k.src, false);
@@ -6552,16 +6606,18 @@ VkPipeline VulkanBackend::CreateDrawPipeline(const PsoKey& k, const Spirv& vs, c
     cb.attachmentCount = k.has_rt ? (velocity ? 2 : 1) : 0;
     cb.pAttachments = attachments;
     // the strides only with buffers to bind: a draw without vertex inputs binds none to set them
+    // without extended dynamic state the first nine (the last of them the strides) are in the pipeline: the three before
+    // them stay, the stencil masks and the reference too
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT,           VK_DYNAMIC_STATE_SCISSOR,
                             VK_DYNAMIC_STATE_BLEND_CONSTANTS,    VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
                             VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_CULL_MODE,
                             VK_DYNAMIC_STATE_FRONT_FACE,         VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
                             VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
                             VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
-                            VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
                             VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dy.dynamicStateCount = uint32_t(std::size(dyn)) - (nb ? 0 : 1);
+    dy.dynamicStateCount = eds_ ? uint32_t(std::size(dyn)) - (nb ? 0 : 1) : 6;  // the strides only with buffers to bind
     dy.pDynamicStates = dyn;
     VkFormat color[2] = {VkFormatOf(k.rtfmt), VK_FORMAT_R16G16_SFLOAT};
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
@@ -6612,22 +6668,60 @@ app::Scale VulkanBackend::PointScale() const {
     return {float(t->w) / float(t->gw), float(t->h) / float(t->gh)};
 }
 
-VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& full, const DrawShaders& sh) {
-    const PsoKey k = PipelineKey(full);
-    if (last_pso_ok_ && std::memcmp(&k, &last_pso_key_, sizeof(k)) == 0) return last_pso_;
-    last_pso_ = FindPipeline(k, sh);
+PipeExtra VulkanBackend::ExtraFor(const Assembled& a, const PsoKey& k) const {
+    PipeExtra ex;
+    if (eds_) return ex;
+    ex.strip = a.strip ? 1 : 0;
+    for (uint32_t r = 0; r < 16; r++) {
+        if (!((k.regs >> r) & 1)) continue;
+        const uint32_t buffer = (k.elements[r] >> 8) & 0xFF;
+        if (buffer < 16 && buffer < a.buffer_count) ex.strides[buffer] = a.buffers[buffer].stride;
+    }
+    return ex;
+}
+
+// a draw's strides are the ones its kept draw's pipeline has
+bool VulkanBackend::StridesMatch(const Assembled& a, const PsoKey& k, const PipeExtra& ex) const {
+    if (eds_) return true;
+    const PipeExtra now = ExtraFor(a, k);
+    return std::memcmp(now.strides, ex.strides, sizeof(now.strides)) == 0;
+}
+
+void VulkanBackend::CmdBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t n, const VkBuffer* bufs,
+                                         const VkDeviceSize* offs, const VkDeviceSize* sizes,
+                                         const VkDeviceSize* strides) const {
+    if (eds_) vkCmdBindVertexBuffers2(cmd, first, n, bufs, offs, sizes, strides);
+    else vkCmdBindVertexBuffers(cmd, first, n, bufs, offs);  // the strides are the pipeline's
+}
+
+void VulkanBackend::CmdSetTopology(VkCommandBuffer cmd, VkPrimitiveTopology topo) const {
+    if (eds_) vkCmdSetPrimitiveTopology(cmd, topo);  // else the pipeline's
+}
+
+VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& full, const PipeExtra& ex, const DrawShaders& sh) {
+    const PsoKey k = KeyOfPipeline(full);
+    if (last_pso_ok_ && std::memcmp(&k, &last_pso_key_, sizeof(k)) == 0 &&
+        std::memcmp(&ex, &last_pso_extra_, sizeof(ex)) == 0)
+        return last_pso_;
+    last_pso_ = FindPipeline(k, ex, sh);
     last_pso_key_ = k;
+    last_pso_extra_ = ex;
     last_pso_ok_ = true;
     return last_pso_;
 }
 
 // k: PipelineKey's
-VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const DrawShaders& sh) {
+VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const PipeExtra& ex, const DrawShaders& sh) {
     uint64_t h = Hash(&k, sizeof(k));
+    if (!eds_) h = Hash(&ex, sizeof(ex), h);
     auto it = psos_.find(h);
     if (it != psos_.end()) return it->second;
-    PipelineEntry e = MakePipelineEntry(k, sh);
-    record_.Add(shader_record::kPipeline, &e, sizeof(e));
+    // not recorded without extended dynamic state: a record keeps the key without its culling, depth and stencil, and
+    // the pipelines made from it ahead (WarmPipelines) would be other ones
+    if (eds_) {
+        PipelineEntry e = MakePipelineEntry(k, sh);
+        record_.Add(shader_record::kPipeline, &e, sizeof(e));
+    }
     VkPipeline pso = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> lock(warm_.lock);
@@ -6655,7 +6749,7 @@ VkPipeline VulkanBackend::FindPipeline(const PsoKey& k, const DrawShaders& sh) {
         }
         g_perf.psos++;
         auto t = std::chrono::steady_clock::now();
-        pso = CreateDrawPipeline(k, *sh.vs_code, *sh.ps_code, gs, hs, ds);
+        pso = CreateDrawPipeline(k, ex, *sh.vs_code, *sh.ps_code, gs, hs, ds);
         if (!pso) LOGE("vulkan: pipeline creation failed");
         if (double ms = SinceMs(t); ms > 20) LOGR("vulkan: pipeline creation took %.0f ms", ms);
     }
@@ -6906,6 +7000,7 @@ void VulkanBackend::WarmShaders(const std::vector<const shader_record::Entry*>& 
 // the pipelines whose shaders WarmShaders made, how many were made
 size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry*>& list,
                                     const std::unordered_map<uint64_t, WarmShader>& made) {
+    if (!eds_) return 0;  // the records have no culling, depth or stencil in their keys (FindPipeline)
     Spirv gs;
     std::string err;
     const std::string point_src = PointGlsl();
@@ -6935,7 +7030,7 @@ size_t VulkanBackend::WarmPipelines(const std::vector<const shader_record::Entry
         bool points = k.topo == uint32_t(Topology::Points);
         if (points && !have_gs && !g_point_size) return;
         if (k.topo == uint32_t(Topology::Patches)) return;  // made as drawn: the record keeps no shading entry
-        VkPipeline pso = CreateDrawPipeline(k, *vs->second.code, *ps->second.code, points && have_gs ? &gs : nullptr);
+        VkPipeline pso = CreateDrawPipeline(k, {}, *vs->second.code, *ps->second.code, points && have_gs ? &gs : nullptr);
         if (!pso) return;
         std::lock_guard<std::mutex> lock(warm_.lock);
         if (!warm_.psos.emplace(Hash(&k, sizeof(k)), pso).second) {
@@ -8657,14 +8752,16 @@ void VulkanBackend::SetDynamic(const PsoKey& k) {
     d.swmask = k.swmask;
     if (drawn_.dyn_set && std::memcmp(&d, &drawn_.dyn, sizeof(d)) == 0) return;
     FlushRun();  // the run so far was batched under what is set now
-    vkCmdSetCullMode(cmd_, VkCullModeFlags(d.cull));
-    vkCmdSetFrontFace(cmd_, VkFrontFace(d.front));
-    vkCmdSetDepthTestEnable(cmd_, d.zen);
-    vkCmdSetDepthWriteEnable(cmd_, d.zwrite);
-    vkCmdSetDepthCompareOp(cmd_, VkCompareOp(d.zfunc));
-    vkCmdSetStencilTestEnable(cmd_, d.sten);
-    vkCmdSetStencilOp(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, VkStencilOp(d.fail), VkStencilOp(d.pass),
-                      VkStencilOp(d.zfail), VkCompareOp(d.sfunc));
+    if (eds_) {  // else the pipeline's (CreateDrawPipeline)
+        vkCmdSetCullMode(cmd_, VkCullModeFlags(d.cull));
+        vkCmdSetFrontFace(cmd_, VkFrontFace(d.front));
+        vkCmdSetDepthTestEnable(cmd_, d.zen);
+        vkCmdSetDepthWriteEnable(cmd_, d.zwrite);
+        vkCmdSetDepthCompareOp(cmd_, VkCompareOp(d.zfunc));
+        vkCmdSetStencilTestEnable(cmd_, d.sten);
+        vkCmdSetStencilOp(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, VkStencilOp(d.fail), VkStencilOp(d.pass),
+                          VkStencilOp(d.zfail), VkCompareOp(d.sfunc));
+    }
     vkCmdSetStencilCompareMask(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, d.smask);
     vkCmdSetStencilWriteMask(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, d.swmask);
     drawn_.dyn = d;
@@ -8715,7 +8812,7 @@ void VulkanBackend::UploadVertexBuffers(const Assembled& a) {
         if (same) {
             VkDeviceSize strides[16];
             for (uint32_t i = 0; i < a.buffer_count; i++) strides[i] = su.stride[i];
-            vkCmdBindVertexBuffers2(cmd_, 0, a.buffer_count, su.bufs, su.offs, su.sizes, strides);
+            CmdBindVertexBuffers(cmd_, 0, a.buffer_count, su.bufs, su.offs, su.sizes, strides);
             geom_.buffers = a.buffer_count;
             std::copy(su.bufs, su.bufs + a.buffer_count, geom_.bufs);
             std::copy(su.offs, su.offs + a.buffer_count, geom_.offs);
@@ -8756,7 +8853,7 @@ void VulkanBackend::UploadVertexBuffers(const Assembled& a) {
         sizes[i] = bytes;
         strides[i] = b.stride;
     }
-    vkCmdBindVertexBuffers2(cmd_, 0, a.buffer_count, bufs, offs, sizes, strides);
+    CmdBindVertexBuffers(cmd_, 0, a.buffer_count, bufs, offs, sizes, strides);
     geom_.buffers = a.buffer_count;
     std::copy(bufs, bufs + a.buffer_count, geom_.bufs);
     std::copy(offs, offs + a.buffer_count, geom_.offs);
@@ -8783,7 +8880,8 @@ bool VulkanBackend::Mergeable(const Assembled& a) const {
         const char* e = diag::Env("XBE_STRIP_RUNS");
         return !(e && *e == '0');
     }();
-    if (!a.buffer_count || !a.regs || a.topology == Topology::Patches || (a.strip && !strips)) return false;
+    // (a strip is its pipeline's topology without extended dynamic state: not joined as a list)
+    if (!a.buffer_count || !a.regs || a.topology == Topology::Patches || (a.strip && (!strips || !eds_))) return false;
     uint32_t v = 0;
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
@@ -8934,9 +9032,9 @@ void VulkanBackend::FlushRun() {
         strides[i] = run_.strides[i];
         run_.data[i].clear();
     }
-    vkCmdBindVertexBuffers2(cmd_, 0, run_.buffers, bufs, offs, sizes, strides);
+    CmdBindVertexBuffers(cmd_, 0, run_.buffers, bufs, offs, sizes, strides);
     if (run_.topo != drawn_.topo) {
-        vkCmdSetPrimitiveTopology(cmd_, VkPrimitiveTopology(run_.topo));
+        CmdSetTopology(cmd_, VkPrimitiveTopology(run_.topo));
         drawn_.topo = run_.topo;
     }
     uint32_t ibytes = uint32_t(run_.indices.size() * 4);
@@ -9025,9 +9123,9 @@ bool VulkanBackend::ReuseRun(const State& s) {
     jitter_ = kept_.jitter;
     SetViewportScissor(s, kept_.size);
     SetBlendFactorStencilRef(s);
-    vkCmdBindVertexBuffers2(cmd_, 0, r.buffers, r.bufs, r.offs, r.sizes, r.strides);
+    CmdBindVertexBuffers(cmd_, 0, r.buffers, r.bufs, r.offs, r.sizes, r.strides);
     if (r.topo != drawn_.topo) {
-        vkCmdSetPrimitiveTopology(cmd_, VkPrimitiveTopology(r.topo));
+        CmdSetTopology(cmd_, VkPrimitiveTopology(r.topo));
         drawn_.topo = r.topo;
     }
     vkCmdBindIndexBuffer(cmd_, r.ib, r.ioff, VK_INDEX_TYPE_UINT32);
@@ -9042,7 +9140,7 @@ void VulkanBackend::BindGeometry(const Assembled& a) {
     UploadVertexBuffers(a);
     int topo = int(PrimitiveTopology(a));
     if (topo != drawn_.topo) {
-        vkCmdSetPrimitiveTopology(cmd_, VkPrimitiveTopology(topo));
+        CmdSetTopology(cmd_, VkPrimitiveTopology(topo));
         drawn_.topo = topo;
     }
     geom_.topo = topo;
@@ -9184,9 +9282,9 @@ bool VulkanBackend::ReuseDraw(const State& s) {
         return true;
     }
     const Geometry& g = r.g;
-    if (g.buffers) vkCmdBindVertexBuffers2(cmd_, 0, g.buffers, g.bufs, g.offs, g.sizes, g.strides);
+    if (g.buffers) CmdBindVertexBuffers(cmd_, 0, g.buffers, g.bufs, g.offs, g.sizes, g.strides);
     if (g.topo != drawn_.topo) {
-        vkCmdSetPrimitiveTopology(cmd_, VkPrimitiveTopology(g.topo));
+        CmdSetTopology(cmd_, VkPrimitiveTopology(g.topo));
         drawn_.topo = g.topo;
     }
     uint32_t query = BeginCountedDraw(s);
@@ -10326,9 +10424,9 @@ void VulkanBackend::ResolveVelocity(uint32_t slot) {
 }
 
 void VulkanBackend::BindKeptGeometry(const Geometry& g) {
-    if (g.buffers) vkCmdBindVertexBuffers2(cmd_, 0, g.buffers, g.bufs, g.offs, g.sizes, g.strides);
+    if (g.buffers) CmdBindVertexBuffers(cmd_, 0, g.buffers, g.bufs, g.offs, g.sizes, g.strides);
     if (g.topo != drawn_.topo) {
-        vkCmdSetPrimitiveTopology(cmd_, VkPrimitiveTopology(g.topo));
+        CmdSetTopology(cmd_, VkPrimitiveTopology(g.topo));
         drawn_.topo = g.topo;
     }
     if (g.index_count) vkCmdBindIndexBuffer(cmd_, g.ib, g.ioff, g.itype);
@@ -12233,6 +12331,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     // pipeline
     PsoKey k;
     BuildPipelineKey(s, a, sh.vh, sh.ph, k);
+    const PipeExtra ex = ExtraFor(a, k);
     KeyShadingBlend(sh.shading, k);
     if (wire_alpha > 0) k.zwrite = 1;
     // the velocity beside the colour (MotionInDraw), written where this pass writes it
@@ -12296,13 +12395,13 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
                        (vel_depth ? kWmaskVelWrite : 0);
             zk.sten = 0;
             zk.zwrite = 1;
-            zpso = EnsurePipeline(zk, zsh);
+            zpso = EnsurePipeline(zk, ex, zsh);
             zk_kept = zk;
             zsh_kept = zsh;
         }
         if (zpso) k.zwrite = 0;
     }
-    VkPipeline pso = EnsurePipeline(k, sh);
+    VkPipeline pso = EnsurePipeline(k, ex, sh);
     if (!pso) return CountedSkip(s, "pipeline");
     g_perf.d_pso += PerfLap(lap);
 
@@ -12455,12 +12554,12 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         if (!shown_other) return;
         PsoKey o = k;
         o.wmask = (k.wmask & ~kCoarseBits) | shown_coarse;
-        VkPipeline op = EnsurePipeline(o, sh);
+        VkPipeline op = EnsurePipeline(o, ex, sh);
         if (!op) return;
         if (zpso) {
             PsoKey z = zk_kept;
             z.wmask = shown_coarse;
-            VkPipeline ozp = EnsurePipeline(z, zsh_kept);
+            VkPipeline ozp = EnsurePipeline(z, ex, zsh_kept);
             if (!ozp) return;
             zp = ozp;
         }
@@ -12481,6 +12580,7 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         KeepDraw(a, sh, stages, pso, b, size);
         kept_.moving = moving_color;
         kept_.k = k;
+        kept_.extra = ex;
         kept_.surface = k.blend && k.zen && !k.zwrite;
         kept_.solid = !flat;
         kept_.hud = hud;
@@ -12611,7 +12711,7 @@ const VulkanBackend::RunPso* VulkanBackend::EnsureRunPso(const State& s, const A
         }
     }
     r.ps_reads = pit->second.reads;
-    r.pso = CreateDrawPipeline(PipelineKey(kept_.k), *code, *kept_.ps_code, nullptr);
+    r.pso = CreateDrawPipeline(KeyOfPipeline(kept_.k), kept_.extra, *code, *kept_.ps_code, nullptr);
     if (diag::Perf())
         LOGR("vulkan: constants run pipeline for vertex shader %016llX, %zu registers, %.1f ms%s",
              (unsigned long long)kept_.choice.vh, r.regs.size(), SinceMs(t), r.pso ? "" : ", failed");
@@ -12692,6 +12792,7 @@ bool VulkanBackend::FastDraw(const State& s, uint32_t prim, uint32_t start, uint
         const VertexElement &x = a.elements[size_t(r)], &y = kept_.elements[size_t(r)];
         if (x.format != y.format || x.buffer != y.buffer || x.offset != y.offset) return false;
     }
+    if (!StridesMatch(a, kept_.k, kept_.extra)) return false;
     bool quad = count <= kQuadVertices && !s.rs[kRsZEnable] && a.topology != Topology::Points;
     if (quad != kept_.quad) return false;
     fast_why_ = ProgramPerf::kTargets;
