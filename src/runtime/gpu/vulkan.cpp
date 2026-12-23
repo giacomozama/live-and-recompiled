@@ -3479,12 +3479,12 @@ bool VulkanBackend::PickDevice() {
         VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
         VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
-        // before 1.3: what 1.2 and 1.3 made core, from extensions (dynamic rendering needs the two below before 1.2)
-        // (a driver without dynamic rendering draws with render passes instead: pass_mode_)
+        // before 1.3: what 1.2 and 1.3 made core, from extensions. Dynamic rendering is not asked for (a driver without
+        // it draws with render passes: pass_mode_), and so neither are the two extensions it depends on, render pass 2
+        // and depth stencil resolve: the resolve of the samples' depth is the pass's own with dynamic rendering, and
+        // draws without it (ResolveDepthPass), multisampling needs no more
         const bool ext_ok = core13 || (has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
-                                       (core12 || (has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
-                                                   has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME) &&
-                                                   has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME))));
+                                       (core12 || has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)));
         // host query reset is not asked for: without it the queries are reset by commands (vulkan_polyfill.h)
         const bool hq_ext = core12 || has(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         VkPhysicalDeviceDynamicRenderingFeaturesKHR dr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR};
@@ -3492,6 +3492,7 @@ bool VulkanBackend::PickDevice() {
                                                             has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ? &dr : nullptr};
         VkPhysicalDeviceTimelineSemaphoreFeatures tl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, &eds};
         VkPhysicalDeviceHostQueryResetFeatures hq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES, &tl};
+        bool dr_ok = false;  // dynamic rendering from its extension, with the two it depends on before 1.2
         if (core13) {
             vkGetPhysicalDeviceFeatures2(d, &f);
         } else if (api >= VK_API_VERSION_1_1 && ext_ok) {
@@ -3499,7 +3500,9 @@ bool VulkanBackend::PickDevice() {
             vkGetPhysicalDeviceFeatures2(d, &f);
             f12.timelineSemaphore = tl.timelineSemaphore;
             f12.hostQueryReset = hq_ext && hq.hostQueryReset;
-            f13.dynamicRendering = (dr.dynamicRendering || !has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) && eds.extendedDynamicState;
+            f13.dynamicRendering = eds.extendedDynamicState;  // (what the check below asks of the device: its dynamic state)
+            dr_ok = has(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) && dr.dynamicRendering &&
+                    (core12 || (has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) && has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)));
             f13.shaderDemoteToHelperInvocation = VK_FALSE;  // SPIR-V 1.3's discard is OpKill
         }
         const char* lacks = nullptr;
@@ -3518,7 +3521,7 @@ bool VulkanBackend::PickDevice() {
         }
         else if (!has(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) lacks = "a swap chain";
         else if (!f12.timelineSemaphore) lacks = "timeline semaphores";
-        else if (!f13.dynamicRendering) lacks = "dynamic rendering or extended dynamic state";
+        else if (!f13.dynamicRendering) lacks = "extended dynamic state";
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
@@ -3561,8 +3564,9 @@ bool VulkanBackend::PickDevice() {
         bc_ = f.features.textureCompressionBC;
         custom_border_ = HasExtension(exts, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
         hdr_metadata_ = HasExtension(exts, VK_EXT_HDR_METADATA_EXTENSION_NAME);
-        dynamic_rendering_ext_ = HasExtension(exts, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-        pass_mode_ = !core13 && !dynamic_rendering_ext_;
+        dynamic_rendering_ext_ = dr_ok;
+        // XBE_NO_DYNAMIC_RENDERING=1: render passes on any device
+        pass_mode_ = (!core13 && !dynamic_rendering_ext_) || diag::Env("XBE_NO_DYNAMIC_RENDERING");
         core13_ = core13;
         dev_api_ = api;
     }
@@ -3801,13 +3805,17 @@ bool VulkanBackend::CreateDevice() {
     }
 #endif
     // ImGui looks its functions up by the extension's names
-    if (dynamic_rendering_ext_) exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    if (dynamic_rendering_ext_ && !pass_mode_) {
+        exts.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        if (dev_api_ < VK_API_VERSION_1_2) {  // the extensions it depends on, which also resolve the samples' depth
+            exts.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+            exts.push_back(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+        }
+    }
     if (!core13_) {
         exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
         if (dev_api_ < VK_API_VERSION_1_2) {
-            for (const char* e : {VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
-                                  VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME})
-                exts.push_back(e);
+            exts.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             if (host_query_reset_) exts.push_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
         }
     }
@@ -3866,6 +3874,11 @@ bool VulkanBackend::CreateDevice() {
     if (!push_desc_) {
         vkCmdPushDescriptorSetKHR = nullptr;
         LOGR("vulkan: no push descriptors on this device, the draws' descriptors are sets made as they are drawn");
+    }
+    if (core13_ && pass_mode_) {  // forced (XBE_NO_DYNAMIC_RENDERING=1): a call to them would be a bug
+        vkCmdBeginRendering = nullptr;
+        vkCmdEndRendering = nullptr;
+        LOGR("vulkan: dynamic rendering is off, the passes are render passes");
     }
     if (!core13_) {
         // the core names the renderer calls, from the extensions' (a device before 1.3 or 1.2 has no core ones)
@@ -5884,7 +5897,9 @@ VkPipeline VulkanBackend::EnsureDepthStencilCopyPipeline(bool from_ms, uint32_t 
     uint64_t seed = uint64_t(from_ms ? 1 : 0) | uint64_t(samples) << 1 | uint64_t(bit + 1) << 8;
     auto& pso = blit_psos_[Hash(kDepthStencilCopyGlsl, std::strlen(kDepthStencilCopyGlsl), seed)];
     if (pso) return pso;
-    std::string src = std::string(from_ms ? "#define MS 1\n" : "") + kDepthStencilCopyGlsl;
+    // the define goes after #version, which must come first (a source that doesn't start with it is not GLSL)
+    std::string src = kDepthStencilCopyGlsl;
+    if (from_ms) src.insert(src.find('\n') + 1, "#define MS 1\n");
     uint64_t h;
     const Spirv* vs = Compile(src, "vs", "vs_5_0", h);
     const Spirv* ps = Compile(src, bit < 0 ? "depth" : "stencilbit", "ps_5_0", h);
