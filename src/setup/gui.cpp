@@ -98,8 +98,6 @@ struct Window {
     Fl_Button* for_android = nullptr;
     Fl_Button* for_quest = nullptr;
     int checks_y = 0;  // where the check boxes start
-    Fl_Box* stereo_label = nullptr;
-    Fl_Choice* stereo = nullptr;
     Fl_Button* play = nullptr;  // the game that is there already, beside Update or Repair
     Fl_Button* install = nullptr;
     Fl_Button* close = nullptr;
@@ -527,21 +525,6 @@ public:
 
 const int kRadius = 6;
 
-// a list to pick from, flat like the rest: FLTK's own draws its scheme's raised box whatever box it is given
-class FlatChoice : public Fl_Choice {
-public:
-    using Fl_Choice::Fl_Choice;
-    void draw() override {
-        draw_box(FL_FLAT_BOX, color());
-        fl_font(textfont(), textsize());
-        fl_color(textcolor());
-        if (mvalue()) fl_draw(mvalue()->label(), x() + 8, y(), w() - 40, h(), FL_ALIGN_LEFT | FL_ALIGN_CLIP);
-        const int cx = x() + w() - 18, cy = y() + h() / 2;
-        fl_polygon(cx - 5, cy - 3, cx + 5, cy - 3, cx, cy + 3);
-        if (Fl::focus() == this) draw_focus(FL_FLAT_BOX, x(), y(), w(), h());
-    }
-};
-
 // a flat button with rounded corners that lightens under the pointer and darkens when pressed; grayed out when it
 // can't be used
 class FlatButton : public Fl_Button {
@@ -844,7 +827,6 @@ Options Read(Window& u) {
     o.keep = u.keep->value();
     o.debug_features = u.debug->value();
     o.shortcut = !o.android && u.shortcut->value();
-    o.stereo = kStereo[std::max(u.stereo->value(), 0)].key;
     return o;
 }
 
@@ -928,10 +910,9 @@ void Finished(void*) {
 }
 
 // the finished game, on its own: it keeps running after this window closes
-void Launch(const fs::path& exe, const std::string& stereo) {
+void Launch(const fs::path& exe) {
 #ifdef _WIN32
     std::wstring cmd = L"\"" + exe.wstring() + L"\"", dir = exe.parent_path().wstring();
-    if (!stereo.empty()) cmd += L" --stereo " + std::wstring(stereo.begin(), stereo.end());
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
@@ -943,8 +924,7 @@ void Launch(const fs::path& exe, const std::string& stereo) {
     if (pid == 0) {
         setsid();
         if (chdir(exe.parent_path().c_str()) == 0) {
-            if (stereo.empty()) execl(exe.c_str(), exe.c_str(), (char*)nullptr);
-            else execl(exe.c_str(), exe.c_str(), "--stereo", stereo.c_str(), (char*)nullptr);
+            execl(exe.c_str(), exe.c_str(), (char*)nullptr);
         }
         _exit(127);
     }
@@ -958,7 +938,7 @@ void Start(Fl_Widget*, void*) {
     Window& u = *g_ui;
     if (u.running) return;
     if (u.built && !ForAndroid(u)) {
-        Launch(u.exe, Read(u).stereo);
+        Launch(u.exe);
         u.win->hide();
         return;
     }
@@ -999,7 +979,7 @@ void LeftClicked(Fl_Widget* w, void* data) {
 
 void Play(Fl_Widget*, void*) {
     const Options o = Read(*g_ui);
-    Launch(o.game_dir / g_ui->kit.game, o.stereo);
+    Launch(o.game_dir / g_ui->kit.game);
     g_ui->win->hide();
 }
 
@@ -1044,15 +1024,8 @@ void Layout(Window& u) {
     u.out.label->label(u.for_quest->value()
                            ? "Output folder: for LiveAndRecompiled-quest.apk and its game file, to sideload with SideQuest"
                            : "Output folder: for LiveAndRecompiled.apk, to install on your device");
-    show(u.stereo_label, !android);
-    show(u.stereo, !android);
     // from the folder row as it stands: the window moves its widgets when its height changes, a fixed place would not follow
     int y = u.game.input->y() + u.game.input->h() + 20;
-    if (!android) {
-        u.stereo_label->position(u.stereo_label->x(), y);
-        u.stereo->position(u.stereo->x(), y);
-        y += u.stereo->h() + 8;
-    }
     for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.shortcut), static_cast<Fl_Widget*>(u.portable),
                          static_cast<Fl_Widget*>(u.keep), static_cast<Fl_Widget*>(u.debug),
                          static_cast<Fl_Widget*>(u.unsigned_apk), static_cast<Fl_Widget*>(u.no_obb)}) {
@@ -1098,7 +1071,7 @@ int RunWindow(const Options& defaults) {
     Fl::set_color(FL_SELECTION_COLOR, 0x4c, 0x8d, 0xff);
     Fl::set_boxtype(kInsetBox, DrawInset, 8, 4, 16, 8);
 
-    const int W = 600, H = 967, M = 22, label_h = 22, row_h = 32, browse_w = 100;
+    const int W = 600, H = 927, M = 22, label_h = 22, row_h = 32, browse_w = 100;
     const int art_h = 335;  // where the sheet starts, over the art
     const int caption_w = 46, caption_h = 32;
     // the window shrinks until the sheet has covered all the art but the caption buttons' strip
@@ -1237,22 +1210,6 @@ int RunWindow(const Options& defaults) {
     u.out.browse->callback([](Fl_Widget*, void*) { Browse(g_ui->out, false); });
     y += 20;
     u.checks_y = y;
-
-    // what Play starts the game with; the game's own menu has the same choice, with the depth's settings
-    u.stereo_label = new Fl_Box(M - 3, y, 150, row_h, "Stereoscopic 3D");
-    u.stereo_label->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-    u.stereo_label->labelcolor(kMuted);
-    u.stereo_label->labelsize(13);
-    u.stereo = new FlatChoice(M + 150, y, W - 2 * M - 150, row_h);
-    for (const Stereo& o : kStereo) {
-        u.stereo->add(o.label);
-        if (defaults.stereo == o.key) u.stereo->value(u.stereo->size() - 2);  // size counts the list's end too
-    }
-    u.stereo->color(kField);
-    u.stereo->textcolor(kText);
-    u.stereo->labelcolor(kText);
-    u.stereo->textsize(13);
-    y += row_h + 8;
 
 #ifdef _WIN32
     const char* shortcut_label = "Add a desktop icon";
