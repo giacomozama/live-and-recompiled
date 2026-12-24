@@ -14,6 +14,7 @@
 namespace touch {
 bool g_analog_look = false;
 bool g_southpaw = false;
+bool g_gyro_aim = false;
 }
 
 #ifdef __ANDROID__
@@ -672,6 +673,34 @@ constexpr float kCountsPerUnit = 300.0f;
 // exponential ease of this many seconds (a drag stops this long after the finger does)
 constexpr float kLookEase = 0.035f;
 float g_pool_x = 0, g_pool_y = 0;  // counts not let out yet
+// gyro aiming (touch_gyro_aim): the phone's turning, in the counts a mouse would send, while a weapon is aimed. The device's
+// sensor is opened on first use
+constexpr float kGyroCountsPerRad = 1432.0f;  // 0.04 degrees a count
+SDL_Sensor* g_gyro = nullptr;
+bool g_gyro_tried = false;
+// the rates about the screen's own axes, right and up (rad/s), from the device's, which are for a portrait hold
+bool GyroRates(float& right, float& up) {
+    if (!g_gyro_tried) {
+        g_gyro_tried = true;
+        if (SDL_InitSubSystem(SDL_INIT_SENSOR)) {
+            int n = 0;
+            if (SDL_SensorID* ids = SDL_GetSensors(&n)) {
+                for (int i = 0; i < n && !g_gyro; i++)
+                    if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_GYRO) g_gyro = SDL_OpenSensor(ids[i]);
+                SDL_free(ids);
+            }
+        }
+    }
+    float d[3] = {};
+    if (!g_gyro || !SDL_GetSensorData(g_gyro, d, 3)) return false;
+    switch (SDL_GetCurrentDisplayOrientation(SDL_GetPrimaryDisplay())) {
+        case SDL_ORIENTATION_LANDSCAPE: right = -d[1], up = d[0]; break;
+        case SDL_ORIENTATION_LANDSCAPE_FLIPPED: right = d[1], up = -d[0]; break;
+        case SDL_ORIENTATION_PORTRAIT_FLIPPED: right = -d[0], up = -d[1]; break;
+        default: right = d[0], up = d[1]; break;
+    }
+    return true;
+}
 float g_rest_x = 0, g_rest_y = 0;  // the fractions of a count let out so far
 uint64_t g_pool_us = 0;            // when Merge last let some out
 
@@ -1048,6 +1077,16 @@ void Merge(int port, input::Pad& pad) {
                 const float t = std::min(float(ms - f.spin_ms) * 1e-3f / kSpinRamp, 1.0f);
                 g_pool_x += float(f.arm) * (f.spin0 + (kSpinTop - f.spin0) * t) * dt * kCountsPerUnit;
             }
+        }
+        // gyro aiming: only where a weapon is aimed (a single-shot weapon's sight, a match's scope, a tank's aim button held:
+        // the game's aim mode takes the look's motion there, and out of it the same motion would turn the driving camera)
+        bool tank_aim = false;
+        if (InTank())
+            for (const Finger& f : g_fingers) tank_aim |= f.control == kRs;
+        if (g_gyro_aim && Shown() && !Cutscene() && Ready(g_look_sink) &&
+            (tank_aim || (Ready(g_aim_query) && g_aim_query()) || (InMatch() && Ready(g_scope_query) && g_scope_query()))) {
+            float right = 0, up = 0;
+            if (GyroRates(right, up)) g_pool_x += right * dt * kGyroCountsPerRad, g_pool_y -= up * dt * kGyroCountsPerRad;
         }
         if (g_pool_x != 0 || g_pool_y != 0) {
             const float share = 1.0f - std::exp(-dt / kLookEase);

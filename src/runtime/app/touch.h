@@ -14,6 +14,8 @@ namespace touch {
 extern bool g_analog_look;
 // settings.toml touch_southpaw: the layout mirrored, the movement stick on the right and the buttons on the left
 extern bool g_southpaw;
+// settings.toml touch_gyro_aim: turning the phone aims the camera while a weapon is aimed (a sight, a scope)
+extern bool g_gyro_aim;
 
 void Init();  // window thread, after input::Init
 // window thread, each SDL event: the fingers. True when the menu button was tapped, for the caller to open the menu

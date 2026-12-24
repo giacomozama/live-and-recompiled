@@ -3858,6 +3858,8 @@ void Draw(double fps) {
                 if (Section("touch_controls")) {
                     Check("left_handed_layout", &touch::g_southpaw);
                     Hint("hint_left_handed_layout", true);
+                    Check("gyro_aiming", &touch::g_gyro_aim);
+                    Hint("hint_gyro_aiming", true);
                 }
 #endif
                 DrawController(p);

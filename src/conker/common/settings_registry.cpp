@@ -963,6 +963,12 @@ std::span<const app::Setting> Registry() {
             .storage = &touch::g_southpaw,
             .def = false,
         },
+        // turning the phone aims while a weapon is aimed (touch.cpp)
+        {
+            .key = "touch_gyro_aim",
+            .storage = &touch::g_gyro_aim,
+            .def = false,
+        },
         // LT skips any cutscene (hooks.cpp)
         {
             .key = "skippable_cutscenes",
