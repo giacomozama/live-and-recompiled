@@ -146,8 +146,8 @@ adb install -r out/build/zig-android/bin/app-phone-debug.apk
 ```
 
 `--quest` builds the headset's app instead (Meta Quest: it opens as a VR app, VR theater mode through OpenXR, with
-Khronos's loader in it), `app-quest-debug.apk`; Setup makes both, `LiveAndRecompiled.apk` and
-`LiveAndRecompiled-quest.apk`.
+Khronos's loader in it), `app-quest-debug.apk`; Setup makes one or the other, `LiveAndRecompiled.apk` for
+**Android** and `LiveAndRecompiled-quest.apk` for **Meta Quest** (`--quest`).
 
 On Windows the Android SDK defaults to `%LOCALAPPDATA%\Android\Sdk` and the JDK to Android Studio's own:
 

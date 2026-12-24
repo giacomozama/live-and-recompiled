@@ -20,7 +20,7 @@
 //   setup-windows.exe, setup-linux, setup-macos --cli --source PATH [--work DIR] [--game-dir DIR]
 //                                  [--jobs N] [--keep] [--portable] [--debug-features] [--shortcut]
 //                                  [--launcher] [--root DIR]
-//   setup-windows.exe, setup-linux, setup-macos --cli --android --source PATH [--out DIR] [--key FILE] [--unsigned]
+//   setup-windows.exe, setup-linux, setup-macos --cli --android|--quest --source PATH [--out DIR] [--key FILE] [--unsigned] [--no-obb]
 //
 // Run with no arguments, Setup opens the window (when there is a display), with any it runs on the console. --source
 // is the game: its DefaultPackage (the digital release's package, unpacked for you), a disc image (.iso), a folder
@@ -1078,6 +1078,10 @@ bool Build(const Options& opt) {
         Say("%s\n", error.c_str());
         return fail();
     }
+    if (opt.quest && !fs::exists(k.quest_apk, ec)) {
+        Say("This Setup has no app for a Meta Quest headset.\n");
+        return fail();
+    }
     fs::path game_dir = opt.game_dir.empty() ? root / "game" : opt.game_dir;
     fs::path out_dir = opt.out_dir.empty() ? root / "android" : opt.out_dir;
     fs::create_directories(android ? out_dir : game_dir, ec);
@@ -1090,7 +1094,7 @@ bool Build(const Options& opt) {
 #else
     unsetenv("ZIG_LIBC");
 #endif
-    if (android) Say("Building %s for Android. This takes a few minutes.\n\n", k.title.c_str());
+    if (android) Say("Building %s for %s. This takes a few minutes.\n\n", k.title.c_str(), opt.quest ? "Meta Quest" : "Android");
     else
         Say("Recompiling %s for %s. This takes a few minutes and only needs doing once.\n\n", k.title.c_str(),
             k.target == "windows" ? "Windows" : k.target == "macos" ? "macOS" : "Linux");
@@ -1202,7 +1206,7 @@ bool Build(const Options& opt) {
         return fs::file_size(a) > fs::file_size(b);  // the big ones first, so the last to finish is short
     });
     Progress(0.30);
-    Say("Step 2 of %d: building the game%s (%zu parts) ...\n", steps, android ? " for Android" : "", sources.size());
+    Say("Step 2 of %d: building the game%s (%zu parts) ...\n", steps, android ? (opt.quest ? " for Meta Quest" : " for Android") : "", sources.size());
     std::vector<std::string> base = k.cxxflags;
     for (auto& inc : k.include) base.push_back("-I" + inc.generic_string());
     base.push_back("-I" + gen.generic_string());
@@ -1298,7 +1302,9 @@ bool Build(const Options& opt) {
         Say("Step 4 of 4: making the APK%s ...\n", opt.sign ? " and signing it" : "");
         std::vector<apk::Extra> extras = ApkFont(work, work);
         apk::Key key;
-        fs::path apk_path = out_dir / (opt.sign ? kApkName : kUnsignedApkName);
+        fs::path apk_path = out_dir / (opt.quest ? (opt.sign ? kQuestApkName : kUnsignedQuestApkName)
+                                                 : (opt.sign ? kApkName : kUnsignedApkName));
+        const fs::path& base = opt.quest ? k.quest_apk : k.base_apk;
         if (opt.sign) {
             fs::path key_path = opt.key.empty() ? SettingsDir(root) / "android-signing.toml" : opt.key;
             if (!apk::LoadKey(key_path, opt.key.empty(), key, error)) {
@@ -1306,22 +1312,13 @@ bool Build(const Options& opt) {
                 return fail();
             }
         }
-        if (!apk::Build(k.base_apk, so, apk_path, opt.sign ? &key : nullptr, extras, error)) {
+        if (!apk::Build(base, so, apk_path, opt.sign ? &key : nullptr, extras, error)) {
             Say("%s\n", error.c_str());
             return fail();
         }
-        // the headset's app beside it, from the same build of the game (a kit without one makes the phone's alone)
-        fs::path quest_path;
-        if (fs::exists(k.quest_apk, ec)) {
-            quest_path = out_dir / (opt.sign ? kQuestApkName : kUnsignedQuestApkName);
-            if (!apk::Build(k.quest_apk, so, quest_path, opt.sign ? &key : nullptr, extras, error)) {
-                Say("%s\n", error.c_str());
-                return fail();
-            }
-        }
         // the game for the headset: a disc image of it, whatever the player gave (a disc image goes as it is)
         fs::path obb_path;
-        if (opt.obb) {
+        if (opt.quest && !opt.no_obb) {
             obb_path = out_dir / kObbName;
             if (!MakeObb(src, work, obb_path, error)) {
                 Say("%s\n", error.c_str());
@@ -1333,13 +1330,18 @@ bool Build(const Options& opt) {
         Progress(1);
         if (!opt.sign)
             Say("\nThe APK is not signed: sign it with your key before installing it (the Android SDK's `apksigner sign`).\n");
+        if (opt.quest) {
+            Say("\nDone in %.0f seconds. The app for your Meta Quest headset is ready:\n  %s\n", secs,
+                apk_path.string().c_str());
+            if (!obb_path.empty())
+                Say("and its game file:\n  %s\n", obb_path.string().c_str());
+            Say("\nSideload it with SideQuest (developer mode on)%s\n",
+                obb_path.empty() ? "."
+                                 : ": install the APK, and send the game file to\n"
+                                   "/sdcard/Android/obb/io.github.giacomozama.liveandrecompiled/");
+            return true;
+        }
         Say("\nDone in %.0f seconds. The app is ready:\n  %s\n", secs, apk_path.string().c_str());
-        if (!quest_path.empty())
-            Say("and the one for a Meta Quest headset, which opens as a VR app:\n  %s\n", quest_path.string().c_str());
-        if (!obb_path.empty())
-            Say("and its game file, to send with the headset's app (SideQuest, or adb push to\n"
-                "/sdcard/Android/obb/io.github.giacomozama.liveandrecompiled/):\n  %s\n",
-                obb_path.string().c_str());
         Say("\nInstall it on your device (copy it there and open it, or `adb install`), then copy your game (the disc image, "
             "or the folder with the extracted files or the Xbox Store package) to the device. The app asks for it the "
             "first time it starts.\n");
@@ -1389,7 +1391,7 @@ namespace {
 const char kUsage[] =
     "usage: setup [--cli] [--gui] [--source GAME] [--work DIR] [--game-dir DIR] [--jobs N] [--keep] [--portable]\n"
     "             [--debug-features] [--shortcut] [--launcher] [--root DIR]\n"
-    "       setup --android [--cli] [--gui] [--source GAME] [--work DIR] [--out DIR] [--key FILE] [--unsigned]\n"
+    "       setup --android|--quest [--cli] [--gui] [--source GAME] [--work DIR] [--out DIR] [--key FILE] [--unsigned] [--no-obb]\n"
     "             [--jobs N] [--keep] [--debug-features] [--root DIR]\n"
     "       setup --unpack PACKAGE OUTDIR\n";
 
@@ -1420,8 +1422,9 @@ const char kOptions[] =
     "  --key FILE         with --android: another signing key (default: android-signing.toml in the settings folder,\n"
     "                     made with the default key when there is none)\n"
     "  --unsigned         with --android: leave the APK unsigned, to sign with apksigner\n"
-    "  --obb              with --android: also make the headset's game file (the game as a disc image, about 5 GB, in\n"
-    "                     the output folder), to send to the Quest with SideQuest or adb\n"
+    "  --quest            build the app for a Meta Quest headset (an APK, and the game as a disc image, .obb, in the\n"
+    "                     output folder), to sideload with SideQuest; takes the other --android options\n"
+    "  --no-obb           with --quest: make the APK only\n"
     "  --stereo OUTPUT    with --launcher, start the game in stereoscopic 3D, which it then keeps as its setting: off,\n"
     "                     sbs, sbs_full (side by side, half or full width), over_under, over_under_full, leiasr\n"
     "                     (Acer SpatialLabs, Samsung Odyssey 3D), anaglyph (red-cyan glasses). In the window, the choice it starts with\n"
@@ -1461,7 +1464,8 @@ int main(int argc, char** argv) {
         else if (a == "--launcher") opt.launcher = true;
         else if (a == "--android") opt.android = true;
         else if (a == "--unsigned") opt.sign = false;
-        else if (a == "--obb") opt.obb = true;
+        else if (a == "--quest") opt.android = opt.quest = true;
+        else if (a == "--no-obb") opt.no_obb = true;
         else if (a == "--out" && more) opt.out_dir = fs::absolute(argv[++i]);
         else if (a == "--key" && more) opt.key = fs::absolute(argv[++i]);
         else if (a == "--stereo" && more) {

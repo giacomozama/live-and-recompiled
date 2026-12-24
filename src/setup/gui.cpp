@@ -93,8 +93,10 @@ struct Window {
     Fl_Check_Button* debug = nullptr;
     Fl_Check_Button* shortcut = nullptr;
     Fl_Check_Button* unsigned_apk = nullptr;
+    Fl_Check_Button* no_obb = nullptr;
     Fl_Button* for_here = nullptr;
     Fl_Button* for_android = nullptr;
+    Fl_Button* for_quest = nullptr;
     int checks_y = 0;  // where the check boxes start
     Fl_Box* stereo_label = nullptr;
     Fl_Choice* stereo = nullptr;
@@ -825,13 +827,18 @@ void Sink(const char* text) {
     Fl::awake(Flush, nullptr);
 }
 
+// an APK is built, for the phone or the headset
+bool ForAndroid(const Window& u) { return u.for_android->value() || u.for_quest->value(); }
+
 Options Read(Window& u) {
     Options o = u.opt;
     o.source = ToPath(u.source.input->value());
     o.work = ToPath(u.work.input->value());
     o.game_dir = ToPath(u.game.input->value());
     o.out_dir = ToPath(u.out.input->value());
-    o.android = u.for_android->value();
+    o.android = ForAndroid(u);
+    o.quest = u.for_quest->value();
+    o.no_obb = u.no_obb->value();
     o.sign = !u.unsigned_apk->value();
     o.portable = u.portable->value();
     o.keep = u.keep->value();
@@ -849,7 +856,7 @@ void Target(Window& u) {
 }
 
 void Refresh(Window& u) {
-    const bool android = u.for_android->value();
+    const bool android = ForAndroid(u);
     const char* action = !u.existing.game ? "Start" : u.existing.current ? "Repair" : "Update";
     if (!u.running) u.install->label(android ? u.built ? "Built" : "Build APK" : u.built ? "Play" : action);
     Probe p = CheckSource(Read(u));
@@ -893,12 +900,16 @@ void Lock(Window& u, bool busy) {
                          static_cast<Fl_Widget*>(u.portable), static_cast<Fl_Widget*>(u.keep),
                          static_cast<Fl_Widget*>(u.debug), static_cast<Fl_Widget*>(u.shortcut),
                          static_cast<Fl_Widget*>(u.out.input), static_cast<Fl_Widget*>(u.out.browse),
-                         static_cast<Fl_Widget*>(u.unsigned_apk), static_cast<Fl_Widget*>(u.for_here),
-                         static_cast<Fl_Widget*>(u.for_android)}) {
+                         static_cast<Fl_Widget*>(u.unsigned_apk), static_cast<Fl_Widget*>(u.no_obb),
+                         static_cast<Fl_Widget*>(u.for_here), static_cast<Fl_Widget*>(u.for_android),
+                         static_cast<Fl_Widget*>(u.for_quest)}) {
         if (busy) w->deactivate();
         else w->activate();
     }
-    if (!u.kit.android) u.for_android->deactivate();
+    if (!u.kit.android) {
+        u.for_android->deactivate();
+        u.for_quest->deactivate();
+    }
 }
 
 void Finished(void*) {
@@ -906,7 +917,7 @@ void Finished(void*) {
     if (u.worker.joinable()) u.worker.join();
     u.running = false;
     u.built = u.build_ok;
-    if (u.built && !u.for_android->value()) u.exe = Read(u).game_dir / u.kit.game;
+    if (u.built && !ForAndroid(u)) u.exe = Read(u).game_dir / u.kit.game;
     Lock(u, false);
     u.existing = FindExisting(Read(u));
     u.close->label("Close");
@@ -946,7 +957,7 @@ void Launch(const fs::path& exe, const std::string& stereo) {
 void Start(Fl_Widget*, void*) {
     Window& u = *g_ui;
     if (u.running) return;
-    if (u.built && !u.for_android->value()) {
+    if (u.built && !ForAndroid(u)) {
         Launch(u.exe, Read(u).stereo);
         u.win->hide();
         return;
@@ -1015,7 +1026,7 @@ void Changed(Fl_Widget* w, void*) {
 
 // the folder row and the check boxes of the target chosen
 void Layout(Window& u) {
-    const bool android = u.for_android->value();
+    const bool android = ForAndroid(u);
     auto show = [](Fl_Widget* w, bool on) {
         if (on) w->show();
         else w->hide();
@@ -1029,6 +1040,10 @@ void Layout(Window& u) {
     show(u.shortcut, !android);
     show(u.portable, !android);
     show(u.unsigned_apk, android);
+    show(u.no_obb, u.for_quest->value());
+    u.out.label->label(u.for_quest->value()
+                           ? "Output folder: for LiveAndRecompiled-quest.apk and its game file, to sideload with SideQuest"
+                           : "Output folder: for LiveAndRecompiled.apk, to install on your device");
     show(u.stereo_label, !android);
     show(u.stereo, !android);
     // from the folder row as it stands: the window moves its widgets when its height changes, a fixed place would not follow
@@ -1040,7 +1055,7 @@ void Layout(Window& u) {
     }
     for (Fl_Widget* w : {static_cast<Fl_Widget*>(u.shortcut), static_cast<Fl_Widget*>(u.portable),
                          static_cast<Fl_Widget*>(u.keep), static_cast<Fl_Widget*>(u.debug),
-                         static_cast<Fl_Widget*>(u.unsigned_apk)}) {
+                         static_cast<Fl_Widget*>(u.unsigned_apk), static_cast<Fl_Widget*>(u.no_obb)}) {
         if (!w->visible()) continue;
         w->position(w->x(), y);
         y += w->h();
@@ -1161,13 +1176,17 @@ int RunWindow(const Options& defaults) {
     target->labelsize(13);
     u.for_here = new RadioButton(M + 80, y, 110, row_h, here_label);
     u.for_android = new RadioButton(M + 206, y, 120, row_h, "Android");
-    for (Fl_Button* b : {u.for_here, u.for_android}) {
+    u.for_quest = new RadioButton(M + 332, y, 130, row_h, "Meta Quest");
+    for (Fl_Button* b : {u.for_here, u.for_android, u.for_quest}) {
         b->labelcolor(kText);
         b->labelsize(13);
         b->callback(Retarget);
     }
-    (defaults.android ? u.for_android : u.for_here)->value(1);
-    if (!u.kit.android) u.for_android->deactivate();
+    (defaults.quest ? u.for_quest : defaults.android ? u.for_android : u.for_here)->value(1);
+    if (!u.kit.android) {
+        u.for_android->deactivate();
+        u.for_quest->deactivate();
+    }
     y += row_h + 12;
 
     auto row = [&](Row& r, const char* name, const fs::path& value, bool two) {
@@ -1272,6 +1291,12 @@ int RunWindow(const Options& defaults) {
     u.unsigned_apk->labelcolor(kMuted);
     u.unsigned_apk->labelsize(13);
     u.unsigned_apk->callback(Changed);
+
+    u.no_obb = new CheckBox(M, y + row_h, W - 2 * M, row_h, "Don't generate the .obb game file (make the APK only)");
+    u.no_obb->value(defaults.no_obb);
+    u.no_obb->labelcolor(kMuted);
+    u.no_obb->labelsize(13);
+    u.no_obb->callback(Changed);
     u.options->end();
     y = buttons_y;
 

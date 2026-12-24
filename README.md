@@ -144,7 +144,8 @@ game's files are copied to the device separately.
 
 Setup signs with a default key that is the same everywhere, so a new build installs over the old one, whichever
 computer made it. That key is public, so only install APKs you built yourself. To use your own key, tick **Don't sign
-the APK** (`--unsigned`) and sign `LiveAndRecompiled-unsigned.apk` with the Android SDK's `apksigner`.
+the APK** (`--unsigned`) and sign `LiveAndRecompiled-unsigned.apk` with the Android SDK's `apksigner`. The same goes
+for the Meta Quest app (`LiveAndRecompiled-quest-unsigned.apk`).
 
 The back button opens the menu. Logs are in `Android/data/io.github.giacomozama.liveandrecompiled/files/logs`. To use another copy
 of the game, clear the app's storage in Android's settings, which deletes the saves too.
@@ -155,10 +156,11 @@ The game runs on Quest 2, Quest Pro, Quest 3 and Quest 3S headsets as a VR app: 
 of you (theater mode) and played with the controllers. The headsets' Vulkan 1.1 driver is enough. The left menu button
 opens the settings menu on a panel you point at with a controller.
 
-1. **Build the app and the game file** with [Setup](#setup) on your computer, in a terminal:
-   `--cli --android --obb --source <your copy>`. The output folder gets the phone's `LiveAndRecompiled.apk`, the
-   headset's `LiveAndRecompiled-quest.apk` and the game file `main.1.io.github.giacomozama.liveandrecompiled.obb`
-   (the game as a disc image, about 5 GB).
+1. **Build the app and the game file** with [Setup](#setup) on your computer: choose **Meta Quest** at the top, pick
+   your copy and press Build APK. It writes `LiveAndRecompiled-quest.apk` and the game file
+   `main.1.io.github.giacomozama.liveandrecompiled.obb` (the game as a disc image, about 5 GB) in the output folder.
+   Tick **Don't generate the .obb game file** to make the APK only. In a terminal:
+   `--cli --quest --source <your copy>`, with `--no-obb` to skip the game file.
 2. **Turn on developer mode** for the headset in the Meta Horizon phone app.
 3. **Install the headset's APK** with [SideQuest](https://sidequestvr.com) or `adb install`.
 4. **Send the game file** to `/sdcard/Android/obb/io.github.giacomozama.liveandrecompiled/` with SideQuest or
