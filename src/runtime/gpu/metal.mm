@@ -3949,6 +3949,22 @@ void main() {
         out_h = std::max(RenderSize(vp.h * k), picture.h);
         return true;
     }
+    // the most the temporal scaler upscales by on this device, output over input (0: not known): the device's scale
+    // factors are the upscale's (a least of 1 is no upscaling), not a share of the output
+    float MfxMostScale() {
+        static float most = -1.0f;
+        if (most < 0.0f && device_) {
+            most = 0.0f;
+            float least = 0.0f;
+            if (@available(macOS 14.0, *)) {
+                least = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device_];
+                most = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device_];
+            }
+            LOGR("metal: MetalFX's temporal scaler upscales by %.2f to %.2f on this device", least, most);
+            g_metalfx_max_upscale.store(most, std::memory_order_relaxed);
+        }
+        return std::max(most, 0.0f);
+    }
     // the picture upscaled by the temporal scaler into mfx_t_out_, the viewport's size; false (nothing done) where
     // there is no motion for it (the spatial scaler is the next try)
     bool DrawMetalFxTemporal(Image& picture, const Viewport& vp) {
@@ -3958,6 +3974,12 @@ void main() {
             return false;
         uint32_t out_w = 0, out_h = 0;
         if (!MfxPlace(picture, vp, out_w, out_h)) return false;
+        // the scaler makes none past the most it upscales by: the output is held to that (a lower render scale had it not
+        // made at all, and the setting could not be chosen again)
+        if (const float most = MfxMostScale(); most >= 1.0f) {
+            out_w = std::max(picture.w, std::min(out_w, uint32_t(float(picture.w) * most)));
+            out_h = std::max(picture.h, std::min(out_h, uint32_t(float(picture.h) * most)));
+        }
         if (@available(macOS 13.0, *)) {
             if (!mfx_temporal_ || mfx_t_in_w_ != picture.w || mfx_t_in_h_ != picture.h || mfx_t_out_w_ != out_w ||
                 mfx_t_out_h_ != out_h) {
@@ -4069,9 +4091,16 @@ public:
     float UpscalePercent() const {
         const app::Settings& set = app::Get();
         if (set.upscaler != "metalfx_temporal" || mfx_t_failed_) return 0.0f;
-        if (set.upscaler_quality >= 5) return float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
-        constexpr float kRatios[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
-        return 100.0f / kRatios[set.upscaler_quality];
+        float percent;
+        if (set.upscaler_quality >= 5) {
+            percent = float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
+        } else {
+            constexpr float kRatios[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+            percent = 100.0f / kRatios[set.upscaler_quality];
+        }
+        // not past the most the scaler upscales by (the output a share of the screen, MfxOutScale)
+        const float most = const_cast<MetalBackend*>(this)->MfxMostScale();
+        return most >= 1.0f ? std::max(percent, 100.0f * MfxOutScale() / most) : percent;
     }
 
 private:
@@ -5145,6 +5174,7 @@ public:
         LOGR("metal: %s", name ? name : "?");
         MakePassSamples();
         MfxFgSupported();  // the menu's choice of it
+        MfxMostScale();    // the menu's limit on the quality modes and the Custom size
         if (name && std::find(Adapters().begin(), Adapters().end(), name) == Adapters().end())
             Adapters().push_back(name);
         for (uint32_t samples : {2u, 4u, 8u})

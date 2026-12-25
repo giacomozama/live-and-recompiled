@@ -240,6 +240,9 @@ inline std::atomic<bool> g_metal{false};
 // setting the render size (UpscalePercent: the quality row) only while this is false; from the setting, not a flag set
 // each frame shown, so the rows follow a change at once
 inline std::atomic<bool> g_metalfx_temporal_failed{false};
+// the most MetalFX's temporal scaler upscales by on this device, output over input (0: not known yet): the menu
+// leaves out the quality modes and the Custom sizes past it, where the scaler could not be made
+inline std::atomic<float> g_metalfx_max_upscale{0.0f};
 
 // the Vulkan renderer smooths baked lightmaps on the GPU (its lightmap smoother made, on a queue of its own): the
 // menu greys the setting out where it doesn't (OpenGL, or a device with no queue to spare)
