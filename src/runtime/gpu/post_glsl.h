@@ -19,7 +19,10 @@ namespace gpu {
 // taken up to p.z x white above p.w where the mask (t1 when q.x, the picture's 3D, vp its viewport) has them.
 // r.x 4: the calibration's peak pattern (g_calibrate) in the picture's place, r.y its square in white's times, r.zw
 // the window
-// mask: r 1 where the finished picture (t0) is still the 3D picture as the 2D came to draw over it (t1), else 0.
+// the highlights go as far as the picture's glow says (the mask's blue, below): glow weight 0 takes a share
+// (kBaseLift) of the lift, 1 all of it
+// mask: r 1 where the finished picture (t0) is still the 3D picture as the 2D came to draw over it (t1), else 0; b the glow weight
+// there (t3, kGlowGlsl's), 1 everywhere when p.y (none was kept).
 // g also where it is that picture only darkened, by at most half (black drawn see-through: a speech bubble's shadow),
 // the share of it left; the highlights follow it, scaled. When p.x, both no more than the mask so far (t2, HdrTrack)
 inline const char* kHdrGlsl = R"(#version 450
@@ -27,6 +30,7 @@ layout(CBUF(1)) uniform B { vec4 p; vec4 vp; vec4 q; vec4 r; };
 layout(TEXB(0)) uniform texture2D img;
 layout(TEXB(1)) uniform texture2D aux;
 layout(TEXB(2)) uniform texture2D ui;
+layout(TEXB(3)) uniform texture2D glow;
 layout(SMPB(0)) uniform sampler ls;
 layout(SMPB(1)) uniform sampler ps;
 )" GPU_FS_BEGIN R"(
@@ -37,12 +41,20 @@ vec3 Pq(vec3 y) {
 }
 float Hash(vec2 v) { return fract(sin(dot(v, vec2(12.9898, 78.233))) * 43758.5453); }
 )" GPU_CVD_GLSL R"(
-// the brightest channel above the knee p.w bent up to p.z at white, as steep as below at the knee; the hue kept
-vec3 Expand(vec3 c) {
-    float x = max(c.r, max(c.g, c.b));
-    if (x <= p.w) return c;
-    float t = (x - p.w) / (1.0 - p.w);
-    return c * ((x + (p.z - 1.0) * t * t) / x);
+// the picture's brightness above the knee p.w bent up toward the peak p.z at white; the hue kept. The brightness is
+// the luminance blended with the brightest channel (a saturated blue at 1.0 is far dimmer than a white), and the bend
+// is a smoothstep so the lift eases in from the knee instead of starting at a corner. w, the glow weight (the game's
+// own stencil glow level, 0 to 1): the peak a surface that doesn't glow reaches is kBaseLift of the way there, the
+// lamps and flashes the title marked go all of it. No channel goes past the peak.
+const float kBaseLift = 0.35;
+vec3 Expand(vec3 c, float w) {
+    float peak = 1.0 + (p.z - 1.0) * mix(kBaseLift, 1.0, w);
+    float mx = max(c.r, max(c.g, c.b));
+    float v = mix(dot(c, vec3(0.2126, 0.7152, 0.0722)), mx, 0.4);
+    if (v <= p.w) return c;
+    float t = saturate((v - p.w) / (1.0 - p.w));
+    float k = (v + (peak - 1.0) * t * t * (3.0 - 2.0 * t)) / v;
+    return c * min(k, peak / max(mx, 1e-4));
 }
 vec4 encode() {
     ivec2 px = ivec2(gl_FragCoord.xy);
@@ -60,14 +72,15 @@ vec4 encode() {
     } else if (q.x > 0.0 && u.a < 1.0) {
         // k the share of the 3D left. Highlights taken from the 3D as it was and darkened after (s, linear): taken
         // from the darkened picture, a faint shadow over a light cut them off and showed as a solid dark patch
-        float k = SAMPLE_LOD(aux, ls, (gl_FragCoord.xy - vp.xy) * vp.zw, 0.0).g;
+        vec4 mk = SAMPLE_LOD(aux, ls, (gl_FragCoord.xy - vp.xy) * vp.zw, 0.0);
+        float k = mk.g;
         float m = saturate(k * 2.0);
         if (m > 0.0) {
             float s = pow(clamp(k, 0.5, 1.0), p.y);
             // a step of triangular dither: the 8 bit picture's steps are stretched with its highlights
             float d = (Hash(gl_FragCoord.xy + q.z) + Hash(gl_FragCoord.xy + q.z + 17.0) - 1.0) / 255.0;
             vec3 gl = pow(saturate(g + d), vec3(p.y));
-            lin += (Expand(min(gl / s, vec3(1.0))) * s - pow(saturate(g), vec3(p.y))) * ((1.0 - u.a) * m);
+            lin += (Expand(min(gl / s, vec3(1.0)), mk.b) * s - pow(saturate(g), vec3(p.y))) * ((1.0 - u.a) * m);
         }
     }
     // Rec.2020 from Rec.709, the rows as written; GLSL fills columns, so lin * to2020 is the product with the rows
@@ -93,12 +106,31 @@ vec4 mask() {
         m = min(m, before.r);
         k *= before.g;
     }
-    return vec4(m, k, 0.0, 1.0);
+    return vec4(m, k, p.y > 0.0 ? 1.0 : texelFetch(glow, px, 0).r, 1.0);
 }
 #if defined(XBE_ENTRY_encode)
 void main() { frag = encode(); }
 #elif defined(XBE_ENTRY_mask)
 void main() { frag = mask(); }
+#endif
+)" GPU_FS_END R"(
+)";
+
+// the game's glow as a weight: the stencil (t1, the depth's) holds the level (1 to 15, 0 none) its draws gave what they
+// drew, in the low nibble and in the high one (sub_000DB6F0). o.x 1: the title's outline marks own the top two bits
+// (multiplayer), the high nibble's with them: the glow is not told apart there, every pixel counts as glowing. A level
+// of 5 or more is all of it
+inline const char* kGlowGlsl = R"(#version 450
+layout(CBUF(1)) uniform B { vec4 o; };
+layout(TEXB(1)) uniform utexture2D sten;
+)" GPU_FS_BEGIN R"(
+vec4 glow() {
+    if (o.x > 0.0) return vec4(1.0);
+    uint s = texelFetch(sten, ivec2(gl_FragCoord.xy), 0).x;
+    return vec4(saturate(float(max(s & 15u, s >> 4)) / 5.0));
+}
+#if defined(XBE_ENTRY_glow)
+void main() { frag = glow(); }
 #endif
 )" GPU_FS_END R"(
 )";

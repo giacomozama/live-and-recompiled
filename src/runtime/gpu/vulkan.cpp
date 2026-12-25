@@ -1627,6 +1627,7 @@ private:
     void EndHud();
     void HudLost(const char* why);
     void KeepHdr3d(Target& t);
+    void KeepGlow(Target& t);
     // PausePicture: the picture kept, and a keep asked for this frame
     std::array<ImageRef, 2> pause_pics_;  // each eye's in stereoscopic 3D, else the first
     bool pause_keep_ = false;
@@ -2074,6 +2075,9 @@ private:
     // a picture without 3D
     ImageRef hdr_3d_;
     uint32_t hdr_3d_rt_ = 0;
+    // the game's glow level at the copy (KeepGlow), as a weight; hdr_glow_ok_ when the depth's stencil gave it
+    ImageRef hdr_glow_;
+    bool hdr_glow_ok_ = false;
     ImageRef front_mask_, shown_mask_;
     // the title's own passes over the whole frame (its glow, reading a target) and 3D after the copy change the
     // picture under the 2D drawn so far: the mask so far is kept (hdr_part_[hdr_part_n_], -1 none) and the copy taken
@@ -3296,7 +3300,7 @@ VulkanBackend::~VulkanBackend() {
     xr_sbs_motion_.reset();
     for (auto& out : xr_sbs_outs_) out.reset();
     xr::Stop();  // the session and its swapchain's images, after the views the backend made of them
-    for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &front_mask_, &shown_mask_, &front_3d_, &shown_right_, &shown_right_mask_})
+    for (ImageRef* im : {&hdr_frame_, &hdr_ui_, &hdr_3d_, &hdr_glow_, &front_mask_, &shown_mask_, &front_3d_, &shown_right_, &shown_right_mask_})
         im->reset();
     eye_pics_ = {};
     pause_pics_ = {};
@@ -11860,6 +11864,27 @@ void VulkanBackend::KeepHdr3d(Target& t) {
         if (HudNativeWanted()) KeepHudDepth(t);
     }
     if (cap_) fprintf(cap_, "     note HDR highlights' copy of the 3D picture of %08X\n", t.data);
+    KeepGlow(t);
+}
+
+// the game's glow levels in the depth's stencil as the 3D picture was copied, as a weight per pixel (kGlowGlsl)
+void VulkanBackend::KeepGlow(Target& t) {
+    hdr_glow_ok_ = false;
+    Target* z = FindTarget(post_zs_, true);
+    if (!z || !z->res || !z->res->stencil_view || z->w != t.w || z->h != t.h) return;
+    if (!hdr_glow_ || hdr_glow_->w != t.w || hdr_glow_->h != t.h) {
+        if (hdr_glow_) Retire(std::exchange(hdr_glow_, nullptr));
+        hdr_glow_ = NewImage({.fmt = VK_FORMAT_R8_UNORM, .w = t.w, .h = t.h,
+                              .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+        if (!hdr_glow_) return;
+    }
+    ResolveSamples(*z);
+    Transition(*z->res, kRead);
+    const VkImageView src[3] = {VK_NULL_HANDLE, z->res->stencil_view, VK_NULL_HANDLE};
+    const float p[8] = {g_outlines.load(std::memory_order_relaxed) ? 1.0f : 0.0f};
+    Pass(kGlowGlsl, "glow", VK_FORMAT_R8_UNORM, *hdr_glow_, t.w, t.h, src, p, -1);
+    Transition(*hdr_glow_, kRead);
+    hdr_glow_ok_ = true;
 }
 
 // d3d::OutlinesAgain (a draw's tag): the outlines drawn over the frame again by the marks its depth's stencil holds,
@@ -12075,7 +12100,7 @@ void VulkanBackend::MakeHdrMask(Target& t, ImageRef& mask, ImageRef* copy) {
 bool VulkanBackend::HdrCompare(Target& t, ImageRef& dst) {
     if (!dst || dst->w != t.w || dst->h != t.h) {
         if (dst) Retire(std::exchange(dst, nullptr));
-        dst = NewImage({.fmt = VK_FORMAT_R8G8_UNORM, .w = t.w, .h = t.h,
+        dst = NewImage({.fmt = VK_FORMAT_R8G8B8A8_UNORM, .w = t.w, .h = t.h,
                         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
         if (!dst) return false;
     }
@@ -12086,8 +12111,10 @@ bool VulkanBackend::HdrCompare(Target& t, ImageRef& dst) {
     Transition(*hdr_3d_, kRead);
     if (part) Transition(*part, kRead);
     const VkImageView views[3] = {t.res->Sampled(), hdr_3d_->view, part ? part->view : VK_NULL_HANDLE};
-    const float p[8] = {part ? 1.0f : 0.0f};
-    Pass(kHdrGlsl, "mask", VK_FORMAT_R8G8_UNORM, *dst, t.w, t.h, views, p, -1);
+    const bool glow = hdr_glow_ok_ && hdr_glow_ && hdr_glow_->w == t.w && hdr_glow_->h == t.h;
+    if (glow) Transition(*hdr_glow_, kRead);
+    const float p[8] = {part ? 1.0f : 0.0f, glow ? 0.0f : 1.0f};
+    Pass(kHdrGlsl, "mask", VK_FORMAT_R8G8B8A8_UNORM, *dst, t.w, t.h, views, p, -1, 8, glow ? hdr_glow_->view : VK_NULL_HANDLE);
     Transition(*dst, kRead);
     return true;
 }
