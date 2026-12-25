@@ -1268,8 +1268,8 @@ X86_FUNC(sub_002F99A0) {
     std::memcpy(&ret, base + ctx.esp, 4);
     float pitch_was = 0.0f;  // the pitch as the call begins, for the stick's speed (gamepad::Turn)
     if (mem::IsCommitted(turn + 0x40) && mem::IsCommitted(turn + 0x43)) std::memcpy(&pitch_was, base + turn + 0x40, 4);
-    // the camera's stick inverted; the weapon camera's is the aim, the game's Invert Aim's
-    const int flipped = ret != kWeaponTurnReturn ? gamepad::InvertCamera(actions) : 0;
+    // the camera's stick inverted; the weapon camera's is the aim: its y is the game's Invert Aim's, its x ours
+    const int flipped = ret != kWeaponTurnReturn ? gamepad::InvertCamera(actions) : gamepad::InvertAim(actions);
     g_turn_actions = actions;
     __imp__sub_002F99A0(ctx, base);
     g_turn_actions = 0;

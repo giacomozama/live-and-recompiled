@@ -37,6 +37,7 @@
 // single player's alone, and the mouse takes the profile's invert (MatchInvert) in place of its own. The strength
 // (Rumble) applies in both: the game has no setting for it.
 bool gamepad::g_invert_aim[input::kPorts] = {};
+bool gamepad::g_invert_aim_x[input::kPorts] = {};
 bool gamepad::g_invert_camera_x[input::kPorts] = {};
 bool gamepad::g_invert_camera_y[input::kPorts] = {};
 bool gamepad::g_aim_assist[input::kPorts] = {true, true, true, true};
@@ -196,6 +197,16 @@ int gamepad::InvertCamera(uint32_t actions) {
     const int which = (g_invert_camera_x[port] ? 1 : 0) | (g_invert_camera_y[port] ? 2 : 0);
     if (which) Negate(actions, which);
     return which;
+}
+
+int gamepad::InvertAim(uint32_t actions) {
+    constexpr uint32_t kPlayer1Actions = 0x763260, kActionsSize = 0x1B0;
+    if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return 0;
+    const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
+    // in a match the profile's invert decides, as for the y
+    if (port >= uint32_t(input::kPorts) || !g_invert_aim_x[port] || warp::Multiplayer()) return 0;
+    Negate(actions, 1);
+    return 1;
 }
 
 void gamepad::RestoreCamera(uint32_t actions, int flipped) {

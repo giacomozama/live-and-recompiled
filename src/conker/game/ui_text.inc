@@ -1362,10 +1362,9 @@ constexpr Line kLines[] = {
      "Frena y atrae la mira cerca de un objetivo en una partida multijugador. Al apuntar con el ratón nunca la hay.",
      "Rallenta e attira la mira vicino a un bersaglio in una partita multigiocatore. Con il mouse non c'è mai.",
      "マルチプレイの対戦で、ターゲットの近くでは照準が遅くなり、引き寄せられます。マウス操作では常に無効です。"},
-    {"invert_camera_x", "Invert camera X", "Kamera X invertieren", "Inverser la caméra X", "Invertir cámara X",
-     "Inverti telecamera X", "カメラのX軸を反転"},
-    {"invert_camera_y", "Invert camera Y", "Kamera Y invertieren", "Inverser la caméra Y", "Invertir cámara Y",
-     "Inverti telecamera Y", "カメラのY軸を反転"},
+    {"invert_camera", "Invert camera", "Kamera invertieren", "Inverser la caméra", "Invertir cámara", "Inverti telecamera",
+     "カメラを反転"},
+    {"both", "Both", "Beide", "Les deux", "Ambos", "Entrambi", "両方"},
     {"hint_invert_camera", "Turns the camera the other way. Aiming isn't affected.",
      "Dreht die Kamera in die andere Richtung. Das Zielen ist nicht betroffen.",
      "Fait tourner la caméra dans l'autre sens. La visée n'est pas affectée.",
@@ -1373,12 +1372,18 @@ constexpr Line kLines[] = {
      "Gira la telecamera nel verso opposto. La mira non è interessata.",
      "カメラの回転方向を逆にします。照準には影響しません。"},
     {"invert_aim", "Invert aim", "Zielen invertieren", "Inverser la visée", "Invertir la puntería", "Inverti la mira", "照準を反転"},
-    {"hint_up_on_the_right_stick", "Up on the right stick aims down while aiming. The camera and the mouse aren't affected.",
-     "Beim Zielen zielt oben am rechten Stick nach unten. Kamera und Maus sind nicht betroffen.",
-     "Haut sur le stick droit vise vers le bas en visant. La caméra et la souris ne sont pas affectées.",
-     "Arriba en el stick derecho apunta hacia abajo al apuntar. La cámara y el ratón no se ven afectados.",
-     "Su sulla leva destra mira verso il basso durante la mira. La telecamera e il mouse non sono interessati.",
-     "照準中に右スティックを上に倒すと下を向きます。カメラとマウスには影響しません。"},
+    {"hint_up_on_the_right_stick",
+     "Turns the right stick the other way while aiming: **Y** aims down on up, **X** swaps left and right. The camera and "
+     "the mouse aren't affected.",
+     "Dreht den rechten Stick beim Zielen um: **Y** zielt bei oben nach unten, **X** vertauscht links und rechts. Kamera "
+     "und Maus sind nicht betroffen.",
+     "Inverse le stick droit en visant : **Y** vise vers le bas en haut, **X** échange gauche et droite. La caméra et la "
+     "souris ne sont pas affectées.",
+     "Invierte el stick derecho al apuntar: **Y** apunta hacia abajo con arriba, **X** intercambia izquierda y derecha. La "
+     "cámara y el ratón no se ven afectados.",
+     "Inverte la leva destra durante la mira: **Y** mira verso il basso con su, **X** scambia sinistra e destra. La "
+     "telecamera e il mouse non sono interessati.",
+     "照準中の右スティックを反転します。**Y**は上で下を向き、**X**は左右が入れ替わります。カメラとマウスには影響しません。"},
     {"movement_stick", "Movement stick %", "Bewegungsstick %", "Stick de déplacement %", "Stick de movimiento %",
      "Levetta di movimento %", "移動スティック %"},
     {"camera_stick_x", "Camera left/right %", "Kamera links/rechts %", "Caméra gauche/droite %",
@@ -1404,31 +1409,24 @@ constexpr Line kLines[] = {
      "キャラクターやカメラが勝手に動く場合は上げてください。"},
     {"hint_stick_sensitivity",
      "How much a partial tilt does. Below **100**, small tilts do less, for finer walking; above, they do more. A "
-     "full tilt still runs. Applies in multiplayer too.",
+     "full tilt still runs.",
      "Wie viel ein halber Ausschlag bewirkt. Unter **100** bewirken kleine Ausschläge weniger, für feineres Gehen; "
-     "darüber mehr. Voller Ausschlag läuft weiterhin. Gilt auch im Mehrspieler.",
+     "darüber mehr. Voller Ausschlag läuft weiterhin.",
      "L'effet d'une inclinaison partielle. Sous **100**, les petites inclinaisons agissent moins, pour marcher plus "
-     "finement ; au-dessus, elles agissent plus. L'inclinaison complète fait toujours courir. S'applique aussi en "
-     "multijoueur.",
+     "finement ; au-dessus, elles agissent plus. L'inclinaison complète fait toujours courir.",
      "Cuánto hace una inclinación parcial. Por debajo de **100**, las inclinaciones pequeñas hacen menos, para "
-     "caminar con más precisión; por encima, hacen más. La inclinación completa sigue corriendo. También vale en "
-     "multijugador.",
+     "caminar con más precisión; por encima, hacen más. La inclinación completa sigue corriendo.",
      "Quanto conta un'inclinazione parziale. Sotto **100** le piccole inclinazioni contano meno, per camminare con "
-     "più precisione; sopra contano di più. L'inclinazione completa fa ancora correre. Vale anche nel "
-     "multigiocatore.",
+     "più precisione; sopra contano di più. L'inclinazione completa fa ancora correre.",
      "スティックを少し倒したときの効き具合です。**100**未満では小さな傾きの効きが弱まり、歩きを細かく調整できます。"
-     "それ以上では強まります。最大まで倒せば走ります。マルチプレイでも有効です。"},
+     "それ以上では強まります。最大まで倒せば走ります。"},
     {"hint_camera_stick_speed",
-     "How fast the camera turns, at any tilt. **100** is the game's speed. Applies in multiplayer too.",
-     "Wie schnell sich die Kamera dreht, bei jedem Ausschlag. **100** ist das Tempo des Spiels. Gilt auch im "
-     "Mehrspieler.",
-     "La vitesse de rotation de la caméra, quelle que soit l'inclinaison. **100** est la vitesse du jeu. S'applique "
-     "aussi en multijoueur.",
-     "La velocidad a la que gira la cámara, con cualquier inclinación. **100** es la velocidad del juego. También "
-     "vale en multijugador.",
-     "La velocità con cui gira la telecamera, a qualsiasi inclinazione. **100** è la velocità del gioco. Vale anche "
-     "nel multigiocatore.",
-     "スティックの傾きにかかわらず、カメラが回る速さです。**100**がゲーム本来の速さです。マルチプレイでも有効です。"},
+     "How fast the camera turns, at any tilt. **100** is the game's speed.",
+     "Wie schnell sich die Kamera dreht, bei jedem Ausschlag. **100** ist das Tempo des Spiels.",
+     "La vitesse de rotation de la caméra, quelle que soit l'inclinaison. **100** est la vitesse du jeu.",
+     "La velocidad a la que gira la cámara, con cualquier inclinación. **100** es la velocidad del juego.",
+     "La velocità con cui gira la telecamera, a qualsiasi inclinazione. **100** è la velocità del gioco.",
+     "スティックの傾きにかかわらず、カメラが回る速さです。**100**がゲーム本来の速さです。"},
     {"vibration", "Vibration %", "Vibration %", "Vibration %", "Vibración %", "Vibrazione %", "振動 %"},
     {"hint_how_hard_the_controller_shakes",
      "How hard the controller shakes. **0** turns it off.",
@@ -1482,17 +1480,13 @@ constexpr Line kLines[] = {
     {"adaptive_triggers", "Adaptive triggers", "Adaptive Trigger", "Gâchettes adaptatives", "Gatillos adaptativos",
      "Grilletti adattivi", "アダプティブトリガー"},
     {"hint_adaptive_triggers",
-     "The triggers push back like the weapon in hand, shake as it fires and go slack when it is empty. Applies in "
-     "multiplayer too.",
+     "The triggers push back like the weapon in hand, shake as it fires and go slack when it is empty.",
      "Die Trigger geben Widerstand wie die Waffe in der Hand, rütteln beim Schießen und werden locker, wenn sie leer "
-     "ist. Gilt auch im Mehrspieler.",
-     "Les gâchettes résistent comme l'arme en main, tremblent quand elle tire et se relâchent quand elle est vide. "
-     "S'applique aussi en multijoueur.",
-     "Los gatillos oponen resistencia como el arma que llevas, tiemblan al disparar y se aflojan cuando está vacía. "
-     "También vale en multijugador.",
-     "I grilletti oppongono resistenza come l'arma in mano, tremano quando spara e si allentano quando è scarica. Vale "
-     "anche nel multigiocatore.",
-     "持っている武器に合わせてトリガーが重くなり、撃つと振動し、弾がなくなると軽くなります。マルチプレイでも有効です。"},
+     "ist.",
+     "Les gâchettes résistent comme l'arme en main, tremblent quand elle tire et se relâchent quand elle est vide.",
+     "Los gatillos oponen resistencia como el arma que llevas, tiemblan al disparar y se aflojan cuando está vacía.",
+     "I grilletti oppongono resistenza come l'arma in mano, tremano quando spara e si allentano quando è scarica.",
+     "持っている武器に合わせてトリガーが重くなり、撃つと振動し、弾がなくなると軽くなります。"},
     {"trigger_resistance", "Trigger resistance %", "Trigger-Widerstand %", "Résistance des gâchettes %",
      "Resistencia de los gatillos %", "Resistenza dei grilletti %", "トリガーの重さ %"},
     {"hint_trigger_resistance", "How hard the triggers push back. **0** turns it off.",
@@ -1547,15 +1541,15 @@ constexpr Line kLines[] = {
      "マウスを動かして周囲を見回します。カーソルを戻すには、このメニュー（F1）を開くか Alt+Tab を押してください。"},
     {"horizontal", "Horizontal %", "Horizontal %", "Horizontal %", "Horizontal %", "Orizzontale %", "水平 %"},
     {"vertical", "Vertical %", "Vertikal %", "Vertical %", "Vertical %", "Verticale %", "垂直 %"},
-    {"invert_x", "Invert X", "X invertieren", "Inverser X", "Invertir X", "Inverti X", "X軸を反転"},
-    {"invert_y", "Invert Y", "Y invertieren", "Inverser Y", "Invertir Y", "Inverti Y", "Y軸を反転"},
+    {"invert_mouse", "Invert mouse", "Maus invertieren", "Inverser la souris", "Invertir ratón", "Inverti mouse",
+     "マウスを反転"},
     {"hint_single_player_only_in_a",
-     "This only applies to single player: in multiplayer, the profile's own in-engine setting decides.",
-     "Das gilt nur im Einzelspieler: im Mehrspieler entscheidet die Einstellung des Profils im Spiel.",
-     "Ceci ne vaut que pour le mode solo : en multijoueur, c'est le réglage du profil dans le jeu qui compte.",
-     "Esto solo vale para un jugador: en multijugador decide el ajuste del propio perfil dentro del juego.",
-     "Questo vale solo per il giocatore singolo: nel multigiocatore decide l'impostazione del profilo nel gioco.",
-     "これは1人用のみ有効です。マルチプレイではプロフィールのゲーム内設定が優先されます。"},
+     "**Y** only applies to single player: in multiplayer, the profile's own in-engine setting decides.",
+     "**Y** gilt nur im Einzelspieler: im Mehrspieler entscheidet die Einstellung des Profils im Spiel.",
+     "**Y** ne vaut que pour le mode solo : en multijoueur, c'est le réglage du profil dans le jeu qui compte.",
+     "**Y** solo vale para un jugador: en multijugador decide el ajuste del propio perfil dentro del juego.",
+     "**Y** vale solo per il giocatore singolo: nel multigiocatore decide l'impostazione del profilo nel gioco.",
+     "**Y**は1人用のみ有効です。マルチプレイではプロフィールのゲーム内設定が優先されます。"},
     {"hint_right_click_a_slot_y", "Right-click a slot (Y on a controller) to clear it. Picking a key that is already used swaps the two.",
      "Rechtsklick auf einen Platz (Y am Controller) löscht ihn. Eine bereits belegte Taste zu wählen, tauscht die "
      "beiden.",

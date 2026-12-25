@@ -1461,14 +1461,23 @@ void DrawController(int player) {
     Slider("camera_stick_y", &gamepad::g_look_stick_y_percent[player], kStickMin, gamepad::kLookYMax, kStickDefault);
     Hint("hint_camera_stick_speed");
     Slider("camera_dead_zone", &gamepad::g_look_stick_dead_zone[player], 0, kDeadZoneMax, kDeadZoneDefault);
-    Check("invert_camera_x", &gamepad::g_invert_camera_x[player]);
-    Check("invert_camera_y", &gamepad::g_invert_camera_y[player]);
-    Hint("hint_invert_camera", true);
+    // the two axes in one choice: off, X, Y or both (the config keeps invert_camera_x and invert_camera_y)
+    int invert = int(gamepad::g_invert_camera_x[player]) | int(gamepad::g_invert_camera_y[player]) << 1;
+    if (Segmented("invert_camera", &invert, {"off", "X", "Y", "both"})) {
+        gamepad::g_invert_camera_x[player] = invert & 1;
+        gamepad::g_invert_camera_y[player] = invert & 2;
+    }
+    Hint("hint_invert_camera");
     Check("aim_assist", &gamepad::g_aim_assist[player]);
     Hint("hint_aim_assist", true);
     WarningCard("hint_single_player_only_invert_aim", true);
-    Check("invert_aim", &gamepad::g_invert_aim[player]);
-    Hint("hint_up_on_the_right_stick", true);
+    // as the camera's: off, X, Y or both (the config keeps invert_aim for y and invert_aim_x)
+    int invert_aim = int(gamepad::g_invert_aim_x[player]) | int(gamepad::g_invert_aim[player]) << 1;
+    if (Segmented("invert_aim", &invert_aim, {"off", "X", "Y", "both"})) {
+        gamepad::g_invert_aim_x[player] = invert_aim & 1;
+        gamepad::g_invert_aim[player] = invert_aim & 2;
+    }
+    Hint("hint_up_on_the_right_stick");
     WarningCard("hint_single_player_only_vibration", true);
     // one slider: 0 is off (the game's own vibration flag follows it)
     uint32_t level = gamepad::g_vibration[player] ? std::min(gamepad::g_vibration_percent[player], 100u) : 0;
@@ -1512,9 +1521,13 @@ void DrawMouse(int player) {
     Hint("hint_move_the_mouse_to_look", true);
     Slider("horizontal", &mouse::g_sensitivity[player], 10, 500, mouse::kDefaultSensitivity);
     Slider("vertical", &mouse::g_sensitivity_y[player], 10, 500, mouse::kDefaultSensitivity);
-    Check("invert_x", &mouse::g_invert_x[player]);
     WarningCard("hint_single_player_only_in_a", true);
-    Check("invert_y", &mouse::g_invert_y[player]);
+    // off, X, Y or both (the config keeps mouse_invert_x and mouse_invert_y)
+    int invert = int(mouse::g_invert_x[player]) | int(mouse::g_invert_y[player]) << 1;
+    if (Segmented("invert_mouse", &invert, {"off", "X", "Y", "both"})) {
+        mouse::g_invert_x[player] = invert & 1;
+        mouse::g_invert_y[player] = invert & 2;
+    }
 }
 
 // a player's keys
