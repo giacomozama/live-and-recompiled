@@ -1293,6 +1293,16 @@ void StereoCombo(const char* label, app::Settings& s) {
     ImGui::EndCombo();
 }
 
+// the red-cyan output's colour mode (gpu::stereo::kAnaglyphModes)
+void AnaglyphCombo(const char* label, app::Settings& s) {
+    const auto& modes = gpu::stereo::kAnaglyphModes;
+    const int at = int(gpu::stereo::ParseAnaglyphMode(s.stereo_anaglyph_mode));
+    if (!ImGui::BeginCombo(Beside(label), T(modes[at].label))) return;
+    for (int i = 0; i < int(std::size(modes)); i++)
+        if (ImGui::Selectable(T(modes[i].label), i == at)) s.stereo_anaglyph_mode = modes[i].key;
+    ImGui::EndCombo();
+}
+
 // Conker's colours (conker_colors) by group, a row each with the group's label: a table of cells all as wide, as many a
 // line as fit beside the labels at their least (the same in every row, at most the longest row's), stretched to fill
 // the room, each cell a swatch (it opens a picker; its colour, and its
@@ -3036,16 +3046,16 @@ void Draw(double fps) {
                         Hint("hint_stereo_auto_convergence", true);
                         ImGui::EndDisabled();
                         if (out == gpu::stereo::Output::kAnaglyph) {
+                            AnaglyphCombo("stereo_anaglyph_mode", s);
+                            Hint("hint_stereo_anaglyph_mode", true);
                             SettingSlider("stereo_anaglyph_red", &s.stereo_anaglyph_red);
                             Hint("hint_stereo_anaglyph_red", true);
                             SettingSlider("stereo_anaglyph_green", &s.stereo_anaglyph_green);
                             Hint("hint_stereo_anaglyph_green", true);
                             SettingSlider("stereo_anaglyph_blue", &s.stereo_anaglyph_blue);
                             Hint("hint_stereo_anaglyph_blue", true);
-                            SettingSlider("stereo_anaglyph_leak_green", &s.stereo_anaglyph_leak_green);
-                            Hint("hint_stereo_anaglyph_leak_green", true);
-                            SettingSlider("stereo_anaglyph_leak_blue", &s.stereo_anaglyph_leak_blue);
-                            Hint("hint_stereo_anaglyph_leak_blue", true);
+                            SettingSlider("stereo_anaglyph_crosstalk", &s.stereo_anaglyph_crosstalk);
+                            Hint("hint_stereo_anaglyph_crosstalk", true);
                             bool test = gpu::stereo::g_anaglyph_test.load();
                             if (Check("stereo_anaglyph_test", &test)) gpu::stereo::g_anaglyph_test = test;
                             Hint("hint_stereo_anaglyph_test", true);

@@ -46,15 +46,31 @@ inline constexpr struct {
     {"leiasr", Output::kLeiaSr},
     {"anaglyph", Output::kAnaglyph},
 };
-// the red-cyan output's tuning (stereo_anaglyph_red, _leak_green and _leak_blue; XBE_ANAGLYPH_RED,
-// _LEAK_G and _LEAK_B in percent, when set, instead): red a gain on the left eye's red, brightness (not a setting: 1 over the strongest of red, green and blue) the whole picture's light after the rest, green (_green, XBE_ANAGLYPH_GREEN, 0 to 1) how much of the green goes to the cyan eye, blue (_blue, XBE_ANAGLYPH_BLUE, 0 to 1) how much of the blue goes to the cyan eye (what is left out goes to its green), leak_g and
-// leak_b the share of the cyan picture's green and blue the red lens lets through (0 to 0.5), which is taken out of the
-// red eye's picture
+// how the red-cyan output makes its colours (stereo_anaglyph_mode): Dubois' least squares mix of all three channels
+// (the most colour for the least ghosting), half colour (the left eye's grey in red, the right eye's colour in
+// cyan), grayscale (both eyes' greys: no colour rivalry, the least ghosting)
+enum class AnaglyphMode : int { kDubois, kHalfColor, kGrayscale };
+inline constexpr struct {
+    const char* key;
+    const char* label;  // the menu's text key
+    AnaglyphMode mode;
+} kAnaglyphModes[] = {
+    {"dubois", "stereo_anaglyph_dubois", AnaglyphMode::kDubois},
+    {"half_color", "stereo_anaglyph_half_color", AnaglyphMode::kHalfColor},
+    {"grayscale", "stereo_anaglyph_grayscale", AnaglyphMode::kGrayscale},
+};
+AnaglyphMode ParseAnaglyphMode(const std::string& key);  // kDubois for a name it doesn't know
+// the red-cyan output's tuning (stereo_anaglyph_*; XBE_ANAGLYPH_MODE as a key, and XBE_ANAGLYPH_RED, _GREEN, _BLUE and
+// _CROSSTALK in percent, when set, instead): red, green and blue a gain on that channel of the picture the glasses
+// get (0.2 to 2), crosstalk (0 to 0.5) the share of one eye's light the other eye's lens lets through, which is taken
+// out of the picture that eye is shown (in linear light); brightness is not a setting: 1 over the strongest gain, the
+// whole picture's light after the rest
 struct AnaglyphTuning {
-    float red = 1, leak_g = 0.1f, leak_b = 0.05f, blue = 1, green = 1, brightness = 1;
+    AnaglyphMode mode = AnaglyphMode::kDubois;
+    float red = 1, green = 1, blue = 1, crosstalk = 0.1f, brightness = 1;
 };
 AnaglyphTuning Anaglyph();
-// the menu's test pattern for the leaks: a corner of the red-cyan picture is a grey field in the red eye and bright squares
+// the menu's test pattern for the crosstalk: a corner of the red-cyan picture is a grey field in the red eye and bright squares
 // in the cyan eye, which the red lens shows only as far as it leaks (not saved)
 inline std::atomic<bool> g_anaglyph_test{false};
 Output Parse(const std::string& key);  // kOff for a name it doesn't know

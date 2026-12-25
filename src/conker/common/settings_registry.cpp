@@ -126,6 +126,12 @@ std::span<const app::Setting> Registry() {
             .storage = &s.stereo_dynamic_convergence,
             .def = true,
         },
+        // the red-cyan output's colours (gpu/stereo.h): "dubois", "half_color" or "grayscale"
+        {
+            .key = "stereo_anaglyph_mode",
+            .storage = &s.stereo_anaglyph_mode,
+            .def = "dubois",
+        },
         {
             .key = "stereo_anaglyph_red",
             .storage = &s.stereo_anaglyph_red,
@@ -134,32 +140,25 @@ std::span<const app::Setting> Registry() {
             .max = 200,
         },
         {
-            .key = "stereo_anaglyph_leak_green",
-            .storage = &s.stereo_anaglyph_leak_green,
-            .def = 10,
-            .min = 0,
-            .max = 50,
-        },
-        {
-            .key = "stereo_anaglyph_leak_blue",
-            .storage = &s.stereo_anaglyph_leak_blue,
-            .def = 5,
-            .min = 0,
-            .max = 50,
-        },
-        {
             .key = "stereo_anaglyph_green",
             .storage = &s.stereo_anaglyph_green,
             .def = 100,
-            .min = 0,
-            .max = 100,
+            .min = 20,
+            .max = 200,
         },
         {
             .key = "stereo_anaglyph_blue",
             .storage = &s.stereo_anaglyph_blue,
             .def = 100,
+            .min = 20,
+            .max = 200,
+        },
+        {
+            .key = "stereo_anaglyph_crosstalk",
+            .storage = &s.stereo_anaglyph_crosstalk,
+            .def = 10,
             .min = 0,
-            .max = 100,
+            .max = 50,
         },
         {
             .key = "stereo_swap_eyes",

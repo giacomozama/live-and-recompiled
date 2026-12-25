@@ -539,11 +539,21 @@ vec4 ps() {
     vec3 r = SAMPLE_LOD(right, ls, rrect.xy + uv * rrect.zw, 0.0).rgb;
     int mode = int(opts.x);
     if (mode == 0) {
-        // red-cyan, Dubois' least squares matrices for a pair of typical filters: each eye's picture is mixed from all
-        // three channels, so a red object shows in both eyes. opts.y: a gain on the red
-        vec3 o = vec3(dot(l, vec3(0.437, 0.449, 0.164)) + dot(r, vec3(-0.011, -0.032, -0.007)),
-                      dot(l, vec3(-0.062, -0.062, -0.024)) + dot(r, vec3(0.377, 0.761, 0.009)),
-                      dot(l, vec3(-0.048, -0.050, -0.017)) + dot(r, vec3(-0.026, -0.093, 1.234)));
+        // red-cyan. opts.z picks how the colours are made: 0 Dubois' least squares matrices for a pair of typical filters
+        // (each eye's picture is mixed from all three channels, so a red object shows in both eyes), 1 half colour (the
+        // left eye's grey as the red, the right eye's green and blue), 2 grayscale (both eyes' greys, which leave no
+        // colour for the eyes to disagree on)
+        vec3 o;
+        if (opts.z > 1.5) {
+            o = vec3(dot(l, vec3(0.299, 0.587, 0.114)), dot(r, vec3(0.299, 0.587, 0.114)), 0.0);
+            o.b = o.g;
+        } else if (opts.z > 0.5) {
+            o = vec3(dot(l, vec3(0.299, 0.587, 0.114)), r.g, r.b);
+        } else {
+            o = vec3(dot(l, vec3(0.437, 0.449, 0.164)) + dot(r, vec3(-0.011, -0.032, -0.007)),
+                     dot(l, vec3(-0.062, -0.062, -0.024)) + dot(r, vec3(0.377, 0.761, 0.009)),
+                     dot(l, vec3(-0.048, -0.050, -0.017)) + dot(r, vec3(-0.026, -0.093, 1.234)));
+        }
         // the test pattern for the leaks, over a corner of the picture: the red eye's field is one grey, the cyan eye's
         // picture three squares (green, both, blue) on black. What the red lens shows of a square is its leak
         if (opts2.z > 0.5 && uv.x > 0.55 && uv.x < 0.97 && uv.y > 0.1 && uv.y < 0.5) {
@@ -554,21 +564,17 @@ vec4 ps() {
             o = vec3(0.73, 0.0, 0.0);  // linear 0.5
             if (in_square) o.gb = vec2(cell < 1.5 ? 1.0 : 0.0, cell > 0.5 ? 1.0 : 0.0);
         }
-        o.r *= opts.y;  // after the pattern, which the red setting is to be seen on too
-        // the red lens may pass blue (a leaky one passes a lot of it): opts.w of the blue goes to the cyan eye, a part
-        // of what is left out as green, so blue things stay brighter than the blue alone would make them
-        o.g += (1.0 - opts.w) * 0.15 * o.b;
-        o.b *= opts.w;
-        o.g *= opts3.x;  // the green the red lens passes, the same
-        // the red lens lets some of the cyan picture through: the left eye sees o.r plus a share of the green and blue,
-        // another colour than the red, which no mix of the red hides. Its brightness is taken from the red, in linear
-        // light, and where there is too little red to take it from, the cyan is dimmed until it fits
-        if (opts2.x + opts2.y > 0.0) {
+        // the channel gains, after the pattern, which they are to be seen on too
+        o *= vec3(opts.y, opts3.x, opts.w);
+        // each lens lets some of the other eye's light through: the red lens some of the cyan picture, the cyan lens some
+        // of the red. What it adds is taken out of the picture its eye is shown, in linear light (a channel with too
+        // little to take it from goes dark: the rest of the ghost cannot be removed)
+        if (opts2.x > 0.0) {
             vec3 c = pow(clamp(o, 0.0, 1.0), vec3(2.2));
-            float leak = opts2.x * c.g + opts2.y * c.b;
-            float seen = c.r;
-            c.r = max(seen - leak, 0.0);
-            if (leak > seen) c.gb *= seen / leak;
+            float seen_red = opts2.x * 0.5 * (c.g + c.b);  // the ghost in the red eye
+            float seen_cyan = opts2.x * c.r;               // the ghost in the cyan eye
+            c.r = max(c.r - seen_red, 0.0);
+            c.gb = max(c.gb - seen_cyan, 0.0);
             o = pow(c, vec3(1.0 / 2.2));
         }
         // what the settings above dimmed, brought back: the eyes' light together, so the ratio between them (which sets
@@ -1551,7 +1557,8 @@ private:
     VkPipeline EnsurePassPipeline(const char* glsl, const char* entry, VkFormat rtv, float blend);
     // the two eyes into the rendering target, as kStereoMixGlsl's mode says (each a rectangle of its view)
     void MixEyes(Image& target, VkImageView left, VkImageView right, const float lrect[4], const float rrect[4], int mode,
-                  float red = 1, float leak_g = 0, float leak_b = 0, bool test = false, float blue = 1, float green = 1, float brightness = 1);
+                  float red = 1, float green = 1, float blue = 1, float crosstalk = 0, int style = 0, bool test = false,
+                  float brightness = 1);
     // the VR screen's: the eye picture on the screen's clip corners, with a depth attachment when there is one
     // cover: the screen's shape as a depth pass at depth 0, before the room, which its early depth test then skips there
     VkPipeline EnsureXrScreenPipeline(VkFormat color, VkFormat depth, bool cover = false);
@@ -6486,9 +6493,10 @@ void VulkanBackend::PublishRoom() {
 }
 
 void VulkanBackend::MixEyes(Image& target, VkImageView left, VkImageView right, const float lrect[4], const float rrect[4],
-                            int mode, float red, float leak_g, float leak_b, bool test, float blue, float green, float brightness) {
+                            int mode, float red, float green, float blue, float crosstalk, int style, bool test,
+                            float brightness) {
     const float c[20] = {lrect[0], lrect[1], lrect[2], lrect[3], rrect[0], rrect[1], rrect[2], rrect[3], float(mode), red,
-                         0, blue, leak_g, leak_b, test ? 1.0f : 0.0f, 0,
+                         float(style), blue, crosstalk, 0, test ? 1.0f : 0.0f, 0,
                          green, brightness, 0, 0};
     Alloc cb = Upload(kPassCbBytes);
     std::memcpy(cb.cpu, c, sizeof(c));
@@ -13906,8 +13914,8 @@ void VulkanBackend::ShowPicture(Image* left, Image* right, uint32_t bi, bool fsr
         SetViewport(0, 0, float(bb.w), float(bb.h));
         SetScissor(0, 0, int32_t(bb.w), int32_t(bb.h));
         const stereo::AnaglyphTuning tuning = stereo::Anaglyph();
-        MixEyes(bb, eye_pics_[0]->view, eye_pics_[right ? 1 : 0]->view, kAll, kAll, 0, tuning.red, tuning.leak_g, tuning.leak_b,
-                 stereo::g_anaglyph_test.load(std::memory_order_relaxed), tuning.blue, tuning.green, tuning.brightness);
+        MixEyes(bb, eye_pics_[0]->view, eye_pics_[right ? 1 : 0]->view, kAll, kAll, 0, tuning.red, tuning.green, tuning.blue,
+                 tuning.crosstalk, int(tuning.mode), stereo::g_anaglyph_test.load(std::memory_order_relaxed), tuning.brightness);
         Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         return;
     }

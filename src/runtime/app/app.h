@@ -154,11 +154,12 @@ struct Settings {
     uint32_t stereo_convergence{};   // the distance at the screen's depth, in the title's units: nearer comes out of it
     bool stereo_auto_convergence{};  // brought nearer while something is closer to the camera than that (close-ups)
     bool stereo_dynamic_convergence{};  // worked out from the picture instead, shot by shot (stereo::AutoConvergence)
-    uint32_t stereo_anaglyph_red{};    // the red-cyan output's red, in % of what the filters pass (the left eye's brightness)
-    uint32_t stereo_anaglyph_leak_green{};  // the red lens lets this % of the cyan picture's green through (gpu/stereo.h Anaglyph)
-    uint32_t stereo_anaglyph_green{};       // the same for the green
-    uint32_t stereo_anaglyph_blue{};        // how much of the blue goes to the eye behind the cyan lens, in %: the red lens may pass it
-    uint32_t stereo_anaglyph_leak_blue{};   // and this % of its blue
+    // the red-cyan output (gpu/stereo.h Anaglyph): how the colours are made, a key of gpu::stereo::kAnaglyphModes
+    std::string stereo_anaglyph_mode{};
+    uint32_t stereo_anaglyph_red{};        // a gain on the red, green and blue the glasses get, in % (the filters' tint)
+    uint32_t stereo_anaglyph_green{};
+    uint32_t stereo_anaglyph_blue{};
+    uint32_t stereo_anaglyph_crosstalk{};  // the share of one eye's light the other lens passes, in %, taken out of what that eye is shown
     bool stereo_swap_eyes{};         // the left eye's picture to the right eye, for a display that has them the other way
     // VR theater mode's screen (gpu/openxr.h): the picture's height in pixels (read when the headset starts), and where
     // it hangs, in cm and %: its distance, its width, how far it wraps round the viewer, how round its corners
