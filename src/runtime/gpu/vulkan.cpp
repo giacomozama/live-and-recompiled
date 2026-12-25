@@ -4228,7 +4228,7 @@ bool VulkanBackend::CreateSwapChain() {
         };
         std::string offered;
         for (VkPresentModeKHR m : modes) offered += std::string(offered.empty() ? "" : ", ") + name(m);
-        LOGR("vulkan: present mode %s (V-Sync %s; the surface offers %s)", name(mode), swap_vsync_ ? "on" : "off",
+        LOGI("vulkan: present mode %s (V-Sync %s; the surface offers %s)", name(mode), swap_vsync_ ? "on" : "off",
              offered.c_str());
     }
     // a frame's pictures past the first are held acquired while the next is drawn: an image more for each. And the
