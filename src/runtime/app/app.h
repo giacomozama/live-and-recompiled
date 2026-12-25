@@ -44,7 +44,7 @@ struct Settings {
     // RTX GPU, with the DLSS module beside the game) or "fsr3" (AMD FSR 3.1, any GPU the Vulkan renderer runs it on);
     // its quality, XbeDlssQuality (gpu/dlss.h), FSR 3.1's modes in the same order with native AA for DLAA, then 5
     // Custom: the render size upscaler_percent % of the output's each way. MetalFX's temporal scaler (the Metal renderer's
-    // "metalfx_temporal", and its frame generation) takes the same quality
+    // "metalfx_temporal", and its frame generation) takes upscaler_percent alone, no quality
     std::string upscaler{};
     uint32_t upscaler_quality{};
     uint32_t upscaler_percent{};

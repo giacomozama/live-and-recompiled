@@ -3380,34 +3380,18 @@ void Draw(double fps) {
                             Hint("hint_how_much_of_fsr_s", true);
                         }
                     } else if (!RendererPending() && metalfx_temporal()) {
-                        // MetalFX's temporal scaler (its upscaler, or MetalFX frame generation, which runs on it):
-                        // the screen its output, the quality the render size under it, as FSR 3's
-                        int quality = int(std::min<uint32_t>(s.upscaler_quality, 5));
-                        // the scaler upscales by so much at most on this device: the modes past it are greyed out (the one
-                        // chosen moves to the last that fits, in view) and the Custom slider starts at the smallest size
+                        // MetalFX's temporal scaler (its upscaler, or MetalFX frame generation, which runs on it): the
+                        // screen its output, the Render slider the size under it, as the spatial one's. It starts at the
+                        // smallest size the scaler allows on this device (it upscales by so much at most)
                         const float most = gpu::g_metalfx_max_upscale.load(std::memory_order_relaxed);
-                        constexpr float kModeRatio[5] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
-                        uint32_t off = 0;
-                        int last_fit = 0;
-                        for (int i = 0; i < 5; i++) {
-                            if (most >= 1.0f && kModeRatio[i] > most + 0.001f) off |= 1u << i;
-                            else last_fit = i;
-                        }
-                        if (quality < 5 && (off >> quality & 1)) quality = last_fit, s.upscaler_quality = uint32_t(last_fit);
-                        if (Segmented("metalfx_quality", &quality,
-                                      {"native_aa", "quality", "balanced", "performance", "ultra_performance", "custom"}, off))
-                            s.upscaler_quality = uint32_t(quality);
-                        Hint("hint_how_many_pixels_metalfx_renders", quality != 5);
-                        if (off) Hint("hint_metalfx_upscale_limit", true);
-                        if (quality == 5) {  // Custom: the render size's share, past the modes' too
-                            const app::Setting& st = app::SettingAt(&s.upscaler_percent);
-                            const uint32_t floor_percent =
-                                most >= 1.0f ? std::max<uint32_t>(uint32_t(st.min), uint32_t(std::ceil(100.0f / most))) : uint32_t(st.min);
-                            s.upscaler_percent = std::max(s.upscaler_percent, floor_percent);
-                            Slider("render", &s.upscaler_percent, floor_percent, uint32_t(st.max),
-                                   uint32_t(std::get<int64_t>(st.def.v)));
-                            Hint("hint_the_size_the_game_is", true);
-                        }
+                        const app::Setting& st = app::SettingAt(&s.upscaler_percent);
+                        const uint32_t floor_percent =
+                            most >= 1.0f ? std::max<uint32_t>(uint32_t(st.min), uint32_t(std::ceil(100.0f / most))) : uint32_t(st.min);
+                        s.upscaler_percent = std::max(s.upscaler_percent, floor_percent);
+                        Slider("render", &s.upscaler_percent, floor_percent, uint32_t(st.max),
+                               std::max(uint32_t(std::get<int64_t>(st.def.v)), floor_percent));
+                        Hint("hint_the_size_the_game_is", true);
+                        if (most >= 1.0f && floor_percent > uint32_t(st.min)) Hint("hint_metalfx_upscale_limit", true);
                         SettingSlider("fsr_sharpness", &s.fsr_sharpness);
                         Hint("hint_how_strongly_the_upscaled_picture");
                         SettingSlider("fur_sharpness", &s.fur_sharpness);

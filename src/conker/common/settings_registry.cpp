@@ -360,7 +360,7 @@ std::span<const app::Setting> Registry() {
         {
             .key = "upscaler_percent",
             .storage = &s.upscaler_percent,
-            .def = 33,
+            .def = 34,
             .min = 10,
             .max = 100,
         },

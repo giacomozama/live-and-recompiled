@@ -4089,19 +4089,12 @@ public:
     }
     // the render size where MetalFX's temporal scaler runs (the upscaler metalfx_temporal, with frame generation by
     // MetalFX or the game or without; MetalFX frame generation without it works at the render size setting's) as a
-    // share of the screen: the quality setting's, as FSR 3's (app::Settings::upscaler_quality: Native AA 1x,
-    // Quality 1.5x, Balanced 1.7x, Performance 2x, Ultra performance 3x; Custom upscaler_percent). 0 elsewhere: the
+    // share of the screen: the Render slider's (app::Settings::upscaler_percent). 0 elsewhere: the
     // render size setting. Settings only (not a capture or a minimised window), so the targets aren't remade by them
     float UpscalePercent() const {
         const app::Settings& set = app::Get();
         if (set.upscaler != "metalfx_temporal" || mfx_t_failed_) return 0.0f;
-        float percent;
-        if (set.upscaler_quality >= 5) {
-            percent = float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
-        } else {
-            constexpr float kRatios[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
-            percent = 100.0f / kRatios[set.upscaler_quality];
-        }
+        const float percent = float(std::clamp<uint32_t>(set.upscaler_percent, 10, 100));
         // not past the most the scaler upscales by (the output a share of the screen, MfxOutScale)
         const float most = const_cast<MetalBackend*>(this)->MfxMostScale();
         return most >= 1.0f ? std::max(percent, 100.0f * MfxOutScale() / most) : percent;
