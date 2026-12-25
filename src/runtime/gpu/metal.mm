@@ -1531,6 +1531,13 @@ void main() {
         if (refreshes < 1.9 || std::abs(refreshes - std::round(refreshes)) > 0.05) return 0.0;
         return 1.0 / rate - 0.0005;
     }
+    // the work encoded so far to the GPU now, where a picture's own commit is a wait for a drawable and its time away:
+    // the frame's 3D (each picture's, as it is kept), the scalers and the interpolator then run under what the CPU does
+    // next and the pictures before. XBE_METAL_HOLD_COMMIT=1: only at the pictures' commits, as before
+    void CommitAhead() {
+        static const bool hold = diag::Env("XBE_METAL_HOLD_COMMIT") != nullptr;
+        if (!hold) Commit();
+    }
     // the command buffer to the GPU, shown on drawable if there is one
     void Commit(id<CAMetalDrawable> drawable = nil) {
         EndEncoder();
@@ -4241,11 +4248,15 @@ private:
     }
     // the log says when the reason a frame went out as one picture changes (XBE_PERF)
     void MfxFgWhy(const char* why) {
-        if (!diag::Perf() || why == mfx_fg_why_) return;
-        mfx_fg_why_ = why;
+        // (the first changes of it are in the log without XBE_PERF: why a frame came out as one picture)
+        if ((!diag::Perf() && mfx_fg_why_n_ >= 24) || mfx_fg_why_n_ >= 400 || mfx_fg_last_why_ == why) return;
+        mfx_fg_last_why_ = why;
+        mfx_fg_why_n_++;
         LOGR("metal mfx: frame %llu: %s", (unsigned long long)frame_, why);
     }
-    const char* mfx_fg_why_ = nullptr;
+    std::string mfx_fg_last_why_;
+    std::string mfx_fg_why_text_;
+    uint32_t mfx_fg_why_n_ = 0;
     void MfxFrameGenerate(Image& image) {
         mfx_fg_shown_ = false;
         if (!MfxFgWanted()) return MfxFgWhy("one picture: generator off or frame_generation is not 2 (or captured, minimised, unsupported)");
@@ -4268,10 +4279,24 @@ private:
             const bool scales = MfxScales();
             if (scales && !DrawMetalFxTemporal(input, vp))
                 return MfxFgWhy("one picture: no motion or depth for the temporal scaler this frame (or the sizes differ)");
+            const bool was_live = mfx_vel_live_;
             if (!scales) MfxResolveVelocity(0);
             if (!scales && (mfx_velocity_frame_ != frame_ || !HasTexture(mfx_velocity_) || !HasTexture(mfx_depth_r32_) ||
-                            input.w != mfx_velocity_.w || input.h != mfx_velocity_.h))
-                return MfxFgWhy("one picture: no motion or depth this frame (or the sizes differ)");
+                            input.w != mfx_velocity_.w || input.h != mfx_velocity_.h)) {
+                // what the check saw, so a frame that fails says which part
+                char why[320];
+                std::snprintf(why, sizeof(why),
+                              "one picture: no motion or depth this frame: velocity drawn %d (frame %lld of %lld, target %X), "
+                              "depth kept %d (late %d, z seen %d), velocity %ux%u %s, depth copy %ux%u %s, depth %ux%u %s, "
+                              "picture %ux%u (hudless %d, %ux%u), the 3D's target %X",
+                              was_live, (long long)mfx_vel_frame_, (long long)frame_, mfx_vel_target_, mfx_kept_, mfx_late_,
+                              mfx_z_, mfx_velocity_.w, mfx_velocity_.h, HasTexture(mfx_velocity_) ? "ok" : "none",
+                              mfx_depth_r32_.w, mfx_depth_r32_.h, HasTexture(mfx_depth_r32_) ? "ok" : "none", mfx_depth_.w,
+                              mfx_depth_.h, HasTexture(mfx_depth_) ? "ok" : "none", input.w, input.h, int(hud_native),
+                              mfx_hudless_.w, mfx_hudless_.h, mfx_rs_.data);
+                mfx_fg_why_text_ = why;
+                return MfxFgWhy(mfx_fg_why_text_.c_str());
+            }
             const uint32_t in_w = mfx_velocity_.w, in_h = mfx_velocity_.h;
             const uint32_t out_w = scales ? mfx_t_out_.w : in_w, out_h = scales ? mfx_t_out_.h : in_h;
             const bool new_scaler = !mfx_fg_ || mfx_fg_in_w_ != in_w || mfx_fg_in_h_ != in_h ||
@@ -4394,6 +4419,8 @@ private:
                          "other than counted?): it goes through the scaler from now on");
                 }
             }
+            // the 3D, the scalers and the interpolator go now, not when the first picture has a drawable and its time
+            CommitAhead();
             mfx_fg_frame_ = frame_;
             mfx_fg_count_ += between && !MfxSkip('f');
             mfx_fg_shown_ = true;
@@ -4416,6 +4443,10 @@ private:
         const bool shot = screenshot::Take();
         if (shot) layer_.framebufferOnly = NO;
         id<CAMetalDrawable> drawable = nil;
+        // what the frame encoded so far (its 3D, the scalers) goes to the GPU before the wait for a drawable: that comes
+        // only once an earlier picture has left the screen, and the work held behind it started a frame a whole GPU
+        // latency late (a frame a multiple of the refresh, 40 FPS at 120 Hz). XBE_METAL_HOLD_COMMIT=1: as before
+        CommitAhead();
         {
             PerfScope timing{g_perf.swap};
             drawable = [layer_ nextDrawable];
@@ -4586,12 +4617,14 @@ private:
     // the picture's velocity for a draw into rt: the frame's own target (a presented one at the frame's size), made at
     // the picture's first draw and cleared to kNoVelocity; null where it can't be
     Image* MfxVelocityFor(const State& s, const Image& rt) {
-        if (!interp::IsPresented(s.rt.data) || (mfx_vel_target_ && mfx_vel_target_ != s.rt.data)) return nullptr;
+        // (a new frame starts over before the target is compared: the game swaps between two back buffers, and the one
+        // the frame before drew into was taken for this frame's, so every second frame had no velocity at all)
         if (mfx_vel_frame_ != frame_) {
             mfx_vel_frame_ = frame_;
             mfx_vel_fresh_ = mfx_vel_live_ = false;
             mfx_vel_target_ = 0;
         }
+        if (!interp::IsPresented(s.rt.data) || (mfx_vel_target_ && mfx_vel_target_ != s.rt.data)) return nullptr;
         if (!MfxTarget(mfx_velocity_, MTLPixelFormatRG16Float, rt.w, rt.h)) return nullptr;
         if (!mfx_vel_fresh_) {
             ClearTo(mfx_velocity_, kNoVelocity, kNoVelocity);
@@ -5854,6 +5887,7 @@ public:
             }
         }
         if (last_picture_ >= 0) MfxScaleKept();
+        CommitAhead();  // (before the pictures' times: their work is not held to them)
         PacePictures();
         {
             PerfScope timing{g_perf.present};
@@ -5960,11 +5994,13 @@ public:
         mfx_multi_frame_ = frame_;
         // the frame's own picture is done: its velocity filled in and set aside for its slot (the last)
         if (MotionInDraw()) MfxEndPicture(std::max(Pictures(), 1u) - 1);
+        CommitAhead();
     }
     void Between(const Surface& front, uint32_t pass) override {
         Pool pool;
         KeepBetween(front, pass);
         if (MotionInDraw()) MfxEndPicture(pass - 1);  // (a picture drawn again, its slot the one before its number)
+        CommitAhead();
     }
     void AsDrawn(bool same) override { as_drawn_ = same; }
     void Uncounted() override { uncounted_ = true; }
