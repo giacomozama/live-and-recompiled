@@ -3477,6 +3477,21 @@ void Draw(double fps) {
                     Check("smooth_depth_of_field", &s.smooth_depth_of_field);
                     ImGui::EndDisabled();
                     Hint("hint_draws_the_game_s_depth_of", true);
+                    // Vulkan's alone: the other renderers don't have the pass
+                    ImGui::BeginDisabled(NotVulkan());
+                    Check("crt", &s.crt);
+                    ImGui::EndDisabled();
+                    Hint(NotVulkan() ? NoVulkan() : "hint_crt", true);
+                    if (s.crt && !NotVulkan()) {
+                        SettingSlider("crt_scanlines", &s.crt_scanlines);
+                        Hint("hint_crt_scanlines");
+                        SettingSlider("crt_mask", &s.crt_mask);
+                        Hint("hint_crt_mask");
+                        SettingSlider("crt_glow", &s.crt_glow);
+                        Hint("hint_crt_glow");
+                        SettingSlider("crt_curvature", &s.crt_curvature);
+                        Hint("hint_crt_curvature");
+                    }
                 }
 
                 if (Section("lighting")) {

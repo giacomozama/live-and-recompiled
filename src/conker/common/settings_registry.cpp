@@ -294,6 +294,39 @@ std::span<const app::Setting> Registry() {
             .min = -20,
             .max = 20,
         },
+        {
+            .key = "crt",
+            .storage = &s.crt,
+            .def = false,
+        },
+        {
+            .key = "crt_scanlines",
+            .storage = &s.crt_scanlines,
+            .def = 70,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "crt_mask",
+            .storage = &s.crt_mask,
+            .def = 40,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "crt_glow",
+            .storage = &s.crt_glow,
+            .def = 30,
+            .min = 0,
+            .max = 100,
+        },
+        {
+            .key = "crt_curvature",
+            .storage = &s.crt_curvature,
+            .def = 30,
+            .min = 0,
+            .max = 100,
+        },
 
         // frame rate. frame_rate: 30, 60, 120, 180 or 240; 0, the old Highest, moves to a rate (display.cpp). It sets
         // fps_cap and the runtime's frame_generation

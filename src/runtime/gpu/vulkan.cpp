@@ -89,6 +89,7 @@
 #include "gpu/shaders.h"
 #include "gpu/lightmap_stage.h"
 #include "gpu/post_glsl.h"
+#include "gpu/crt_glsl.h"
 #include "gpu/smaa_tex.h"
 #include "gpu/cvd_glsl.h"
 #include "gpu/fullscreen_glsl.h"
@@ -2803,6 +2804,8 @@ private:
     std::chrono::steady_clock::time_point held_since_{};
     ImageRef menu_blur_[3];  // the pass between, and each eye's (the first the one picture's)
     ImageRef fsr_easu_;
+    ImageRef crt_glow_;  // the CRT filter's glow (a quarter of the output's size) and its picture (DrawFrame)
+    ImageRef crt_out_;
     ImageRef fsr_rcas_;  // DrawFrame: an upscaler's picture smaller than the screen, sharpened at its own size
     uint32_t gen_taken_ = 0;
     // the frame's pictures came from Keep and Between (not the front buffer alone); the time between two of them, in
@@ -13788,6 +13791,37 @@ void VulkanBackend::DrawFrame(Image* picture, Image& screen, VkImageLayout after
             Transition(*fsr_rcas_, kRead);
             final_src = fsr_rcas_->view;
             sharpened = true;
+        }
+    }
+    // the CRT filter over the finished picture, at the output's pixels (gpu/crt_glsl.h). The picture it reads is as the
+    // screen would show it but for the gamma and brightness settings, which the blit after it still applies: RCAS, which
+    // would sharpen the scanlines, stays out of that blit (fsr false) unless it already ran above
+    if (final_src && !calib && set.crt) {
+        const uint32_t gw = std::max(out_w / 4, 1u), gh = std::max(out_h / 4, 1u);
+        const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        auto fit = [&](ImageRef& im, uint32_t iw, uint32_t ih) {
+            if (im && im->w == iw && im->h == ih) return true;
+            if (im) Retire(std::move(im));
+            im = NewImage({.fmt = kBgra, .w = iw, .h = ih, .usage = usage});
+            return bool(im);
+        };
+        if (fit(crt_glow_, gw, gh) && fit(crt_out_, out_w, out_h)) {
+            const float size[8] = {float(out_w), float(out_h), 0, 0, 0, 0, 0, 0};
+            const VkImageView src_views[3] = {final_src, VK_NULL_HANDLE, VK_NULL_HANDLE};
+            const bool glow = set.crt_glow > 0;
+            if (glow) {
+                Pass(kCrtGlsl, "glow", kBgra, *crt_glow_, gw, gh, src_views, size, -1, 8);
+                Transition(*crt_glow_, kRead);
+            }
+            // the console's 480 lines; the source's columns 640 across, at the output's size
+            const float c[12] = {float(out_w), float(out_h), float(set.crt_scanlines) / 100.0f, float(set.crt_mask) / 100.0f,
+                                 glow ? 0.6f * float(set.crt_glow) / 100.0f : 0.0f, 480.0f,
+                                 float(set.crt_curvature) / 50.0f, float(out_w) / 640.0f, 0, 0, 0, 0};
+            const VkImageView views[3] = {final_src, glow ? crt_glow_->view : VK_NULL_HANDLE, VK_NULL_HANDLE};
+            Pass(kCrtGlsl, "crt", kBgra, *crt_out_, out_w, out_h, views, c, -1, 12);
+            Transition(*crt_out_, kRead);
+            final_src = crt_out_->view;
+            fsr = false;
         }
     }
     if (final_src && !shot_wait_) {

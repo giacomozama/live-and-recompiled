@@ -84,6 +84,13 @@ struct Settings {
     uint32_t gamma{};
     // the black level in % of white, -20 to 20: raised above 0, shadows taken down to black below it; white kept
     int32_t brightness{};
+    // the CRT filter (gpu/crt_glsl.h) over the finished picture, at the output's pixels: scanlines, the phosphor mask,
+    // the glow around bright parts and the glass's curve, each in % (0 off)
+    bool crt{};
+    uint32_t crt_scanlines{};
+    uint32_t crt_mask{};
+    uint32_t crt_glow{};
+    uint32_t crt_curvature{};
     // pictures shown per frame the title presents: 1 (off), or 2 to 4, the ones between made from the frames around
     // them; the title sets it (Conker from its frame rate), it isn't saved
     uint32_t frame_generation = 1;

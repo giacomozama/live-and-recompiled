@@ -246,6 +246,74 @@ constexpr Line kLines[] = {
      "中央の小さな四角が大きな四角に溶けて見えなくなるまで上げ、そこで止めます。それが画面の最大の明るさです。"},
     {"tone_and_calibration", "Tone and calibration", "Ton und Kalibrierung", "Tons et calibrage", "Tono y calibración",
      "Tono e calibrazione", "トーンと調整"},
+    {"crt", "CRT filter", "CRT-Filter", "Filtre CRT", "Filtro CRT", "Filtro CRT", "CRTフィルター"},
+    {"hint_crt",
+     "Draws the picture as a tube TV would: scanlines, a phosphor mask, a glow around bright parts and a curved glass. "
+     "It works at the screen's own pixels, so the mask and the lines are finest on a 1440p or 4K screen.",
+     "Zeichnet das Bild wie ein Röhrenfernseher: Zeilen, eine Phosphormaske, ein Schein um helle Stellen und gewölbtes "
+     "Glas. Der Filter arbeitet mit den Pixeln des Bildschirms, Maske und Zeilen sind daher auf einem 1440p- oder "
+     "4K-Bildschirm am feinsten.",
+     "Dessine l'image comme un téléviseur à tube : lignes de balayage, masque de phosphore, halo autour des parties "
+     "claires et verre bombé. Il travaille sur les pixels de l'écran : le masque et les lignes sont les plus fins sur "
+     "un écran 1440p ou 4K.",
+     "Dibuja la imagen como un televisor de tubo: líneas de barrido, una máscara de fósforo, un resplandor alrededor "
+     "de las partes claras y un cristal curvo. Trabaja con los píxeles de la pantalla, así que la máscara y las líneas "
+     "quedan más finas en una pantalla de 1440p o 4K.",
+     "Disegna l'immagine come un televisore a tubo: linee di scansione, una maschera di fosfori, un alone attorno alle "
+     "parti chiare e un vetro curvo. Lavora sui pixel dello schermo, quindi maschera e linee sono più fini su uno "
+     "schermo 1440p o 4K.",
+     "ブラウン管テレビのように映します。走査線、蛍光体マスク、明るい部分のにじみ、湾曲したガラスです。画面のピクセルで処理するので、"
+     "1440pや4Kの画面だとマスクと線が一番細かく見えます。"},
+    {"crt_scanlines", "Scanlines %", "Zeilen %", "Lignes de balayage %", "Líneas de barrido %", "Linee di scansione %", "走査線 %"},
+    {"hint_crt_scanlines",
+     "The dark gaps between the lines. The lines are thinner in the dark parts and wider in the bright ones, as a tube's "
+     "beam is. They fade out where they would be thinner than three pixels.",
+     "Die dunklen Lücken zwischen den Zeilen. Die Zeilen sind in dunklen Teilen dünner und in hellen breiter, wie der "
+     "Strahl einer Röhre. Sie blenden aus, wo sie dünner als drei Pixel wären.",
+     "Les espaces sombres entre les lignes. Les lignes sont plus fines dans les parties sombres et plus larges dans les "
+     "parties claires, comme le faisceau d'un tube. Elles s'effacent là où elles feraient moins de trois pixels.",
+     "Los huecos oscuros entre las líneas. Las líneas son más finas en las partes oscuras y más anchas en las claras, "
+     "como el haz de un tubo. Se desvanecen donde serían más finas que tres píxeles.",
+     "Gli spazi scuri tra le linee. Le linee sono più sottili nelle parti scure e più larghe in quelle chiare, come il "
+     "fascio di un tubo. Svaniscono dove sarebbero più sottili di tre pixel.",
+     "線と線の間の暗いすき間です。線は暗い部分では細く、明るい部分では太くなります。ブラウン管のビームと同じです。"
+     "3ピクセルより細くなる大きさでは消えます。"},
+    {"crt_mask", "Phosphor mask %", "Phosphormaske %", "Masque de phosphore %", "Máscara de fósforo %", "Maschera di fosfori %", "蛍光体マスク %"},
+    {"hint_crt_mask",
+     "The red, green and blue stripes of the tube's screen, one pixel wide each. Dims the picture a little: raise the "
+     "glow or the display's brightness to match. It is left out below 720 lines of screen.",
+     "Die roten, grünen und blauen Streifen des Röhrenschirms, je ein Pixel breit. Sie dunkeln das Bild etwas ab: Schein "
+     "oder Bildschirmhelligkeit erhöhen gleicht das aus. Unter 720 Bildschirmzeilen entfällt sie.",
+     "Les bandes rouges, vertes et bleues de l'écran du tube, d'un pixel de large chacune. Elles assombrissent un peu "
+     "l'image : augmentez le halo ou la luminosité de l'écran pour compenser. Elle disparaît sous 720 lignes d'écran.",
+     "Las franjas rojas, verdes y azules de la pantalla del tubo, de un píxel de ancho cada una. Oscurecen un poco la "
+     "imagen: sube el resplandor o el brillo de la pantalla para compensarlo. Se omite por debajo de 720 líneas de "
+     "pantalla.",
+     "Le strisce rosse, verdi e blu dello schermo del tubo, larghe un pixel ciascuna. Scuriscono un po' l'immagine: "
+     "alza l'alone o la luminosità dello schermo per compensare. Sotto le 720 linee di schermo viene omessa.",
+     "ブラウン管の画面にある赤・緑・青の縦じまです。それぞれ1ピクセル幅です。画像が少し暗くなるので、にじみや画面の明るさを上げて補ってください。"
+     "画面が720ライン未満のときは使いません。"},
+    {"crt_glow", "CRT glow %", "CRT-Schein %", "Halo CRT %", "Resplandor CRT %", "Alone CRT %", "CRTのにじみ %"},
+    {"hint_crt_glow",
+     "Light that spreads from bright parts into the dark around them, as it does inside the glass.",
+     "Licht, das sich von hellen Stellen in die dunkle Umgebung ausbreitet, wie im Glas der Röhre.",
+     "La lumière qui déborde des parties claires vers le sombre autour, comme dans le verre du tube.",
+     "La luz que se extiende de las partes claras hacia lo oscuro que las rodea, como dentro del cristal.",
+     "La luce che si allarga dalle parti chiare verso lo scuro intorno, come dentro il vetro.",
+     "明るい部分の光が、ガラスの中のように周りの暗い部分へ広がります。"},
+    {"crt_curvature", "Curvature %", "Wölbung %", "Courbure %", "Curvatura %", "Curvatura %", "湾曲 %"},
+    {"hint_crt_curvature",
+     "How much the glass bulges: the corners are rounded off and darkened, and the picture's edges bow outward. "
+     "0 is flat.",
+     "Wie stark sich das Glas wölbt: Die Ecken werden abgerundet und abgedunkelt, die Bildränder wölben sich nach "
+     "außen. 0 ist flach.",
+     "Le bombé du verre : les coins sont arrondis et assombris, les bords de l'image se courbent vers l'extérieur. "
+     "0 est plat.",
+     "Cuánto se abomba el cristal: las esquinas se redondean y oscurecen, y los bordes de la imagen se curvan hacia "
+     "fuera. 0 es plano.",
+     "Quanto il vetro è bombato: gli angoli sono arrotondati e scuriti, e i bordi dell'immagine si curvano verso "
+     "l'esterno. 0 è piatto.",
+     "ガラスの膨らみ具合です。角が丸く暗くなり、画像の縁が外側へ反ります。0だと平らです。"},
     {"quality", "Quality", "Qualität", "Qualité", "Calidad", "Qualità", "画質"},
     {"hint_metalfx_upscale_limit",
      "This Mac's MetalFX can't upscale by more than that, so the sizes past it are left out.",
