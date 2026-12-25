@@ -132,6 +132,15 @@ bool SourceToDriverGlsl(const std::string& src, const char* entry, const char* p
         }
         glsl = c.compile();
         ReturnAfterDiscard(glsl);
+        // gl_CullDistance is GLSL 4.5 (or ARB_cull_distance): the redeclared gl_PerVertex lists it though nothing writes
+        // it, and macOS's 4.1 compiler refuses the field. It is dropped where the version lacks it
+        if (!o.es && version < 450) {
+            const std::string field = "    float gl_CullDistance[";
+            for (size_t at = 0; (at = glsl.find(field)) != std::string::npos;) {
+                const size_t end = glsl.find('\n', at);
+                glsl.erase(at, end == std::string::npos ? std::string::npos : end + 1 - at);
+            }
+        }
         // ES has no noperspective but by NVIDIA's extension, which Mali lacks: the quads' positions (QuadGlsl) are
         // interpolated with perspective there, the same for 2D draws, whose w is one across a quad
         if (o.es) {
