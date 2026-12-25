@@ -1476,28 +1476,33 @@ void DrawController(int player) {
     gamepad::g_vibration_percent[player] = level;
     gamepad::g_vibration[player] = level > 0;
     Hint("hint_how_hard_the_controller_shakes");
-    // what only some controllers have (core/haptics.h), greyed out without one
+    // what only some controllers have (core/haptics.h): shown for the ones that have it
     const uint32_t caps = haptics::Caps(player);
-    if (!(caps & haptics::kTriggers)) InfoCard({"hint_no_adaptive_triggers"}, true);
-    ImGui::BeginDisabled(!(caps & haptics::kGrips) || level == 0);
-    Check("detailed_vibration", &feel::g_detail[player]);
-    Hint("hint_detailed_vibration", true);
-    ImGui::EndDisabled();
-    ImGui::BeginDisabled(!(caps & haptics::kTriggers));
-    Check("adaptive_triggers", &feel::g_triggers[player]);
-    Hint("hint_adaptive_triggers", true);
-    ImGui::BeginDisabled(!feel::g_triggers[player]);
-    Slider("trigger_resistance", &feel::g_resistance_percent[player], 0, 100, 100);
-    Hint("hint_trigger_resistance");
-    Slider("trigger_vibration", &feel::g_shake_percent[player], 0, 100, 100);
-    Hint("hint_trigger_vibration");
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    ImGui::BeginDisabled(!(caps & (haptics::kTriggers | haptics::kGrips)));
-    Beside("haptics_test");
-    if (ImGui::Button(T("try_it"))) feel::Try(player);
-    Hint("hint_haptics_test");
-    ImGui::EndDisabled();
+    if (caps & haptics::kGrips) {
+        ImGui::BeginDisabled(level == 0);
+        Check("detailed_vibration", &feel::g_detail[player]);
+        Hint("hint_detailed_vibration", true);
+        ImGui::EndDisabled();
+    }
+    // adaptive triggers push back; impulse triggers (Xbox) can only vibrate, so they get no resistance to set
+    const bool adaptive = caps & haptics::kTriggers, vibrate_only = (caps & haptics::kImpulse) && !adaptive;
+    if (adaptive || vibrate_only) {
+        Check(adaptive ? "adaptive_triggers" : "vibrate_triggers", &feel::g_triggers[player]);
+        Hint(adaptive ? "hint_adaptive_triggers" : "hint_vibrate_triggers", true);
+        ImGui::BeginDisabled(!feel::g_triggers[player]);
+        if (adaptive) {
+            Slider("trigger_resistance", &feel::g_resistance_percent[player], 0, 100, 100);
+            Hint("hint_trigger_resistance");
+        }
+        Slider("trigger_vibration", &feel::g_shake_percent[player], 0, 100, 100);
+        Hint("hint_trigger_vibration");
+        ImGui::EndDisabled();
+    }
+    if (caps & (haptics::kTriggers | haptics::kGrips | haptics::kImpulse)) {
+        Beside("haptics_test");
+        if (ImGui::Button(T("try_it"))) feel::Try(player);
+        Hint(vibrate_only ? "hint_haptics_test_vibration" : "hint_haptics_test");
+    }
 }
 
 // a player's mouse look

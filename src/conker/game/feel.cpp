@@ -149,6 +149,9 @@ bool Quiet() {
 // for a while after a level starts)
 bool Covered(uint32_t number) { return G<float>(0x771C28 + 4 * number) != 0.0f || R32(0x771C50 + 0x20 * number) != 0; }
 
+// impulse triggers (Xbox One and Series): they add taps of their own and leave the game's grip rumble as it is
+bool Impulse(int port) { return feel::g_triggers[port] && (haptics::Caps(port) & haptics::kImpulse); }
+
 bool Detailed(int port) { return feel::g_detail[port] && (haptics::Caps(port) & haptics::kGrips); }
 
 // the vibration option (single player's, or the profile's in a match) and its strength
@@ -157,21 +160,39 @@ float Strength(int port) {
     return float(std::min(gamepad::g_vibration_percent[port], 100u)) / 100.0f;
 }
 
+float Scaled(uint32_t percent) { return float(std::min(percent, 100u)) / 100.0f; }
+
+// the share of what a pulse asks of the impulse triggers: the trigger vibration setting, none with the triggers off
+float TriggerShare(int port) { return feel::g_triggers[port] ? Scaled(feel::g_shake_percent[port]) : 0.0f; }
+
 void Shake(int port, Pulse p, const char* what) {
     const float s = Strength(port);
     if (Tracing())
         LOGR("feel: player %d shakes, %s: %.2f %.2f for %.2f and %.2f s, at %.2f", port + 1, what, p.low, p.high, p.hold, p.decay, s);
     p.low *= s, p.high *= s;
+    // what the callers asked of the triggers, at the player's trigger vibration setting
+    p.trigger_left *= TriggerShare(port), p.trigger_right *= TriggerShare(port);
+    haptics::Play(port, p);
+}
+
+// a tap in the impulse triggers alone, which the vibration setting and its strength scale
+void Tap(int port, Pulse p, const char* what) {
+    const float s = Strength(port);
+    if (s <= 0) return;
+    p.low = p.high = 0;
+    if (Tracing()) LOGR("feel: player %d's triggers tap, %s: %.2f %.2f", port + 1, what, p.trigger_left, p.trigger_right);
+    p.trigger_left *= TriggerShare(port) * s, p.trigger_right *= TriggerShare(port) * s;
     haptics::Play(port, p);
 }
 
 Pulse ShotPulse(Class c) {
+    // the last two: what the left and right impulse triggers shake with, a gentle tap by weapon (the right is the attack's)
     switch (c) {
-        case Class::Auto: return {0.6f, 0.9f, 0.1f, 0, 0.015f, 0.05f};
-        case Class::Heavy: return {1.0f, 1.0f, 0, 0, 0.07f, 0.28f};
-        case Class::Stream: return {0.35f, 0.3f, 0, 0.02f, 0.05f, 0.08f};
-        case Class::Sling: return {0.4f, 0.7f, 0.2f, 0, 0.01f, 0.09f};
-        default: return {0.75f, 0.9f, 0.2f, 0, 0.03f, 0.12f};
+        case Class::Auto: return {0.6f, 0.9f, 0.1f, 0, 0.015f, 0.05f, 0, 0.15f};
+        case Class::Heavy: return {1.0f, 1.0f, 0, 0, 0.07f, 0.28f, 0, 0.35f};
+        case Class::Stream: return {0.35f, 0.3f, 0, 0.02f, 0.05f, 0.08f, 0, 0.1f};
+        case Class::Sling: return {0.4f, 0.7f, 0.2f, 0, 0.01f, 0.09f, 0, 0.18f};
+        default: return {0.75f, 0.9f, 0.2f, 0, 0.03f, 0.12f, 0, 0.25f};
     }
 }
 
@@ -189,8 +210,6 @@ bool Shot(int port, Class& cls) {
     if (h.gap > 0 && cls != Class::Stream) cls = Class::Auto;
     return true;
 }
-
-float Scaled(uint32_t percent) { return float(std::min(percent, 100u)) / 100.0f; }
 
 // the attack's trigger and the aim's for a weapon, at a player's settings. rate: shots a second while it fires, 0 not
 void Effects(Class c, float rate, bool kick, int port, Trigger& left, Trigger& right) {
@@ -306,10 +325,15 @@ void feel::Weapon(uint32_t list) {
     }
     Class cls;
     fired = fired && Shot(port, cls);
-    if (!Detailed(port) || Quiet()) return;
+    if (Quiet()) return;
+    if (Impulse(port)) {
+        if (fired) Tap(port, ShotPulse(cls), "a shot without a rumble");
+        if (swung) Tap(port, {0, 0, 0, 0.04f, 0, 0.12f, 0, 0.18f}, "a swing");
+    }
+    if (!Detailed(port)) return;
     if (fired) Shake(port, ShotPulse(cls), "a shot without a rumble");
     if (clicked) Shake(port, {0.25f, 0.8f, 0, 0, 0.005f, 0.035f}, "reloaded");
-    if (swung) Shake(port, {0.2f, 0.3f, 0.3f, 0.04f, 0, 0.12f}, "a swing");
+    if (swung) Shake(port, {0.2f, 0.3f, 0.3f, 0.04f, 0, 0.12f, 0, 0.18f}, "a swing");
 }
 
 void feel::Update(int port) {
@@ -351,7 +375,9 @@ void feel::Try(int port) {
     }
     const float s = gamepad::g_vibration[port] ? Scaled(gamepad::g_vibration_percent[port]) : 0;
     haptics::SetCoils(port, g_detail[port]);
-    haptics::Try(port, left, right, {s, s, 0, 0, 0.1f, 0.5f});
+    const float share = g_triggers[port] ? Scaled(g_shake_percent[port]) : 0.0f;
+    // a shotgun's kick in the right trigger and a lighter machine gun's in the left
+    haptics::Try(port, left, right, {s, s, 0, 0, 0.1f, 0.5f, 0.15f * share, 0.35f * share});
 }
 
 // 0x15A3F0: each rumble (see the top). The players whose controller takes pulses leave its mask
@@ -369,12 +395,16 @@ X86_FUNC(sub_0015A3F0) {
         if (port < 0) continue;
         Class cls;
         const bool fired = shot && !quiet && Shot(port, cls);
+        if (Impulse(port) && !quiet && !Covered(number)) {  // the game's own rumble goes on in the grips
+            if (fired) Tap(port, ShotPulse(cls), "a shot");
+            else if (from == 0xAD9EE) Tap(port, {0, 0, 0, 0, 0.03f, 0.14f, 0, 0.18f}, "a hit");
+        }
         // one that ends by itself and holds its strength; the others keep the motors
         if (!(flags & 1) || flags & 2 || G<int8_t>(what + 0xD) != -1 || !Detailed(port)) continue;
         left &= uint8_t(~(1u << number));
         if (quiet || Covered(number)) continue;
         if (fired) Shake(port, ShotPulse(cls), "a shot");
-        else if (from == 0xAD9EE) Shake(port, {low, high, 0.2f, 0, 0.03f, 0.14f}, "a hit");
+        else if (from == 0xAD9EE) Shake(port, {low, high, 0.2f, 0, 0.03f, 0.14f, 0, 0.18f}, "a hit");
         else if (!shot) Shake(port, {low, high, 0, 0, 0.35f * seconds, 0.8f * seconds}, "a rumble");
     }
     if (Tracing())

@@ -3,7 +3,8 @@
 
 struct SDL_Gamepad;
 
-// What a controller can do past two motors that spin. The DualSense and the Flydigi Apex 5 have triggers that push back
+// What a controller can do past two motors that spin. Any controller whose triggers have motors (impulse triggers) shakes
+// them with the pulses. The DualSense and the Flydigi Apex 5 have triggers that push back
 // (adaptive triggers), each with its own effects; the DualSense has a voice coil in each grip in place of the motors,
 // which plays a waveform, reached as channels 3 and 4 of its USB sound device. Any other controller keeps its motors.
 //
@@ -31,12 +32,15 @@ struct Trigger {
 struct Pulse {
     float low = 0, high = 0, pan = 0;
     float attack = 0, hold = 0, decay = 0.1f;
+    // the triggers' own motors (Xbox impulse triggers) play it at these strengths, 0 to 1, with its envelope; 0 none
+    float trigger_left = 0, trigger_right = 0;
 };
 
 enum Cap : uint32_t {
     kTriggers = 1,  // SetTrigger does something
-    kGrips = 2,     // Play is worth more than the motors' two speeds: a controller this file knows
+    kGrips = 2,     // Play is worth more than the motors' two speeds: a controller this file knows (the game's own grip rumble is better than two speeds on any other)
     kCoils = 4,     // the grips are playing waveforms now, not two speeds
+    kImpulse = 8,   // the triggers have motors of their own (Xbox One and Series): Play's trigger strengths shake them, they cannot push back
 };
 uint32_t Caps(int port);
 

@@ -80,7 +80,7 @@ bool g_dirty = false;
 bool g_stopped = false;
 std::atomic<uint32_t> g_caps[kPorts];
 
-enum class Model : uint8_t { Motors, DualSense, Apex5 };
+enum class Model : uint8_t { Motors, DualSense, Apex5, Impulse };
 
 // the coils' sound: what plays, and where the two carriers' phases are
 struct Coils {
@@ -99,6 +99,7 @@ struct Pad {
     Trigger sent[2];
     bool known[2] = {};  // sent is what the trigger does
     uint16_t motors[2] = {};
+    uint16_t impulse[2] = {};  // the impulse triggers' speeds
     clock::time_point moved{};  // when it was last given speeds
     bool enhanced = false;  // the DualSense's firmware takes the motors' speeds at full scale
     Coils* coils = nullptr;
@@ -330,10 +331,17 @@ void SendMotors(Pad& p, uint16_t left, uint16_t right) {
     p.moved = clock::now();
 }
 
+void SendImpulse(Pad& p, uint16_t left, uint16_t right) {
+    if (p.model != Model::Impulse || (p.impulse[0] == left && p.impulse[1] == right)) return;
+    p.impulse[0] = left, p.impulse[1] = right;
+    SDL_RumbleGamepadTriggers(p.pad, left, right, 0);
+}
+
 void PublishCaps(int port) {
     const Pad& p = g_pads[port];
     g_caps[port] = !p.pad ? 0
-                          : (HasTriggers(p) ? kTriggers : 0u) | (p.model != Model::Motors ? kGrips : 0u) | (p.coils ? kCoils : 0u);
+                          : (HasTriggers(p) ? kTriggers : 0u) | (p.model == Model::DualSense || p.model == Model::Apex5 ? kGrips : 0u) | (p.model == Model::Impulse ? kImpulse : 0u) |
+                                 (p.coils ? kCoils : 0u);
 }
 
 void Open(int port, SDL_Gamepad* pad) {
@@ -351,9 +359,11 @@ void Open(int port, SDL_Gamepad* pad) {
         int nth = 0;
         for (int i = 0; i < port; i++) nth += g_pads[i].model == Model::Apex5;
         p.hid = OpenApex(nth);
+    } else if (SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN, false)) {
+        p.model = Model::Impulse;
     }
     if (p.model != Model::Motors)
-        LOGI("haptics: player %d has a %s%s", port + 1, p.model == Model::DualSense ? "DualSense" : "Flydigi Apex 5",
+        LOGI("haptics: player %d has a %s%s", port + 1, p.model == Model::DualSense ? "DualSense" : p.model == Model::Apex5 ? "Flydigi Apex 5" : "controller with impulse triggers",
              HasTriggers(p) ? "" : ", its triggers out of reach");
     const Trigger off[2];
     SendTriggers(port, p, off);
@@ -366,6 +376,7 @@ void Close(int port) {
         const Trigger off[2];
         SendTriggers(port, p, off);
         SendMotors(p, 0, 0);
+        SendImpulse(p, 0, 0);
     }
     CloseCoils(p);
     if (p.hid) SDL_hid_close(p.hid);
@@ -377,7 +388,7 @@ void Close(int port) {
 bool Tick(int port, clock::time_point now) {
     Pad& p = g_pads[port];
     Trigger triggers[2];
-    float low = 0, high = 0;
+    float low = 0, high = 0, impulse[2] = {};
     bool live = false, coils;
     {
         std::lock_guard lock(g_lock);
@@ -395,6 +406,9 @@ bool Tick(int port, clock::time_point now) {
                 const float level = v.Level(t < rise + kSpinUp ? std::min(t + 0.008f, rise) : t - kSpinUp);
                 low = std::max(low, level * v.pulse.low);
                 high = std::max(high, level * v.pulse.high);
+                // the triggers' motors answer at once, so they follow the pulse as it is
+                impulse[0] = std::max(impulse[0], v.Level(t) * v.pulse.trigger_left);
+                impulse[1] = std::max(impulse[1], v.Level(t) * v.pulse.trigger_right);
             }
             std::erase_if(w.voices, [&](const Voice& v) { return Seconds(now - v.start) >= v.Length() + kSpinUp; });
         }
@@ -411,6 +425,8 @@ bool Tick(int port, clock::time_point now) {
     if (had != (p.coils != nullptr)) PublishCaps(port);
     if (p.coils) low = high = 0;
     SendTriggers(port, p, triggers);
+    SendImpulse(p, uint16_t(std::lround(std::clamp(impulse[0], 0.0f, 1.0f) * 65535.0f)),
+                uint16_t(std::lround(std::clamp(impulse[1], 0.0f, 1.0f) * 65535.0f)));
     SendMotors(p, uint16_t(std::lround(std::clamp(low, 0.0f, 1.0f) * 65535.0f)), uint16_t(std::lround(std::clamp(high, 0.0f, 1.0f) * 65535.0f)));
     return live;
 }
@@ -456,7 +472,7 @@ void SetTrigger(int port, int side, const Trigger& effect) {
 }
 
 void Play(int port, const Pulse& pulse) {
-    if (!Valid(port) || !(pulse.low > 0 || pulse.high > 0)) return;
+    if (!Valid(port) || !(pulse.low > 0 || pulse.high > 0 || pulse.trigger_left > 0 || pulse.trigger_right > 0)) return;
     std::lock_guard lock(g_lock);
     if (g_held || g_stopped) return;
     std::vector<Voice>& voices = g_want[port].voices;

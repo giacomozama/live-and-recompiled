@@ -8,6 +8,16 @@
 #include <iterator>
 #include <mutex>
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#endif
+
 #include <SDL3/SDL.h>
 
 #include "app/app.h"
@@ -158,6 +168,36 @@ void UpdatePads() {
 
 }  // namespace
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// whether there is a wired Xbox pad (the interface class 0xFF, subclass 0x47, protocol 0xD0 of an Xbox One's gamepad) and
+// each one's USB device can be opened by this user. sysfs names an interface "1-8:1.0" and its device "1-8"
+bool XboxUsbReachable() {
+    namespace fs = std::filesystem;
+    const auto read = [](const fs::path& file) {
+        std::ifstream in(file);
+        std::string text;
+        in >> text;
+        return text;
+    };
+    std::error_code ec;
+    bool any = false;
+    for (const fs::directory_entry& e : fs::directory_iterator("/sys/bus/usb/devices", ec)) {
+        const fs::path& dir = e.path();
+        if (dir.filename().string().find(':') == std::string::npos) continue;
+        if (read(dir / "bInterfaceClass") != "ff" || read(dir / "bInterfaceSubClass") != "47" ||
+            read(dir / "bInterfaceProtocol") != "d0")
+            continue;
+        const fs::path device = dir / "..";  // the kernel follows the link; parent_path() would not
+        const int bus = std::atoi(read(device / "busnum").c_str()), number = std::atoi(read(device / "devnum").c_str());
+        char node[48];
+        std::snprintf(node, sizeof(node), "/dev/bus/usb/%03d/%03d", bus, number);
+        if (access(node, R_OK | W_OK) != 0) return false;
+        any = true;
+    }
+    return any;
+}
+#endif
+
 void Init() {
     // WGI reads the triggers apart and HIDAPI takes PlayStation and Switch pads. Reads come from the guest's threads,
     // so SDL's own thread takes the device notices. The Windows build here is Zig's mingw-w64, whose headers have no
@@ -168,6 +208,22 @@ void Init() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
+#if defined(__linux__) && !defined(__ANDROID__)
+    // An Xbox pad's trigger motors (haptics.cpp) answer only to SDL's own driver, which reaches the pad through libusb. On
+    // Linux SDL leaves the pad to the kernel's xpad (rumble only) unless libusb may list every device (the whitelist off)
+    // and its Xbox driver is on, and then it takes the pad over from xpad. That needs the user to be allowed to open the
+    // pad's USB device (a udev rule with TAG+="uaccess"), and without it the pad is lost, so it is done only when every
+    // Xbox pad plugged in can be opened. XBE_XBOX_USB=1 forces it, 0 keeps xpad.
+    {
+        const char* env = SDL_getenv("XBE_XBOX_USB");
+        const bool use = env && *env ? *env != '0' : XboxUsbReachable();
+        LOGI("input: Xbox pads through libusb: %s", use ? "on" : "off");
+        if (use) {
+            SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB_WHITELIST, "0");
+            SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "1");
+        }
+    }
+#endif
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         LOGE("input: SDL failed to start, no controllers: %s", SDL_GetError());
         return;

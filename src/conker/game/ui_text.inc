@@ -1437,13 +1437,33 @@ constexpr Line kLines[] = {
      "La intensidad con la que vibra el mando. **0** lo desactiva.",
      "L'intensità con cui vibra il controller. **0** lo disattiva.",
      "コントローラーが振動する強さです。**0**でオフ。"},
-    {"hint_no_adaptive_triggers",
-     "This player's controller has no adaptive triggers. A DualSense or a Flydigi Apex 5 has them.",
-     "Der Controller dieses Spielers hat keine adaptiven Trigger. Ein DualSense oder ein Flydigi Apex 5 hat sie.",
-     "La manette de ce joueur n'a pas de gâchettes adaptatives. Une DualSense ou une Flydigi Apex 5 en a.",
-     "El mando de este jugador no tiene gatillos adaptativos. Un DualSense o un Flydigi Apex 5 los tiene.",
-     "Il controller di questo giocatore non ha grilletti adattivi. Un DualSense o un Flydigi Apex 5 li ha.",
-     "このプレイヤーのコントローラーにはアダプティブトリガーがありません。DualSenseかFlydigi Apex 5で使えます。"},
+    {"vibrate_triggers", "Vibrate triggers", "Trigger vibrieren lassen", "Faire vibrer les gâchettes",
+     "Hacer vibrar los gatillos", "Fai vibrare i grilletti", "トリガーを振動させる"},
+    {"hint_vibrate_triggers",
+     "This controller's triggers can only vibrate, not push back. They shake lightly as a weapon fires or lands a blow; the "
+     "game's own vibration in the grips is left as it is.",
+     "Die Trigger dieses Controllers können nur vibrieren, nicht dagegenhalten. Sie vibrieren leicht, wenn eine Waffe "
+     "feuert oder trifft; die Vibration des Spiels in den Griffen bleibt unverändert.",
+     "Les gâchettes de cette manette ne peuvent que vibrer, pas résister. Elles vibrent légèrement quand une arme tire "
+     "ou touche ; la vibration d'origine du jeu dans les poignées reste telle quelle.",
+     "Los gatillos de este mando solo pueden vibrar, no oponer resistencia. Vibran suavemente cuando un arma dispara o "
+     "golpea; la vibración original del juego en las empuñaduras no cambia.",
+     "I grilletti di questo controller possono solo vibrare, non opporre resistenza. Vibrano leggermente quando un'arma "
+     "spara o colpisce; la vibrazione originale del gioco nelle impugnature resta invariata.",
+     "このコントローラーのトリガーは振動するだけで、押し返すことはできません。武器を撃ったり命中させたりすると軽く振動し、"
+     "グリップのゲーム本来の振動はそのままです。"},
+    {"hint_haptics_test_vibration",
+     "A moment of vibration in the grips, with a tap in the right trigger and a lighter one in the left, at the settings "
+     "above.",
+     "Einen Moment lang Vibration in den Griffen, dazu ein Stoß im rechten Trigger und ein leichterer im linken, mit den "
+     "Einstellungen oben.",
+     "Un instant de vibration dans les poignées, avec un coup dans la gâchette droite et un plus léger dans la gauche, "
+     "avec les réglages ci-dessus.",
+     "Un momento de vibración en las empuñaduras, con un golpe en el gatillo derecho y uno más suave en el izquierdo, "
+     "con los ajustes de arriba.",
+     "Un attimo di vibrazione nelle impugnature, con un colpo nel grilletto destro e uno più leggero nel sinistro, con "
+     "le impostazioni qui sopra.",
+     "上の設定で、グリップが一瞬振動し、右トリガーに強め、左トリガーに軽めの振動が入ります。"},
     {"detailed_vibration", "Detailed grip vibration", "Detaillierte Griffvibration", "Vibration détaillée des poignées",
      "Vibración detallada en las empuñaduras", "Vibrazione dettagliata nelle impugnature", "グリップの細かい振動"},
     {"hint_detailed_vibration",
