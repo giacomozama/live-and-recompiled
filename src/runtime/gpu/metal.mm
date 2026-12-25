@@ -1870,6 +1870,9 @@ void main() {
             std::lock_guard<std::mutex> lock(shader_cache_lock_);
             SaveShader(key, std::move(packed));
         }
+        // the driver's compile of the MSL is real work too (its own cache answers in a millisecond or two): one that
+        // took its time counts for the overlay
+        const auto compile_start = std::chrono::steady_clock::now();
         NSError* error = nil;
         MTLCompileOptions* options = [MTLCompileOptions new];
         options.languageVersion = MTLLanguageVersion2_3;
@@ -1888,6 +1891,7 @@ void main() {
         }
         out.function = [library newFunctionWithName:[NSString stringWithUTF8String:kMslEntry]];
         if (!out.function) LOGE("metal: %s/%s has no %s", entry, profile, kMslEntry);
+        if (SinceMs(compile_start) >= 10) translated = true;
         out.msl.source.clear();
         out.msl.source.shrink_to_fit();
         return out;
@@ -5093,7 +5097,10 @@ public:
                 MTLRenderPipelineDescriptor* d = PipelineDescriptor(program, &layout, raster, k.has_rt != 0,
                                                                     k.has_ds != 0, topology, samples, kColorFormat);
                 NSError* error = nil;
+                const auto pso_start = std::chrono::steady_clock::now();
                 id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:d error:&error];
+                // archives are gone: a pipeline the driver had to build is real work for the overlay (as with shaders)
+                if (SinceMs(pso_start) >= 10) tick.real = true;
                 if (!pso) {
                     MLOG(16, "metal: warm-up pipeline: %s", error ? error.localizedDescription.UTF8String : "?");
                     return;
