@@ -602,7 +602,7 @@ bool InvertTurn(int port) { return warp::Multiplayer() ? gamepad::MatchInvert(po
 // TankAim), so the controller does nothing else while the right grip is held (it turns every camera then); an aim that had not asked for a moment starts from where the
 // controller points now. False when the setting is off, it is not the first player or the controller is not tracked.
 bool VrOn(int port) {
-    return port == 0 && app::Get().vr_controller_aim && gpu::xr::Active() && gpu::xr::GripHeld(1);
+    return port == 0 && app::Get().vr_controller_aim && gpu::xr::Active() && gpu::xr::GripHeld(app::Get().vr_left_handed ? 0 : 1);
 }
 
 bool VrAim(int port, float& yaw, float& pitch) {

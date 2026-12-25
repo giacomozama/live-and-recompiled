@@ -2996,6 +2996,8 @@ void Draw(double fps) {
                     Hint("hint_vr_corner_radius", true);
                     Check("vr_controller_aim", &s.vr_controller_aim);
                     Hint("hint_vr_controller_aim", true);
+                    Check("vr_left_handed", &s.vr_left_handed);
+                    Hint("hint_vr_left_handed", true);
                     Check("vr_room", &s.vr_room);
                     Hint("hint_vr_room", true);
                     if (s.vr_room) {

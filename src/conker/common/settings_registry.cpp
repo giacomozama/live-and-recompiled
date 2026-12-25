@@ -237,6 +237,11 @@ std::span<const app::Setting> Registry() {
             .def = false,
         },
         {
+            .key = "vr_left_handed",
+            .storage = &s.vr_left_handed,
+            .def = false,
+        },
+        {
             .key = "vr_room",
             .storage = &s.vr_room,
             .def = false,

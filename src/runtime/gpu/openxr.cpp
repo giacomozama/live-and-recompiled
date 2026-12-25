@@ -792,32 +792,34 @@ void PollInput() {
             // and white, so the grips are the extras: a held left grip turns the left thumbstick into the d-pad and makes
             // the right A / B Start / Back, the right grip is the controller's aim (GripHeld), and both together open the menu
             {
+                // left-handed: the hands swap roles, the main hand (right) aims, shoots and has A / B
+                const int main = app::Get().vr_left_handed ? 0 : 1, off = 1 - main;
                 GamePad pad;
                 pad.connected = true;
                 if (!g_panel_wanted.load() && !(grip[0] && grip[1])) {
                     auto axis = [](float v) { return int16_t(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); };
                     auto byte = [](float v) { return uint8_t(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
-                    pad.buttons = uint16_t((click[0] << 6) | (click[1] << 7));
-                    pad.rx = axis(sticks[1][0]);
-                    pad.ry = axis(sticks[1][1]);
-                    pad.analog[6] = byte(trig[0]);
-                    pad.analog[7] = byte(trig[1]);
-                    if (grip[0]) {
-                        const float x = sticks[0][0], y = sticks[0][1];
+                    pad.buttons = uint16_t((click[off] << 6) | (click[main] << 7));
+                    pad.rx = axis(sticks[main][0]);
+                    pad.ry = axis(sticks[main][1]);
+                    pad.analog[6] = byte(trig[off]);
+                    pad.analog[7] = byte(trig[main]);
+                    if (grip[off]) {
+                        const float x = sticks[off][0], y = sticks[off][1];
                         pad.buttons |= uint16_t((y > 0.5f) | ((y < -0.5f) << 1) | ((x < -0.5f) << 2) | ((x > 0.5f) << 3));
                     } else {
-                        pad.lx = axis(sticks[0][0]);
-                        pad.ly = axis(sticks[0][1]);
+                        pad.lx = axis(sticks[off][0]);
+                        pad.ly = axis(sticks[off][1]);
                     }
-                    if (grip[0]) {
-                        pad.buttons |= uint16_t((prim[1] << 4) | (sec[1] << 5));
+                    if (grip[off]) {
+                        pad.buttons |= uint16_t((prim[main] << 4) | (sec[main] << 5));
                     } else {
-                        pad.analog[0] = prim[1] ? 0xFF : 0;
-                        pad.analog[1] = sec[1] ? 0xFF : 0;
+                        pad.analog[0] = prim[main] ? 0xFF : 0;
+                        pad.analog[1] = sec[main] ? 0xFF : 0;
                     }
-                    pad.analog[2] = prim[0] ? 0xFF : 0;
-                    if (sec[0] && g_single_player && g_single_player()) pad.buttons |= 1 << 4;  // single player: Y is Start
-                    else pad.analog[3] = sec[0] ? 0xFF : 0;
+                    pad.analog[2] = prim[off] ? 0xFF : 0;
+                    if (sec[off] && g_single_player && g_single_player()) pad.buttons |= 1 << 4;  // single player: Y is Start
+                    else pad.analog[3] = sec[off] ? 0xFF : 0;
                 }
                 std::lock_guard lock(g_pointer_lock);
                 g_gamepad = pad;
@@ -825,8 +827,9 @@ void PollInput() {
             // the right controller's pointing direction, for aiming with it (not while the menu is up)
             {
                 std::lock_guard lock(g_pointer_lock);
-                if (tracked[1] && !g_panel_wanted.load()) {
-                    const Vec3 d = Rotate(aim[1].orientation, {0, 0, -1});
+                const int main = app::Get().vr_left_handed ? 0 : 1;
+                if (tracked[main] && !g_panel_wanted.load()) {
+                    const Vec3 d = Rotate(aim[main].orientation, {0, 0, -1});
                     constexpr float kDegrees = 57.29578f;
                     const float yaw = std::atan2(d.x, -d.z) * kDegrees;
                     const float pitch = std::asin(std::clamp(d.y, -1.0f, 1.0f)) * kDegrees;
