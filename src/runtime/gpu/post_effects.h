@@ -372,7 +372,10 @@ protected:
         const bool sgsr = set.upscaler == "sgsr1";
         Image* source = &picture;
         float sharpening = upscaled_sharpness >= 0 ? upscaled_sharpness : set.fsr_sharpness / 100.0f;
-        if (!already_scaled && (picture.w < width || picture.h < height)) {
+        // (an upscaler's picture only a little smaller than the screen goes straight to RCAS, which reads it at the
+        // screen's pixels; one much smaller, a temporal output kept at half the screen, is upscaled first as any other)
+        const bool close = picture.w * 10 >= width * 9 && picture.h * 10 >= height * 9;
+        if (!(already_scaled && close) && (picture.w < width || picture.h < height)) {
             const float ratio_x = float(picture.w) / width, ratio_y = float(picture.h) / height;
             const float inv_w = 1.0f / picture.w, inv_h = 1.0f / picture.h;
             float constants[] = {ratio_x,       ratio_y,        0.5f * ratio_x - 0.5f, 0.5f * ratio_y - 0.5f,
