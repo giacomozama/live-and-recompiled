@@ -1185,7 +1185,7 @@ bool StartInstance() {
 #else
     (void)android;
 #endif
-    std::strncpy(create.applicationInfo.applicationName, "Conker", XR_MAX_APPLICATION_NAME_SIZE - 1);
+    std::strncpy(create.applicationInfo.applicationName, "Live & Recompiled", XR_MAX_APPLICATION_NAME_SIZE - 1);
     create.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
     create.enabledExtensionCount = uint32_t(extensions.size());
     create.enabledExtensionNames = extensions.data();
