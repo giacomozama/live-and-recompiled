@@ -146,6 +146,8 @@ XrSwapchain g_handle = XR_NULL_HANDLE;
 std::vector<XrSwapchainImageVulkanKHR> g_handle_images;
 bool g_handle_acquired = false, g_handle_filled = false;
 uint32_t g_handle_cur = 0;
+bool (*g_single_player)() = nullptr;
+std::atomic<bool> g_grip[2] = {};  // the grips held, for GripHeld
 bool g_handle_hot = false, g_handle_down = false;  // the ray is on the handle (or has hold of it), the trigger held
 float g_handle_x = 0.0f, g_handle_y = 0.0f;        // where, in its picture's pixels
 std::atomic<uint32_t> g_accent{0xFFFFFFFFu};       // the menu's accent, ABGR as ImGui packs it
@@ -761,6 +763,7 @@ void PollInput() {
                     }
                 }
             }
+            g_grip[0] = grip[0], g_grip[1] = grip[1];
             // both grips open the menu, held a third of a second with both hands tracked: hands that left the view
             // (hand tracking shown as controllers) read as closed fists
             {
@@ -786,8 +789,8 @@ void PollInput() {
                 }
             }
             // the game's controller (not while the menu is up: the controllers point then). The game has no use for black
-            // and white, so the grips are the extras: a held left grip turns the left thumbstick into the d-pad, a held
-            // right grip makes A / B Start / Back, and both together open the menu
+            // and white, so the grips are the extras: a held left grip turns the left thumbstick into the d-pad and makes
+            // the right A / B Start / Back, the right grip is the controller's aim (GripHeld), and both together open the menu
             {
                 GamePad pad;
                 pad.connected = true;
@@ -806,14 +809,15 @@ void PollInput() {
                         pad.lx = axis(sticks[0][0]);
                         pad.ly = axis(sticks[0][1]);
                     }
-                    if (grip[1]) {
+                    if (grip[0]) {
                         pad.buttons |= uint16_t((prim[1] << 4) | (sec[1] << 5));
                     } else {
                         pad.analog[0] = prim[1] ? 0xFF : 0;
                         pad.analog[1] = sec[1] ? 0xFF : 0;
                     }
                     pad.analog[2] = prim[0] ? 0xFF : 0;
-                    pad.analog[3] = sec[0] ? 0xFF : 0;
+                    if (sec[0] && g_single_player && g_single_player()) pad.buttons |= 1 << 4;  // single player: Y is Start
+                    else pad.analog[3] = sec[0] ? 0xFF : 0;
                 }
                 std::lock_guard lock(g_pointer_lock);
                 g_gamepad = pad;
@@ -1445,6 +1449,10 @@ bool GetAimAngles(float& yaw, float& pitch) {
     return g_aim_angles.tracked;
 }
 
+void SetSinglePlayerQuery(bool (*query)()) { g_single_player = query; }
+
+bool GripHeld(int hand) { return hand >= 0 && hand < 2 && g_grip[hand].load(); }
+
 bool GetGamePad(GamePad& out) {
     std::lock_guard lock(g_pointer_lock);
     out = g_gamepad;
@@ -1756,6 +1764,8 @@ namespace gpu::xr {
 
 void Enable() {}
 void Hold(bool) {}
+void SetSinglePlayerQuery(bool (*)()) {}
+bool GripHeld(int) { return false; }
 bool Wanted() { return false; }
 bool Active() { return false; }
 bool Projection() { return false; }

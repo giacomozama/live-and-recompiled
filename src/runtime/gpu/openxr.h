@@ -138,8 +138,8 @@ PanelPointer GetPanelPointer();
 bool TakeMenuPress();
 
 // The controllers as the game's pad (port 1): the thumbsticks, triggers, X/Y on the left hand, A/B on the right and the
-// thumbsticks' clicks. A held left grip makes the left thumbstick the d-pad, a held right grip makes A / B Start / Back,
-// both grips open the menu. Reads zero while the menu is up. False when no session or controllers are bound. Any thread.
+// thumbsticks' clicks. A held left grip makes the left thumbstick the d-pad and A / B Start / Back, a held right grip is the controller's aim (GripHeld),
+// both grips open the menu; Y is Start too where the query below says single player. Reads zero while the menu is up. False when no session or controllers are bound. Any thread.
 struct GamePad {
     bool connected = false;
     uint16_t buttons = 0;    // input::Pad's layout: d-pad up/down/left/right, start, back, left thumb, right thumb
@@ -147,6 +147,8 @@ struct GamePad {
     int16_t lx = 0, ly = 0, rx = 0, ry = 0;
 };
 bool GetGamePad(GamePad& out);
+bool GripHeld(int hand);  // a grip (0 left, 1 right) is held; not read while both open the menu. Any thread
+void SetSinglePlayerQuery(bool (*query)());  // the game says whether it is in single player (Y is Start there)
 // The right controller's pointing direction as angles in degrees (right and up positive; the yaw keeps counting past a
 // turn round, so take differences). False while it isn't tracked or the menu is up. Any thread.
 bool GetAimAngles(float& yaw, float& pitch);

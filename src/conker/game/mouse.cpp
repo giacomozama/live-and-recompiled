@@ -599,14 +599,18 @@ bool InvertTurn(int port) { return warp::Multiplayer() ? gamepad::MatchInvert(po
 // Aiming with a headset's right controller (vr_controller_aim): the first player's aim follows where it points, taken as
 // the turn since the last time an aim asked, in degrees (right and up positive, as the mouse's own), 1 to 1 (the world
 // angle the controller turns is the one the aim turns, zoomed or not). Only the aim modes ask (Turn's weapon camera,
-// TankAim), so the controller does nothing else; an aim that had not asked for a moment starts from where the
+// TankAim), so the controller does nothing else while the right grip is held (it turns every camera then); an aim that had not asked for a moment starts from where the
 // controller points now. False when the setting is off, it is not the first player or the controller is not tracked.
+bool VrOn(int port) {
+    return port == 0 && app::Get().vr_controller_aim && gpu::xr::Active() && gpu::xr::GripHeld(1);
+}
+
 bool VrAim(int port, float& yaw, float& pitch) {
     static float last_yaw = 0.0f, last_pitch = 0.0f;
     static int64_t last_us = 0;
     yaw = pitch = 0.0f;
     float y, p;
-    if (port != 0 || !app::Get().vr_controller_aim || !gpu::xr::Active() || !gpu::xr::GetAimAngles(y, p)) {
+    if (!VrOn(port) || !gpu::xr::GetAimAngles(y, p)) {
         last_us = 0;
         return false;
     }
@@ -825,7 +829,7 @@ void Turn(uint32_t actions, uint32_t turn, uint32_t ret, uint32_t player) {
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     if (port < uint32_t(kPorts) && ret == kTankTurnReturn) g_tank_us[port].store(Now(), std::memory_order_relaxed);  // touch too
     // the weapon camera's aim also follows a headset's controller (VrAim)
-    const bool vr = ret == kWeaponTurnReturn && port == 0 && app::Get().vr_controller_aim;
+    const bool vr = VrOn(int(port));  // every camera, not only the weapon's
     if (port >= uint32_t(kPorts) || (!Looks(int(port)) && !vr) || !Readable(turn, kPitchEased + 4)) return;
     if (WheelOpen(int(port), Now())) return;  // the mouse points the weapon wheel (Pad)
     if (ret == kWeaponTurnReturn && warp::Multiplayer()) {
@@ -998,7 +1002,7 @@ void TankAim(uint32_t player) {
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
     const int64_t now = Now();
-    const bool vr = port == 0 && app::Get().vr_controller_aim;  // the aim follows a headset's controller too (VrAim)
+    const bool vr = VrOn(int(port));  // the aim follows a headset's controller too (VrAim)
     if (port >= uint32_t(kPorts) || (!Looks(int(port)) && !vr) || WheelOpen(int(port), now)) return;
     if (!Readable(player + kView, 4)) return;
     const uint32_t view = R32(player + kView);

@@ -48,6 +48,7 @@
 #include "common/prompts.h"
 #include "common/ui.h"
 #include "common/warp.h"
+#include "gpu/openxr.h"
 
 namespace {
 
@@ -2003,6 +2004,7 @@ bool menus::InMechSuit() { return CheckpointRunning(182, kEndArena); }
 // running Conker in place, so the pad's B is dropped (keyboard::Pad) and Combat is not drawn
 bool menus::AlienNoSuit() { return CheckpointRunning(181, kEndArena); }
 [[maybe_unused]] const bool g_touch_alien_query = (touch::SetAlienQuery([] { return menus::InMechSuit(); }), true);
+[[maybe_unused]] const bool g_xr_single_player_query = (gpu::xr::SetSinglePlayerQuery([] { return !warp::Multiplayer(); }), true);
 [[maybe_unused]] const bool g_touch_nocombat_query = (touch::SetNoCombatQuery([] { return menus::AlienNoSuit(); }), true);
 // the lava race, from the race task's own script (the task asset of "Ugga Lava Race", checkpoint 131 of VolcanoRace, level 50,
 // run by the task VM 0x35E210). The level begins on foot; the task's per-frame stage tests (script lines 0xE5..0xC3) whether
