@@ -1096,6 +1096,8 @@ std::span<const app::Setting> Registry() {
             .key = "bat_combo",
             .storage = &bat_combo::g_mode,
             .def = bat_combo::kOriginal,
+            // a phone's tap is one press: early ones don't end the combo; the headset's controllers are buttons
+            .presets = {.android = int(bat_combo::kMash), .quest = int(bat_combo::kOriginal)},
             .min = 0,
             .max = bat_combo::kModes - 1,
         },

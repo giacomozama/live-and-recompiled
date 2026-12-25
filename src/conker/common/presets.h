@@ -5,8 +5,8 @@
 namespace presets {
 
 // kAndroid is not on the welcome screen: the phone's build applies it at the first launch (as Low unless a registry row
-// gives it its own, .android)
-enum Preset { kLow, kMedium, kHigh, kUltra, kAndroid, kCount };
+// gives it its own, .android); kQuest the headset's build's, the phone's unless a row gives it its own, .quest
+enum Preset { kLow, kMedium, kHigh, kUltra, kAndroid, kQuest, kCount };
 inline constexpr int kChoices = kAndroid;  // the ones the welcome screen offers
 
 const char* Name(int preset);

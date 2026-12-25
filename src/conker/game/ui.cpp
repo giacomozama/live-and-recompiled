@@ -4390,7 +4390,7 @@ bool Welcome() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);  // its lines are drawn below, as the segments' track has
         if (ImGui::Button(T("start"), ImVec2(-FLT_MIN, std::round(ImGui::GetFrameHeight() * 1.3f))) && start_at < 0.0) {
 #ifdef __ANDROID__
-            presets::Apply(presets::kAndroid);
+            presets::Apply(gpu::xr::Wanted() ? presets::kQuest : presets::kAndroid);  // the headset's build runs in VR
 #else
             presets::Apply(preset);
 #endif

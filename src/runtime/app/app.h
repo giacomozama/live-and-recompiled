@@ -407,7 +407,7 @@ void UiFontResize();  // each frame before ImGui's, UiLock held
 // The settings file's registry: every setting that is one value, the host's (Settings) and the game's alike, each
 // with its key, storage, default, what the welcome screen's presets make it and its range. The game defines it once
 // (GameInfo::settings); the file's loading and saving, the defaults, the menu's sliders and the presets go by it
-inline constexpr int kPresets = 5;  // the welcome screen offers the first four; the fifth is the phone's, set without a choice
+inline constexpr int kPresets = 6;  // the welcome screen offers the first four; the fifth is the phone's, the sixth the headset's, set without a choice
 // a setting's value, or none: a preset that leaves the setting as it is
 struct Value {
     std::variant<std::monostate, bool, int64_t, const char*, DisplayMode, Fog> v;
@@ -421,9 +421,9 @@ struct Value {
     explicit operator bool() const { return v.index() != 0; }
 };
 // what each preset makes a setting, by name: {.medium = 8, .high = 16} sets two and leaves the others as they are.
-// Android's, when not given, is Low's
+// Android's, when not given, is Low's; the Quest's, Android's
 struct Presets {
-    Value low, medium, high, ultra, android;
+    Value low, medium, high, ultra, android, quest;
     static Presets None() { return {}; }
     static Presets Same(Value v) { return {v, v, v, v, {}}; }  // the same in all four the welcome screen offers
     // preset: an index of presets::Preset
@@ -433,6 +433,7 @@ struct Presets {
             case 1: return medium;
             case 2: return high;
             case 3: return ultra;
+            case 5: return quest ? quest : android ? android : low;
             default: return android ? android : low;
         }
     }

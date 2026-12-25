@@ -8,7 +8,7 @@ namespace presets {
 
 namespace {
 
-constexpr const char* kNames[kCount] = {"low", "medium", "high", "ultra", "android"};  // IDs of the overlay text (ui_text.inc)
+constexpr const char* kNames[kCount] = {"low", "medium", "high", "ultra", "android", "quest"};  // IDs of the overlay text (ui_text.inc)
 
 }  // namespace
 
