@@ -2368,10 +2368,4 @@ constexpr Line kLines[] = {
      "En 3D, FSR 3 y DLSS no escalan mientras el juego dibuja imágenes intermedias. A 60 FPS o menos sí lo hacen.",
      "In 3D, FSR 3 e DLSS non eseguono l'upscaling mentre il gioco disegna immagini intermedie. A 60 FPS o meno lo fanno.",
      "3Dでは、ゲームが間の絵を描いている間、FSR 3 と DLSS はアップスケールしません。60 FPS 以下では動作します。"},
-    {"hint_stereo_welcome", "For a 3D display. Leave it off for any other; it can be changed in the menu's Graphics tab.",
-     "Für ein 3D-Display. Sonst ausgeschaltet lassen; im Menü unter Grafik änderbar.",
-     "Pour un écran 3D. À laisser désactivé sinon ; modifiable dans l'onglet Graphismes du menu.",
-     "Para una pantalla 3D. Déjalo desactivado en las demás; se cambia en la pestaña Gráficos del menú.",
-     "Per uno schermo 3D. Altrimenti lascialo disattivato; si cambia nella scheda Grafica del menu.",
-     "3Dディスプレイ用の設定です。メニューのグラフィックで変更できます。"},
 };

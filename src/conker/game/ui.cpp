@@ -4366,16 +4366,6 @@ bool Welcome() {
             gap(0.8f);
         }
 
-#ifndef __ANDROID__
-        heading("stereo_3d");
-        ImGui::BeginDisabled(NotVulkan());
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        StereoCombo("##stereo", s);
-        ImGui::EndDisabled();
-        Hint(NotVulkan() ? NoVulkan() : "hint_stereo_welcome");
-        gap(0.8f);
-#endif
-
 #ifdef __ANDROID__
         gap(0.4f);
 #else
