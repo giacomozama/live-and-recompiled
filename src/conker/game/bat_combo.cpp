@@ -320,7 +320,8 @@ bool bat_combo::Aiming(bool context_only) {
     const uint32_t mode = kernel::R32(w + kMode);
     // a pad's state: the pad sets its mode in W+0x97 (0x2F48A0 hands it to W+0xA0 on B), so the control mode equals it while
     // the state runs (the hypnotist's watch at DinoArena's centre: 0xF, measured, clips 0xB4 and 0xB6)
-    const bool pad = mode != 0 && mode == (G<uint8_t>(w + 0x97) & 0x7F);
+    // the uzi (9) is combat mode, not a pad's state: Combat is the crosshair crossed out there, not the lightbulb
+    const bool pad = mode != 0 && mode != 9 && mode == (G<uint8_t>(w + 0x97) & 0x7F);
     const bool aiming = mode == 2 || mode == 0x13 || mode == 0xA || mode == 0xC || (context_only ? pad : mode == 0x16);
     return aiming;
 }
