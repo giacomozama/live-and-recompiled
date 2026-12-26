@@ -191,7 +191,22 @@ void ConkerPauseItems(X86Context& ctx, uint8_t* base) {
     static const uint32_t options = GuestText("FT_Options");
     W32(kItems + 8, options);
     base[ctx.esp + 0x28 + 2] = 0;
+    // and no Controller (item 3): its page is the profile's Normal / Inverted, which the settings menu has instead. The
+    // items after it move up, with their skip flags and the three indices (the game takes 3 for Controller: 0x1F8E1C)
+    const int count = int32_t(ctx.ebp);
+    for (int i = 3; i < count - 1; ++i) {
+        W32(kItems + 4 * i, R32(kItems + 4 * (i + 1)));
+        base[ctx.esp + 0x28 + i] = base[ctx.esp + 0x28 + i + 1];
+    }
+    ctx.ebp = uint32_t(count - 1);
+    for (uint32_t slot : {ctx.esp + 0x1C, ctx.esp + 0x20}) {
+        if (int32_t(R32(slot)) > 3) W32(slot, R32(slot) - 1);
+    }
+    if (int32_t(ctx.ebx) > 3) ctx.ebx -= 1;
 }
+
+// [[hook]] before 0x1F8E1C, an item taken for Controller (3), which there is none of: on to the tests for the last three
+bool ConkerPauseNoController(X86Context&, uint8_t*) { return true; }
 
 // [[hook]] before 0x1F8DEB, A on an item other than Continue and Quit, eax the item: Options (Xbox Live's 2) opens the
 // settings menu for the pausing player's pad ([0x776558], a player a port), with the select sound (0x1F8E97); the
@@ -202,6 +217,28 @@ bool ConkerPauseOptions(X86Context& ctx, uint8_t* base) {
     const int player = base[kPlayer];
     ui::Show(ui::Tab::Last, player < input::kPorts ? player : -1);
     return true;
+}
+
+// A multiplayer profile's controller page (frontend state 0x23, 0x273FF0): the scheme to choose (< Emily >), Invert Y Look
+// and Rumble. The last two are the settings menu's now (invert camera, mouse invert, vibration; see 0x4D1F0 in
+// gamepad.cpp), so the page keeps its first row. Its cursor is [0x862D11] (0 to 2), moved by the pad bits of
+// [0x862D10] (1 down, 2 up) before the same call draws the list, so the bits are held back and the cursor stays on 0;
+// [[hook]] before 0x2742E3, the call to 0x20C570 that builds the list (page eax, [esp] the items, [esp+4] their count,
+// [esp+8] the row with the cursor), makes the list one item long.
+X86_EXTERN_FUNC(__imp__sub_00273FF0);
+X86_FUNC(sub_00273FF0) {
+    constexpr uint32_t kPad = 0x862D10, kCursor = 0x862D11;
+    const uint8_t pad = base[kPad];
+    base[kPad] = pad & ~3;
+    base[kCursor] = 0;
+    __imp__sub_00273FF0(ctx, base);
+    base[kPad] = pad;
+    base[kCursor] = 0;
+}
+
+void ConkerProfileRows(X86Context& ctx, uint8_t* base) {
+    W32(ctx.esp + 4, 1);
+    W32(ctx.esp + 8, 0);
 }
 
 // The game's menu lists: 0x20C200 draws one of key names and 0x20C3B0 one of strings (a match's pause menu, the Xbox

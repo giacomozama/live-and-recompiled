@@ -592,9 +592,8 @@ bool Aiming(int port, int64_t now) {
     return now - g_aim_us[port].load(std::memory_order_relaxed) < kAimUs;
 }
 
-// the mouse's own turn (Turn, TankAim) inverted: single player's by its setting, a match's by the player's profile,
-// as the game inverts the stick there
-bool InvertTurn(int port) { return warp::Multiplayer() ? gamepad::MatchInvert(port) : g_invert_y[port]; }
+// the mouse's own turn (Turn, TankAim) inverted by its setting, in a match too
+bool InvertTurn(int port) { return g_invert_y[port]; }
 
 // Aiming with a headset's right controller (vr_controller_aim): the first player's aim follows where it points, taken as
 // the turn since the last time an aim asked, in degrees (right and up positive, as the mouse's own), 1 to 1 (the world
@@ -1164,7 +1163,7 @@ void Pad(int port, input::Pad& pad) {
         }
         // counts into degrees; raw y grows downward
         float y = float(-dy) * kDegreesPerCount * float(g_sensitivity_y[port]) / 100.0f;
-        if (!warp::Multiplayer() && g_invert_y[port]) y = -y;  // a match's stick takes the profile's invert
+        if (g_invert_y[port]) y = -y;
         float x = float(dx) * kDegreesPerCount * float(g_sensitivity[port]) / 100.0f;
         if (g_invert_x[port]) x = -x;
         l.x.debt = std::clamp(l.x.debt + x, -l.x.max_debt, l.x.max_debt);

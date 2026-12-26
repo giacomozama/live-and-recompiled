@@ -559,6 +559,15 @@ on_true = 0x1F8E97
 on_false = 0x1F8E1C
 
 [[hook]]
+at = 0x2742E3  # a profile's controller page: its scheme row alone, no Invert Y Look or Rumble
+call = "ConkerProfileRows"
+
+[[hook]]
+at = 0x1F8E1C  # an item taken for Controller: there is none, on to the last three
+call = "ConkerPauseNoController"
+on_true = 0x1F8E37
+
+[[hook]]
 at = 0x23A2DE  # Online menu: its items with Options after them
 after = true
 call = "ConkerOnlineItems"

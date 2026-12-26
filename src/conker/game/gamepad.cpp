@@ -31,11 +31,11 @@
 // 0 to 3, through the table at 0x68C308): Emily, Victoria, Samantha and Elspeth, which 0x4D6E0 runs with two flags,
 // jump on A rather than a stick's click (Victoria, Elspeth) and the sticks swapped (Samantha, Elspeth). The keys
 // follow it (keyboard::SetScheme).
-// In a match the function takes neither byte: invert from the player's profile (profile+0x11B5, which 0x4D6E0 takes to
-// negate the camera stick's y, aiming or not) and vibration from profile+0x11B6 (through 0x4E250), as the profile's
-// own menu in the game sets them; players 3 and 4 get no invert. So the settings menu's invert aim and vibration are
-// single player's alone, and the mouse takes the profile's invert (MatchInvert) in place of its own. The strength
-// (Rumble) applies in both: the game has no setting for it.
+// In a match the function takes neither byte but the player's profile's (profile+0x11B5, which 0x4D6E0 takes to negate
+// the camera stick's y, aiming or not, and profile+0x11B6, through 0x4E250). The hook runs it again as outside a match so
+// that vibration is the settings menu's (the profile's rows are hidden), keeps the scheme the profile chose and leaves
+// the game's invert off there: a match's sticks and mouse turn by the settings menu's invert camera, invert aim (InvertAim,
+// the weapon camera's turn) and mouse invert.
 bool gamepad::g_invert_aim[input::kPorts] = {};
 bool gamepad::g_invert_aim_x[input::kPorts] = {};
 bool gamepad::g_invert_camera_x[input::kPorts] = {};
@@ -51,15 +51,6 @@ uint32_t gamepad::g_move_stick_dead_zone[input::kPorts] = {kDeadZoneDefault, kDe
                                                            kDeadZoneDefault};
 uint32_t gamepad::g_look_stick_dead_zone[input::kPorts] = {kDeadZoneDefault, kDeadZoneDefault, kDeadZoneDefault,
                                                            kDeadZoneDefault};
-
-namespace {
-// each player's invert as 0x4D1F0 last left it (*edi, zero inverts, as at 0x84B140), the profile's in a match
-std::atomic<bool> g_game_invert[input::kPorts];
-}  // namespace
-
-bool gamepad::MatchInvert(int port) {
-    return port >= 0 && port < input::kPorts && g_game_invert[port].load(std::memory_order_relaxed);
-}
 
 // the motors' speeds the game sets (XInputSetState, the player's port) scaled; a change applies from the next rumble.
 // In a match too: the profile turns rumble on or off, but its strength is ours alone
@@ -203,10 +194,11 @@ int gamepad::InvertAim(uint32_t actions) {
     constexpr uint32_t kPlayer1Actions = 0x763260, kActionsSize = 0x1B0;
     if (actions < kPlayer1Actions || (actions - kPlayer1Actions) % kActionsSize) return 0;
     const uint32_t port = (actions - kPlayer1Actions) / kActionsSize;
-    // in a match the profile's invert decides, as for the y
-    if (port >= uint32_t(input::kPorts) || !g_invert_aim_x[port] || warp::Multiplayer()) return 0;
-    Negate(actions, 1);
-    return 1;
+    if (port >= uint32_t(input::kPorts)) return 0;
+    // the y is the game's Invert Aim in single player; a match's game invert is off, so it is turned here
+    const int which = (g_invert_aim_x[port] ? 1 : 0) | (warp::Multiplayer() && g_invert_aim[port] ? 2 : 0);
+    if (which) Negate(actions, which);
+    return which;
 }
 
 void gamepad::RestoreCamera(uint32_t actions, int flipped) {
@@ -221,10 +213,23 @@ X86_FUNC(sub_0004D1F0) {
         base[0x84B141] = gamepad::g_vibration[player] ? 1 : 0;
     }
     const uint32_t scheme = ctx.eax, invert = ctx.edi;
+    const auto entry = ctx;
     __imp__sub_0004D1F0(ctx, base);
+    if (base[0x7819D5] && player < uint32_t(input::kPorts)) {
+        // in a match the function took the profile's invert and vibration; run it again as outside a match, which reads
+        // the bytes above (ours), and put back the scheme the profile chose
+        const uint32_t profile_scheme = kernel::R32(scheme);
+        const auto after = ctx;
+        ctx = entry;
+        base[0x7819D5] = 0;
+        __imp__sub_0004D1F0(ctx, base);
+        base[0x7819D5] = 1;
+        ctx = after;
+        kernel::W32(scheme, profile_scheme);
+        base[invert] = 0;  // the match's stick is turned by the camera's invert (InvertCamera), not the game's
+    }
     if (player < uint32_t(input::kPorts)) {
         keyboard::SetScheme(int(player), int(kernel::R32(scheme)));
-        g_game_invert[player].store(base[invert] == 0, std::memory_order_relaxed);
     }
 }
 

@@ -10,11 +10,11 @@
 namespace gamepad {
 
 // [playerN] invert_aim: the right stick's up aims down while aiming (the game's Invert Aim; the camera and the mouse
-// keep theirs). invert_aim_x: its left and right swap while aiming (single player; InvertAim)
+// keep theirs). invert_aim_x: its left and right swap while aiming (InvertAim)
 extern bool g_invert_aim[input::kPorts];
 extern bool g_invert_aim_x[input::kPorts];
 // [playerN] invert_camera_x, invert_camera_y: the camera's stick turns it the other way, in a match too (on top of
-// the profile's own invert there). Aiming keeps its own: the game's Invert Aim
+// the game's own invert off there). Aiming keeps its own: the game's Invert Aim
 extern bool g_invert_camera_x[input::kPorts];
 extern bool g_invert_camera_y[input::kPorts];
 // [playerN] aim_assist: a multiplayer match's aim assist for the player's stick (mouse::AimAssist; the mouse never
@@ -50,16 +50,13 @@ void Turn(uint32_t actions, uint32_t turn, float pitch_was);
 // around 0x2F99A0: negates the steps it reads from the actions struct as invert_camera_x/_y ask, and returns which
 // (bit 0 x, bit 1 y); given that back after the call, it puts them as they were
 int InvertCamera(uint32_t actions);
-// the same for the weapon camera's turn, the aim: the stick's x as invert_aim_x asks, in single player; given back to
-// RestoreCamera as well
+// the same for the weapon camera's turn, the aim: the stick's x as invert_aim_x asks, and in a match its y as invert_aim
+// asks (single player's is the game's own); given back to RestoreCamera as well
 int InvertAim(uint32_t actions);
 void RestoreCamera(uint32_t actions, int flipped);
 
 // GameInfo::rumble: a player's rumble at their vibration_percent, in a match too
 void Rumble(int port, uint16_t& left, uint16_t& right);
-
-// a match: the player's profile inverts the camera's y (which the game read last frame)
-bool MatchInvert(int port);
 
 // a player's pad, with their keys in it, before the game gets it (keyboard::Pad): A on the frontend's Options
 // opens the settings menu instead

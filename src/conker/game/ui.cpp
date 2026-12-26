@@ -1470,7 +1470,6 @@ void DrawController(int player) {
     Hint("hint_invert_camera");
     Check("aim_assist", &gamepad::g_aim_assist[player]);
     Hint("hint_aim_assist", true);
-    WarningCard("hint_single_player_only_invert_aim", true);
     // as the camera's: off, X, Y or both (the config keeps invert_aim for y and invert_aim_x)
     int invert_aim = int(gamepad::g_invert_aim_x[player]) | int(gamepad::g_invert_aim[player]) << 1;
     if (Segmented("invert_aim", &invert_aim, {"off", "X", "Y", "both"})) {
@@ -1478,7 +1477,6 @@ void DrawController(int player) {
         gamepad::g_invert_aim[player] = invert_aim & 2;
     }
     Hint("hint_up_on_the_right_stick");
-    WarningCard("hint_single_player_only_vibration", true);
     // one slider: 0 is off (the game's own vibration flag follows it)
     uint32_t level = gamepad::g_vibration[player] ? std::min(gamepad::g_vibration_percent[player], 100u) : 0;
     Slider("vibration", &level, 0, 100, 100);
