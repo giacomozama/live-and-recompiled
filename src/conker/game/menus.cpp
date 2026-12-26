@@ -766,7 +766,7 @@ void KeepHintPanel(X86Context& ctx) {
 }
 
 // the topmost hint panel drawn lately, the point (the back buffer's pixels) in it
-bool InConfigureHint(float x, float y, int64_t now) {
+bool InConfigureHint(float x, float y, int64_t now, Area* area = nullptr) {
     std::lock_guard lock(g_hint_lock);
     if (now - g_hint_us > kShownUs) return false;
     const bool last = g_hint_shown > 0;  // the frame before's, whole; else the one being drawn
@@ -775,7 +775,9 @@ bool InConfigureHint(float x, float y, int64_t now) {
     const HintBox* best = nullptr;
     for (int i = 0; i < count; i++)
         if (from[i].upper && (!best || from[i].y0 < best->y0)) best = &from[i];
-    return best && x >= best->x0 - kSlack && x <= best->x1 + kSlack && y >= best->y0 - kSlack && y <= best->y1 + kSlack;
+    const bool in = best && x >= best->x0 - kSlack && x <= best->x1 + kSlack && y >= best->y0 - kSlack && y <= best->y1 + kSlack;
+    if (in && area) *area = {best->x0 - kSlack, best->y0 - kSlack, best->x1 + kSlack, best->y1 + kSlack};
+    return in;
 }
 }  // namespace
 
@@ -805,8 +807,33 @@ Prompt g_prompts[4];  // by face button: A B X Y, under g_prompt_lock
 std::atomic<int64_t> g_pause_us{0};
 constexpr int64_t kSameFrameUs = 8000;  // the shadow and the icon over it, drawn moments apart
 
-// the face button whose prompt is under the point, -1 none
-int PromptAt(float x, float y, int64_t now) {
+// the glyphs the pause screen drew lately (a ring, under g_prompt_lock): a prompt's label is the run of them right of its icon
+struct PauseGlyph {
+    float x0, y0, x1, y1;
+    int64_t seen_us = 0;
+};
+PauseGlyph g_pause_glyphs[192];
+int g_pause_glyph_next = 0;
+
+// where the label right of an icon ends: the glyphs on its row, each starting about where the last ended (a space or
+// two); 0 if none were seen. Under g_prompt_lock.
+float LabelEnd(const Prompt& pr, float limit, int64_t now) {
+    const float h = pr.y1 - pr.y0, mid = (pr.y0 + pr.y1) / 2;
+    float end = pr.x1;
+    bool any = false;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const PauseGlyph& g : g_pause_glyphs) {
+            if (now - g.seen_us > kShownUs || g.x0 >= limit || g.x1 <= end) continue;
+            if (mid < g.y0 || mid > g.y1 || g.x0 < pr.x1 || g.x0 > end + h * 1.5f) continue;
+            end = g.x1, any = true, grew = true;
+        }
+    }
+    return any ? end : 0;
+}
+
+// the face button whose prompt is under the point, -1 none; its area (icon and label) in area if given
+int PromptAt(float x, float y, int64_t now, Area* area = nullptr) {
     std::lock_guard lock(g_prompt_lock);
     int best = -1;
     for (int b = 0; b < 4; b++) {
@@ -817,8 +844,12 @@ int PromptAt(float x, float y, int64_t now) {
         for (int o = 0; o < 4; o++)
             if (o != b && now - g_prompts[o].seen_us <= kShownUs && g_prompts[o].x0 > pr.x0)
                 right = std::min(right, g_prompts[o].x0 - kSlack);
+        if (const float label = LabelEnd(pr, right, now); label > 0) right = std::min(right, label + kSlack);
         const float pad = (pr.y1 - pr.y0) * 0.25f;
-        if (x >= pr.x0 - kSlack && x <= right && y >= pr.y0 - pad && y <= pr.y1 + pad) best = b;
+        if (x >= pr.x0 - kSlack && x <= right && y >= pr.y0 - pad && y <= pr.y1 + pad) {
+            best = b;
+            if (area) *area = {pr.x0 - kSlack, pr.y0 - pad, right, pr.y1 + pad};
+        }
     }
     return best;
 }
@@ -1534,10 +1565,17 @@ void ConkerTextQuad(X86Context& ctx, uint8_t* base) {
     game_fonts::GlyphQuad();
     display::PlayerMarkerQuad();
     subtitles::BubbleGlyph();
-    if (!g_word && !g_label_drawing && g_slot_word < 0) return;
+    const bool paused = NowUs() - g_pause_us.load(std::memory_order_relaxed) <= kShownUs;
+    if (!paused && !g_word && !g_label_drawing && g_slot_word < 0) return;
     constexpr uint32_t kQuad = 0x807230;
     float x0, y0, x1, y1;
     if (!GlyphBox(x0, y0, x1, y1)) return;
+    if (paused) {
+        std::lock_guard lock(g_prompt_lock);
+        g_pause_glyphs[g_pause_glyph_next] = {x0, y0, x1, y1, NowUs()};
+        g_pause_glyph_next = (g_pause_glyph_next + 1) % int(std::size(g_pause_glyphs));
+    }
+    if (!g_word && !g_label_drawing && g_slot_word < 0) return;
     if (g_slot_word >= 0) {  // a game's page's Play, Erase, Yes or No
         const int64_t now = NowUs();
         std::lock_guard lock(g_prompt_lock);
@@ -2897,12 +2935,27 @@ void menus::DrawPopupHover() {
     const float vw = std::min(ww, wh * aspect), vh = vw / aspect;
     const float ox = (ww - vw) / 2, oy = (wh - vh) / 2;
     PopupButton b;
-    if (!PopupButtonAt((wx - ox) / vw * bw, (wy - oy) / vh * bh, bw, NowUs(), b)) return;
+    const int64_t now = NowUs();
+    Area a;
+    bool found = PopupButtonAt((wx - ox) / vw * bw, (wy - oy) / vh * bh, bw, now, b);
+    if (found) a = PopupOnDisplay(b, bw);
+    // the pause screen's prompts and a multiplayer menu's Configure hint, in the frame the title drew (a match's
+    // pause menu squeezed 4:3 in the middle)
+    if (!found) {
+        float x, y, cx, cy, fw = bw, fh = bh;
+        if (CursorInFrame(x, y, cx, cy, fw, fh)) {
+            if (now - g_pause_us.load(std::memory_order_relaxed) <= kShownUs) found = PromptAt(x, y, now, &a) >= 0 && !WordAt(x, y, now);
+            else found = InConfigureHint(x, y, now, &a);
+            const float wider = aspect * 0.75f;
+            if (found && wider >= 1.01f && display::MatchPauseCentred())
+                a.x0 = (a.x0 - bw / 2) / wider + bw / 2, a.x1 = (a.x1 - bw / 2) / wider + bw / 2;
+        }
+    }
+    if (!found) return;
     // the window's points to the overlay's
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float sx = display.x / ww, sy = display.y / wh;
     auto at = [&](float x, float y) { return ImVec2((ox + x / bw * vw) * sx, (oy + y / bh * vh) * sy); };
-    const Area a = PopupOnDisplay(b, bw);
     const ImVec2 lo = at(a.x0, a.y0), hi = at(a.x1, a.y1);
     constexpr ImU32 kBorder = IM_COL32(255, 190, 50, 230);  // the labels' amber
     ImGui::GetForegroundDrawList()->AddRect(lo, hi, kBorder, (hi.y - lo.y) * 0.3f, 0,
