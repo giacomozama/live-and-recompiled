@@ -196,6 +196,7 @@ float g_pinch_d0 = 0;
 bool g_pinch_done = false;
 uint64_t g_back_ms = 0;
 uint64_t g_start_ms = 0;  // when Pause was last released: Start stays down for a tap's moment
+uint64_t g_zoom_tap_ms = 0;  // when the Zoom button last lifted from a tap, for a double tap to catch
 uint64_t g_tap_up_ms = 0;  // when an aim thumb last lifted from a tap, for a double tap to catch
 constexpr uint64_t kDoubleMs = 300, kBurstMs = 500;
 // the RT pulses of taps: when each starts, RT down for a tap's moment. A tap that comes while one is showing waits its turn (after a
@@ -1106,6 +1107,14 @@ bool Handle(const void* sdl_event, int& wheel, bool& horizontal) {
             // (a single-shot weapon fires on a tap that stayed put: a brief turn of the camera is not a shot)
             if ((Ready(g_melee_combat_query) && g_melee_combat_query()) || InTank() || InAlien() || (Ready(g_aim_query) && g_aim_query() && !f->moved)) QueueFire();
         }
+    }
+    // a double tap on the Zoom button toggles the pinch's LT (first person), the same as spreading or closing two fingers
+    if (f->control == kRs && e.type == SDL_EVENT_FINGER_UP && !InMatch() && !InTank() && !InAlien() && !InPhoto()) {
+        const uint64_t now = SDL_GetTicks();
+        if (now - f->down_ms < kDoubleMs) {
+            if (g_zoom_tap_ms && now - g_zoom_tap_ms < kDoubleMs * 2) g_zoom = !g_zoom, g_zoom_tap_ms = 0;
+            else g_zoom_tap_ms = now;
+        } else g_zoom_tap_ms = 0;
     }
     // a held shot lifting leaves the same short window: the next touch resumes it, so an odd tap count still fires
     // (not after half a second of steady fire: that was a burst, and the next touch is a new one)
