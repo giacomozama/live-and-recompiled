@@ -19,6 +19,9 @@ extern bool g_southpaw;
 extern uint32_t g_gyro_mode;
 // settings.toml touch_gyro_sensitivity: how far the camera turns for the phone's turn, in percent (100 turns it as far)
 extern uint32_t g_gyro_sens;
+// settings.toml touch_phone_vibration: the game's rumble shakes the phone while the on-screen controller drives the port,
+// whatever the gamepad rumble setting says
+extern bool g_phone_vibration;
 
 void Init();  // window thread, after input::Init
 // window thread, each SDL event: the fingers. True when the menu button was tapped, for the caller to open the menu

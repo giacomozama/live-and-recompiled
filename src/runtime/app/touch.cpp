@@ -16,6 +16,7 @@ bool g_analog_look = false;
 bool g_southpaw = false;
 uint32_t g_gyro_mode = 0;
 uint32_t g_gyro_sens = 100;
+bool g_phone_vibration = true;
 }
 
 #ifdef __ANDROID__
@@ -776,7 +777,7 @@ bool Active(int port) {
 // backstop should the game never send the zero
 void Rumble(int port, uint16_t left, uint16_t right) {
     static std::atomic<int> last{0};
-    const int strength = (std::max(left, right) * 255 + 32767) / 65535;
+    const int strength = g_phone_vibration ? (std::max(left, right) * 255 + 32767) / 65535 : 0;
     if (strength != 0 && !Active(port)) return;
     if (last.exchange(strength) == strength) return;
     Vibrate(strength ? 1500 : 0, std::max(strength, 1));

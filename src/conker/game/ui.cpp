@@ -3901,6 +3901,8 @@ void Draw(double fps) {
                 if (Section("touch_controls")) {
                     Check("left_handed_layout", &touch::g_southpaw);
                     Hint("hint_left_handed_layout", true);
+                    Check("phone_vibration", &touch::g_phone_vibration);
+                    Hint("hint_phone_vibration", true);
                     int gyro = int(touch::g_gyro_mode);
                     if (Segmented("gyroscope", &gyro, {"none", "gyro_aim_only", "gyro_aim_look"})) touch::g_gyro_mode = uint32_t(gyro);
                     Hint("hint_gyroscope", true);

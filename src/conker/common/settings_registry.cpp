@@ -1016,6 +1016,12 @@ std::span<const app::Setting> Registry() {
             .min = 10,
             .max = 400,
         },
+        // the game's rumble shakes the phone, whatever the gamepad rumble setting (touch.cpp)
+        {
+            .key = "touch_phone_vibration",
+            .storage = &touch::g_phone_vibration,
+            .def = true,
+        },
         // LT skips any cutscene (hooks.cpp)
         {
             .key = "skippable_cutscenes",

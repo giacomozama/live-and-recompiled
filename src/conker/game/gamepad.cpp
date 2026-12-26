@@ -56,7 +56,7 @@ uint32_t gamepad::g_look_stick_dead_zone[input::kPorts] = {kDeadZoneDefault, kDe
 // In a match too: the profile turns rumble on or off, but its strength is ours alone
 void gamepad::Rumble(int port, uint16_t& left, uint16_t& right) {
     if (port < 0 || port >= input::kPorts) return;
-    const uint32_t percent = std::min(g_vibration_percent[port], 100u);
+    const uint32_t percent = g_vibration[port] ? std::min(g_vibration_percent[port], 100u) : 0;  // off: the game may still rumble for the phone
     left = uint16_t(uint32_t(left) * percent / 100);
     right = uint16_t(uint32_t(right) * percent / 100);
 }
@@ -210,7 +210,11 @@ X86_FUNC(sub_0004D1F0) {
     const uint32_t player = ctx.edx;
     if (player < uint32_t(input::kPorts)) {
         base[0x84B140] = gamepad::g_invert_aim[player] ? 0 : 1;
-        base[0x84B141] = gamepad::g_vibration[player] ? 1 : 0;
+        bool rumble = gamepad::g_vibration[player];
+#ifdef __ANDROID__
+        rumble |= player == 0 && touch::g_phone_vibration;  // the phone's: the motors are stilled in Rumble above
+#endif
+        base[0x84B141] = rumble ? 1 : 0;
     }
     const uint32_t scheme = ctx.eax, invert = ctx.edi;
     const auto entry = ctx;

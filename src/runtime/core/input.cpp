@@ -326,22 +326,26 @@ Pad Poll(int port) {
 // hold lifts
 namespace {
 uint16_t g_motor[kPorts][2];  // the game's last speeds, scaled (g_lock)
+uint16_t g_raw[kPorts][2];    // as the game set them, for the phone (g_lock)
 bool g_rumble_held = false;   // (g_lock)
 
-void DriveMotors(int port, uint16_t left, uint16_t right) {
+void DriveMotors(int port, uint16_t left, uint16_t right, uint16_t raw_left, uint16_t raw_right) {
     haptics::Motors(port, left, right);
-    touch::Rumble(port, left, right);
+    touch::Rumble(port, raw_left, raw_right);
     if (port == 0) gpu::xr::SetHaptics(left, right);
 }
 }  // namespace
 
 void Rumble(int port, uint16_t left, uint16_t right) {
+    const uint16_t raw_left = left, raw_right = right;
     if (app::kGame.rumble) app::kGame.rumble(port, left, right);
     if (port < 0 || port >= kPorts) return;
     std::lock_guard lock(g_lock);
     g_motor[port][0] = left;
     g_motor[port][1] = right;
-    if (!g_rumble_held) DriveMotors(port, left, right);
+    g_raw[port][0] = raw_left;
+    g_raw[port][1] = raw_right;
+    if (!g_rumble_held) DriveMotors(port, left, right, raw_left, raw_right);
 }
 
 void HoldRumble(bool hold) {
@@ -350,8 +354,8 @@ void HoldRumble(bool hold) {
     g_rumble_held = hold;
     haptics::Hold(hold);
     for (int port = 0; port < kPorts; port++) {
-        if (hold) DriveMotors(port, 0, 0);
-        else if (g_motor[port][0] || g_motor[port][1]) DriveMotors(port, g_motor[port][0], g_motor[port][1]);
+        if (hold) DriveMotors(port, 0, 0, 0, 0);
+        else if (g_raw[port][0] || g_raw[port][1]) DriveMotors(port, g_motor[port][0], g_motor[port][1], g_raw[port][0], g_raw[port][1]);
     }
 }
 
