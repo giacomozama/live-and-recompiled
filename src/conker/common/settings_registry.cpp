@@ -1006,6 +1006,14 @@ std::span<const app::Setting> Registry() {
             .storage = &touch::g_gyro_aim,
             .def = false,
         },
+        // how far the camera turns for the phone's turn, percent (touch.cpp)
+        {
+            .key = "touch_gyro_sensitivity",
+            .storage = &touch::g_gyro_sens,
+            .def = 100,
+            .min = 10,
+            .max = 400,
+        },
         // LT skips any cutscene (hooks.cpp)
         {
             .key = "skippable_cutscenes",

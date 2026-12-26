@@ -15,6 +15,7 @@ namespace touch {
 bool g_analog_look = false;
 bool g_southpaw = false;
 bool g_gyro_aim = false;
+uint32_t g_gyro_sens = 100;
 }
 
 #ifdef __ANDROID__
@@ -1084,10 +1085,17 @@ void Merge(int port, input::Pad& pad) {
         bool tank_aim = false;
         if (InTank())
             for (const Finger& f : g_fingers) tank_aim |= f.control == kRs;
-        if (g_gyro_aim && Shown() && !Cutscene() && Ready(g_look_sink) &&
+        // a thumb on the camera holds the gyro still: the finger turns the camera alone, and lifting it takes the phone up
+        // again from wherever it points (the way to recentre)
+        bool thumb = false;
+        for (const Finger& f : g_fingers) thumb |= f.control == kRightStick;
+        if (g_gyro_aim && !thumb && Shown() && !Cutscene() && Ready(g_look_sink) &&
             (tank_aim || (Ready(g_aim_query) && g_aim_query()) || (!InMatch() && Ready(g_ranged_query) && g_ranged_query()) || (InMatch() && Ready(g_scope_query) && g_scope_query()))) {
             float right = 0, up = 0;
-            if (GyroRates(right, up)) g_pool_x -= up * dt * kGyroCountsPerRad, g_pool_y -= right * dt * kGyroCountsPerRad;
+            if (GyroRates(right, up)) {
+                const float k = dt * kGyroCountsPerRad * float(g_gyro_sens) * 0.01f;
+                g_pool_x -= up * k, g_pool_y -= right * k;
+            }
         }
         if (g_pool_x != 0 || g_pool_y != 0) {
             const float share = 1.0f - std::exp(-dt / kLookEase);
