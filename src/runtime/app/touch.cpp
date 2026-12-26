@@ -679,6 +679,7 @@ constexpr float kGyroCountsPerRad = 1432.0f;  // 0.04 degrees a count
 SDL_Sensor* g_gyro = nullptr;
 bool g_gyro_tried = false;
 // the rates about the screen's own axes, right and up (rad/s), from the device's, which are for a portrait hold
+// (turns about those axes: about up is a turn left or right, about right is a tilt up or down)
 bool GyroRates(float& right, float& up) {
     if (!g_gyro_tried) {
         g_gyro_tried = true;
@@ -1078,15 +1079,15 @@ void Merge(int port, input::Pad& pad) {
                 g_pool_x += float(f.arm) * (f.spin0 + (kSpinTop - f.spin0) * t) * dt * kCountsPerUnit;
             }
         }
-        // gyro aiming: only where a weapon is aimed (a single-shot weapon's sight, a match's scope, a tank's aim button held:
+        // gyro aiming: only where a weapon is aimed (a gun in combat mode, a single-shot weapon's sight, a match's scope, a tank's aim button held:
         // the game's aim mode takes the look's motion there, and out of it the same motion would turn the driving camera)
         bool tank_aim = false;
         if (InTank())
             for (const Finger& f : g_fingers) tank_aim |= f.control == kRs;
         if (g_gyro_aim && Shown() && !Cutscene() && Ready(g_look_sink) &&
-            (tank_aim || (Ready(g_aim_query) && g_aim_query()) || (InMatch() && Ready(g_scope_query) && g_scope_query()))) {
+            (tank_aim || (Ready(g_aim_query) && g_aim_query()) || (!InMatch() && Ready(g_ranged_query) && g_ranged_query()) || (InMatch() && Ready(g_scope_query) && g_scope_query()))) {
             float right = 0, up = 0;
-            if (GyroRates(right, up)) g_pool_x += right * dt * kGyroCountsPerRad, g_pool_y -= up * dt * kGyroCountsPerRad;
+            if (GyroRates(right, up)) g_pool_x -= up * dt * kGyroCountsPerRad, g_pool_y -= right * dt * kGyroCountsPerRad;
         }
         if (g_pool_x != 0 || g_pool_y != 0) {
             const float share = 1.0f - std::exp(-dt / kLookEase);
