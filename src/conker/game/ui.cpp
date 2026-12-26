@@ -1519,7 +1519,6 @@ void DrawMouse(int player) {
     Hint("hint_move_the_mouse_to_look", true);
     Slider("horizontal", &mouse::g_sensitivity[player], 10, 500, mouse::kDefaultSensitivity);
     Slider("vertical", &mouse::g_sensitivity_y[player], 10, 500, mouse::kDefaultSensitivity);
-    WarningCard("hint_single_player_only_in_a", true);
     // off, X, Y or both (the config keeps mouse_invert_x and mouse_invert_y)
     int invert = int(mouse::g_invert_x[player]) | int(mouse::g_invert_y[player]) << 1;
     if (Segmented("invert_mouse", &invert, {"off", "X", "Y", "both"})) {

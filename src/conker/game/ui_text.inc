@@ -1529,13 +1529,6 @@ constexpr Line kLines[] = {
     {"vertical", "Vertical %", "Vertikal %", "Vertical %", "Vertical %", "Verticale %", "垂直 %"},
     {"invert_mouse", "Invert mouse", "Maus invertieren", "Inverser la souris", "Invertir ratón", "Inverti mouse",
      "マウスを反転"},
-    {"hint_single_player_only_in_a",
-     "**Y** only applies to single player: in multiplayer, the profile's own in-engine setting decides.",
-     "**Y** gilt nur im Einzelspieler: im Mehrspieler entscheidet die Einstellung des Profils im Spiel.",
-     "**Y** ne vaut que pour le mode solo : en multijoueur, c'est le réglage du profil dans le jeu qui compte.",
-     "**Y** solo vale para un jugador: en multijugador decide el ajuste del propio perfil dentro del juego.",
-     "**Y** vale solo per il giocatore singolo: nel multigiocatore decide l'impostazione del profilo nel gioco.",
-     "**Y**は1人用のみ有効です。マルチプレイではプロフィールのゲーム内設定が優先されます。"},
     {"hint_right_click_a_slot_y", "Right-click a slot (Y on a controller) to clear it. Picking a key that is already used swaps the two.",
      "Rechtsklick auf einen Platz (Y am Controller) löscht ihn. Eine bereits belegte Taste zu wählen, tauscht die "
      "beiden.",
