@@ -110,6 +110,7 @@ constexpr float kMaxPitch = 89.0f;
 constexpr float kFast = 3.0f, kSlow = 0.3f;
 
 std::atomic<bool> g_asked{false};  // a toggle not taken yet
+int g_settle = 0;                  // frames after leaving that the pause screen's closing is cut short
 std::atomic<bool> g_on{false};     // photo mode has the game
 std::atomic<uint32_t> g_refusals{0};
 
@@ -451,6 +452,7 @@ void Stop(uint8_t* base, bool put_back) {
     g_saved.clear();
     if (base[kPauseAsked] == kPauseNoMenu) base[kPauseAsked] = 0;
     g_on.store(false);
+    g_settle = 2;
     if (Trace()) LOGR("photo: off%s", put_back ? "" : " (the pause ended elsewhere)");
 }
 
@@ -460,6 +462,28 @@ namespace photo {
 
 void Toggle() { g_asked.store(true); }
 
+// [[hook]] at 0x20499F in 0x204970, its test of the request for 2. Leaving, the game's own unpause keeps the pause taken
+// while 0x204060 draws the pause screen closing, timed from [0x7FA26C] (set after the Swap that took the request away)
+// and ending it itself. There was no pause screen to close: the start time is put far back, and the first call ends it
+// without drawing.
+bool SettleMenu(uint8_t* base) {
+    if (g_settle <= 0 || !base[kPaused]) return false;
+    // the frame that ends it: the pause is still the one photo mode took (its request of 2 copied), the request gone
+    // since the draw. The logic would open the pause screen (the opening flag [0x7FA271] photo mode left set) and draw it
+    // before the Swap: stepped over as for a request of 2
+    if (base[kPaused] == kPauseNoMenu) return true;
+    if (!base[0x7FA270]) return false;
+    const uint32_t clock = kernel::R32(0x561018);
+    if (clock) kernel::W32(0x7FA26C, kernel::R32(clock) - 100000);
+    return false;
+}
+
+// [[hook]] at 0x204A1D, past the menu fade's rise for a pause taken (0x849820, up 0x20 a frame): held at nothing, or the
+// frame darkened by it shows for the frame the closing ends in
+void SettleFade() {
+    if (g_settle > 0) kernel::W16(0x849820, 0);
+}
+
 bool Active() { return g_on.load(std::memory_order_relaxed); }
 
 uint32_t Refusals() { return g_refusals.load(std::memory_order_relaxed); }
@@ -467,6 +491,9 @@ uint32_t Refusals() { return g_refusals.load(std::memory_order_relaxed); }
 bool Frame(X86Context& ctx, uint8_t* base) {
     const bool asked = g_asked.exchange(false);
     if (!g_on.load()) {
+        if (g_settle > 0) {
+            --g_settle;
+        }
         if (!asked || !Start(base)) return false;
         g_on.store(true);
         base[kPauseAsked] = kPauseNoMenu;  // taken after this frame's Swap; this frame is still the game's

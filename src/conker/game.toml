@@ -347,6 +347,15 @@ call = "ConkerPauseFrame"
 on_true = 0x2A435C
 
 [[hook]]
+at = 0x20499F  # the pause menu logic's test of the request for 2: its closing animation cut short after photo mode ends (photo_mode.cpp)
+call = "ConkerPauseMenuLogic"
+on_true = 0x204A43
+
+[[hook]]
+at = 0x204A1D  # past its pause screen fade's rise: held at nothing after photo mode ends (photo_mode.cpp)
+call = "ConkerPauseMenuFade"
+
+[[hook]]
 at = 0x2A4497  # its call to the pause menu: the kept picture into the back buffer first (pause_picture.cpp)
 call = "ConkerPausePicture"
 

@@ -72,3 +72,16 @@ void ConkerPausePicture(X86Context& ctx, uint8_t* base) {
     // in a match the picture stays on screen behind the menu, its effects in it already
     d3d::PausePicture(false, warp::Multiplayer());
 }
+
+// [[hook]] at 0x20499F in 0x204970, the pause menu logic past its prologue: after photo mode the pause screen is not
+// shown closing (photo_mode.cpp)
+bool ConkerPauseMenuLogic(X86Context& ctx, uint8_t* base) {
+    (void)ctx;
+    return photo::SettleMenu(base);  // true: jumps to 0x204A43, its end for a request of 2
+}
+
+// [[hook]] at 0x204A1D in 0x204970, past the pause screen fade's rise (photo_mode.cpp)
+void ConkerPauseMenuFade(X86Context& ctx, uint8_t* base) {
+    (void)ctx, (void)base;
+    photo::SettleFade();
+}

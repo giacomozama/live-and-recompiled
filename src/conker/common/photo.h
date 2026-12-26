@@ -12,6 +12,9 @@ namespace photo {
 
 // asks photo mode on or off, taken at the next frame; any thread
 void Toggle();
+// the frames after leaving: the pause screen's closing is ended at once (the hook in the pause menu logic)
+bool SettleMenu(uint8_t* base);
+void SettleFade();
 // photo mode is on (asked, or the game paused for it); any thread
 bool Active();
 // how many asks were refused (the frontend, split screen, system link, a load, already paused), for a notice; any
