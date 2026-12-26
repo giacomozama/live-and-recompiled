@@ -657,6 +657,43 @@ void Vibrate(long ms, int amplitude) {
     env->DeleteLocalRef(activity);
 }
 
+// a waveform on the device's vibrator: step i lasts ms[i] at amplitude amp[i] (0..255, 0 off), played once. Any thread
+void VibrateWave(const long* ms, const int* amp, int n) {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return;
+    auto clear = [&] { if (env->ExceptionCheck()) env->ExceptionClear(); };
+    jclass ac = env->GetObjectClass(activity);
+    jmethodID get = env->GetMethodID(ac, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    jstring name = env->NewStringUTF("vibrator");
+    jobject vib = get ? env->CallObjectMethod(activity, get, name) : nullptr;
+    clear();
+    if (vib) {
+        jlongArray times = env->NewLongArray(n);
+        jintArray amps = env->NewIntArray(n);
+        std::vector<jlong> t(ms, ms + n);
+        env->SetLongArrayRegion(times, 0, n, t.data());
+        env->SetIntArrayRegion(amps, 0, n, amp);
+        jclass fx = env->FindClass("android/os/VibrationEffect");
+        jmethodID make = fx ? env->GetStaticMethodID(fx, "createWaveform", "([J[II)Landroid/os/VibrationEffect;") : nullptr;
+        jobject effect = make ? env->CallStaticObjectMethod(fx, make, times, amps, jint(-1)) : nullptr;
+        clear();
+        jclass vc = env->GetObjectClass(vib);
+        jmethodID vibrate = effect ? env->GetMethodID(vc, "vibrate", "(Landroid/os/VibrationEffect;)V") : nullptr;
+        if (vibrate) env->CallVoidMethod(vib, vibrate, effect);
+        clear();
+        if (effect) env->DeleteLocalRef(effect);
+        if (fx) env->DeleteLocalRef(fx);
+        env->DeleteLocalRef(vc);
+        env->DeleteLocalRef(times);
+        env->DeleteLocalRef(amps);
+        env->DeleteLocalRef(vib);
+    }
+    env->DeleteLocalRef(name);
+    env->DeleteLocalRef(ac);
+    env->DeleteLocalRef(activity);
+}
+
 // a very short buzz (the Duck button reaching the stick). Window thread
 void Tick() { Vibrate(18, -1); }
 
@@ -776,11 +813,42 @@ bool Active(int port) {
 // and the game's zero stops it. The game thread; only a change reaches the vibrator, and the one-shot's length is a
 // backstop should the game never send the zero
 void Rumble(int port, uint16_t left, uint16_t right) {
-    static std::atomic<int> last{0};
-    const int strength = g_phone_vibration ? (std::max(left, right) * 255 + 32767) / 65535 : 0;
-    if (strength != 0 && !Active(port)) return;
-    if (last.exchange(strength) == strength) return;
-    Vibrate(strength ? 1500 : 0, std::max(strength, 1));
+    // The game sends its envelope's value every tick; a pad's motors are heavy and take a moment to spin up and down, which a
+    // phone's don't (an abrupt on and off, "flat"). So each new level is played as the lagged path a console motor takes to it
+    // (a first-order lag, quicker up than down), a waveform of 10 ms steps, and the end of a rumble spins down instead of
+    // cutting. The two motors are one level here: most phones have one, so the light one adds to the heavy, capped at full
+    static float played = 0;  // the level the waveform has reached (game thread)
+    static float target = -1;
+    const float l = float(left) / 65535.0f, r = float(right) / 65535.0f;
+    const float level = !g_phone_vibration ? 0.0f : std::min(1.0f, std::max(l, r) + 0.5f * std::min(l, r));
+    if (level > 0 && !Active(port)) return;
+    if (std::fabs(level - target) < 1.0f / 255.0f) return;
+    target = level;
+    constexpr int kPhoneFloor = 40;  // the amplitude a phone's motor starts to turn at
+    // the level to the amplitude: a phone's motor does not turn at all below a floor, and feels linear to the ear above it
+    auto amplitude = [](float v) { return v < 0.02f ? 0 : int(std::lround(kPhoneFloor + (255 - kPhoneFloor) * std::pow(v, 0.7f))); };
+    constexpr int kMaxSteps = 14;
+    constexpr float kStepMs = 10.0f;
+    long ms[kMaxSteps + 1];
+    int amp[kMaxSteps + 1];
+    int n = 0;
+    const float tau = level > played ? 35.0f : 70.0f;  // up spins quicker than down
+    const float k = 1.0f - std::exp(-kStepMs / tau);
+    float v = played;
+    while (n < kMaxSteps && std::fabs(level - v) > 0.03f) {
+        v += (level - v) * k;
+        ms[n] = long(kStepMs);
+        amp[n++] = amplitude(v);
+    }
+    played = level;
+    if (level > 0) {
+        ms[n] = 1500;  // a backstop should the game never send the zero
+        amp[n++] = amplitude(level);
+    } else {
+        ms[n] = 1;
+        amp[n++] = 0;
+    }
+    VibrateWave(ms, amp, n);
 }
 void SetCoverQuery(int (*query)()) { g_cover_query = query; }
 void ControllerUsed() { g_touched = false; }
