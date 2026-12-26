@@ -1303,7 +1303,8 @@ void UiNewFrame() {
         // the ray's last spot is not the screen's pointer: without this the arrow stays where the ray left the panel
         if (was_panel) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         pointer_down = held = scrolling = false;
-        touch::SetFingerScroll(false);
+        // the flag is a finger's too (FeedUi): only the ray's own use of it ends here
+        if (was_panel) touch::SetFingerScroll(false);
     }
     was_panel = panel;
 }
