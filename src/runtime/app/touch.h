@@ -14,8 +14,9 @@ namespace touch {
 extern bool g_analog_look;
 // settings.toml touch_southpaw: the layout mirrored, the movement stick on the right and the buttons on the left
 extern bool g_southpaw;
-// settings.toml touch_gyro_aim: turning the phone aims the camera while a weapon is aimed (a sight, a scope)
-extern bool g_gyro_aim;
+// settings.toml touch_gyro: 0 none, 1 turning the phone aims the camera while a weapon is aimed (a sight, a scope), 2 it turns
+// the camera the rest of the time too
+extern uint32_t g_gyro_mode;
 // settings.toml touch_gyro_sensitivity: how far the camera turns for the phone's turn, in percent (100 turns it as far)
 extern uint32_t g_gyro_sens;
 

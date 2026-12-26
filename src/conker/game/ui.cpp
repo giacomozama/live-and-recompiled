@@ -3901,9 +3901,10 @@ void Draw(double fps) {
                 if (Section("touch_controls")) {
                     Check("left_handed_layout", &touch::g_southpaw);
                     Hint("hint_left_handed_layout", true);
-                    Check("gyro_aiming", &touch::g_gyro_aim);
-                    Hint("hint_gyro_aiming", true);
-                    if (touch::g_gyro_aim) SettingSlider("gyro_sensitivity", &touch::g_gyro_sens);
+                    int gyro = int(touch::g_gyro_mode);
+                    if (Segmented("gyroscope", &gyro, {"none", "gyro_aim_only", "gyro_aim_look"})) touch::g_gyro_mode = uint32_t(gyro);
+                    Hint("hint_gyroscope", true);
+                    if (touch::g_gyro_mode) SettingSlider("gyro_sensitivity", &touch::g_gyro_sens);
                 }
 #endif
                 DrawController(p);

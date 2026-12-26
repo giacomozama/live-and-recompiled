@@ -1000,11 +1000,13 @@ std::span<const app::Setting> Registry() {
             .storage = &touch::g_southpaw,
             .def = false,
         },
-        // turning the phone aims while a weapon is aimed (touch.cpp)
+        // turning the phone: 0 off, 1 aims while a weapon is aimed, 2 turns the camera too (touch.cpp)
         {
-            .key = "touch_gyro_aim",
-            .storage = &touch::g_gyro_aim,
-            .def = false,
+            .key = "touch_gyro",
+            .storage = &touch::g_gyro_mode,
+            .def = 0,
+            .min = 0,
+            .max = 2,
         },
         // how far the camera turns for the phone's turn, percent (touch.cpp)
         {

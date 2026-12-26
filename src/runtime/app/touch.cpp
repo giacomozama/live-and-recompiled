@@ -14,7 +14,7 @@
 namespace touch {
 bool g_analog_look = false;
 bool g_southpaw = false;
-bool g_gyro_aim = false;
+uint32_t g_gyro_mode = 0;
 uint32_t g_gyro_sens = 100;
 }
 
@@ -674,7 +674,7 @@ constexpr float kCountsPerUnit = 300.0f;
 // exponential ease of this many seconds (a drag stops this long after the finger does)
 constexpr float kLookEase = 0.035f;
 float g_pool_x = 0, g_pool_y = 0;  // counts not let out yet
-// gyro aiming (touch_gyro_aim): the phone's turning, in the counts a mouse would send, while a weapon is aimed. The device's
+// gyro aiming (touch_gyro): the phone's turning, in the counts a mouse would send, while a weapon is aimed. The device's
 // sensor is opened on first use
 constexpr float kGyroCountsPerRad = 1432.0f;  // 0.04 degrees a count
 SDL_Sensor* g_gyro = nullptr;
@@ -1089,8 +1089,9 @@ void Merge(int port, input::Pad& pad) {
         // again from wherever it points (the way to recentre)
         bool thumb = false;
         for (const Finger& f : g_fingers) thumb |= f.control == kRightStick;
-        if (g_gyro_aim && !thumb && Shown() && !Cutscene() && Ready(g_look_sink) &&
-            (tank_aim || (Ready(g_aim_query) && g_aim_query()) || (!InMatch() && Ready(g_ranged_query) && g_ranged_query()) || (InMatch() && Ready(g_scope_query) && g_scope_query()))) {
+                const bool aimed = tank_aim || (Ready(g_aim_query) && g_aim_query()) || (!InMatch() && Ready(g_ranged_query) && g_ranged_query()) ||
+                           (InMatch() && Ready(g_scope_query) && g_scope_query());
+        if (!thumb && Shown() && !Cutscene() && Ready(g_look_sink) && (g_gyro_mode == 2 || (g_gyro_mode == 1 && aimed))) {
             float right = 0, up = 0;
             if (GyroRates(right, up)) {
                 const float k = dt * kGyroCountsPerRad * float(g_gyro_sens) * 0.01f;
